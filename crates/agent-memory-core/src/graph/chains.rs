@@ -10,7 +10,7 @@ use std::{
     fmt::Write as _,
 };
 
-use super::view::{Candidate, adjacent, has_contracts, words};
+use super::view::{Candidate, adjacent, has_contracts, isolated_contracts, words};
 use crate::reference::FileRef;
 
 /// One ranked path with source-backed directional hops and an optional stopping reason.
@@ -113,160 +113,85 @@ struct Walk {
     root: String,
     hops: Vec<Hop>,
     visited: Vec<i64>,
+    files: Vec<String>,
     score: f64,
-    crosses: bool,
+    first_contract: bool,
 }
+
+const BEAM: usize = 4;
+const FILE_VISITS: usize = 4;
 
 /// Traverse at most two directional paths with a bounded typed beam.
 pub fn trace(conn: &Connection, refs: &[&str], query: &str, depth: usize) -> Result<Vec<Chain>> {
-    let terms = words(query);
-    let mut roots = Vec::new();
-    let mut locations = HashSet::new();
-    let mut describe=conn.prepare_cached(
-        "SELECT ref,repo,path,EXISTS(SELECT 1 FROM node_roles WHERE node_id=n.id AND role='test') FROM nodes n WHERE id=?",
-    )?;
-    for (i, reference) in refs.iter().take(12).enumerate() {
-        let Some(id) = locate(conn, reference)? else {
-            continue;
-        };
-        let (r, repo, path, test) = describe.query_row([id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, bool>(3)?,
-            ))
-        })?;
-        if test && refs.len() > 1 {
-            continue;
-        }
-        if !locations.insert((repo, path.unwrap_or_else(|| r.clone()))) {
-            continue;
-        }
-        roots.push(Walk {
-            id,
-            root: r,
-            hops: Vec::new(),
-            visited: vec![id],
-            score: -0.2 * i as f64,
-            crosses: false,
-        });
-        if roots.len() == 4 {
-            break;
-        }
-    }
+    trace_ranked(conn, refs, query, depth, |_| None)
+}
+
+/// Rank lexical evidence and reuse the search session's handler similarity when available.
+pub(crate) fn trace_ranked(
+    conn: &Connection,
+    refs: &[&str],
+    query: &str,
+    depth: usize,
+    cosine: impl Fn(i64) -> Option<f64>,
+) -> Result<Vec<Chain>> {
+    let intent = Intent::new(query);
+    let mut roots = roots(conn, refs, &intent, &cosine)?;
+    rank(&mut roots);
+    roots.truncate(3);
     let mut frontier = roots.clone();
     let mut complete = Vec::new();
     let mut cache = HashMap::<i64, Vec<Candidate>>::new();
     for level in 0..depth.min(6) {
         let mut onward = Vec::new();
         for current in &frontier {
-            let adjacent = match cache.entry(current.id) {
+            let neighbors = match cache.entry(current.id) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(adjacent(conn, current.id, &current.root, 32)?)
+                    let mut found = adjacent(conn, current.id, &current.root, 32)?;
+                    if level == 0
+                        && !intent.topics.is_empty()
+                        && found.iter().all(|node| {
+                            node.test
+                                || !walk_target(node)
+                                || edge_kind(&node.item.edge) == "defines"
+                                    && intent.overlap(semantic_title(
+                                        &node.item.reference,
+                                        &node.item.title,
+                                    )) == 0
+                        })
+                    {
+                        found.extend(isolated_contracts(conn, current.id, &current.root)?);
+                    }
+                    entry.insert(found)
                 }
             };
-            let mut candidates = Vec::new();
-            for node in adjacent {
-                if current.visited.contains(&node.node)
-                    || node.test
-                    || matches!(
-                        node.item.kind.as_str(),
-                        "repo" | "external package/module" | "commit" | "package"
-                    )
-                {
-                    continue;
-                }
-                let edge = node.item.edge.trim_start_matches('←');
-                let typ = edge.split_whitespace().next().unwrap_or(edge);
-                let mut weight = match typ {
-                    "serves" => 6.0,
-                    "translates" => 5.5,
-                    "calls" => 4.0,
-                    "reads" | "writes" => 3.4,
-                    "part_of" | "references" | "configures" | "declared_in" => 2.0,
-                    "imports" | "documents" => 1.2,
-                    "defines" => 0.6,
-                    _ => continue,
-                };
-                let title = node.item.title.to_ascii_lowercase();
-                let text =
-                    format!("{title} {} {}", node.body, node.item.evidence).to_ascii_lowercase();
-                let relevance = terms
-                    .iter()
-                    .filter(|term| text.contains(term.as_str()))
-                    .count()
-                    .min(7);
-                if typ == "defines" && relevance == 0 && level > 0 {
-                    continue;
-                }
-                let cross = node.cross_repo && matches!(typ, "serves" | "calls" | "translates");
-                weight += relevance as f64 * 0.48 + if cross { 3.5 } else { 0.0 };
-                if typ == "defines" || typ == "documents" {
-                    weight -= 0.5;
-                }
-                if node.item.evidence.starts_with("same-file endpoint") {
-                    weight -= 1.4;
-                }
-                if matches!(typ, "calls" | "references")
-                    && ["clone", "default", "new", "fmt", "into", "from", "as_str"]
-                        .iter()
-                        .any(|helper| {
-                            title.contains(&format!(" {helper} (")) && !terms.contains(*helper)
-                        })
-                {
-                    weight -= 2.2;
-                }
-                let direction = if node.item.edge.starts_with('←') {
-                    "←"
-                } else {
-                    "→"
-                };
-                if current
-                    .hops
-                    .last()
-                    .is_some_and(|last| last.direction != direction)
-                    && matches!(typ, "calls" | "references" | "imports")
-                {
-                    weight -= 1.8;
-                }
-                if typ == "serves"
-                    && current.hops.last().is_some_and(|last| {
-                        last.kind.starts_with("serves") && last.direction != direction
-                    })
-                {
-                    continue;
-                }
-                if typ == "serves"
-                    && current
-                        .hops
-                        .last()
-                        .is_some_and(|last| last.kind.starts_with("serves"))
-                {
-                    weight -= 1.9;
-                }
-                if weight < 1.0 {
-                    continue;
-                }
-                let mut choice = current.clone();
-                choice.id = node.node;
-                choice.visited.push(node.node);
-                choice.crosses |= cross;
-                choice.score += weight * node.item.confidence / (1.0 + 0.45 * level as f64);
-                choice.hops.push(Hop {
-                    target: node.item.reference.clone(),
-                    kind: edge.into(),
-                    direction,
-                    evidence: node.item.evidence.clone(),
-                });
-                candidates.push(choice);
-            }
+            let mut candidates: Vec<_> = neighbors
+                .iter()
+                .filter_map(|node| step(current, node, &intent, level, &cosine))
+                .collect();
             rank(&mut candidates);
-            onward.extend(candidates.into_iter().take(2));
+            // Give at most one alternative per destination file to a single beam expansion.
+            let mut destinations = HashSet::new();
+            onward.extend(
+                candidates
+                    .into_iter()
+                    .filter(|choice| {
+                        choice
+                            .files
+                            .last()
+                            .is_some_and(|file| destinations.insert(file.clone()))
+                    })
+                    .take(3),
+            );
         }
         rank(&mut onward);
-        onward.truncate(4);
+        let mut file_counts = HashMap::new();
+        onward.retain(|choice| {
+            let count = file_counts.entry(choice.files.last().cloned()).or_insert(0);
+            *count += 1;
+            *count <= 2
+        });
+        onward.truncate(BEAM);
         if onward.is_empty() {
             break;
         }
@@ -287,23 +212,393 @@ pub fn trace(conn: &Connection, refs: &[&str], query: &str, depth: usize) -> Res
             ))
         })
         .take(2)
-        .map(|p| {
+        .map(|path| {
             Ok(Chain {
-                root: p.root,
-                hops: p.hops,
-                unresolved: boundary(conn, p.id, &terms)?,
+                root: path.root,
+                hops: path.hops,
+                unresolved: boundary(conn, path.id, &intent.topics)?,
             })
         })
         .collect()
 }
 
-fn rank(paths: &mut [Walk]) {
-    paths.sort_by(|a, b| {
-        b.crosses
-            .cmp(&a.crosses)
-            .then_with(|| b.score.total_cmp(&a.score))
-            .then(a.id.cmp(&b.id))
+/// Score concrete source anchors before exercising any remote path or fallback.
+fn roots(
+    conn: &Connection,
+    refs: &[&str],
+    intent: &Intent,
+    cosine: &impl Fn(i64) -> Option<f64>,
+) -> Result<Vec<Walk>> {
+    let mut roots = Vec::new();
+    let mut visited = HashSet::new();
+    let mut describe = conn.prepare_cached(
+        "SELECT n.ref,n.title,substr(coalesce(c.body,n.body,''),1,800),c.id,
+            EXISTS(SELECT 1 FROM node_roles WHERE node_id=n.id AND role='test'),
+            EXISTS(SELECT 1 FROM node_roles WHERE node_id=n.id AND role='production')
+         FROM nodes n LEFT JOIN chunks c ON c.id=(
+            SELECT min(chunk_id) FROM chunk_nodes WHERE node_id=n.id)
+         WHERE n.id=?",
+    )?;
+    for (i, reference) in refs.iter().take(12).enumerate() {
+        let Some(id) = locate(conn, reference)? else {
+            continue;
+        };
+        if !visited.insert(id) {
+            continue;
+        }
+        let (r, title, body, chunk, test, production) = describe.query_row([id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, bool>(4)?,
+                row.get::<_, bool>(5)?,
+            ))
+        })?;
+        if test && refs.len() > 1 {
+            continue;
+        }
+        let filename = file_of(&r);
+        let title_match = intent.overlap(semantic_title(&r, &title)) as f64;
+        let body_match = intent.overlap(&body) as f64;
+        let scope_match = f64::from(
+            intent
+                .surface
+                .iter()
+                .any(|term| filename.contains(term.as_str())),
+        );
+        let handler = chunk.and_then(cosine).unwrap_or_default().clamp(0.0, 1.0);
+        let path_match = intent.overlap(&filename).min(3) as f64;
+        let score = 1.6 * title_match
+            + 0.85 * path_match
+            + 0.38 * body_match
+            + 1.5 * scope_match
+            + 1.5 * handler
+            - i as f64 * 0.42
+            + if production { 2.25 } else { 0.0 };
+        roots.push(Walk {
+            id,
+            root: r,
+            hops: Vec::new(),
+            visited: vec![id],
+            files: vec![filename],
+            score,
+            first_contract: false,
+        });
+    }
+    let mut per_file = HashMap::new();
+    rank(&mut roots);
+    roots.retain(|node| {
+        let count = per_file.entry(node.files[0].clone()).or_insert(0);
+        *count += 1;
+        *count <= 2
     });
+    Ok(roots)
+}
+
+/// Keep only real neighbors and contextually justified contract transitions.
+fn step(
+    current: &Walk,
+    node: &Candidate,
+    intent: &Intent,
+    level: usize,
+    cosine: &impl Fn(i64) -> Option<f64>,
+) -> Option<Walk> {
+    if current.visited.contains(&node.node) || node.test || !walk_target(node) {
+        return None;
+    }
+    let edge = node.item.edge.trim_start_matches('←');
+    let typ = edge_kind(edge);
+    let mut weight = match typ {
+        "serves" => 5.5,
+        "translates" => 5.2,
+        "calls" => 3.4,
+        "reads" | "writes" => 3.0,
+        "part_of" | "references" | "configures" | "declared_in" => 1.9,
+        "imports" | "documents" => 1.1,
+        "defines" => 0.6,
+        _ => return None,
+    };
+    let title = semantic_title(&node.item.reference, &node.item.title);
+    let relevance = intent.overlap(title) * 2 + intent.overlap(&node.body);
+    let isolated = node
+        .item
+        .evidence
+        .starts_with("isolated seed same-file endpoint");
+    if (typ == "defines" || typ == "documents") && relevance == 0 {
+        return None;
+    }
+    if isolated && !current.hops.is_empty() {
+        return None;
+    }
+    let cross = node.cross_repo && matches!(typ, "serves" | "calls" | "translates");
+    if let Some(key) = &node.contract_key {
+        let fit = intent.contract_fit(key, &node.item.evidence);
+        if !intent.topics.is_empty() && fit < 1.0 {
+            return None;
+        }
+        weight += fit.min(8.0) + f64::from(!current.first_contract) * 0.6;
+    }
+    let semantic = node
+        .chunk
+        .and_then(cosine)
+        .unwrap_or_default()
+        .clamp(0.0, 1.0);
+    weight += (relevance as f64).min(8.0) * 0.32 + 0.7 * semantic;
+    if cross && (relevance > 0 || node.contract_key.is_some()) {
+        weight += 2.2;
+    }
+    if isolated {
+        weight -= 1.4;
+    }
+    let direction = if node.item.edge.starts_with('←') {
+        "←"
+    } else {
+        "→"
+    };
+    if let Some(previous) = current.hops.last() {
+        if previous.direction != direction && matches!(typ, "calls" | "references" | "imports") {
+            weight -= 1.8;
+        }
+        if typ == "serves" && previous.kind.starts_with("serves") {
+            if previous.direction != direction {
+                return None;
+            }
+            weight -= 1.9;
+        }
+    }
+    if matches!(typ, "calls" | "references")
+        && title
+            .split(|c: char| !c.is_alphanumeric())
+            .next()
+            .is_some_and(|name| {
+                ["clone", "default", "new", "fmt", "into", "from", "as_str"].contains(&name)
+                    && !intent.topics.contains(name)
+            })
+    {
+        weight -= 2.2;
+    }
+    if weight < 1.0 {
+        return None;
+    }
+    let file = file_of(&node.item.reference);
+    if current.files.iter().filter(|known| **known == file).count() >= FILE_VISITS {
+        return None;
+    }
+    let mut next = current.clone();
+    next.id = node.node;
+    next.visited.push(node.node);
+    next.files.push(file);
+    next.first_contract |= node.contract_key.is_some();
+    next.score += weight * node.item.confidence / (1.0 + 0.50 * level as f64);
+    next.hops.push(Hop {
+        target: node.item.reference.clone(),
+        kind: edge.into(),
+        direction,
+        evidence: node.item.evidence.clone(),
+    });
+    Some(next)
+}
+
+fn rank(paths: &mut [Walk]) {
+    paths.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
+}
+
+/// Repository and package containers are not evidence hops.
+fn walk_target(node: &Candidate) -> bool {
+    !matches!(
+        node.item.kind.as_str(),
+        "repo" | "external package/module" | "commit" | "package"
+    )
+}
+
+/// Parse the actual relation, independently of target direction and protocol name.
+fn edge_kind(edge: &str) -> &str {
+    edge.trim_start_matches('←')
+        .split_whitespace()
+        .next()
+        .unwrap_or(edge)
+}
+
+fn file_of(reference: &str) -> String {
+    FileRef::parse(reference).map_or_else(
+        |_| reference.into(),
+        |file| format!("{}@{}:{}", file.repo, file.rev, file.path),
+    )
+}
+
+/// Symbol titles can be prefixed with repository and path, which aren't handler evidence.
+fn semantic_title<'a>(reference: &str, title: &'a str) -> &'a str {
+    FileRef::parse(reference)
+        .ok()
+        .and_then(|file| {
+            Some(
+                title
+                    .strip_prefix(file.repo)?
+                    .trim_start()
+                    .strip_prefix(file.path)?
+                    .trim_start(),
+            )
+        })
+        .unwrap_or(title)
+}
+
+struct Intent {
+    topics: BTreeSet<String>,
+    surface: BTreeSet<String>,
+}
+
+impl Intent {
+    /// Keep code surface preferences separate from the terms that qualify a contract.
+    fn new(query: &str) -> Self {
+        let mut topics = tokens(query);
+        let surface = topics
+            .extract_if(.., |term| {
+                matches!(term.as_str(), "web" | "terminal" | "cli" | "server")
+            })
+            .collect();
+        Self { topics, surface }
+    }
+
+    fn overlap(&self, text: &str) -> usize {
+        tokens(text).intersection(&self.topics).count()
+    }
+
+    /// Match only the normalized key and the rule annotations, not repository/file names
+    /// incidental to the proof. Anchor similarity alone cannot admit a contract.
+    fn contract_fit(&self, key: &str, evidence: &str) -> f64 {
+        let key_topics = tokens(key);
+        let from_key: f64 = key_topics
+            .intersection(&self.topics)
+            .map(|term| contract_term(term))
+            .sum();
+        let mut annotations = BTreeSet::new();
+        for piece in evidence.split('[').skip(1) {
+            if let Some((rule, _)) = piece.split_once(']') {
+                annotations.extend(tokens(rule));
+            }
+        }
+        let from_rule: f64 = annotations
+            .difference(&key_topics)
+            .filter(|term| self.topics.contains(*term))
+            .map(|term| contract_term(term))
+            .sum();
+        from_key * 2.0 + from_rule * 1.1
+    }
+}
+
+/// An entity match alone is weak evidence for choosing a specific subresource.
+fn contract_term(term: &str) -> f64 {
+    if matches!(
+        term,
+        "session" | "pool" | "account" | "record" | "process" | "operation"
+    ) {
+        0.4
+    } else {
+        1.0
+    }
+}
+
+/// Split identifiers and paths into exact terms. Drop generic traversal and UI vocabulary.
+fn tokens(value: &str) -> BTreeSet<String> {
+    static WORD: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\p{Lu}?\p{Ll}+|\p{Lu}+|\p{Lo}+|[0-9]+")
+            .unwrap_or_else(|error| panic!("checked query token pattern: {error}"))
+    });
+    WORD.find_iter(value)
+        .filter_map(|part| {
+            let lower = part.as_str().to_lowercase();
+            let word = if lower.len() > 4
+                && ["sses", "ches", "shes", "xes"]
+                    .iter()
+                    .any(|tail| lower.ends_with(tail))
+            {
+                lower.strip_suffix("es").unwrap_or(&lower)
+            } else if lower.len() > 4
+                && lower.ends_with('s')
+                && !lower.ends_with("ss")
+                && !lower.ends_with("us")
+            {
+                lower.strip_suffix('s').unwrap_or(&lower)
+            } else {
+                &lower
+            };
+            if word.len() < 3
+                || matches!(
+                    word,
+                    "the"
+                        | "where"
+                        | "which"
+                        | "what"
+                        | "how"
+                        | "who"
+                        | "doe"
+                        | "does"
+                        | "when"
+                        | "why"
+                        | "can"
+                        | "from"
+                        | "for"
+                        | "with"
+                        | "and"
+                        | "get"
+                        | "got"
+                        | "via"
+                        | "call"
+                        | "request"
+                        | "response"
+                        | "read"
+                        | "fetch"
+                        | "load"
+                        | "data"
+                        | "value"
+                        | "time"
+                        | "source"
+                        | "show"
+                        | "find"
+                        | "api"
+                        | "function"
+                        | "method"
+                        | "handler"
+                        | "endpoint"
+                        | "client"
+                        | "native"
+                        | "adapter"
+                        | "same"
+                        | "file"
+                        | "transport"
+                        | "route"
+                        | "hub"
+                        | "agent"
+                        | "panel"
+                        | "card"
+                        | "view"
+                        | "list"
+                        | "available"
+                        | "typed"
+                        | "literal"
+                        | "reference"
+                        | "match"
+                        | "dispatch"
+                        | "serde"
+                        | "socket"
+                        | "rpc"
+                        | "contract"
+                        | "http"
+                        | "path"
+                        | "observer"
+                        | "resource"
+                        | "observation"
+                        | "wire"
+                        | "schema"
+                )
+            {
+                return None;
+            }
+            Some(word.into())
+        })
+        .collect()
 }
 
 /// Surface a bounded unresolved consumer at the terminal node.
@@ -332,4 +627,147 @@ fn boundary(conn: &Connection, id: i64, terms: &BTreeSet<String>) -> Result<Opti
         }
     }
     Ok(best.map(|(_, text)| text))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store;
+
+    /// Distinguish a domain match from a generic entity or declaration annotation.
+    #[test]
+    fn contract_relevance_requires_a_topical_key_or_rule() {
+        let intent = Intent::new("Which observation resource reads an initial task for a session?");
+        assert!(intent.contract_fit("GET /sessions/{} op=session", "[route handler]") < 1.0);
+        assert!(intent.contract_fit("bridge.overview", "[serde resource and method map]") < 1.0);
+        assert!(
+            intent.contract_fit(
+                "GET /sessions/{}/initial-task op=initialTask",
+                "[route handler]"
+            ) >= 1.0
+        );
+        assert!(tokens("run.processes").contains("process"));
+    }
+
+    /// Write one synthetic source node with fixed snapshot coordinates.
+    fn declaration(
+        conn: &Connection,
+        repo: &str,
+        path: &str,
+        line: i64,
+        title: &str,
+    ) -> Result<(i64, String)> {
+        let rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let reference = format!("{repo}@{rev}:{path}:{line}-{line}");
+        conn.execute(
+            "INSERT INTO nodes(ref,kind,repo,rev,path,title) VALUES(?,'symbol',?,?,?,?)",
+            params![reference, repo, rev, path, title],
+        )?;
+        let id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO node_roles(node_id,role) VALUES(?,'production')",
+            [id],
+        )?;
+        Ok((id, reference))
+    }
+
+    /// Register the consumer/provider projection at one exact protocol key.
+    fn contract(conn: &Connection, src: i64, dst: i64, key: &str) -> Result<()> {
+        conn.execute(
+            "INSERT INTO contract_hops(src,dst,protocol,key,confidence,evidence)
+            VALUES(?,?,'http-route',?,0.97,?)",
+            params![
+                src,
+                dst,
+                key,
+                format!(
+                    "http-route {key} | source.ts:1 [client.get] → server.ts:2 [route handler]"
+                )
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Follow the actual caller and discard unrelated contracts, including those whose key matches.
+    #[test]
+    fn chains_require_reachability_and_contract_relevance() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let conn = store::writable(&temp.path().join("chains.sqlite"))?;
+        let (root, reference) = declaration(&conn, "ui", "terminal.ts", 20, "renderModelPicker")?;
+        let (load, load_ref) = declaration(&conn, "ui", "terminal.ts", 40, "loadModels")?;
+        let (other, _) = declaration(&conn, "ui", "terminal.ts", 70, "reloadDiagnosticModels")?;
+        let (wanted, wanted_ref) = declaration(&conn, "run", "api.rs", 110, "listModels")?;
+        let (wrong, wrong_ref) = declaration(&conn, "bridge", "api.rs", 150, "heldMessages")?;
+        let (shadow, shadow_ref) = declaration(&conn, "diagnostics", "api.rs", 170, "listModels")?;
+        conn.execute("INSERT INTO edges(src,dst,type,confidence,evidence) VALUES(?,?,'calls',1.0,'loads models')",[root,load])?;
+        contract(&conn, root, wrong, "GET /bridge/held")?;
+        contract(&conn, load, wanted, "GET /models op=listModels")?;
+        contract(&conn, other, shadow, "GET /models op=listModels")?;
+        let paths = trace(
+            &conn,
+            &[&reference],
+            "Where does the model picker load available models?",
+            4,
+        )?;
+        assert!(paths.iter().any(|chain| chain.hops.len() >= 2
+            && chain.hops[0].target == load_ref
+            && chain.hops[1].target == wanted_ref));
+        assert!(
+            paths
+                .iter()
+                .flat_map(|chain| &chain.hops)
+                .all(|hop| hop.target != wrong_ref && hop.target != shadow_ref)
+        );
+        Ok(())
+    }
+
+    /// Allow a relevant orphan anchor in a small file and reject arbitrary choices in larger ones.
+    #[test]
+    fn isolated_file_fallback_is_relevant_and_bounded() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let conn = store::writable(&temp.path().join("isolated.sqlite"))?;
+        let (_, orphan) = declaration(&conn, "ui", "isolated.ts", 10, "renderModels")?;
+        let (near, _) = declaration(&conn, "ui", "isolated.ts", 20, "loadModels")?;
+        let (target, target_ref) = declaration(&conn, "run", "api.rs", 70, "models")?;
+        contract(&conn, near, target, "GET /models")?;
+        let paths = trace(&conn, &[&orphan], "load models", 2)?;
+        assert!(
+            paths
+                .iter()
+                .any(|chain| chain.hops.iter().any(|hop| hop.target == target_ref
+                    && hop.evidence.starts_with("isolated seed same-file endpoint")))
+        );
+        let irrelevant = trace(&conn, &[&orphan], "read delivery incidents", 2)?;
+        assert!(irrelevant.iter().all(|chain| chain.hops.is_empty()));
+        for line in 30..37 {
+            let (peer, _) = declaration(&conn, "ui", "isolated.ts", line, "otherEndpoint")?;
+            contract(&conn, peer, target, "GET /models")?;
+        }
+        let crowded = trace(&conn, &[&orphan], "load models", 2)?;
+        assert!(crowded.iter().all(|chain| chain.hops.is_empty()));
+        Ok(())
+    }
+
+    /// Prefer semantic seed overlap over a higher-ranked weak anchor that shares a route.
+    #[test]
+    fn strongest_production_seed_starts_first() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let conn = store::writable(&temp.path().join("roots.sqlite"))?;
+        let (weak, weak_ref) = declaration(&conn, "ui", "generic.ts", 10, "initialize")?;
+        let (strong, strong_ref) = declaration(&conn, "ui", "catalog.ts", 15, "loadModelCatalog")?;
+        let (target, _) = declaration(&conn, "run", "api.rs", 30, "listModels")?;
+        contract(&conn, weak, target, "GET /models")?;
+        contract(&conn, strong, target, "GET /models")?;
+        let paths = trace(
+            &conn,
+            &[&weak_ref, &strong_ref],
+            "load available model catalog",
+            2,
+        )?;
+        assert_eq!(
+            paths.first().map(|chain| chain.root.as_str()),
+            Some(strong_ref.as_str())
+        );
+        Ok(())
+    }
 }

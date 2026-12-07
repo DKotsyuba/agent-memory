@@ -119,3 +119,5 @@ Build checks Git revisions, Run report metadata, configuration, and the embeddin
 Search consolidates identical excerpts across indexed snapshots and labels matching worktrees. It gives each symbol one seed slot shared with its doc comments and evidence spans. Displayed refs use the index's pinned origin/main revision or a 12-character commit prefix. Existing full refs still work.
 
 Run build once on an older index to migrate its stored search vectors to normalized int8. The provider fingerprint probe remains f32 and is checked against a fresh f32 embedding. Migration keeps the original chunk and model identities and compacts the SQLite file when there are enough free pages to reclaim. An unmigrated read-only index continues to use its original f32 vectors.
+
+Chain expansion follows indexed calls, references, and contracts. A file-only endpoint fallback is limited to an isolated seed with a small endpoint neighborhood, and its evidence is labeled. Endpoint keys and handler evidence rank paths against the query. A weak first contract cannot be promoted just because it crosses a repository boundary.

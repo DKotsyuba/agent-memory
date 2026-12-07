@@ -5,6 +5,7 @@ mod index;
 mod pack;
 mod view;
 
+pub(crate) use chains::trace_ranked;
 pub use chains::{Chain, Hop, trace};
 pub use index::{ChunkLinks, index, index_with_protocols, index_with_ready_chunks};
 pub use pack::{EvidencePage, EvidenceSource, evidence_pack, pack_refs};

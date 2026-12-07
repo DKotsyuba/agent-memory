@@ -351,7 +351,18 @@ impl<'a> Search<'a> {
             .iter()
             .map(|seed| seed.parent.as_deref().unwrap_or(&seed.hit.reference))
             .collect();
-        crate::graph::trace(self.conn, &refs, &self.redactor.text(text), 4)
+        let redacted = self.redactor.text(text);
+        let query = prefix(redacted.trim(), 4096);
+        let vector = self
+            .cache
+            .iter()
+            .find(|(text, _)| text == query)
+            .map(|(_, vector)| vector);
+        crate::graph::trace_ranked(self.conn, &refs, query, 4, |id| {
+            let vector = vector?;
+            let index = self.vectors.ids.binary_search(&id).ok()?;
+            Some(f64::from(self.vectors.score(index, vector)))
+        })
     }
 
     /// Expand preserved seeds without requesting a second query embedding.

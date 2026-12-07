@@ -103,6 +103,7 @@ pub(super) struct Candidate {
     pub(super) chunk: Option<i64>,
     pub(super) body: String,
     pub(super) item: Related,
+    pub(super) contract_key: Option<String>,
     pub(super) cross_repo: bool,
     pub(super) test: bool,
 }
@@ -272,41 +273,23 @@ pub(super) fn adjacent(
 ) -> Result<Vec<Candidate>> {
     let contracts = has_contracts(conn)?;
     let contract_edges = if contracts {
-        "UNION ALL SELECT dst,'serves '||protocol,confidence,evidence FROM contract_hops WHERE src=?1
-         UNION ALL SELECT src,'←serves '||protocol,confidence,evidence FROM contract_hops WHERE dst=?1
-         UNION ALL SELECT h.dst,'serves '||h.protocol,h.confidence*0.70,'same-file endpoint | '||h.evidence
-           FROM same_file f CROSS JOIN contract_hops h ON h.src=f.id
-         UNION ALL SELECT h.src,'←serves '||h.protocol,h.confidence*0.70,'same-file endpoint | '||h.evidence
-           FROM same_file f CROSS JOIN contract_hops h ON h.dst=f.id"
-    } else {
-        ""
-    };
-    let fallback = if contracts {
-        "same_file AS (
-            SELECT peer.id FROM nodes root JOIN nodes peer
-             ON peer.repo=root.repo AND peer.rev=root.rev AND peer.path=root.path
-            WHERE root.id=?1 AND peer.id<>?1
-              AND NOT EXISTS(SELECT 1 FROM contract_hops WHERE src=?1)
-              AND NOT EXISTS(SELECT 1 FROM contract_hops WHERE dst=?1)
-              AND (EXISTS(SELECT 1 FROM contract_hops WHERE src=peer.id)
-                   OR EXISTS(SELECT 1 FROM contract_hops WHERE dst=peer.id))
-            LIMIT 10
-        ),"
+        "UNION ALL SELECT dst,'serves '||protocol,confidence,evidence,key FROM contract_hops WHERE src=?1
+         UNION ALL SELECT src,'←serves '||protocol,confidence,evidence,key FROM contract_hops WHERE dst=?1"
     } else {
         ""
     };
     let sql=format!(
-        "WITH {fallback} candidates AS (
-           SELECT dst AS node,type AS label,confidence,evidence FROM edges WHERE src=?1
+        "WITH candidates AS (
+           SELECT dst AS node,type AS label,confidence,evidence,NULL AS contract_key FROM edges WHERE src=?1
            UNION ALL
-           SELECT src,'←'||type,confidence,evidence FROM edges WHERE dst=?1
+           SELECT src,'←'||type,confidence,evidence,NULL FROM edges WHERE dst=?1
            {contract_edges}
          ), grouped AS (
-           SELECT c.node,c.label,max(c.confidence) confidence,min(c.evidence) evidence,
+           SELECT c.node,c.label,max(c.confidence) confidence,min(c.evidence) evidence,c.contract_key,
                   coalesce(n.repo<>root.repo,0) cross_repo
            FROM candidates c CROSS JOIN nodes n ON n.id=c.node CROSS JOIN nodes root ON root.id=?1
            WHERE n.kind<>'contract endpoint' AND c.node<>?1
-           GROUP BY c.node,c.label ORDER BY cross_repo DESC,
+           GROUP BY c.node,c.label,c.contract_key ORDER BY cross_repo DESC,
                CASE WHEN label LIKE '%serves%' THEN 0 WHEN label LIKE '%translates' THEN 1
                WHEN label LIKE '%calls' THEN 2 WHEN label LIKE '%defines' THEN 7 ELSE 4 END,
                confidence DESC,c.node,c.label LIMIT ?2
@@ -315,7 +298,7 @@ pub(super) fn adjacent(
          )
          SELECT n.id,n.ref,n.kind,n.title,r.label,r.confidence,r.evidence,r.chunk,
                 substr(coalesce(c.body,n.body,''),1,1000),r.cross_repo,
-                EXISTS(SELECT 1 FROM node_roles WHERE node_id=n.id AND role='test')
+                EXISTS(SELECT 1 FROM node_roles WHERE node_id=n.id AND role='test'),r.contract_key
          FROM reps r JOIN nodes n ON n.id=r.node LEFT JOIN chunks c ON c.id=r.chunk
          ORDER BY r.cross_repo DESC,(r.label LIKE '%defines'),r.confidence DESC,n.ref,r.label"
     );
@@ -328,6 +311,7 @@ pub(super) fn adjacent(
                 body: r.get(8)?,
                 cross_repo: r.get(9)?,
                 test: r.get(10)?,
+                contract_key: r.get(11)?,
                 item: Related {
                     from: from.into(),
                     reference: r.get(1)?,
@@ -341,6 +325,51 @@ pub(super) fn adjacent(
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+/// A low-confidence fallback for a genuinely isolated seed in a small endpoint neighborhood.
+/// Stop before choosing arbitrarily from a larger file.
+pub(super) fn isolated_contracts(
+    conn: &Connection,
+    node: i64,
+    from: &str,
+) -> Result<Vec<Candidate>> {
+    const PEERS: usize = 6;
+    if !has_contracts(conn)? {
+        return Ok(Vec::new());
+    }
+    let mut statement = conn.prepare_cached(
+        "SELECT peer.id FROM nodes root CROSS JOIN nodes peer
+         ON peer.repo=root.repo AND peer.rev=root.rev AND peer.path=root.path
+         WHERE root.id=? AND peer.id<>root.id
+           AND NOT EXISTS(SELECT 1 FROM node_roles WHERE node_id=peer.id AND role='test')
+           AND (EXISTS(SELECT 1 FROM contract_hops WHERE src=peer.id)
+                OR EXISTS(SELECT 1 FROM contract_hops WHERE dst=peer.id)) LIMIT ?",
+    )?;
+    let peers = statement
+        .query_map(params![node, (PEERS + 1) as i64], |row| {
+            row.get::<_, i64>(0)
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if peers.len() > PEERS {
+        return Ok(Vec::new());
+    }
+    let mut output = Vec::new();
+    for peer in peers {
+        for mut candidate in adjacent(conn, peer, from, 12)?
+            .into_iter()
+            .filter(|item| item.contract_key.is_some())
+            .take(3)
+        {
+            candidate.item.confidence *= 0.55;
+            candidate.item.evidence = format!(
+                "isolated seed same-file endpoint | {}",
+                candidate.item.evidence
+            );
+            output.push(candidate);
+        }
+    }
+    Ok(output)
 }
 
 /// Older indexes can still serve file and language edges before rebuilding.
