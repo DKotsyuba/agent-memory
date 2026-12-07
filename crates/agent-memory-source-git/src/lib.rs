@@ -2,6 +2,7 @@
 
 #[cfg(unix)]
 mod history;
+mod work;
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -10,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
 };
+pub use work::checkout_roots;
 
 use agent_memory_core::{
     chunk::{Origin, chunks, prefix},
@@ -90,6 +92,14 @@ impl SourcePlugin for GitSource<'_> {
             })
             .collect::<Result<_>>()?;
         Ok(groups.into_iter().flatten().collect())
+    }
+
+    fn work_commits(
+        &self,
+        runs: &[agent_memory_core::work::RunWindow],
+        redactor: &Redactor,
+    ) -> Result<Vec<agent_memory_core::work::WorkCommit>> {
+        work::commits(self.repos, runs, redactor)
     }
 
     fn collect(&self, redactor: &Redactor) -> Result<SourceBatch> {

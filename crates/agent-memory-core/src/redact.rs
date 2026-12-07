@@ -15,6 +15,7 @@ impl Redactor {
     pub fn with_key(api_key: Option<String>) -> Result<Self> {
         let secret = Regex::new(concat!(
             r#"(?i)-----BEGIN [^-\r\n]*PRIVATE KEY-----[^\S\r\n]*[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|\z)"#,
+            r#"|(?P<header>\b(?:OTEL_EXPORTER_OTLP(?:_[A-Z]+)?_HEADERS|Authorization|Proxy-Authorization|X-Api-Key)['"]?[ \t]*[:=][ \t]*)[^\r\n]+"#,
             r#"|\bBearer[ \t]+[A-Za-z0-9_./+~=-]+"#,
             r#"|\b(?:sk-[\w-]{8,}|gh[pousr]_[\w]{12,}|github_pat_[\w]{12,}|xox[baprs]-[\w-]{8,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b"#,
             r#"|\beyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}"#,
@@ -33,7 +34,7 @@ impl Redactor {
     /// Identify the redaction policy for private cached source.
     pub(crate) fn source_tag(&self) -> String {
         let mut digest = Sha256::new();
-        digest.update(b"agent-memory/source-redaction/v1\0");
+        digest.update(b"agent-memory/source-redaction/v2\0");
         if let Some(key) = self.key() {
             digest.update(key.as_bytes());
         }
@@ -50,7 +51,10 @@ impl Redactor {
         };
         self.secret
             .replace_all(&input, |matches: &regex::Captures<'_>| {
-                let label = matches.name("label").map_or("", |m| m.as_str());
+                let label = matches
+                    .name("label")
+                    .or_else(|| matches.name("header"))
+                    .map_or("", |m| m.as_str());
                 let lines = matches[0].matches('\n').count();
                 format!("{label}[REDACTED]{}", "\n".repeat(lines))
             })
@@ -116,6 +120,36 @@ pub fn safe_identifier(redactor: &Redactor, value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Redact short, quoted, encoded, and nonstandard header values in conversation text.
+    #[test]
+    fn conversation_headers() -> Result<()> {
+        let filter = Redactor::with_key(None)?;
+        let input = concat!(
+            "Use histogram timings.\n",
+            "OTEL_EXPORTER_OTLP_HEADERS=Authorization=Basic%20abc,x-custom=xy\n",
+            "export OTEL_EXPORTER_OTLP_TRACES_HEADERS='x-provider=shared-cred,x-other=zzz'\n",
+            "{\"Authorization\":\"ApiToken opaque-value\",\"X-Api-Key\":\"ab1\"}\n",
+            "Proxy-Authorization: Digest abcdef\n",
+            "Keep accepted proposals.",
+        );
+        let safe = filter.text(input);
+        for secret in [
+            "Basic%20abc",
+            "x-custom=xy",
+            "shared-cred",
+            "x-other=zzz",
+            "opaque-value",
+            "ab1",
+            "Digest abcdef",
+        ] {
+            assert!(!safe.contains(secret));
+        }
+        assert_eq!(safe.lines().count(), input.lines().count());
+        assert!(safe.starts_with("Use histogram timings."));
+        assert!(safe.ends_with("Keep accepted proposals."));
+        Ok(())
+    }
 
     /// Cover inline, provider-specific, and multiline credentials before chunking.
     #[test]

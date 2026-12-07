@@ -209,14 +209,14 @@ fn select<T>(entries: &[T], choice: &Selection, target: impl Fn(&T) -> &Target) 
         return entries
             .iter()
             .position(|entry| target(entry).workspace.name == *name)
-            .context("unknown workspace");
+            .context(ResidentError::Workspace);
     }
     let cwd = choice
         .cwd
         .as_ref()
         .map(|path| -> Result<_> {
-            ensure!(path.is_absolute(), "caller cwd must be absolute");
-            Ok(path.canonicalize()?)
+            ensure!(path.is_absolute(), ResidentError::Cwd);
+            path.canonicalize().context(ResidentError::Cwd)
         })
         .transpose()?;
     if let Some(cwd) = cwd {
@@ -229,9 +229,9 @@ fn select<T>(entries: &[T], choice: &Selection, target: impl Fn(&T) -> &Target) 
             })
             .max()
             .map(|(_, i)| i)
-            .context("cwd is outside the configured workspaces")
+            .context(ResidentError::Cwd)
     } else {
-        ensure!(entries.len() == 1, "choose a workspace or provide a cwd");
+        ensure!(entries.len() == 1, ResidentError::Selection);
         Ok(0)
     }
 }
@@ -304,9 +304,7 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
                     Err(ResidentError::Unavailable.into())
                 }
                 Err(ExchangeError::Absent) => {
-                    let permit = capacity
-                        .try_acquire_owned()
-                        .context("read workers are busy")?;
+                    let permit = capacity.try_acquire_owned().context(ResidentError::Busy)?;
                     tokio::task::spawn_blocking(move || {
                         let _permit = permit;
                         let target = if configured {
@@ -318,7 +316,8 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
                                 request.selection.cwd.as_deref(),
                                 None,
                                 request.selection.workspace.as_deref(),
-                            )?;
+                            )
+                            .context(ResidentError::Selection)?;
                             Arc::new(Target {
                                 workspace,
                                 service_config: cli.service_config.clone(),
@@ -326,7 +325,8 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
                             })
                         };
                         let (embedding, redactor) = target.context(false)?;
-                        let conn = store::readable(&target.workspace.db)?;
+                        let conn = store::readable(&target.workspace.db)
+                            .context(ResidentError::NotReady)?;
                         let tx = conn.unchecked_transaction()?;
                         let client =
                             registry::embedder(&embedding.provider, &redactor, target.bm25);
@@ -389,7 +389,7 @@ impl Resident {
                 Err(error) => job = error.into_inner(),
             }
         }
-        bail!("read workers are busy")
+        Err(ResidentError::Busy.into())
     }
 }
 
@@ -759,7 +759,16 @@ async fn handle(mut stream: UnixStream, entries: &[Resident], access: &Ingress) 
         Ok(page) => (Some(page), None),
         Err(error) => {
             eprintln!("resident method failed: {error:#}");
-            (None, Some("request_unavailable"))
+            (
+                None,
+                Some(
+                    error
+                        .downcast_ref::<ResidentError>()
+                        .copied()
+                        .unwrap_or(ResidentError::RequestFailed)
+                        .code(),
+                ),
+            )
         }
     };
     reply(&mut stream, result, error).await
@@ -904,10 +913,8 @@ fn render<'a>(
     match request.method {
         Method::Search(args) => {
             let k = args.k.unwrap_or(5);
-            ensure!(
-                (1..=20).contains(&k) && args.query.len() <= 4096,
-                "invalid search size"
-            );
+            ensure!((1..=20).contains(&k), ResidentError::Limit);
+            validate_query(&args.query, true)?;
             if search.is_none() {
                 *search = Some(Search::with_query_cache(
                     conn,
@@ -928,11 +935,18 @@ fn render<'a>(
             text.extend_from_slice(crate::presentation::search(&result, true)?.as_bytes());
         }
         Method::Show(args) => {
-            ensure!(
-                !(args.full == Some(true) && args.query.is_some()),
-                "full and query are mutually exclusive"
-            );
+            validate_reference(&args.reference)?;
+            if let Some(query) = args.query.as_deref() {
+                validate_query(query, false)?;
+            }
             let full = args.full.unwrap_or(false);
+            let range = if full {
+                agent_memory_core::reference::FileRef::parse(&args.reference)
+                    .ok()
+                    .and_then(|file| file.lines)
+            } else {
+                None
+            };
             let query = args.query.as_deref().or((!full).then_some(""));
             crate::render_show(
                 &mut text,
@@ -941,12 +955,17 @@ fn render<'a>(
                 &args.reference,
                 query,
                 full,
-                None,
-            )?;
+                range,
+            )
+            .context(ResidentError::Reference)?;
         }
         Method::Trace(args) => {
             let depth = args.depth.unwrap_or(4);
-            ensure!((1..=6).contains(&depth), "invalid trace depth");
+            ensure!((1..=6).contains(&depth), ResidentError::Depth);
+            validate_reference(&args.reference)?;
+            if let Some(query) = args.query.as_deref() {
+                validate_query(query, false)?;
+            }
             crate::render_trace(
                 &mut text,
                 workspace,
@@ -955,30 +974,37 @@ fn render<'a>(
                 &args.reference,
                 args.query.as_deref().unwrap_or(""),
                 depth,
-            )?;
+            )
+            .context(ResidentError::Reference)?;
         }
         Method::Pack(args) => {
-            ensure!(args.refs.len() <= 24, "too many evidence references");
+            ensure!(
+                (1..=24).contains(&args.refs.len()),
+                ResidentError::References
+            );
+            validate_query(&args.query, true)?;
+            let ceiling = MAX_TEXT as u64;
+            let budget = args.budget.unwrap_or(ceiling).min(ceiling) as usize;
+            ensure!(budget >= 128, ResidentError::Budget);
             let refs = crate::pack_reference_order(&args.refs);
-            ensure!(
-                !refs.is_empty() && refs.len() <= 24,
-                "invalid evidence references"
-            );
-            let refs = crate::pack_sources(conn, refs, &redactor.text(&args.query))?;
+            ensure!(!refs.is_empty(), ResidentError::References);
+            for reference in &refs {
+                validate_reference(reference).context(ResidentError::References)?;
+            }
+            let query = redactor.text(&args.query);
+            let refs = crate::pack_sources(conn, refs, &query)?;
             let sources =
-                crate::evidence_sources_cached(workspace, conn, redactor, &refs, backend.blobs)?;
-            let budget = args.budget.unwrap_or(MAX_TEXT as u32) as usize;
-            ensure!(
-                (128..=MAX_TEXT).contains(&budget),
-                "invalid evidence budget"
-            );
-            let page = graph::evidence_pack(
-                conn,
-                &sources,
-                &redactor.text(&args.query),
-                budget,
-                request.cursor.as_deref(),
-            )?;
+                crate::evidence_sources_cached(workspace, conn, redactor, &refs, backend.blobs)
+                    .context(ResidentError::References)?;
+            let page =
+                graph::evidence_pack(conn, &sources, &query, budget, request.cursor.as_deref())
+                    .map_err(|error| {
+                        if error.is::<graph::PackCursorError>() {
+                            error.context(ResidentError::Cursor)
+                        } else {
+                            error
+                        }
+                    })?;
             return Ok(Page {
                 text: page.text,
                 cursor: page.next,
@@ -986,7 +1012,7 @@ fn render<'a>(
         }
         Method::Status => {
             writeln!(text, "Workspace {}\nService {status}", workspace.name)?;
-            let report = store::meta(conn, "last_build")?.context("no completed build")?;
+            let report = store::meta(conn, "last_build")?.context(ResidentError::NotReady)?;
             crate::write_report(
                 &mut text,
                 serde_json::from_str(&report)?,
@@ -998,17 +1024,33 @@ fn render<'a>(
     paginate(String::from_utf8(text)?, request.cursor.as_deref())
 }
 
+fn validate_reference(reference: &str) -> Result<()> {
+    ensure!(
+        !reference.trim().is_empty() && reference.len() <= 8192,
+        ResidentError::Reference
+    );
+    Ok(())
+}
+
+fn validate_query(query: &str, required: bool) -> Result<()> {
+    ensure!(
+        query.len() <= 4096 && (!required || !query.trim().is_empty()),
+        ResidentError::Query
+    );
+    Ok(())
+}
+
 /// Bind continuation to the exact rendered content and only cut at UTF-8 boundaries.
 pub(super) fn paginate(text: String, cursor: Option<&str>) -> Result<Page> {
     let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
     let start = if let Some(cursor) = cursor {
-        let (offset, id) = cursor.split_once(':').context("invalid continuation")?;
-        ensure!(digest == id, "continuation expired");
-        offset.parse::<usize>()?
+        let (offset, id) = cursor.split_once(':').context(ResidentError::Cursor)?;
+        ensure!(digest == id, ResidentError::Cursor);
+        offset.parse::<usize>().context(ResidentError::Cursor)?
     } else {
         0
     };
-    ensure!(text.is_char_boundary(start), "invalid continuation offset");
+    ensure!(text.is_char_boundary(start), ResidentError::Cursor);
     let tail = &text[start..];
     if tail.len() <= PAGE_BYTES {
         return Ok(Page {
@@ -1061,7 +1103,7 @@ mod tests {
 
         policy.allowed_uids.insert(uid);
         for (method, code) in [
-            (Method::Status, "request_unavailable"),
+            (Method::Status, "invalid_workspace"),
             (Method::Refresh, "unauthorized"),
         ] {
             let (mut client, server) = UnixStream::pair()?;

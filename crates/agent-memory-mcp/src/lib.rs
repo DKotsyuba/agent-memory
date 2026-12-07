@@ -55,7 +55,7 @@ pub struct ShowArgs {
     pub reference: String,
     /// Select query-focused evidence.
     pub query: Option<String>,
-    /// Show full content, page by page.
+    /// Use the full file as the scope when a query is present, or show it page by page.
     pub full: Option<bool>,
 }
 /// Query-focused evidence across several references.
@@ -65,8 +65,8 @@ pub struct PackArgs {
     pub refs: Vec<String>,
     /// Evidence query.
     pub query: String,
-    /// Text byte budget, at most the MCP limit.
-    pub budget: Option<u32>,
+    /// Text byte budget. Larger requests are capped to the MCP limit and continued.
+    pub budget: Option<u64>,
 }
 /// Typed graph walk rooted in one reference.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -170,21 +170,139 @@ pub async fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>> {
     Ok(buffer)
 }
 
-/// Safe connection failures that may be shown directly to MCP clients.
-#[derive(Debug)]
+/// Safe failures from the authenticated resident or local request handling.
+#[derive(Clone, Copy, Debug)]
 pub enum ResidentError {
-    /// The caller needs a running resident to access registered indexes.
+    /// Agent Memory resident is unavailable. Access to the private index requires the resident service.
     Unavailable,
-    /// The socket or resident policy refused this caller.
+    /// Agent Memory resident denied access. Check the socket group and UID allowlist.
     Unauthorized,
+    /// Unknown workspace. Set workspace to a registered name or omit it and provide a project cwd.
+    Workspace,
+    /// Invalid cwd. Use an existing absolute path inside a registered workspace.
+    Cwd,
+    /// Select a registered workspace by name or provide its absolute cwd.
+    Selection,
+    /// Invalid or unavailable reference. Copy an exact reference from memory_search, including its revision and any line range.
+    Reference,
+    /// Invalid refs. Provide 1–24 reference strings or a copied chain, using exact memory_search references.
+    References,
+    /// Invalid query. Provide text of at most 4096 UTF-8 bytes and use a nonempty query for search or pack.
+    Query,
+    /// Invalid k. Choose an integer from 1 through 20.
+    Limit,
+    /// Invalid depth. Choose an integer from 1 through 6.
+    Depth,
+    /// Invalid budget. Request at least 128 bytes. Larger budgets are capped and continued automatically.
+    Budget,
+    /// Invalid or expired cursor. Start without cursor, then repeat the same request with the returned Next cursor.
+    Cursor,
+    /// The workspace index is unavailable. Run agent-memory build for this workspace and retry.
+    NotReady,
+    /// The Agent Memory read workers are busy. Retry the request.
+    Busy,
+    /// Agent Memory could not complete the request. Check memory_status and retry, or check the resident logs if it persists.
+    RequestFailed,
+}
+
+impl ResidentError {
+    /// Stable error code on the Unix socket, with a matching safe client message.
+    pub fn code(self) -> &'static str {
+        self.description().0
+    }
+
+    fn from_code(code: &str) -> Self {
+        [
+            Self::Unavailable,
+            Self::Unauthorized,
+            Self::Workspace,
+            Self::Cwd,
+            Self::Selection,
+            Self::Reference,
+            Self::References,
+            Self::Query,
+            Self::Limit,
+            Self::Depth,
+            Self::Budget,
+            Self::Cursor,
+            Self::NotReady,
+            Self::Busy,
+            Self::RequestFailed,
+        ]
+        .into_iter()
+        .find(|error| error.code() == code)
+        .unwrap_or(Self::RequestFailed)
+    }
+
+    fn description(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Unavailable => (
+                "resident_unavailable",
+                "Agent Memory resident is unavailable. Access to the private index requires the resident service.",
+            ),
+            Self::Unauthorized => (
+                "unauthorized",
+                "Agent Memory resident denied access. Check the socket group and UID allowlist.",
+            ),
+            Self::Workspace => (
+                "invalid_workspace",
+                "Unknown workspace. Set workspace to a registered name or omit it and provide a project cwd.",
+            ),
+            Self::Cwd => (
+                "invalid_cwd",
+                "Invalid cwd. Use an existing absolute path inside a registered workspace.",
+            ),
+            Self::Selection => (
+                "missing_selection",
+                "Select a registered workspace by name or provide its absolute cwd.",
+            ),
+            Self::Reference => (
+                "invalid_reference",
+                "Invalid or unavailable reference. Copy an exact reference from memory_search, including its revision and any line range.",
+            ),
+            Self::References => (
+                "invalid_references",
+                "Invalid refs. Provide 1–24 reference strings or a copied chain, using exact memory_search references.",
+            ),
+            Self::Query => (
+                "invalid_query",
+                "Invalid query. Provide text of at most 4096 UTF-8 bytes and use a nonempty query for search or pack.",
+            ),
+            Self::Limit => (
+                "invalid_k",
+                "Invalid k. Choose an integer from 1 through 20.",
+            ),
+            Self::Depth => (
+                "invalid_depth",
+                "Invalid depth. Choose an integer from 1 through 6.",
+            ),
+            Self::Budget => (
+                "invalid_budget",
+                "Invalid budget. Request at least 128 bytes. Larger budgets are capped and continued automatically.",
+            ),
+            Self::Cursor => (
+                "invalid_cursor",
+                "Invalid or expired cursor. Start without cursor, then repeat the same request with the returned Next cursor.",
+            ),
+            Self::NotReady => (
+                "index_not_ready",
+                "The workspace index is unavailable. Run agent-memory build for this workspace and retry.",
+            ),
+            Self::Busy => (
+                "resident_busy",
+                "The Agent Memory read workers are busy. Retry the request.",
+            ),
+            Self::RequestFailed => (
+                "request_unavailable",
+                "Agent Memory could not complete the request. Check memory_status and retry, or check the resident logs if it persists.",
+            ),
+        }
+    }
 }
 
 impl std::fmt::Display for ResidentError {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        out.write_str(match self {
-            Self::Unavailable => "Agent Memory resident is unavailable. Access to the private index requires the resident service.",
-            Self::Unauthorized => "Agent Memory resident denied access. Check the socket group and UID allowlist.",
-        })
+        out.write_str(self.description().1)
     }
 }
 
@@ -224,10 +342,7 @@ pub async fn exchange(
         ensure!(response.version == VERSION, "unsupported resident protocol");
         match (response.result, response.error) {
             (Some(page), None) => Ok(page),
-            (None, Some(error)) if error == "unauthorized" => {
-                Err(ResidentError::Unauthorized.into())
-            }
-            (None, Some(_)) => bail!("resident refused request"),
+            (None, Some(error)) => Err(ResidentError::from_code(&error).into()),
             _ => bail!("invalid resident response"),
         }
     };
@@ -317,13 +432,11 @@ impl Memory {
             Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
             Err(error) => {
                 eprintln!("agent-memory MCP request failed: {error:#}");
-                let message = error.downcast_ref::<ResidentError>().map_or_else(
-                    || {
-                        "Memory request unavailable. Check workspace, reference, or continuation."
-                            .into()
-                    },
-                    ToString::to_string,
-                );
+                let message = error
+                    .downcast_ref::<ResidentError>()
+                    .copied()
+                    .unwrap_or(ResidentError::RequestFailed)
+                    .to_string();
                 CallToolResult::error(vec![ContentBlock::text(message)])
             }
         })
@@ -407,7 +520,60 @@ impl ServerHandler for Memory {
         ctx: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, ErrorData> {
         let value = serde_json::Value::Object(request.arguments.unwrap_or_default());
-        let invalid = |_| ErrorData::invalid_params("invalid memory tool arguments", None);
+        // Check wire shapes without including untrusted field contents in the error.
+        for (field, kind) in [
+            ("workspace", "string"),
+            ("cwd", "string"),
+            ("cursor", "string"),
+            ("query", "string"),
+            ("reference", "string"),
+            ("full", "boolean"),
+            ("graph", "boolean"),
+            ("refs", "array of strings"),
+            ("k", "nonnegative integer"),
+            ("budget", "nonnegative integer"),
+            ("depth", "nonnegative integer"),
+        ] {
+            let Some(value) = value.get(field).filter(|value| !value.is_null()) else {
+                continue;
+            };
+            let valid = match kind {
+                "string" => value.is_string(),
+                "boolean" => value.is_boolean(),
+                "array of strings" => value
+                    .as_array()
+                    .is_some_and(|values| values.iter().all(serde_json::Value::is_string)),
+                _ if field == "budget" => value.as_u64().is_some(),
+                _ => value.as_u64().is_some_and(|n| u32::try_from(n).is_ok()),
+            };
+            if !valid {
+                return Err(ErrorData::invalid_params(
+                    format!("Invalid {field}. Expected a {kind}."),
+                    None,
+                ));
+            }
+        }
+        let required = match request.name.as_ref() {
+            "memory_search" => &["query"][..],
+            "memory_show" | "memory_trace" => &["reference"][..],
+            "memory_pack" => &["refs", "query"][..],
+            _ => &[][..],
+        };
+        if let Some(field) = required
+            .iter()
+            .find(|field| value.get(**field).is_none_or(serde_json::Value::is_null))
+        {
+            return Err(ErrorData::invalid_params(
+                format!("Missing {field}. Supply it in the tool arguments."),
+                None,
+            ));
+        }
+        let invalid = |_| {
+            ErrorData::invalid_params(
+                "Arguments must match the memory tool schema. Use the field names listed by tools/list.",
+                None,
+            )
+        };
         macro_rules! read {
             ($kind:ident,$args:ty) => {{
                 let args: ToolArgs<$args> = serde_json::from_value(value).map_err(invalid)?;

@@ -150,7 +150,10 @@ Configure `agent-memory mcp` as a stdio MCP server. The five read tools are
 MCP root or the caller's working directory. Supply the returned cursor with the
 same arguments to continue. A changed result can invalidate a cursor.
 `memory_show` defaults to focused evidence and grouped links. Supply `query`
-to select relevant lines, or `full: true` to page through the full source.
+to select relevant lines. Use it with `full: true` to look for evidence across
+the full source. An explicit reference range always limits a full MCP show.
+`memory_pack` clamps budgets above the MCP ceiling and returns a continuation
+if more evidence remains.
 Default search prints the best chain first and keeps ordinary five-hit responses
 within 3 KiB. Every MCP text response is capped at 8 KiB.
 
@@ -190,35 +193,53 @@ existing hybrid index requires the configured embedding credential to refresh.
 
 ### Run and Pool archives
 
-For a Run operator socket, set `broker_socket` under `[run]`. The source polls
-finished answers through the authenticated listing and verifies exact executions
-through the answer API. The service account needs read access to Run's local
-metadata and to verified artifacts larger than the answer API's inline limit.
+Set `broker_socket` under `[run]` to enable conversation ingestion through
+Run's read-only operator transcript API. The service account needs read access
+to Run metadata and large verified answer artifacts. Memory archives the start brief,
+orchestrator messages, agent prose, and digest-verified final answers.
+It excludes tool traffic, runtime receipt wrappers, and benchmark runs.
+Messages pass through credential redaction before SQLite or embedding.
+Previously archived text remains available after Run retention expires.
+Run's observer can return incomplete historical transcript rows. Memory
+labels those excerpts as retained fragments and reports the coverage gap.
 
-Agent Pool ingestion is opt-in. The service account must have an existing
-read grant on Pool's observer socket. Set `peer_uid` when the observer has a
-different UID, and list only the Pool IDs assigned to this workspace.
+Agent Pool ingestion discovers pools when the observer can prove a seat
+belongs to a Run lineage in the workspace. It uses public Run IDs, frozen
+managed completion facts, previously verified seat bindings, and Run admission
+metadata for the same Pool store. Opaque seats without any of that evidence
+remain unlinked. The service account needs a read grant on the observer
+socket. Set `peer_uid` when the observer runs under a different UID.
 
 ```toml
 [pool]
+auto = true
 socket = "/run/agent-pool/observer.sock"
-ids = ["replace-with-a-pool-id"]
 excluded_ids = []
-# peer_uid = 1000
+# peer_uid = 1003
 ```
 
-The source archives accepted decisions, digest-verified completion text, and
-chat summaries of Pool's purpose and lifecycle metadata. Bridge messages remain
-outside the source set. Pool supplies the completion digest but has no
-historical timestamp in this observer projection. If a record disappears after
-a successful collection, its archived text and digest remain accessible with
-`show` and the state becomes `retired`. Use `forget RECORD_ID` for one record
-or `forget --pool POOL_ID` for all records from a pool. `excluded_ids` accepts
-either kind of ID.
+With a Run broker configured, automatic Pool discovery is on by default.
+Existing `ids` entries still allow explicit Pool selection. Memory archives
+leader and member posts, proposals, votes, decisions and frozen completions.
+Bridge messages are outside the source set. Run and Pool records and committed
+read positions share the index transaction. `forget ID` and
+`forget --pool ID` remove excluded archival text and prevent subsequent
+collection. A source may retire conversation text without removing it.
+
+Commits recorded in an indexed member's worktree reflog get `produced_by`
+links when a unique Run work window matches the reflog time, including
+commits made within 45 minutes after a worker finishes. The evidence includes
+the observed worktree and branch, exact execution, commit author and time.
+Topic and path matches can attach `discussed_in` edges to decision excerpts
+from the same conversation. Attribution omits ambiguous windows and missing
+reflogs. Use `search "Why was the shared memory socket opened to allowlisted UIDs?"`
+to find a decision, then `show` its reference for linked commits and code.
+Add `agent-memory` as a member repository and its historical worktree
+prefix to `run.workdirs` in older family configs to cover this product's work.
 
 ### Release bundle
 
-`cargo xtask package --out NEW_DIRECTORY` builds version 0.3.0 and verifies the
+`cargo xtask package --out NEW_DIRECTORY` builds version 0.4.0 and verifies the
 family bundle under `NEW_DIRECTORY/release/`. The outer directory contains the
 user and system unit templates, service configuration, README, and changelog.
 A package from a modified worktree carries a `LOCAL-BUILD.txt` marker. Its

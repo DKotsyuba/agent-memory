@@ -21,7 +21,7 @@ use agent_memory_core::{
     redact::Redactor,
     refresh,
     source::{SourceBatch, SourcePlugin},
-    store,
+    store, work,
 };
 
 const CONCURRENCY: usize = 12;
@@ -53,6 +53,8 @@ pub(crate) struct BuildReport {
     pub pool_records: usize,
     #[serde(default)]
     pub retired_pool_records: usize,
+    #[serde(default)]
+    pub work_history: work::Coverage,
     pub embedding_provider: Provider,
     pub embedded_chunks: usize,
     pub embedding_tokens: u64,
@@ -126,11 +128,16 @@ pub(crate) fn build(
     let mut timings = BTreeMap::from([("graph_reset".into(), phase.elapsed().as_secs_f64())]);
     let phase = Instant::now();
     let mut snapshot = SourceBatch::default();
-    let excluded = workspace.excluded_runs()?;
+    let mut excluded = workspace.excluded_runs()?;
     archive::exclude(&tx, RecordSource::Report, &excluded)?;
     archive::exclude(&tx, RecordSource::Pool, &workspace.pool.excluded_ids)?;
+    let mut known = work::source_state(&tx)?;
+    known
+        .runs
+        .retain(|run| !excluded.contains(&run.execution) && !excluded.contains(&run.lineage));
+    let mut observed_executions = HashSet::new();
     for plugin in plugins {
-        let batch = plugin.collect(redactor)?;
+        let batch = plugin.collect_work(redactor, &known)?;
         snapshot.chunks.extend(batch.chunks);
         snapshot.files.extend(batch.files);
         snapshot.changes.extend(batch.changes);
@@ -139,12 +146,78 @@ pub(crate) fn build(
         snapshot.worktrees.extend(batch.worktrees);
         snapshot.reports += batch.reports;
         snapshot.unavailable_reports += batch.unavailable_reports;
+        snapshot.work_gaps += batch.work_gaps;
+        known.pool_bindings.extend(batch.work_pool_bindings);
+        if !batch.work_excluded.is_empty() {
+            archive::exclude(&tx, RecordSource::Report, &batch.work_excluded)?;
+            excluded.extend(batch.work_excluded);
+        }
+        observed_executions.extend(batch.work_runs.iter().map(|run| run.execution.clone()));
+        work::save_windows(&tx, &batch.work_runs)?;
+        work::save_members(&tx, &batch.work_members)?;
+        work::save_pool(&tx, &batch.work_pool_cursors, &batch.work_pool_posts)?;
+        if let Some((source, present)) = batch.work_present {
+            work::reconcile(&tx, source, &present)?;
+        }
+        if !batch.work_runs.is_empty() {
+            known.runs = work::windows(&tx)?;
+            let excluded_lineages: Vec<_> = known
+                .runs
+                .iter()
+                .filter(|run| excluded.contains(&run.execution))
+                .map(|run| run.lineage.clone())
+                .collect();
+            excluded.extend(excluded_lineages);
+            archive::exclude(&tx, RecordSource::Report, &excluded)?;
+            known.runs.retain(|run| {
+                !excluded.contains(&run.execution) && !excluded.contains(&run.lineage)
+            });
+        }
         if let Some((source, records)) = batch.records {
             let exclusions = match source {
                 RecordSource::Report => &excluded,
                 RecordSource::Pool => &workspace.pool.excluded_ids,
             };
             archive::refresh(&tx, source, &records, exclusions)?;
+        }
+    }
+    let recent: Vec<_> = known
+        .runs
+        .into_iter()
+        .filter(|run| run.finished.is_some() || observed_executions.contains(&run.execution))
+        .collect();
+    let mut observed = Vec::new();
+    for plugin in plugins {
+        observed.extend(plugin.work_commits(&recent, redactor)?);
+    }
+    let work_commits = work::save_commits(&tx, &observed)?;
+    for item in &work_commits {
+        let Some(_) = snapshot.revisions.get(&item.repo) else {
+            continue;
+        };
+        if !snapshot
+            .commits
+            .iter()
+            .any(|row| row.repo == item.repo && row.rev == item.commit)
+        {
+            use agent_memory_core::{
+                chunk::{Origin, chunks},
+                source::CommitSource,
+            };
+            snapshot.chunks.extend(chunks(
+                Origin::Commit {
+                    repo: &item.repo,
+                    rev: &item.commit,
+                },
+                None,
+                &format!("{} {}", item.repo, item.subject),
+                &item.subject,
+            ));
+            snapshot.commits.push(CommitSource {
+                repo: item.repo.clone(),
+                rev: item.commit.clone(),
+                parent: item.parent.clone(),
+            });
         }
     }
     let archive = archive::all(&tx)?;
@@ -297,6 +370,7 @@ pub(crate) fn build(
         }
         Ok((bindings, generated, reused, tokens + probe_tokens))
     })?;
+    let work_history = work::link(&tx, &work_commits, &archive, snapshot.work_gaps)?;
     let published = Instant::now();
     let graph_delta = refresh::finish(&tx, model_id.as_deref())?;
     timings.insert("graph_publish".into(), published.elapsed().as_secs_f64());
@@ -323,12 +397,16 @@ pub(crate) fn build(
         graph_delta,
         archived_reports: archive
             .iter()
-            .filter(|row| row.record.source == RecordSource::Report)
+            .filter(|row| {
+                row.record.source == RecordSource::Report
+                    && !row.record.kind.starts_with("conversation-")
+            })
             .count(),
         retired_reports: archive
             .iter()
             .filter(|row| {
                 row.record.source == RecordSource::Report
+                    && !row.record.kind.starts_with("conversation-")
                     && row.record.state == RecordState::Retired
             })
             .count(),
@@ -346,6 +424,7 @@ pub(crate) fn build(
                 row.record.source == RecordSource::Pool && row.record.state == RecordState::Retired
             })
             .count(),
+        work_history,
         embedding_provider: provider.clone(),
         embedded_chunks: embedded,
         embedding_tokens: tokens,
@@ -355,7 +434,13 @@ pub(crate) fn build(
             client.and_then(|client| client.estimated_usd(tokens))
         },
     };
-    let current_stamp = self::stamp(workspace, provider, client.is_some(), plugins, &excluded)?;
+    let current_stamp = self::stamp(
+        workspace,
+        provider,
+        client.is_some(),
+        plugins,
+        &workspace.excluded_runs()?,
+    )?;
     if let Some(signature) = stamp.as_ref().filter(|_| stamp == current_stamp) {
         store::set_meta(&tx, "refresh_stamp", signature)?;
     } else {

@@ -433,6 +433,7 @@ fn hop_weight(kind: &str) -> Option<f64> {
         "serves" => 5.5,
         "translates" => 5.2,
         "calls" => 3.4,
+        "produced_by" | "discussed_in" | "authored_by" | "changes" => 2.4,
         "implements" | "expands" => 2.8,
         "reads" | "writes" => 3.0,
         "part_of" | "references" | "configures" | "declared_in" | "serializes" | "deserializes"
@@ -596,8 +597,12 @@ fn rank(paths: &mut [Walk]) {
 fn walk_target(node: &Candidate) -> bool {
     !matches!(
         node.item.kind.as_str(),
-        "repo" | "external package/module" | "commit" | "package"
-    )
+        "repo" | "external package/module" | "package"
+    ) && (node.item.kind != "commit"
+        || matches!(
+            edge_kind(&node.item.edge),
+            "produced_by" | "discussed_in" | "changes"
+        ))
 }
 
 /// Parse the actual relation, independently of target direction and protocol name.

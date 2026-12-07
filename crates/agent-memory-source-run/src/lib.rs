@@ -1,5 +1,7 @@
 //! Read completed, verified Agent Run reports through the local state and CLI.
 
+mod conversation;
+
 use std::{
     collections::BTreeSet,
     fs::File,
@@ -49,7 +51,7 @@ impl SourcePlugin for RunSource<'_> {
         let allowed = report_dirs(self)?;
         let mut query = conn.prepare(
             "SELECT id,workdir,finished_at,answer_sha256,answer_bytes
-             FROM agents WHERE finished_at IS NOT NULL AND answer_path IS NOT NULL ORDER BY id",
+             FROM agents WHERE finished_at IS NOT NULL ORDER BY id",
         )?;
         let mut rows = query.query([])?;
         let mut digest = Sha256::new();
@@ -71,6 +73,16 @@ impl SourcePlugin for RunSource<'_> {
             digest.update(completions(self, &allowed)?);
         }
         Ok(Some(format!("{:x}", digest.finalize())))
+    }
+
+    fn collect_work(
+        &self,
+        redactor: &Redactor,
+        known: &agent_memory_core::work::SourceState,
+    ) -> Result<SourceBatch> {
+        let mut batch = self.collect(redactor)?;
+        conversation::collect(self, redactor, &known.runs, &mut batch)?;
+        Ok(batch)
     }
 
     /// Filter report provenance before asking Agent Run to verify an answer.

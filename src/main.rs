@@ -430,10 +430,10 @@ fn render_show(
     } else {
         let parsed = FileRef::parse(&reference)?;
         let body = load(&reference)?;
-        let bounds = if full {
-            None
-        } else {
-            range.or_else(|| {
+        let bounds = range.or_else(|| {
+            if full {
+                None
+            } else {
                 parsed.lines.map(|lines| {
                     // Very small indexed fragments need surrounding source context.
                     if query.is_some() && lines.last - lines.first < 3 {
@@ -445,8 +445,8 @@ fn render_show(
                         lines
                     }
                 })
-            })
-        };
+            }
+        });
         let bounds = if range.is_none() && query.is_some() && !full {
             index
                 .map(|conn| graph::evidence_scope(conn, &reference, parsed.lines))

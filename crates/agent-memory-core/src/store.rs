@@ -19,7 +19,7 @@ use crate::chunk::Chunk;
 
 const APPLICATION_ID: i32 = 0x414D454D; // AMEM
 /// Highest SQLite state schema written by this release.
-pub const SCHEMA_VERSION: i32 = 8;
+pub const SCHEMA_VERSION: i32 = 9;
 
 /// Open or create a private writable index and run the migration hook.
 pub fn writable(path: &Path) -> Result<Connection> {
@@ -111,7 +111,7 @@ fn migrate(conn: &mut Connection) -> Result<bool> {
         (APPLICATION_ID, 4) => {
             tx.execute_batch(include_str!("graph/v5.sql"))?;
         }
-        (APPLICATION_ID, 5..=7) => {}
+        (APPLICATION_ID, 5..=8) => {}
         (APPLICATION_ID, SCHEMA_VERSION) => {}
         _ => bail!("database is not an agent-memory index with a supported version ({version})"),
     }
@@ -122,8 +122,11 @@ fn migrate(conn: &mut Connection) -> Result<bool> {
     if version < 7 {
         tx.execute_batch(include_str!("graph/v7.sql"))?;
     }
-    if updated {
+    if version < 8 {
         tx.execute_batch(include_str!("graph/v8.sql"))?;
+    }
+    if updated {
+        tx.execute_batch(include_str!("graph/v9.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;

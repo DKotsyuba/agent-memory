@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.4.0
+
+- Archive redacted Run briefs, orchestrator messages, agent prose and verified final answers. Resume from published transcript cursors.
+- Discover Pool work from observer-confirmed workspace lineages and retain chat, votes, decisions and completions.
+- Link commits and changed symbols to work conversations, with evidence from Git worktree reflogs and topical matches.
+- Rank orchestrator decisions more prominently in rationale searches and report archive coverage in build and status output.
+- Clamp oversized MCP pack budgets and continue large evidence windows. Combine full and query-focused show options, honor explicit ranges, and return actionable request errors.
+
 ## 0.3.0
 
 - Expand typed walks from reachable evidence and support multiple trace starts.

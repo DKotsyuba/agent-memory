@@ -37,6 +37,25 @@ pub struct SourceBatch {
     pub revisions: BTreeMap<String, Vec<String>>,
     /// Configured checkout names by repository and selected exact revision.
     pub worktrees: BTreeMap<String, BTreeMap<String, String>>,
+    /// Newly observed execution windows and committed transcript cursors.
+    pub work_runs: Vec<crate::work::RunWindow>,
+    /// Workspace memberships attested by Run admission.
+    pub work_pool_bindings: Vec<crate::work::PoolBinding>,
+    /// Observer-verified Pool seat and Run lineage links.
+    pub work_members: Vec<crate::work::PoolMember>,
+    /// Completed observer history cursors.
+    pub work_pool_cursors: Vec<(String, u64)>,
+    /// Observer-safe authorship by archived Pool post.
+    pub work_pool_posts: Vec<crate::work::PoolPost>,
+    /// Complete conversation-owner observation for retention reconciliation.
+    pub work_present: Option<(
+        crate::archive::RecordSource,
+        std::collections::BTreeSet<String>,
+    )>,
+    /// Detected benchmark lineage IDs, never eligible for archival.
+    pub work_excluded: std::collections::BTreeSet<String>,
+    /// Count of unavailable or incomplete transcript excerpts.
+    pub work_gaps: usize,
     /// Number of verified report records indexed.
     pub reports: usize,
     /// Number of unavailable or unverifiable report records skipped.
@@ -52,6 +71,24 @@ pub trait SourcePlugin: Sync {
 
     /// Collect source reachability evidence after the snapshot contents are available.
     fn history(&self, _commits: &[CommitSource], _redactor: &Redactor) -> Result<Vec<Change>> {
+        Ok(Vec::new())
+    }
+
+    /// Enrich normal collection with already known workspace execution provenance.
+    fn collect_work(
+        &self,
+        redactor: &Redactor,
+        _known: &crate::work::SourceState,
+    ) -> Result<SourceBatch> {
+        self.collect(redactor)
+    }
+
+    /// Match retained Git reflog evidence to execution windows.
+    fn work_commits(
+        &self,
+        _runs: &[crate::work::RunWindow],
+        _redactor: &Redactor,
+    ) -> Result<Vec<crate::work::WorkCommit>> {
         Ok(Vec::new())
     }
 
@@ -125,4 +162,32 @@ pub struct CommitSource {
     pub rev: String,
     /// First parent, when present.
     pub parent: Option<String>,
+}
+
+/// Open a blocking Unix stream authenticated by the kernel's peer UID.
+///
+/// A service outside the client's PID namespace has no visible peer PID.
+#[cfg(target_os = "linux")]
+pub fn connect_peer(path: &std::path::Path, uid: u32) -> Result<std::os::unix::net::UnixStream> {
+    use std::{os::unix::net::UnixStream, sync::LazyLock};
+
+    static IO: LazyLock<std::io::Result<tokio::runtime::Runtime>> = LazyLock::new(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+    });
+    let runtime = IO
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("could not initialize Unix transport: {error}"))?;
+    let stream = UnixStream::connect(path)?;
+    stream.set_nonblocking(true)?;
+    let _runtime = runtime.enter();
+    let stream = tokio::net::UnixStream::from_std(stream)?;
+    anyhow::ensure!(
+        stream.peer_cred()?.uid() == uid,
+        "Unix source peer UID mismatch"
+    );
+    let stream = stream.into_std()?;
+    stream.set_nonblocking(false)?;
+    Ok(stream)
 }

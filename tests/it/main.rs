@@ -593,3 +593,210 @@ fn search_collapses_snapshot_and_symbol_families() -> Result<()> {
     );
     Ok(())
 }
+
+/// Exercise the tool wire contract against a real scratch index and resident.
+#[test]
+fn mcp_evidence_honors_budgets_ranges_and_typed_errors() -> Result<()> {
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::fs::PermissionsExt,
+        process::{Child, Stdio},
+        time::{Duration, Instant},
+    };
+
+    struct Process(Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("evidence");
+    fs::create_dir(&root)?;
+    let socket_dir = temp.path().join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    let service = temp.path().join("config.toml");
+    fs::write(&service, "")?;
+    let mut body = (1..=149)
+        .map(|i| format!("intro {i}\n"))
+        .collect::<String>();
+    body.push_str("explicit start\nother evidence\nother evidence\nrelevant marker\nother evidence\nexplicit end\n");
+    body.push_str(&format!("pagination marker {}\n", "é".repeat(6100)));
+    body.push_str("trailing evidence\n");
+    fs::write(root.join("guide.md"), body)?;
+    git(&root, &["init", "-b", "main"])?;
+    git(&root, &["add", "guide.md"])?;
+    git(&root, &["commit", "-m", "Build evidence fixture"])?;
+    git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+
+    let memory = || {
+        let mut command = Command::new(BIN);
+        command
+            .current_dir(&root)
+            .arg("--service-config")
+            .arg(&service);
+        command
+    };
+    execute(memory().arg("init"))?;
+    execute(memory().args(["build", "--bm25"]))?;
+    let mut server = Process(memory().args(["serve", "--socket"]).arg(&socket).spawn()?);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !socket.exists() {
+        ensure!(
+            Instant::now() < deadline && server.0.try_wait()?.is_none(),
+            "evidence resident did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut client = Process(
+        memory()
+            .args(["mcp", "--socket"])
+            .arg(&socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let mut input = client
+        .0
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("missing stdin"))?;
+    let mut output = BufReader::new(
+        client
+            .0
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing stdout"))?,
+    );
+    let mut id = 0;
+    let mut request = |method: &str, params: Value, respond: bool| -> Result<Value> {
+        id += 1;
+        let mut value = json!({"jsonrpc":"2.0","method":method,"params":params});
+        if respond {
+            value["id"] = id.into();
+        }
+        writeln!(input, "{value}")?;
+        input.flush()?;
+        if respond {
+            let mut line = String::new();
+            output.read_line(&mut line)?;
+            let response: Value = serde_json::from_str(&line)?;
+            assert_eq!(response["id"], id);
+            Ok(response)
+        } else {
+            Ok(Value::Null)
+        }
+    };
+    request(
+        "initialize",
+        json!({
+            "protocolVersion":"2025-11-25","capabilities":{},
+            "clientInfo":{"name":"memory-evidence-test","version":"1"}
+        }),
+        true,
+    )?;
+    request("notifications/initialized", json!({}), false)?;
+    let mut tool = |name, arguments| {
+        request(
+            "tools/call",
+            json!({"name":name,"arguments":arguments}),
+            true,
+        )
+    };
+    let read = |response: Value| -> Result<String> {
+        ensure!(
+            response["result"]["isError"] != true,
+            "tool failed: {response}"
+        );
+        Ok(response["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing MCP result"))?
+            .to_owned())
+    };
+
+    let file = "evidence@origin/main:guide.md";
+    let shown = read(tool(
+        "memory_show",
+        json!({"reference":file,"query":"relevant marker","full":true}),
+    )?)?;
+    assert!(shown.contains("153  relevant marker"));
+    assert!(!shown.contains("intro 1\n"));
+    let ranged = read(tool(
+        "memory_show",
+        json!({"reference":format!("{file}:150-155"),"full":true}),
+    )?)?;
+    assert!(ranged.contains("150  explicit start"));
+    assert!(ranged.contains("155  explicit end"));
+    assert!(!ranged.contains("149  intro 149"));
+    assert!(!ranged.contains("156  pagination"));
+
+    let mut args = json!({"refs":[file],"query":"pagination","budget":12000});
+    let mut previous = String::new();
+    let mut collected = String::new();
+    let mut finished = false;
+    for i in 0..10 {
+        let page = read(tool("memory_pack", args.clone())?)?;
+        assert!(page.len() <= agent_memory_mcp::MAX_TEXT);
+        let Some((text, cursor)) = page.rsplit_once("\nNext cursor ") else {
+            assert!(i > 0, "oversized evidence did not paginate");
+            collected.push_str(&page);
+            finished = true;
+            break;
+        };
+        let cursor = cursor.trim();
+        assert_ne!(cursor, previous);
+        collected.push_str(text);
+        previous = cursor.to_owned();
+        args["cursor"] = cursor.into();
+    }
+    assert!(finished);
+    assert_eq!(collected.matches('é').count(), 6100);
+
+    for (name, args, expected) in [
+        (
+            "memory_pack",
+            json!({"refs":[file],"query":"pagination","budget":40}),
+            "Invalid budget",
+        ),
+        (
+            "memory_pack",
+            json!({"refs":[file],"query":"pagination","cursor":"wrong"}),
+            "Invalid or expired cursor",
+        ),
+        (
+            "memory_show",
+            json!({"reference":"nonexistent"}),
+            "Invalid or unavailable reference",
+        ),
+        (
+            "memory_status",
+            json!({"workspace":"does-not-exist"}),
+            "Unknown workspace",
+        ),
+    ] {
+        let failure = tool(name, args)?;
+        assert_eq!(failure["result"]["isError"], true, "{failure}");
+        assert!(
+            failure["result"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(expected)),
+            "{failure}"
+        );
+    }
+    let malformed = tool(
+        "memory_pack",
+        json!({"refs":[file],"query":"pagination","budget":"large"}),
+    )?;
+    assert!(
+        malformed["error"]["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("Invalid budget")),
+        "{malformed}"
+    );
+    Ok(())
+}

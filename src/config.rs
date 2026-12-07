@@ -65,6 +65,8 @@ pub(crate) struct PoolConfig {
     socket: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_uid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto: Option<bool>,
     pub ids: BTreeSet<String>,
     pub excluded_ids: BTreeSet<String>,
 }
@@ -72,6 +74,7 @@ pub(crate) struct PoolConfig {
 impl PoolConfig {
     fn is_empty(&self) -> bool {
         self.socket.is_none()
+            && self.auto.is_none()
             && self.ids.is_empty()
             && self.excluded_ids.is_empty()
             && self.peer_uid.is_none()
@@ -352,9 +355,15 @@ fn defaults(root: &Path, name: Option<&str>) -> Result<Settings> {
     let repos = if family {
         FAMILY_REPOS
             .iter()
+            .copied()
+            .chain(
+                root.join("agent-memory/.git")
+                    .exists()
+                    .then_some("agent-memory"),
+            )
             .map(|name| Repo {
-                name: (*name).into(),
-                path: (*name).into(),
+                name: name.into(),
+                path: name.into(),
                 worktrees: Vec::new(),
             })
             .collect()
@@ -371,9 +380,9 @@ fn defaults(root: &Path, name: Option<&str>) -> Result<Settings> {
         enabled: family,
         broker_socket: family.then(|| "/run/agent-mcp/api.sock".into()),
         workdirs: if family {
-            FAMILY_REPOS
+            repos
                 .iter()
-                .map(|repo| Path::new("../worktrees").join(repo))
+                .map(|repo| Path::new("../worktrees").join(&repo.name))
                 .collect()
         } else {
             Vec::new()

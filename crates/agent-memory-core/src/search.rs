@@ -332,9 +332,9 @@ impl<'a> Search<'a> {
             Vec::new()
         };
         let lexical = lexical_result.unwrap_or_else(lexical)?;
-        let prefer_code = code_query(text);
+        let rationale = rationale_query(text);
+        let prefer_code = !rationale && code_query(text);
         let prefer_data = prefer_code && data_flow_query(text);
-        let rationale = text.trim_start().to_ascii_lowercase().starts_with("why ");
         let named = query_repos(text, &self.labels);
         let explicit = text.contains(['`', '_']) || text.contains("::");
         let semantic_weight =
@@ -369,10 +369,16 @@ impl<'a> Search<'a> {
             if repo.is_some_and(|repo| named.contains(repo)) {
                 score *= 1.12;
             }
+            if !rationale && role == "orchestrator" {
+                score *= 1.10;
+            }
             if rationale {
-                score *= match hit.source.as_str() {
+                score *= match role.as_str() {
+                    "orchestrator" => 2.4,
+                    "decision" | "proposal" | "leader" => 1.65,
+                    "brief" | "agent" | "member" | "vote" => 1.3,
                     "doc" => 1.32,
-                    "report" | "pool" => 0.85,
+                    "report" => 0.85,
                     _ => 1.0,
                 };
             }
@@ -462,9 +468,9 @@ impl<'a> Search<'a> {
     /// Share a symbol's seed slot among its declaration, doc comments, and evidence spans.
     fn details(&self, id: i64) -> Result<SeedDetails> {
         let mut role=self.conn.prepare_cached(
-            "SELECT c.role,n.kind,n.symbol_key,p.ref,
+            "SELECT CASE WHEN rcd.kind LIKE 'conversation-%' THEN substr(rcd.kind,14) ELSE c.role END,n.kind,n.symbol_key,p.ref,
               (SELECT min(chunk_id) FROM chunk_nodes r WHERE r.node_id=CASE WHEN n.kind IN ('commit','agent report','pool record') THEN n.id ELSE p.id END)
-             FROM chunks c LEFT JOIN chunk_nodes j ON c.id=j.chunk_id LEFT JOIN nodes n ON j.node_id=n.id
+             FROM chunks c LEFT JOIN source_records rcd ON rcd.id=c.record_id LEFT JOIN chunk_nodes j ON c.id=j.chunk_id LEFT JOIN nodes n ON j.node_id=n.id
              LEFT JOIN edges e ON e.src=n.id AND ((n.kind='doc comment' AND e.type='documents') OR e.type='part_of')
              LEFT JOIN nodes p ON p.id=e.dst AND p.kind='symbol'
              WHERE c.id=? ORDER BY p.id IS NULL LIMIT 1")?;
@@ -883,6 +889,20 @@ fn rrf(lexical: &[i64], semantic: &[i64], semantic_weight: f64) -> Vec<(i64, f64
             .then(a_id.cmp(b_id))
     });
     ranked
+}
+
+/// Recognize questions asking for reasoning or an earlier decision.
+pub(crate) fn rationale_query(query: &str) -> bool {
+    let lower = query.trim_start().to_ascii_lowercase();
+    lower.starts_with("why ")
+        || lower.contains("why was ")
+        || lower.contains("why did ")
+        || lower.contains("decided")
+        || lower.contains("decision")
+        || lower.contains("rationale")
+        || lower.contains("agreed")
+        || lower.contains("rejected")
+        || lower.contains("trade-off")
 }
 
 #[cfg(test)]

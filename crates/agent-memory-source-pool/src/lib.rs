@@ -1,9 +1,10 @@
-//! Import selected Agent Pool records from the authenticated read-only observer API.
+//! Import workspace Pool conversations and decisions from the authenticated observer.
+
+mod conversation;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{BufRead, BufReader, Read, Write},
-    os::unix::net::UnixStream,
     path::Path,
     sync::Arc,
     time::Duration,
@@ -13,6 +14,7 @@ use agent_memory_core::{
     archive::{Record, RecordSource, RecordState, valid_id},
     redact::Redactor,
     source::{SourceBatch, SourcePlugin},
+    work::SourceState,
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -22,12 +24,14 @@ const FRAME: usize = 1024 * 1024;
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 const MAX_PAGES: usize = 1024;
 
-/// Owner-approved Pool endpoint and explicitly selected workspace records.
+/// Owner-approved Pool endpoint and workspace selection.
 pub struct PoolSource<'a> {
     /// Path of the Pool observer, never the mutation socket.
     pub socket: &'a Path,
     /// Expected server effective UID. Defaults to the current user.
     pub peer_uid: Option<u32>,
+    /// Discover pools whose public Run bindings match known workspace lineages.
+    pub auto: bool,
     /// Exact pool IDs selected for this workspace.
     pub pool_ids: &'a BTreeSet<String>,
     /// Source IDs whose content may never be indexed.
@@ -41,6 +45,21 @@ impl SourcePlugin for PoolSource<'_> {
     }
 
     fn collect(&self, redactor: &Redactor) -> Result<SourceBatch> {
+        self.collect_pools(redactor, None)
+    }
+
+    fn collect_work(&self, redactor: &Redactor, known: &SourceState) -> Result<SourceBatch> {
+        self.collect_pools(redactor, Some(known))
+    }
+}
+
+impl PoolSource<'_> {
+    fn collect_pools(
+        &self,
+        redactor: &Redactor,
+        known: Option<&SourceState>,
+    ) -> Result<SourceBatch> {
+        let mut batch = SourceBatch::default();
         let mut records = Vec::new();
         let mut cursor = Value::Null;
         let mut fence = None;
@@ -55,16 +74,26 @@ impl SourcePlugin for PoolSource<'_> {
             for entry in items(&page, "pools")? {
                 let pool = &entry["pool"];
                 let id = string(pool, "pool_id")?;
-                if !self.pool_ids.contains(id) || self.excluded_ids.contains(id) {
+                if self.excluded_ids.contains(id) || !valid_id(id) {
                     continue;
                 }
+                let mut members = Vec::new();
+                if let Some(known) = known {
+                    members =
+                        self.workspace_members(entry, id, string(current, "store_id")?, known)?;
+                }
+                if !self.pool_ids.contains(id) && (!self.auto || members.is_empty()) {
+                    continue;
+                }
+                batch.work_members.extend(members);
                 ensure!(
                     selected.insert(id.to_owned()),
                     "duplicate Pool inventory record"
                 );
                 let title = string(pool, "name")?;
                 let revision = number(pool, "revision")?;
-                match entry["kind"].as_str() {
+                let kind = entry["kind"].as_str();
+                match kind {
                     Some("managed") | None => {
                         self.decisions(id, title, revision, redactor, &mut records)?
                     }
@@ -74,16 +103,29 @@ impl SourcePlugin for PoolSource<'_> {
                     Some(_) => bail!("unknown Pool kind"),
                 }
                 if let Some(completion) = entry["completion_id"].as_str() {
-                    records.push(self.completion(id, title, completion, redactor)?);
+                    let record = if kind == Some("chat") {
+                        self.chat_completion(id, title, completion, redactor)?
+                    } else {
+                        self.completion(id, title, completion, redactor)?
+                    };
+                    records.push(record);
+                }
+                if let Some(known) = known {
+                    let history = conversation::History {
+                        pool: id,
+                        title,
+                        revision,
+                        redactor,
+                    };
+                    conversation::archive(self, &history, known, &mut batch, &mut records)?;
                 }
             }
             if !more(&page)? {
                 let latest = self.inventory(&Value::Null)?;
                 ensure!(source(&latest)? == current, "Pool records changed mid-read");
-                return Ok(SourceBatch {
-                    records: Some((RecordSource::Pool, records)),
-                    ..SourceBatch::default()
-                });
+                batch.records = Some((RecordSource::Pool, records));
+                batch.work_present = Some((RecordSource::Pool, selected));
+                return Ok(batch);
             }
             let next = &page["next_cursor"];
             ensure!(
@@ -98,14 +140,11 @@ impl SourcePlugin for PoolSource<'_> {
 
 impl PoolSource<'_> {
     fn read(&self, operation: &str, kind: &str, params: Value) -> Result<Value> {
-        let mut stream = UnixStream::connect(self.socket).context("open Agent Pool observer")?;
         let expected = self
             .peer_uid
             .unwrap_or_else(|| rustix::process::geteuid().as_raw());
-        ensure!(
-            rustix::net::sockopt::socket_peercred(&stream)?.uid.as_raw() == expected,
-            "Agent Pool observer peer UID mismatch"
-        );
+        let mut stream = agent_memory_core::source::connect_peer(self.socket, expected)
+            .context("authenticate Agent Pool observer")?;
         stream.set_read_timeout(Some(Duration::from_secs(5)))?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         let request = json!({"schema_version":1,"operation":operation,"params":params});
@@ -219,8 +258,7 @@ impl PoolSource<'_> {
         } else {
             string(row, "purpose")?.to_owned()
         };
-        // Pool exposes a chat overview and purpose. Summarize these public
-        // metadata fields without fetching raw posts or transport messages.
+        // The overview remains retrievable alongside separately archived prose posts.
         let body = format!(
             "Pool {pool}\nRevision {revision}\nState {}\n\n## Chat purpose\n{purpose}",
             if closed { "closed" } else { "open" }
@@ -272,6 +310,48 @@ impl PoolSource<'_> {
             );
         }
         bail!("Pool long content exceeded its pagination limit")
+    }
+
+    /// Archive the observer's frozen chat agreement, whose projection has no external digest.
+    fn chat_completion(
+        &self,
+        pool: &str,
+        title: &str,
+        id: &str,
+        redactor: &Redactor,
+    ) -> Result<Record> {
+        let page = self.read(
+            "completion_get",
+            "completion_page",
+            json!({
+                "pool_id":pool,"completion_id":id,"section":"header","limit":10
+            }),
+        )?;
+        ensure!(
+            page["pool_id"] == pool && page["completion_id"] == id && page["version"] == 1,
+            "unexpected Pool chat agreement"
+        );
+        let mut body = format!(
+            "Pool {pool}\nCompletion {id}\nProposal {}\n\n## Agreement\n{}",
+            string(&page, "proposal_id")?,
+            string(&page, "result")?
+        );
+        for ballot in items(&page, "ballots")? {
+            // The complete vote prose comes from the history projection.
+            if let (Some(member), Some(choice)) =
+                (ballot["member_id"].as_str(), ballot["choice"].as_str())
+            {
+                body.push_str(&format!("\n- {member}: {choice}"));
+            }
+        }
+        Ok(record(
+            pool,
+            "completion",
+            id,
+            &format!("{title} completion"),
+            body,
+            redactor,
+        ))
     }
 
     fn completion(&self, pool: &str, title: &str, id: &str, redactor: &Redactor) -> Result<Record> {
@@ -490,6 +570,7 @@ mod tests {
             socket: &socket,
             peer_uid: None,
             pool_ids: &pools,
+            auto: false,
             excluded_ids: &excluded,
         };
         thread::scope(|scope| {

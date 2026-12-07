@@ -1,6 +1,6 @@
 //! Shared-budget evidence windows with deterministic continuation.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::{
@@ -58,6 +58,18 @@ struct Window {
     score: f64,
 }
 
+/// The continuation does not match the evidence inputs or a valid position.
+#[derive(Debug)]
+pub struct PackCursorError;
+
+impl std::fmt::Display for PackCursorError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("Invalid evidence cursor. Repeat the same pack without a cursor, then use its Next cursor.")
+    }
+}
+
+impl std::error::Error for PackCursorError {}
+
 /// Rank, merge, and paginate decisive windows across all supplied source refs.
 pub fn evidence_pack(
     conn: &Connection,
@@ -76,19 +88,18 @@ pub fn evidence_pack(
         signature.update(Sha256::digest(source.body.as_bytes()));
     }
     let signature = format!("{:x}", signature.finalize());
-    let offset = if let Some(cursor) = cursor {
-        let (offset, key) = cursor
-            .split_once(':')
-            .context("invalid continuation cursor")?;
-        ensure!(
-            key == signature,
-            "cursor belongs to a different evidence request"
-        );
-        offset
-            .parse::<usize>()
-            .context("invalid continuation position")?
+    let (offset, start) = if let Some(cursor) = cursor {
+        let (position, key) = cursor.split_once(':').ok_or(PackCursorError)?;
+        if key != signature {
+            return Err(PackCursorError.into());
+        }
+        let (window, byte) = position.split_once('.').unwrap_or((position, "0"));
+        (
+            window.parse::<usize>().map_err(|_| PackCursorError)?,
+            byte.parse::<usize>().map_err(|_| PackCursorError)?,
+        )
     } else {
-        0
+        (0, 0)
     };
     ensure!(budget >= 128, "evidence budget must be at least 128 bytes");
     let labels = Labels::from_snapshot(conn)?;
@@ -222,8 +233,12 @@ pub fn evidence_pack(
     }
     let mut text = String::new();
     let mut stop = None;
-    let reserve = 92;
-    ensure!(offset <= merged.len(), "invalid continuation offset");
+    // Include the separator, numeric positions, digest and cursor instruction.
+    let limit = budget - 100;
+    ensure!(
+        offset < merged.len() || (offset == merged.len() && start == 0),
+        PackCursorError
+    );
     for (index, window) in merged.into_iter().enumerate().skip(offset) {
         let source = &sources[window.source];
         let key = &keys[window.source];
@@ -238,21 +253,26 @@ pub fn evidence_pack(
             let _ = writeln!(block, "{:>5}  {line}", i + 1);
         }
         block.push('\n');
-        if text.len() + block.len() + reserve > budget {
+        let byte = if index == offset { start } else { 0 };
+        let block = block.get(byte..).ok_or(PackCursorError)?;
+        if text.len() + block.len() > limit {
             if text.is_empty() {
-                let notice = format!("Need {} bytes. Increase --budget.\n", block.len() + reserve);
-                text.push_str(&notice);
-                stop = Some(index);
+                // A window can exceed even the maximum MCP page. Keep exact source
+                // line boundaries where possible and split a single long line by UTF-8 bytes.
+                let prefix = crate::chunk::prefix(block, limit);
+                let end = prefix.rfind('\n').map_or(prefix.len(), |at| at + 1);
+                text.push_str(&prefix[..end]);
+                stop = Some((index, byte + end));
             } else {
-                stop = Some(index);
+                stop = Some((index, byte));
             }
             break;
         }
-        text.push_str(&block);
+        text.push_str(block);
     }
     Ok(EvidencePage {
         text,
-        next: stop.map(|index| format!("{index}:{signature}")),
+        next: stop.map(|(index, byte)| format!("{index}.{byte}:{signature}")),
     })
 }
 
