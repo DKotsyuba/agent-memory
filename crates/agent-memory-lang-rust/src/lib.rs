@@ -665,6 +665,13 @@ fn resolve_path(cx: &Resolve<'_>, name: &str, depth: usize) -> Vec<Target> {
     if let Some(Target::File(file)) = locate(cx, &parts.join("::"), false) {
         result.extend(exported(cx, file, last, None, depth));
     }
+    if result.is_empty()
+        && parts.len() == 1
+        && !matches!(parts[0], "crate" | "self" | "super" | "Self")
+        && let Some(Target::File(file)) = locate(cx, &format!("self::{}", parts[0]), false)
+    {
+        result.extend(exported(cx, file, last, None, depth));
+    }
     let owner = parts.last().copied().unwrap_or_default();
     if owner == "Self" {
         if let Some(typ) = cx.owner.and_then(|s| s.owner.as_deref()) {
@@ -730,6 +737,36 @@ fn exported(
             };
             found.extend(resolve_path(&local, &path, depth + 1));
         }
+    }
+    if found.is_empty() && depth < 4 {
+        let facts = cx.catalog.facts(file);
+        let local = Resolve {
+            catalog: cx.catalog,
+            file,
+            facts,
+            owner: None,
+        };
+        for binding in facts
+            .links
+            .iter()
+            .filter(|l| l.hint.as_deref() == Some("reexport") && l.target.ends_with("::*"))
+        {
+            let module = binding.target.trim_end_matches("::*");
+            let destination = locate(&local, module, false).or_else(|| {
+                (!module.starts_with("crate::")
+                    && !module.starts_with("self::")
+                    && !module.starts_with("super::"))
+                .then(|| locate(&local, &format!("self::{module}"), false))
+                .flatten()
+            });
+            if let Some(Target::File(other)) = destination
+                && other != file
+            {
+                found.extend(exported(cx, other, name, owner, depth + 1));
+            }
+        }
+        let mut unique = std::collections::HashSet::new();
+        found.retain(|target| unique.insert(*target));
     }
     found
 }

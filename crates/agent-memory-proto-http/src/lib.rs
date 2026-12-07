@@ -158,6 +158,7 @@ impl ProtocolPlugin for Http {
     fn workspace(&self, files: &[Input<'_>], out: &mut Vec<Endpoint>) {
         hub::routes(files, out);
         hub::observers(files, out);
+        hub::literal_routes(files, out);
     }
 }
 

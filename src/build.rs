@@ -324,7 +324,7 @@ fn stamp(
     excluded: &BTreeSet<String>,
 ) -> Result<Option<String>> {
     let mut digest = Sha256::new();
-    digest.update(b"agent-memory graph protocol refresh v2");
+    digest.update(b"agent-memory graph protocol coverage refresh v3");
     digest.update(env!("CARGO_PKG_VERSION").as_bytes());
     digest.update(fs::read(workspace.db.with_file_name("config.toml"))?);
     digest.update(serde_json::to_vec(&(

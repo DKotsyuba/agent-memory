@@ -117,10 +117,37 @@ impl Input<'_> {
     }
 }
 
+/// A definition identified by the registered source-language resolver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Definition {
+    /// File index in the immutable workspace.
+    pub file: usize,
+    /// Definition name.
+    pub name: String,
+    /// First source line.
+    pub line: usize,
+}
+
+/// Resolve a static language observation without interpreting protocol keys.
+pub trait Definitions {
+    /// Find a definition at a reference site, including imported aliases.
+    fn resolve(
+        &self,
+        file: usize,
+        start: usize,
+        line: usize,
+        namespace: &'static str,
+        target: &str,
+    ) -> Vec<Definition>;
+}
+
 /// Protocol-specific extraction with optional static cross-file binding.
 pub trait ProtocolPlugin: Sync {
     /// Detect endpoints in one committed file.
     fn extract(&self, input: Input<'_>, out: &mut Vec<Endpoint>);
     /// Resolve constructs whose source evidence spans several snapshot files.
     fn workspace(&self, _files: &[Input<'_>], _out: &mut Vec<Endpoint>) {}
+    /// Bind protocol observations that need source-language definition evidence.
+    fn bind(&self, _files: &[Input<'_>], _definitions: &dyn Definitions, _out: &mut Vec<Endpoint>) {
+    }
 }

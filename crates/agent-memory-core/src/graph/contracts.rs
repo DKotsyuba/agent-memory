@@ -10,12 +10,67 @@ use rayon::prelude::*;
 use rusqlite::params;
 
 use crate::{
-    protocol::{Direction, Endpoint, Input, ProtocolPlugin},
+    protocol::{Definition, Definitions, Direction, Endpoint, Input, ProtocolPlugin},
     redact::{Redactor, safe_identifier},
     reference::Lines,
 };
 
 use super::{Index, Node, Site, Writer, file_ref};
+
+impl Definitions for Index<'_> {
+    fn resolve(
+        &self,
+        file: usize,
+        start: usize,
+        line: usize,
+        namespace: &'static str,
+        target: &str,
+    ) -> Vec<Definition> {
+        use crate::language::{Catalog, Link, Resolve, Target};
+        let Some(input) = self.files.get(file) else {
+            return Vec::new();
+        };
+        let Some(plugin) = input.plugin else {
+            return Vec::new();
+        };
+        let site = Site {
+            start,
+            end: start,
+            lines: Lines {
+                first: line,
+                last: line,
+            },
+        };
+        let owner = super::enclosing(&input.facts.symbols, site).map(|i| &input.facts.symbols[i]);
+        let context = Resolve {
+            catalog: self,
+            file,
+            facts: &input.facts,
+            owner,
+        };
+        let observation = Link::new("references", namespace, target.into(), site, 1.0);
+        let mut definitions = Vec::new();
+        for found in plugin.resolve(&context, &observation) {
+            let Target::Node(id) = found else { continue };
+            let Some(file) = self.target_file(found) else {
+                continue;
+            };
+            let source = &self.files[file];
+            if let Some(position) = source.symbols.iter().position(|&candidate| candidate == id) {
+                let symbol = &source.facts.symbols[position];
+                let definition = Definition {
+                    file,
+                    name: symbol.name.clone(),
+                    line: symbol.site.lines.first,
+                };
+                if !definitions.contains(&definition) {
+                    definitions.push(definition);
+                }
+            }
+        }
+        definitions
+    }
+}
 
 struct Recorded {
     fact: Endpoint,
@@ -73,6 +128,7 @@ impl Index<'_> {
             .collect();
         for plugin in plugins {
             plugin.workspace(&inputs, &mut endpoints);
+            plugin.bind(&inputs, self, &mut endpoints);
         }
         let mut specialized = HashMap::<(usize, usize, String), i64>::new();
         let mut handoffs = Vec::new();
@@ -257,6 +313,13 @@ impl Index<'_> {
             {
                 candidates.retain(|rec| self.files[rec.fact.file].file.rev == source.rev);
             }
+            if consumer.fact.namespace.is_none()
+                && candidates
+                    .iter()
+                    .any(|rec| self.files[rec.fact.file].file.repo == source.repo)
+            {
+                candidates.retain(|rec| self.files[rec.fact.file].file.repo == source.repo);
+            }
             candidates.sort_by(|a, b| {
                 b.fact
                     .confidence
@@ -309,6 +372,30 @@ impl Index<'_> {
                         writer.edge(src, dst, relation, confidence, &proof)?;
                     }
                     matched.insert(top.endpoint);
+                    for provider in candidates
+                        .iter()
+                        .copied()
+                        .filter(|p| p.owner == top.owner && p.endpoint != top.endpoint)
+                    {
+                        let confidence = consumer.fact.confidence.min(provider.fact.confidence);
+                        let proof = format!(
+                            "{} {} | {} [{}] → {} [{}]",
+                            consumer.fact.protocol,
+                            key,
+                            consumer.evidence,
+                            consumer.fact.rule,
+                            provider.evidence,
+                            provider.fact.rule
+                        );
+                        writer.edge(
+                            consumer.endpoint,
+                            provider.endpoint,
+                            "serves",
+                            confidence,
+                            &proof,
+                        )?;
+                        matched.insert(provider.endpoint);
+                    }
                     continue;
                 }
                 _ => "ambiguous providers",

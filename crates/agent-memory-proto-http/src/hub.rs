@@ -619,3 +619,339 @@ fn parse(input: Input<'_>) -> Option<Tree> {
     parser.set_language(&grammar.into()).ok()?;
     parser.parse(&input.file.body, None)
 }
+
+re!(
+    EXPORTED_PATH,
+    r#"(?m)\bexport\s+const\s+([A-Z_]\w*)\s*=\s*['"](/[^'"]+)['"]"#
+);
+re!(
+    LOCAL_PATH,
+    r#"(?m)\bconst\s+([A-Z_]\w*)\s*=\s*['"](/[^'"]+)['"]"#
+);
+re!(
+    DOMAIN_IMPORT,
+    r#"(?s)\bimport\s*\{([^}]+)\}\s*from\s*['"](?:@agent-hub/domain|[^'"]*/domain/src/index(?:\.ts)?)['"]"#
+);
+re!(
+    DOMAIN_EXPORT,
+    r#"(?m)\bexport\s+(?:\*|\{([^}]+)\})\s+from\s*['"](\.[^'"]+)['"]"#
+);
+
+re!(
+    PREFIX_TEMPLATE,
+    r#"(?m)\bexport\s+const\s+([A-Z_]\w*)\s*=\s*\x60\$\{API_PREFIX\}(/[^\x60$]+)\x60"#
+);
+re!(
+    PREFIX_IMPORT,
+    r#"(?s)\bimport\s*\{[^}]*\bAPI_PREFIX\b[^}]*\}\s*from\s*['"]\./common(?:\.ts)?['"]"#
+);
+
+/// Ground single-path Hub routes in imported constants and structurally proven HTTP method guards.
+pub(super) fn literal_routes(files: &[Input<'_>], out: &mut Vec<Endpoint>) {
+    let Some(domain) = file(files, "packages/domain/src/index.ts") else {
+        return;
+    };
+    let prefix = file(files, "packages/domain/src/common.ts").and_then(|input| {
+        PREFIX
+            .captures(&input.file.body)
+            .and_then(|m| m.get(1))
+            .map(|m| m.as_str())
+    });
+    let mut exports = BTreeMap::<&str, Option<String>>::new();
+    for export in DOMAIN_EXPORT.captures_iter(&domain.file.body) {
+        let Some(path) = export.get(2) else { continue };
+        let path = normalize(&Path::new("packages/domain/src").join(path.as_str()));
+        let Some(module) = path.to_str().and_then(|path| file(files, path)) else {
+            continue;
+        };
+        for constant in EXPORTED_PATH.captures_iter(&module.file.body) {
+            let (Some(name), Some(value)) = (constant.get(1), constant.get(2)) else {
+                continue;
+            };
+            if export.get(1).is_some_and(|items| {
+                !items
+                    .as_str()
+                    .split(',')
+                    .any(|item| item.trim() == name.as_str())
+            }) {
+                continue;
+            }
+            exports
+                .entry(name.as_str())
+                .and_modify(|known| *known = None)
+                .or_insert(Some(value.as_str().into()));
+        }
+        if let Some(prefix) = prefix
+            && PREFIX_IMPORT.is_match(&module.file.body)
+        {
+            for template in PREFIX_TEMPLATE.captures_iter(&module.file.body) {
+                let (Some(name), Some(tail)) = (template.get(1), template.get(2)) else {
+                    continue;
+                };
+                if export.get(1).is_some_and(|items| {
+                    !items
+                        .as_str()
+                        .split(',')
+                        .any(|item| item.trim() == name.as_str())
+                }) {
+                    continue;
+                }
+                exports
+                    .entry(name.as_str())
+                    .and_modify(|known| *known = None)
+                    .or_insert_with(|| Some(format!("{prefix}{}", tail.as_str())));
+            }
+        }
+    }
+    for input in files.iter().copied().filter(|input| {
+        hub(input)
+            && (input.file.path == "server/src/http.ts"
+                || input.file.path.starts_with("packages/client/src/")
+                || input.file.path.starts_with("src/web/"))
+    }) {
+        let source = &input.file.body;
+        if !source.contains("pathname") && !source.contains("fetch") {
+            continue;
+        }
+        let Some(tree) = parse(input) else { continue };
+        let mut constants = BTreeMap::new();
+        for m in DOMAIN_IMPORT.captures_iter(source) {
+            let Some(names) = m.get(1) else { continue };
+            for binding in names.as_str().split(',') {
+                let (raw, local) = binding
+                    .trim()
+                    .split_once(" as ")
+                    .unwrap_or((binding.trim(), binding.trim()));
+                if let Some(value) = exports.get(raw).and_then(|value| value.as_deref()) {
+                    constants
+                        .entry(local)
+                        .and_modify(|seen| *seen = None)
+                        .or_insert(Some(value));
+                }
+            }
+        }
+        for m in LOCAL_PATH.captures_iter(source) {
+            if let (Some(name), Some(value)) = (m.get(1), m.get(2)) {
+                constants
+                    .entry(name.as_str())
+                    .and_modify(|seen| *seen = None)
+                    .or_insert(Some(value.as_str()));
+            }
+        }
+        let mut aliases = BTreeSet::new();
+        walk(tree.root_node(), |node| {
+            if node.kind() == "variable_declarator"
+                && let (Some(name), Some(value)) = (
+                    node.child_by_field_name("name"),
+                    node.child_by_field_name("value"),
+                )
+                && text(value, source).contains("globalThis.fetch")
+            {
+                aliases.insert(text(name, source));
+            }
+        });
+        walk(tree.root_node(), |node| match node.kind() {
+            "if_statement" => {
+                let Some(condition) = node.child_by_field_name("condition") else {
+                    return;
+                };
+                let Some((path, _)) = comparison(condition, source, "pathname", &constants, false)
+                else {
+                    return;
+                };
+                let method = comparison(condition, source, "method", &constants, false)
+                    .map(|(value, _)| value)
+                    .or_else(|| {
+                        node.child_by_field_name("consequence").and_then(|body| {
+                            if body.kind() != "statement_block" {
+                                return None;
+                            }
+                            let mut cursor = body.walk();
+                            let first = body
+                                .named_children(&mut cursor)
+                                .find(|child| child.kind() != "comment")?;
+                            let method = first.child_by_field_name("condition")?;
+                            let reject = first.child_by_field_name("consequence")?;
+                            let mut cursor = reject.walk();
+                            let exit =
+                                matches!(reject.kind(), "return_statement" | "throw_statement")
+                                    || (reject.kind() == "statement_block"
+                                        && reject.named_children(&mut cursor).last().is_some_and(
+                                            |last| {
+                                                matches!(
+                                                    last.kind(),
+                                                    "return_statement" | "throw_statement"
+                                                )
+                                            },
+                                        ));
+                            if !exit {
+                                return None;
+                            }
+                            comparison(method, source, "method", &constants, true)
+                                .map(|(value, _)| value)
+                        })
+                    });
+                let Some(key) = method.and_then(|m| super::key(m, path)) else {
+                    return;
+                };
+                let mut e = Endpoint::new(
+                    input.index,
+                    "http",
+                    Direction::Provider,
+                    condition.start_position().row + 1,
+                    Some(key),
+                    "HTTP pathname and method guard",
+                )
+                .scoped("agent-hub");
+                e.confidence = 0.98;
+                out.push(e);
+            }
+            "call_expression" => {
+                let Some(callee) = node
+                    .child_by_field_name("function")
+                    .map(|n| text(n, source))
+                else {
+                    return;
+                };
+                if !matches!(callee, "fetch" | "globalThis.fetch" | "window.fetch")
+                    && !aliases.contains(callee)
+                {
+                    return;
+                }
+                let Some(args) = node.child_by_field_name("arguments") else {
+                    return;
+                };
+                let Some(first) = args.named_child(0) else {
+                    return;
+                };
+                let location = if first.kind() == "new_expression"
+                    && first
+                        .child_by_field_name("constructor")
+                        .is_some_and(|n| text(n, source) == "URL")
+                {
+                    first
+                        .child_by_field_name("arguments")
+                        .and_then(|n| n.named_child(0))
+                        .unwrap_or(first)
+                } else {
+                    first
+                };
+                let Some(path) = string_value(location, source, &constants) else {
+                    return;
+                };
+                let method = if let Some(options) = args.named_child(1) {
+                    property(options, "method", source)
+                        .and_then(|n| string_value(n, source, &constants))
+                } else {
+                    Some("GET")
+                };
+                let Some(key) = method.and_then(|m| super::key(m, path)) else {
+                    return;
+                };
+                out.push(
+                    Endpoint::new(
+                        input.index,
+                        "http",
+                        Direction::Consumer,
+                        node.start_position().row + 1,
+                        Some(key),
+                        format!("static {callee} request"),
+                    )
+                    .scoped("agent-hub"),
+                );
+            }
+            _ => {}
+        });
+    }
+}
+
+/// Read a direct conjunction or inequality. OR expressions don't prove whole-route method constraints.
+fn comparison<'a>(
+    node: Node<'_>,
+    src: &'a str,
+    field: &str,
+    constants: &BTreeMap<&str, Option<&'a str>>,
+    negated: bool,
+) -> Option<(&'a str, usize)> {
+    if node.kind() == "parenthesized_expression" {
+        return comparison(node.named_child(0)?, src, field, constants, negated);
+    }
+    if node.kind() != "binary_expression" {
+        return None;
+    }
+    let operator = text(node.child_by_field_name("operator")?, src);
+    let lhs = node.child_by_field_name("left")?;
+    let rhs = node.child_by_field_name("right")?;
+    if operator == "&&" && !negated {
+        return comparison(lhs, src, field, constants, false)
+            .or_else(|| comparison(rhs, src, field, constants, false));
+    }
+    if (!negated && !matches!(operator, "===" | "=="))
+        || (negated && !matches!(operator, "!==" | "!="))
+    {
+        return None;
+    }
+    let member = lhs.child_by_field_name("property")?;
+    (text(member, src) == field)
+        .then(|| {
+            string_value(rhs, src, constants).map(|value| (value, node.start_position().row + 1))
+        })
+        .flatten()
+}
+
+/// Resolve a literal only through an unambiguous immutable local or imported binding.
+fn string_value<'a>(
+    node: Node<'_>,
+    src: &'a str,
+    constants: &BTreeMap<&str, Option<&'a str>>,
+) -> Option<&'a str> {
+    let value = text(node, src);
+    literal(value).or_else(|| constants.get(value).copied().flatten())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_memory_core::{classify::FileKind, source::SnapshotFile};
+
+    /// Imported template paths and rejecting method guards resolve to the same authority.
+    #[test]
+    fn hub_literal_method_and_path() {
+        let files=[
+            ("packages/domain/src/index.ts","export * from './common.ts';\nexport * from './redeem.ts';"),
+            ("packages/domain/src/common.ts","export const API_PREFIX = '/api/v1';"),
+            ("packages/domain/src/redeem.ts","import { API_PREFIX } from './common.ts';\nexport const REDEEM_PATH = \x60${API_PREFIX}/redeem\x60;"),
+            ("packages/client/src/redeem.ts","import { REDEEM_PATH } from '../../domain/src/index.ts';\nconst send = globalThis.fetch.bind(globalThis);\nsend(new URL(REDEEM_PATH, base), { method: 'POST' });"),
+            ("server/src/http.ts","import { REDEEM_PATH } from '@agent-hub/domain';\nfunction fetch() {\n if (url.pathname === REDEEM_PATH) {\n   if (request.method !== 'POST') {return error();}\n   return redeem();\n }\n if (request.method === 'POST' || url.pathname === '/unproven') { return generic(); }\n}"),
+        ].map(|(path,body)|SnapshotFile{repo:"agent-hub".into(),rev:"abc1234".into(),path:path.into(),kind:FileKind::Code,body:body.into()});
+        let lines: Vec<Vec<_>> = files
+            .iter()
+            .map(|file| {
+                std::iter::once(0)
+                    .chain(file.body.match_indices('\n').map(|(i, _)| i + 1))
+                    .collect()
+            })
+            .collect();
+        let inputs: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| Input {
+                file,
+                index,
+                primary: true,
+                line_starts: &lines[index],
+            })
+            .collect();
+        let mut endpoints = Vec::new();
+        literal_routes(&inputs, &mut endpoints);
+        assert!(endpoints.iter().any(|e| e.direction == Direction::Consumer
+            && e.key.as_deref() == Some("POST /api/v1/redeem")));
+        assert!(endpoints.iter().any(|e| e.direction == Direction::Provider
+            && e.key.as_deref() == Some("POST /api/v1/redeem")));
+        assert!(
+            !endpoints
+                .iter()
+                .any(|e| e.key.as_deref().is_some_and(|key| key.contains("unproven")))
+        );
+    }
+}

@@ -2,7 +2,7 @@
 
 use agent_memory_core::{
     language::{literal, text, walk},
-    protocol::{Direction, Endpoint, Input, ProtocolPlugin},
+    protocol::{Definitions, Direction, Endpoint, Input, ProtocolPlugin},
 };
 use regex::Regex;
 use std::{collections::BTreeMap, sync::LazyLock};
@@ -24,8 +24,8 @@ re!(
 );
 re!(LITERAL, r#""([\w./-]+)""#);
 re!(
-    VARIANT,
-    r"\b([A-Z]\w*(?:Request|Command|Operation)\w*)::([A-Z]\w*)"
+    PRIVATE_METHOD,
+    r#"(?s)^matches!\s*\(\s*\w+\.get\("method"\)\.and_then\(Value::as_str\)\s*,\s*Some\(([^)]+)\)"#
 );
 
 /// Registry entry for socket and RPC protocols.
@@ -62,65 +62,122 @@ impl ProtocolPlugin for Rpc {
         });
     }
 
-    fn workspace(&self, files: &[Input<'_>], out: &mut Vec<Endpoint>) {
-        let bindings: Vec<_> = out
+    fn bind(&self, files: &[Input<'_>], definitions: &dyn Definitions, out: &mut Vec<Endpoint>) {
+        let providers: BTreeMap<_, _> = out
             .iter()
             .filter(|e| e.protocol == "socket-op" && e.direction == Direction::Provider)
             .filter_map(|e| {
+                let binding = e.rule.strip_prefix("tagged request ")?;
                 Some((
-                    e.rule.strip_prefix("tagged request ")?.to_owned(),
+                    (e.file, e.namespace.clone()?, binding.to_owned()),
                     e.key.clone()?,
-                    files[e.file].file.repo.clone(),
                 ))
             })
             .collect();
-        let mut types = BTreeMap::<String, Vec<(String, String)>>::new();
-        for (binding, key, repo) in bindings {
-            let entry = types.entry(binding).or_default();
-            if !entry.contains(&(key.clone(), repo.clone())) {
-                entry.push((key, repo));
-            }
+        let variants: std::collections::BTreeSet<_> = providers
+            .keys()
+            .filter_map(|(_, _, binding)| binding.rsplit_once("::").map(|(_, variant)| variant))
+            .collect();
+        if variants.is_empty() {
+            return;
         }
         for input in files
             .iter()
             .copied()
-            .filter(|i| i.file.path.ends_with(".rs"))
+            .filter(|i| i.file.path.ends_with(".rs") && i.file.body.contains("::"))
         {
-            for m in VARIANT.find_iter(&input.file.body) {
-                let Some(candidates) = types.get(m.as_str()) else {
-                    continue;
-                };
-                let local: Vec<_> = candidates
-                    .iter()
-                    .filter(|(_, r)| *r == input.file.repo)
-                    .collect();
-                let candidate = match local.as_slice() {
-                    [one] => Some(*one),
-                    [] if candidates.len() == 1 => candidates.first(),
-                    _ => None,
-                };
-                let preceding = input.file.body[..m.start()]
-                    .lines()
-                    .next_back()
-                    .unwrap_or_default();
-                if preceding.contains("=>") || preceding.trim().is_empty() {
-                    continue;
-                }
-                let mut e = Endpoint::new(
-                    input.index,
-                    "socket-op",
-                    Direction::Consumer,
-                    input.line(m.start()),
-                    candidate.map(|(key, _)| key.clone()),
-                    format!("typed {}", m.as_str()),
-                );
-                e.namespace = candidate.map(|(_, repo)| repo.clone());
-                e.unresolved = "ambiguous tagged request declaration";
-                e.confidence = 0.9;
-                out.push(e);
+            let src = &input.file.body;
+            let mut parser = Parser::new();
+            if parser
+                .set_language(&tree_sitter_rust::LANGUAGE.into())
+                .is_err()
+            {
+                continue;
             }
+            let Some(tree) = parser.parse(src, None) else {
+                continue;
+            };
+            walk(tree.root_node(), |node| {
+                if !matches!(node.kind(), "scoped_identifier" | "scoped_type_identifier")
+                    || ancestor(node, "use_declaration").is_some()
+                {
+                    return;
+                }
+                let (Some(path), Some(name)) = (
+                    node.child_by_field_name("path"),
+                    node.child_by_field_name("name"),
+                ) else {
+                    return;
+                };
+                let variant = text(name, src);
+                if !variants.contains(variant) {
+                    return;
+                }
+                let path = text(path, src);
+                let path = if path == "Self" {
+                    let Some(typ) =
+                        ancestor(node, "impl_item").and_then(|n| n.child_by_field_name("type"))
+                    else {
+                        return;
+                    };
+                    text(typ, src)
+                } else {
+                    path
+                };
+                let line = node.start_position().row + 1;
+                let defs =
+                    definitions.resolve(input.index, node.start_byte(), line, "rust-symbol", path);
+                let mut candidates = Vec::new();
+                for def in &defs {
+                    let Some(file) = files.get(def.file).copied() else {
+                        continue;
+                    };
+                    let namespace = type_namespace(file, def.line);
+                    let binding = format!("{}::{variant}", def.name);
+                    if let Some(key) = providers.get(&(def.file, namespace.clone(), binding)) {
+                        candidates.push((namespace, key.clone()));
+                    }
+                }
+                let [candidate] = candidates.as_slice() else {
+                    if candidates.len() > 1 || defs.len() > 1 && !candidates.is_empty() {
+                        let mut e = Endpoint::new(
+                            input.index,
+                            "socket-op",
+                            Direction::Consumer,
+                            line,
+                            None,
+                            format!("typed variant {path}::{variant}"),
+                        );
+                        e.unresolved = "ambiguous tagged request declaration";
+                        out.push(e);
+                    }
+                    return;
+                };
+                if defs.len() != 1 {
+                    return;
+                }
+                out.push(
+                    Endpoint::new(
+                        input.index,
+                        "socket-op",
+                        Direction::Consumer,
+                        line,
+                        Some(candidate.1.clone()),
+                        format!("typed request variant reference {path}::{variant}"),
+                    )
+                    .scoped(&candidate.0),
+                );
+            });
         }
     }
+}
+
+/// A typed request binds to this enum declaration, not just another service with the same wire key.
+fn type_namespace(file: Input<'_>, line: usize) -> String {
+    format!(
+        "{}@{}:{}:{line}",
+        file.file.repo, file.file.rev, file.file.path
+    )
 }
 
 /// Keep literal dispatcher arms with method-specific wire evidence.
@@ -153,10 +210,7 @@ fn dispatch(input: Input<'_>, arm: Node<'_>, out: &mut Vec<Endpoint>) {
                 "admit" | "validate_request" | "required_capability"
             ))
         || (selector.contains("method")
-            && matches!(
-                function,
-                "dispatch" | "handle_request" | "route_request" | "call"
-            ));
+            && matches!(function, "dispatch" | "handle_request" | "route_request"));
     let tag = if explicit {
         Some("method")
     } else if ["socket", "wire", "ipc", "protocol"]
@@ -266,7 +320,7 @@ fn tagged(input: Input<'_>, node: Node<'_>, out: &mut Vec<Endpoint>) {
             name_key.map(|key| format!("{tag}:{key}")),
             format!("tagged request {name}::{raw}"),
         )
-        .scoped(&input.file.repo);
+        .scoped(type_namespace(input, node.start_position().row + 1));
         e.confidence = 0.86;
         e.unresolved = "unsupported enum rename convention";
         out.push(e);
@@ -295,6 +349,12 @@ fn client(input: Input<'_>, node: Node<'_>, out: &mut Vec<Endpoint>) {
         {
             ("agent-run", 2)
         }
+        "call"
+            if repo == "agent-run"
+                && (callee == "dispatch::call" || callee.ends_with("::dispatch::call")) =>
+        {
+            ("agent-run", 1)
+        }
         "call" if callee.starts_with("broker.") => ("agent-run", 0),
         "rpc" | "rpc_call" | "json_rpc" | "send_rpc" | "socket_request" => (repo, 0),
         _ => return,
@@ -310,7 +370,7 @@ fn client(input: Input<'_>, node: Node<'_>, out: &mut Vec<Endpoint>) {
     if raw.contains("request.resource.method()") {
         return;
     }
-    let key = literal(raw).map(str::to_owned);
+    let key = static_method(node, raw, src).map(str::to_owned);
     out.push(
         Endpoint::new(
             input.index,
@@ -328,6 +388,41 @@ fn client(input: Input<'_>, node: Node<'_>, out: &mut Vec<Endpoint>) {
 fn envelope(input: Input<'_>, node: Node<'_>, out: &mut Vec<Endpoint>) {
     let src = &input.file.body;
     let root = text(node, src);
+    if input.file.repo == "agent-pool"
+        && input.file.path == "src/chat.rs"
+        && ancestor(node, "function_item")
+            .and_then(|n| n.child_by_field_name("name"))
+            .is_some_and(|n| text(n, src) == "private_method")
+        && let Some(pattern) = PRIVATE_METHOD.captures(root).and_then(|m| m.get(1))
+    {
+        for literal in LITERAL.captures_iter(pattern.as_str()) {
+            if let Some(method) = literal.get(1) {
+                out.push(
+                    Endpoint::new(
+                        input.index,
+                        "rpc",
+                        Direction::Provider,
+                        node.start_position().row + 1,
+                        Some(method.as_str().into()),
+                        "private socket method admission",
+                    )
+                    .scoped("agent-pool"),
+                );
+                out.push(
+                    Endpoint::new(
+                        input.index,
+                        "socket-op",
+                        Direction::Provider,
+                        node.start_position().row + 1,
+                        Some(format!("method:{}", method.as_str())),
+                        "private socket method admission",
+                    )
+                    .scoped("agent-pool"),
+                );
+            }
+        }
+        return;
+    }
     if !root
         .split('!')
         .next()
@@ -350,7 +445,7 @@ fn envelope(input: Input<'_>, node: Node<'_>, out: &mut Vec<Endpoint>) {
         if raw == "\"tools/call\"" {
             continue;
         }
-        let key = literal(raw);
+        let key = static_method(node, raw, src);
         let line = input.line(node.start_byte() + tag.start());
         if tag.as_str() == "method" && root.contains("\"params\"") {
             out.push(
@@ -376,6 +471,54 @@ fn envelope(input: Input<'_>, node: Node<'_>, out: &mut Vec<Endpoint>) {
             ));
         }
     }
+}
+
+/// Resolve an unescaped string or a uniquely visible immutable constant.
+/// Parameters, local declarations, and duplicate names stop lookup instead of
+/// silently falling back to an outer constant.
+fn static_method<'a>(site: Node<'_>, raw: &'a str, source: &'a str) -> Option<&'a str> {
+    if let Some(value) = literal(raw) {
+        return Some(value);
+    }
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    let mut parent = site.parent();
+    while let Some(scope) = parent {
+        if scope.kind() == "function_item"
+            && let Some(parameters) = scope.child_by_field_name("parameters")
+        {
+            let mut cursor = parameters.walk();
+            if parameters.named_children(&mut cursor).any(|p| {
+                p.child_by_field_name("pattern")
+                    .is_some_and(|n| text(n, source) == raw)
+            }) {
+                return None;
+            }
+        }
+        let mut cursor = scope.walk();
+        let mut hits = scope
+            .named_children(&mut cursor)
+            .filter_map(|n| match n.kind() {
+                "const_item" => (text(n.child_by_field_name("name")?, source) == raw)
+                    .then(|| n.child_by_field_name("value")),
+                "let_declaration" if n.start_byte() < site.start_byte() => {
+                    (text(n.child_by_field_name("pattern")?, source) == raw).then(|| {
+                        n.child_by_field_name("value")
+                            .filter(|_| !text(n, source).trim_start().starts_with("let mut "))
+                    })
+                }
+                _ => None,
+            });
+        if let Some(value) = hits.next() {
+            if hits.next().is_some() {
+                return None;
+            }
+            return literal(text(value?, source));
+        }
+        parent = scope.parent();
+    }
+    None
 }
 
 fn ancestor<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {

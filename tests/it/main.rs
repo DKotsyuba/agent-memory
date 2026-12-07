@@ -367,7 +367,8 @@ fn contracts_trace_and_budgeted_pack() -> anyhow::Result<()> {
         kind,
         body: body.into(),
     };
-    let client_source = "fn show_work() {\n    run_rpc(socket, \"inventory\");\n}\n";
+    let client_source = "const METHOD: &str = \"inventory\";\nfn show_work() {\n    run_rpc(socket, METHOD);\n}\nfn unknown(METHOD: &str) { run_rpc(socket, METHOD); }\n";
+
     let mut batch = SourceBatch {
         revisions: [
             ("client".into(), vec![REV_A.into()]),
@@ -379,8 +380,26 @@ fn contracts_trace_and_budgeted_pack() -> anyhow::Result<()> {
             file("client", "src/lib.rs", client_source, FileKind::Code),
             file(
                 "client",
+                "src/typed.rs",
+                "use crate::one::Request as Selected;\nfn report() {\n    send(Selected::Ping { id: 1 });\n}",
+                FileKind::Code,
+            ),
+            file(
+                "client",
+                "src/one.rs",
+                "#[derive(Deserialize)]\n#[serde(tag = \"op\", rename_all = \"snake_case\")]\npub enum Request { Ping { id: u64 } }",
+                FileKind::Code,
+            ),
+            file(
+                "client",
+                "src/two.rs",
+                "#[derive(Deserialize)]\n#[serde(tag = \"op\", rename_all = \"snake_case\")]\npub enum Request { Ping { id: u64 } }",
+                FileKind::Code,
+            ),
+            file(
+                "client",
                 "docs/tool.md",
-                "Use mcp__agent_run__list_work for a work listing.",
+                "Use mcp__agent_run__list_work for a work listing.\nMCP tool \x60list_work\x60 lists work.",
                 FileKind::Doc,
             ),
             file(
@@ -428,12 +447,16 @@ fn contracts_trace_and_budgeted_pack() -> anyhow::Result<()> {
         [protocol],|r|r.get::<_,i64>(0))
     };
     assert_eq!(matched("rpc")?, 1);
-    assert_eq!(matched("mcp")?, 1);
+    assert_eq!(matched("mcp")?, 2);
+    let selected:String=conn.query_row(
+        "SELECT b.path FROM contract_hops h JOIN nodes b ON b.id=h.dst WHERE h.protocol='socket-op' AND h.key='op:ping'",
+        [],|row|row.get(0))?;
+    assert_eq!(selected, "src/one.rs");
     assert_eq!(matched("http")?, 1);
     assert!(matched("sql")? >= 2);
     let paths = graph::trace(
         &conn,
-        &["client@origin/main:src/lib.rs:2-2"],
+        &["client@origin/main:src/lib.rs:3-3"],
         "inventory RPC",
         2,
     )?;

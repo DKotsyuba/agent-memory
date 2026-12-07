@@ -27,6 +27,12 @@ re!(
     r#"(?s)\{[^{}]{0,40}["']?name["']?\s*:\s*['"]([\w.-]+)['"][^{}]{0,240}(?:inputSchema|input_schema)\s*[:"]"#
 );
 
+re!(CATALOG_CONTEXT, r"(?i)\b(?:MCP|tools?|catalog)\b");
+re!(BACKTICK, r"\x60([A-Za-z][\w.-]*)\x60");
+re!(
+    CONST_NAME,
+    r#"(?m)\bconst\s+([A-Z][A-Z_0-9]*)\s*(?::\s*[^=;\r\n]{1,60})?=\s*['"]([\w.-]+)['"]"#
+);
 /// Registry entry for MCP tool catalogs and invocations.
 pub struct Mcp;
 
@@ -105,6 +111,16 @@ impl ProtocolPlugin for Mcp {
         if path.ends_with(".md") {
             return;
         }
+        let mut constants = std::collections::BTreeMap::<&str, Option<&str>>::new();
+        for m in CONST_NAME.captures_iter(src) {
+            let (Some(name), Some(value)) = (m.get(1), m.get(2)) else {
+                continue;
+            };
+            constants
+                .entry(name.as_str())
+                .and_modify(|existing| *existing = None)
+                .or_insert(Some(value.as_str()));
+        }
         for m in CALL.captures_iter(src) {
             let (Some(callee), Some(arg)) = (m.get(1), m.get(2)) else {
                 continue;
@@ -112,7 +128,8 @@ impl ProtocolPlugin for Mcp {
             let name = arg
                 .as_str()
                 .strip_prefix(['\'', '"'])
-                .and_then(|s| s.strip_suffix(['\'', '"']));
+                .and_then(|s| s.strip_suffix(['\'', '"']))
+                .or_else(|| constants.get(arg.as_str().trim()).copied().flatten());
             let (role, scope) = if callee.as_str().ends_with("::new") {
                 (Direction::Provider, Some(repo.into()))
             } else {
@@ -157,6 +174,40 @@ impl ProtocolPlugin for Mcp {
                 .scoped(repo);
                 e.confidence = 0.8;
                 out.push(e);
+            }
+        }
+    }
+    fn workspace(&self, files: &[Input<'_>], out: &mut Vec<Endpoint>) {
+        let candidates: std::collections::BTreeSet<_> = out
+            .iter()
+            .filter(|e| e.protocol == "mcp" && e.direction == Direction::Provider)
+            .filter_map(|e| e.key.clone())
+            .collect();
+        for input in files
+            .iter()
+            .copied()
+            .filter(|input| input.file.kind == agent_memory_core::classify::FileKind::Doc)
+        {
+            for (i, line) in input.file.body.lines().enumerate() {
+                if !CATALOG_CONTEXT.is_match(line) {
+                    continue;
+                }
+                for token in BACKTICK.captures_iter(line).filter_map(|m| m.get(1)) {
+                    let key = token.as_str();
+                    if !candidates.contains(key) {
+                        continue;
+                    }
+                    let mut e = Endpoint::new(
+                        input.index,
+                        "mcp",
+                        Direction::Consumer,
+                        i + 1,
+                        Some(key.into()),
+                        "MCP catalog mention",
+                    );
+                    e.confidence = 0.72;
+                    out.push(e);
+                }
             }
         }
     }
