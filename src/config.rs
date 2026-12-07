@@ -1,0 +1,649 @@
+//! Project-local workspace discovery, private initialization, and dobi defaults.
+
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::{
+    collections::BTreeSet,
+    env, fs,
+    fs::DirBuilder,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "source-git")]
+use agent_memory_core::classify::Classifier;
+use agent_memory_core::{
+    classify::FileRules, embedding::Provider, source::Repo, store::private_file,
+};
+
+const FAMILY: &str = "/home/pluto/projects/agent-mcp";
+const FAMILY_REPOS: &[&str] = &[
+    "agent-bridge",
+    "agent-hub",
+    "agent-mcp-libs",
+    "agent-mcp-template",
+    "agent-pool",
+    "agent-quota",
+    "agent-run",
+    "agent-stats",
+    "agent-worktree",
+];
+const DIR: &str = ".agent-memory";
+const CONFIG: &str = "config.toml";
+
+/// Agent Run state, verified-answer CLI, and additional allowed workdir prefixes for this workspace.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct RunConfig {
+    pub home: PathBuf,
+    pub binary: PathBuf,
+    pub enabled: bool,
+    pub workdirs: Vec<PathBuf>,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            home: "/home/agent-mcp/.agent-run".into(),
+            binary: "/home/agent-mcp/.local/bin/agent-run".into(),
+            enabled: false,
+            workdirs: Vec::new(),
+        }
+    }
+}
+
+/// Nonsecret settings stored under a single workspace root.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    name: String,
+    #[serde(default)]
+    repos: Vec<Repo>,
+    #[serde(default)]
+    docs_roots: Vec<PathBuf>,
+    #[serde(default)]
+    files: FileRules,
+    #[serde(default)]
+    run: RunConfig,
+    #[serde(default = "commit_days")]
+    commit_days: u32,
+    #[serde(default)]
+    excluded_run_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    excluded_runs_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "EmbeddingSettings::is_empty")]
+    embedding: EmbeddingSettings,
+}
+
+/// The isolated sources and SQLite location for one workspace. A future service
+/// can open multiple instances, each with a separate store and graph.
+#[derive(Debug)]
+pub(crate) struct Workspace {
+    pub name: String,
+    pub db: PathBuf,
+    #[cfg(any(feature = "source-git", feature = "source-run"))]
+    pub repos: Vec<Repo>,
+    #[cfg(feature = "source-git")]
+    pub docs_roots: Vec<PathBuf>,
+    #[cfg(feature = "source-git")]
+    pub classifier: Classifier,
+    #[cfg(feature = "source-run")]
+    pub run: RunConfig,
+    #[cfg(feature = "source-git")]
+    pub commit_days: u32,
+    #[cfg(feature = "source-run")]
+    excluded_run_ids: Vec<String>,
+    #[cfg(feature = "source-run")]
+    excluded_runs_file: Option<PathBuf>,
+    embedding: EmbeddingSettings,
+}
+
+/// Resolve settings from the nearest ancestor of the invocation directory or from an explicit state directory.
+pub(crate) fn discover(
+    start: Option<&Path>,
+    index_dir: Option<&Path>,
+    name: Option<&str>,
+) -> Result<Workspace> {
+    let start = absolute_dir(start)?;
+    if let Some(index_dir) = index_dir {
+        return load(&start, index_dir, name);
+    }
+    for root in start.ancestors() {
+        let data = root.join(DIR);
+        match data.join(CONFIG).symlink_metadata() {
+            Ok(_) => return load(root, &data, name),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).context("locate workspace configuration"),
+        }
+    }
+    bail!("no {DIR}/{CONFIG} found; run agent-memory init")
+}
+
+/// Create private workspace state and an untracked default config without modifying tracked files.
+pub(crate) fn init(
+    root: Option<&Path>,
+    index_dir: Option<&Path>,
+    name: Option<&str>,
+) -> Result<PathBuf> {
+    let root = absolute_dir(root)?;
+    let data = index_dir.map_or_else(|| root.join(DIR), Path::to_owned);
+    let config = data.join(CONFIG);
+    let managed_here = index_dir.is_none() || data == root.join(DIR);
+    if config.exists() {
+        let _workspace = load(&root, &data, name)?;
+        if managed_here {
+            #[cfg(feature = "source-git")]
+            agent_memory_source_git::ensure_git_exclusions(
+                &root,
+                _workspace.repos.iter().map(|repo| repo.path.clone()),
+            )?;
+        }
+        return Ok(config);
+    }
+    let settings = defaults(&root, name)?;
+    if managed_here {
+        #[cfg(feature = "source-git")]
+        agent_memory_source_git::ensure_git_exclusions(
+            &root,
+            settings.repos.iter().map(|repo| root.join(&repo.path)),
+        )?;
+    }
+    private_dir(&data, true)?;
+    let payload = toml::to_string_pretty(&settings)?;
+    let mut temporary = tempfile::NamedTempFile::new_in(&data)?;
+    temporary.write_all(payload.as_bytes())?;
+    temporary
+        .persist_noclobber(&config)
+        .map_err(|error| error.error)?;
+    Ok(config)
+}
+
+/// Locate the actual root without requiring it to be a Git checkout.
+fn absolute_dir(start: Option<&Path>) -> Result<PathBuf> {
+    let path = start.map_or_else(env::current_dir, |path| Ok(path.to_owned()))?;
+    let path = path
+        .canonicalize()
+        .with_context(|| format!("resolve root {}", path.display()))?;
+    ensure!(path.is_dir(), "workspace root is not a directory");
+    Ok(path)
+}
+
+/// Read a single private workspace configuration and validate its local namespace.
+fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
+    private_dir(data, false)?;
+    let config = data.join(CONFIG);
+    private_file(&config).context("open workspace config; run agent-memory init")?;
+    let mut settings: Settings = read_toml(&config)?;
+    settings.embedding.resolve_credential(data)?;
+    validate_name(&settings.name)?;
+    if let Some(name) = name {
+        ensure!(
+            settings.name == name,
+            "workspace name does not match --workspace"
+        );
+    }
+    ensure!(settings.commit_days > 0, "commit_days must be positive");
+    let mut repos = BTreeSet::new();
+    for repo in &mut settings.repos {
+        validate_name(&repo.name)?;
+        ensure!(
+            repos.insert(&repo.name),
+            "duplicate repository name {}",
+            repo.name
+        );
+        ensure!(
+            inside_root(&repo.path),
+            "member repositories must use paths relative to and inside the workspace root"
+        );
+        repo.path = root.join(&repo.path);
+        for checkout in &mut repo.worktrees {
+            *checkout = root.join(&checkout);
+        }
+    }
+    for docs in &mut settings.docs_roots {
+        ensure!(
+            inside_root(docs),
+            "docs roots must use paths relative to and inside the workspace root"
+        );
+        *docs = root.join(&docs);
+    }
+    settings.run.home = root.join(&settings.run.home);
+    settings.run.binary = root.join(&settings.run.binary);
+    for path in &mut settings.run.workdirs {
+        *path = root.join(&path);
+    }
+    if let Some(file) = &settings.excluded_runs_file {
+        ensure!(
+            file.components().count() == 1 && inside_root(file),
+            "excluded_runs_file must be a filename inside .agent-memory"
+        );
+    }
+    Ok(Workspace {
+        name: settings.name,
+        db: data.join("index.sqlite"),
+        #[cfg(any(feature = "source-git", feature = "source-run"))]
+        repos: settings.repos,
+        #[cfg(feature = "source-git")]
+        docs_roots: settings.docs_roots,
+        #[cfg(feature = "source-git")]
+        classifier: Classifier::new(&settings.files)?,
+        #[cfg(feature = "source-run")]
+        run: settings.run,
+        #[cfg(feature = "source-git")]
+        commit_days: settings.commit_days,
+        #[cfg(feature = "source-run")]
+        excluded_run_ids: settings.excluded_run_ids,
+        #[cfg(feature = "source-run")]
+        excluded_runs_file: settings.excluded_runs_file.map(|file| data.join(file)),
+        embedding: settings.embedding,
+    })
+}
+
+#[cfg(feature = "source-run")]
+impl Workspace {
+    /// Combine the permanent provenance exclusions with this workspace's list.
+    pub(crate) fn excluded_runs(&self) -> Result<BTreeSet<String>> {
+        let mut ids = BTreeSet::new();
+        add_ids(&mut ids, include_str!("../excluded-runs.txt"));
+        for list in &self.excluded_run_ids {
+            add_ids(&mut ids, list);
+        }
+        if let Some(path) = &self.excluded_runs_file {
+            private_file(path)?;
+            add_ids(&mut ids, &fs::read_to_string(path)?);
+        }
+        Ok(ids)
+    }
+}
+
+/// Accept a nonempty relative path that cannot leave its root through traversal.
+fn inside_root(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path.components().all(|part| {
+            matches!(
+                part,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        })
+}
+
+/// A configured or external name uses the same restricted alphabet as refs.
+fn validate_name(name: &str) -> Result<()> {
+    ensure!(
+        agent_memory_core::reference::valid_repo(name),
+        "invalid workspace, repository, or docs root name"
+    );
+    Ok(())
+}
+
+/// Use the known family config on dobi, and discover a single local checkout elsewhere.
+fn defaults(root: &Path, name: Option<&str>) -> Result<Settings> {
+    let family = root == Path::new(FAMILY);
+    let basename = root
+        .file_name()
+        .and_then(|part| part.to_str())
+        .unwrap_or("workspace");
+    let name = name.unwrap_or(if agent_memory_core::reference::valid_repo(basename) {
+        basename
+    } else {
+        "workspace"
+    });
+    validate_name(name)?;
+    let repos = if family {
+        FAMILY_REPOS
+            .iter()
+            .map(|name| Repo {
+                name: (*name).into(),
+                path: (*name).into(),
+                worktrees: Vec::new(),
+            })
+            .collect()
+    } else if root.join(".git").exists() {
+        vec![Repo {
+            name: name.into(),
+            path: ".".into(),
+            worktrees: Vec::new(),
+        }]
+    } else {
+        Vec::new()
+    };
+    let run = RunConfig {
+        enabled: family,
+        workdirs: if family {
+            FAMILY_REPOS
+                .iter()
+                .map(|repo| Path::new("../worktrees").join(repo))
+                .collect()
+        } else {
+            Vec::new()
+        },
+        ..RunConfig::default()
+    };
+    Ok(Settings {
+        name: name.into(),
+        repos,
+        docs_roots: Vec::new(),
+        files: FileRules::default(),
+        run,
+        commit_days: commit_days(),
+        excluded_run_ids: Vec::new(),
+        excluded_runs_file: None,
+        embedding: EmbeddingSettings::default(),
+    })
+}
+
+/// Default commit horizon used by the prototype.
+fn commit_days() -> u32 {
+    60
+}
+
+/// Read one trimmed ID per nonblank, noncomment line.
+#[cfg(feature = "source-run")]
+fn add_ids(ids: &mut BTreeSet<String>, list: &str) {
+    ids.extend(
+        list.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with('#'))
+            .map(str::to_owned),
+    );
+}
+
+/// Ensure project state is a private real directory, optionally creating it with mode 0700.
+fn private_dir(path: &Path, create: bool) -> Result<()> {
+    if create {
+        let mut builder = DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        match builder.create(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error).context("create private workspace state directory"),
+        }
+    }
+    let meta = fs::symlink_metadata(path).context("open workspace state directory")?;
+    ensure!(meta.is_dir(), "workspace state must be a real directory");
+    #[cfg(unix)]
+    ensure!(
+        meta.permissions().mode() & 0o007 == 0,
+        "workspace state directory must have private permissions"
+    );
+    Ok(())
+}
+
+/// Partial provider configuration, shared by service defaults and workspace overrides.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct EmbeddingSettings {
+    base_url: Option<String>,
+    model: Option<String>,
+    dimensions: Option<usize>,
+    api_key_file: Option<PathBuf>,
+    api_key_env: Option<String>,
+}
+
+impl EmbeddingSettings {
+    /// Omit unconfigured overrides when generating a project config.
+    fn is_empty(&self) -> bool {
+        self.base_url.is_none()
+            && self.model.is_none()
+            && self.dimensions.is_none()
+            && self.api_key_file.is_none()
+            && self.api_key_env.is_none()
+    }
+
+    /// Resolve file-relative credential references and validate exclusive forms.
+    fn resolve_credential(&mut self, base: &Path) -> Result<()> {
+        ensure!(
+            self.api_key_file.is_none() || self.api_key_env.is_none(),
+            "choose one of api_key_file and api_key_env per embedding section"
+        );
+        if let Some(file) = &mut self.api_key_file {
+            *file = base.join(&file);
+        }
+        if let Some(name) = &self.api_key_env {
+            ensure!(
+                !name.is_empty()
+                    && name.bytes().enumerate().all(|(index, ch)| ch == b'_'
+                        || ch.is_ascii_alphabetic()
+                        || (index > 0 && ch.is_ascii_digit())),
+                "invalid api_key_env variable name"
+            );
+        }
+        Ok(())
+    }
+
+    /// Interpret a configured reference independently of its source layer.
+    fn credential(&self) -> Credential {
+        if let Some(path) = &self.api_key_file {
+            Credential::File(path.clone())
+        } else if let Some(name) = &self.api_key_env {
+            Credential::Env(name.to_owned())
+        } else {
+            Credential::None
+        }
+    }
+}
+
+/// Effective provider settings plus an external reference, never the secret value.
+pub(crate) struct EmbeddingConfig {
+    pub provider: Provider,
+    credential: Credential,
+}
+
+enum Credential {
+    None,
+    File(PathBuf),
+    Env(String),
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ServiceConfig {
+    embedding: EmbeddingSettings,
+}
+
+impl EmbeddingConfig {
+    /// Merge builtin defaults, the selected service file, and project overrides.
+    pub(crate) fn resolve(workspace: &Workspace, service_config: Option<&Path>) -> Result<Self> {
+        let env_path = env::var_os("AGENT_MEMORY_CONFIG").map(PathBuf::from);
+        let explicit = service_config.or(env_path.as_deref());
+        let file = explicit.unwrap_or_else(|| Path::new("/etc/agent-memory/config.toml"));
+        let mut service: ServiceConfig = match read_toml(file) {
+            Ok(service) => service,
+            Err(error)
+                if explicit.is_none()
+                    && error
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                ServiceConfig::default()
+            }
+            Err(error) => return Err(error),
+        };
+        let global = &mut service.embedding;
+        global.resolve_credential(file.parent().unwrap_or_else(|| Path::new(".")))?;
+        let local = &workspace.embedding;
+        let global_url = base_url(
+            global
+                .base_url
+                .as_deref()
+                .unwrap_or("https://api.openai.com/v1"),
+        )?;
+        let url = match &local.base_url {
+            Some(url) => base_url(url)?,
+            None => global_url.clone(),
+        };
+        let credential = match local.credential() {
+            Credential::None if url == global_url => global.credential(),
+            credential => credential,
+        };
+        let model = local
+            .model
+            .as_ref()
+            .or(global.model.as_ref())
+            .cloned()
+            .unwrap_or_else(|| "text-embedding-3-small".into());
+        ensure!(
+            !model.is_empty()
+                && model.len() <= 128
+                && model.bytes().all(|ch| ch.is_ascii_alphanumeric()
+                    || matches!(ch, b'-' | b'_' | b'.' | b'/' | b':')),
+            "invalid embedding model"
+        );
+        let dimensions = local.dimensions.or(global.dimensions).unwrap_or(1536);
+        ensure!(
+            (1..=4096).contains(&dimensions),
+            "embedding dimensions must be in 1..=4096"
+        );
+        Ok(Self {
+            provider: Provider {
+                base_url: url.as_str().trim_end_matches('/').to_owned(),
+                host: url
+                    .host_str()
+                    .context("embedding URL has no host")?
+                    .to_owned(),
+                model,
+                dimensions,
+            },
+            credential,
+        })
+    }
+
+    /// Read and bound the credential without ever putting the value in an error message.
+    pub(crate) fn read_key(&self, state: &Path) -> Result<Option<String>> {
+        let key = match &self.credential {
+            Credential::None => return Ok(None),
+            Credential::Env(name) => match env::var(name) {
+                Ok(key) => key,
+                Err(env::VarError::NotPresent) => return Ok(None),
+                Err(_) => bail!("embedding key environment variable is not UTF-8"),
+            },
+            Credential::File(path) => {
+                let path = match path.canonicalize() {
+                    Ok(path) => path,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(error).context("resolve embedding key file"),
+                };
+                ensure!(
+                    !path.starts_with(state),
+                    "embedding key must live outside workspace state"
+                );
+                let mut key = String::new();
+                fs::File::open(path)
+                    .context("open embedding key file")?
+                    .take(4097)
+                    .read_to_string(&mut key)
+                    .context("read embedding key file")?;
+                key
+            }
+        };
+        let key = key.trim();
+        ensure!(key.len() <= 4096, "embedding credential exceeds size limit");
+        Ok((!key.is_empty()).then(|| key.to_owned()))
+    }
+}
+
+/// Accept HTTPS providers and literal loopback HTTP for locally hosted providers.
+fn base_url(value: &str) -> Result<url::Url> {
+    let mut url = url::Url::parse(value).context("invalid embedding base_url")?;
+    let loopback = match url.host() {
+        Some(host) => host
+            .to_string()
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        None => false,
+    };
+    ensure!(
+        url.scheme() == "https" || (url.scheme() == "http" && loopback),
+        "embedding base_url must use HTTPS or loopback HTTP"
+    );
+    ensure!(
+        url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "embedding base_url must omit userinfo, query and fragment"
+    );
+    let path = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&path);
+    Ok(url)
+}
+
+/// Parse strict TOML without printing values or unknown field names from a credential config.
+fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    toml::from_str(&text).map_err(|error| {
+        let offset = error.span().map_or(0, |span| span.start);
+        let line = text
+            .as_bytes()
+            .iter()
+            .take(offset)
+            .filter(|ch| **ch == b'\n')
+            .count()
+            + 1;
+        anyhow::anyhow!(
+            "invalid configuration at {} line {line}; check supported fields and types",
+            path.display()
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Resolve service defaults, scoped credentials, and strict project overrides.
+    #[test]
+    fn provider_config_precedence() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        fs::create_dir(&root)?;
+        let config = init(Some(&root), None, Some("memory-test"))?;
+        let state = config.parent().context("missing test state parent")?;
+        let global = temp.path().join("service.toml");
+        fs::write(temp.path().join("global.key"), "test-global-credential")?;
+        fs::write(root.join("local.key"), "test-workspace-credential")?;
+        fs::write(
+            &global,
+            "[embedding]\nmodel='global-model'\ndimensions=2\napi_key_file='global.key'\n",
+        )?;
+
+        let base = fs::read_to_string(&config)?;
+        fs::write(
+            &config,
+            format!("{base}\n[embedding]\nmodel='local-model'\napi_key_file='../local.key'\n"),
+        )?;
+        let workspace = discover(Some(&root), None, Some("memory-test"))?;
+        let embedding = EmbeddingConfig::resolve(&workspace, Some(&global))?;
+        assert_eq!(embedding.provider.model, "local-model");
+        assert_eq!(embedding.provider.dimensions, 2);
+        assert!(
+            embedding
+                .read_key(state)?
+                .is_some_and(|key| key == "test-workspace-credential")
+        );
+
+        fs::write(
+            &config,
+            format!("{base}\n[embedding]\nbase_url='http://127.0.0.1:8000/v1'\n"),
+        )?;
+        let workspace = discover(Some(&root), None, None)?;
+        let embedding = EmbeddingConfig::resolve(&workspace, Some(&global))?;
+        assert!(embedding.read_key(state)?.is_none());
+
+        fs::write(
+            &config,
+            format!("{base}\n[embedding]\napi_key='inline-value-must-not-leak'\n"),
+        )?;
+        let result = discover(Some(&root), None, None);
+        assert!(
+            result.is_err_and(|error| !error.to_string().contains("inline-value-must-not-leak"))
+        );
+        Ok(())
+    }
+}

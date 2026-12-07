@@ -1,0 +1,136 @@
+//! Shared credential filtering for storage, API input, and source display.
+
+use anyhow::Result;
+use regex::Regex;
+
+/// Compiled credential patterns plus the exact configured credential, when available.
+pub struct Redactor {
+    secret: Regex,
+    api_key: Option<String>,
+}
+
+impl Redactor {
+    /// Compile the patterns and accept an optional exact credential to redact.
+    pub fn with_key(api_key: Option<String>) -> Result<Self> {
+        let secret = Regex::new(concat!(
+            r#"(?i)-----BEGIN [^-\r\n]*PRIVATE KEY-----[^\S\r\n]*[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|\z)"#,
+            r#"|\bBearer[ \t]+[A-Za-z0-9_./+~=-]+"#,
+            r#"|\b(?:sk-[\w-]{8,}|gh[pousr]_[\w]{12,}|github_pat_[\w]{12,}|xox[baprs]-[\w-]{8,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b"#,
+            r#"|\beyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}"#,
+            r#"|\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"#,
+            r#"|(?P<label>\b[\w.-]*(?:key|token|password|passwd|secret|credential)['"]?[ \t]*[:=][ \t]*)"#,
+            r#"(?:"[^"\r\n]*"|'[^'\r\n]*'|[A-Za-z0-9_./+~=%-]{8,})"#,
+        ))?;
+        Ok(Self { secret, api_key })
+    }
+
+    /// Borrow the credential for the fixed OpenAI endpoint.
+    pub fn key(&self) -> Option<&str> {
+        self.api_key.as_deref()
+    }
+
+    /// Remove recognized secrets while preserving source line numbering.
+    pub fn text(&self, input: &str) -> String {
+        let input = match &self.api_key {
+            Some(key) => std::borrow::Cow::Owned(input.replace(key, "[REDACTED]")),
+            None => std::borrow::Cow::Borrowed(input),
+        };
+        self.secret
+            .replace_all(&input, |matches: &regex::Captures<'_>| {
+                let label = matches.name("label").map_or("", |m| m.as_str());
+                let lines = matches[0].matches('\n').count();
+                format!("{label}[REDACTED]{}", "\n".repeat(lines))
+            })
+            .chars()
+            .map(|ch| {
+                if ch.is_control() && !matches!(ch, '\n' | '\t' | '\r') {
+                    '\u{fffd}'
+                } else {
+                    ch
+                }
+            })
+            .collect()
+    }
+}
+
+/// Keep substantial source content while skipping known secret and held-out paths.
+pub fn eligible(path: &str) -> bool {
+    if !crate::reference::valid_path(path) {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    !lower.split('/').any(|part| {
+        let stem = part.split('.').next().unwrap_or(part);
+        part == ".env"
+            || [".env.", ".env-", ".env_"]
+                .iter()
+                .any(|prefix| part.starts_with(prefix))
+            || part.contains("answer_key")
+            || part.contains("answer-key")
+            || matches!(
+                stem,
+                "secrets" | "secret" | "credentials" | "credential" | "trial2" | "trial3"
+            )
+            || matches!(
+                part,
+                ".git"
+                    | ".agent-memory"
+                    | ".aws"
+                    | ".ssh"
+                    | "id_rsa"
+                    | "id_ed25519"
+                    | ".netrc"
+                    | ".npmrc"
+                    | ".pypirc"
+            )
+            || [".key", ".pem", ".p12", ".pfx", ".kdbx"]
+                .iter()
+                .any(|suffix| part.ends_with(suffix))
+    })
+}
+
+/// Keep literal secret matches out of identifiers whose spelling must remain exact.
+pub fn safe_identifier(redactor: &Redactor, value: &str) -> bool {
+    redactor.text(value) == value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Cover inline, provider-specific, and multiline credentials before chunking.
+    #[test]
+    fn credentials_and_paths() -> Result<()> {
+        let filter = Redactor::with_key(Some("configured-value".into()))?;
+        let text = concat!(
+            "Authorization: Bearer tok\n",
+            "api_key = \"test value with spaces\"\nsk-synthetic12345678\n",
+            "-----BEGIN RSA PRIVATE KEY-----\nbody\n-----END RSA PRIVATE KEY-----\n",
+            "https://user:pass@example.com\nconfigured-value\nnormal\n"
+        );
+        let filtered = filter.text(text);
+        assert_eq!(text.lines().count(), filtered.lines().count());
+        for secret in [
+            "Bearer tok",
+            "test value",
+            "synthetic12345678",
+            "body",
+            "user:pass",
+            "configured-value",
+        ] {
+            assert!(!filtered.contains(secret));
+        }
+        assert!(filtered.ends_with("normal\n"));
+        for path in [
+            "docs/.env.local.md",
+            ".aws/README.md",
+            "secret.md",
+            "src/answer_key.rs",
+            "key.pem",
+        ] {
+            assert!(!eligible(path), "{path}");
+        }
+        assert!(eligible("docs/key rotation.md"));
+        Ok(())
+    }
+}

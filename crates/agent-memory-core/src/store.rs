@@ -1,0 +1,280 @@
+//! SQLite index initialization, atomic snapshot writes, and read queries.
+
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::{
+    fs::{self, OpenOptions},
+    io,
+    path::Path,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
+use serde::Serialize;
+
+use crate::chunk::Chunk;
+
+const APPLICATION_ID: i32 = 0x414D454D; // AMEM
+const SCHEMA_VERSION: i32 = 1;
+
+/// Open or create a private writable index and run the migration hook.
+pub fn writable(path: &Path) -> Result<Connection> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        fs::create_dir_all(dir)?;
+    }
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    options.mode(0o600);
+    match options.write(true).create_new(true).open(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error).context("create private index"),
+    }
+    private_file(path)?;
+    let mut conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    migrate(&mut conn)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    Ok(conn)
+}
+
+/// Open an existing index read-only and require the current schema.
+pub fn readable(path: &Path) -> Result<Connection> {
+    private_file(path).context("open index; run agent-memory build to create it")?;
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    let identity: i32 = conn.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    ensure!(
+        identity == APPLICATION_ID && version == SCHEMA_VERSION,
+        "index schema is unsupported (version {version})"
+    );
+    Ok(conn)
+}
+
+/// Apply ordered migrations inside a writer transaction and reject unrelated databases.
+fn migrate(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let identity: i32 = tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    match (identity, version) {
+        (0, 0) => {
+            let objects: i64 =
+                tx.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
+            ensure!(objects == 0, "database belongs to another application");
+            tx.execute_batch(include_str!("schema.sql"))?;
+            tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        (APPLICATION_ID, SCHEMA_VERSION) => {}
+        _ => bail!("database is not an agent-memory index with a supported version ({version})"),
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Start replacing chunk data under an exclusive writer lease. Existing readers see their old snapshot.
+pub fn rebuild(conn: &mut Connection) -> Result<Transaction<'_>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute("DELETE FROM chunks", [])?;
+    Ok(tx)
+}
+
+/// Insert a batch of chunks and corresponding model vectors within the rebuild transaction.
+pub fn insert(
+    tx: &Transaction<'_>,
+    chunks: &[Chunk],
+    vectors: Option<(&str, &[Vec<f32>])>,
+) -> Result<()> {
+    if let Some((_, rows)) = vectors {
+        ensure!(
+            rows.len() == chunks.len(),
+            "embedding count does not match chunk count"
+        );
+    }
+    let mut chunk = tx.prepare_cached(
+        "INSERT INTO chunks(ref,source,file_kind,role,repo,rev,path,first_line,last_line,date,title,body)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+    )?;
+    let mut embed = tx.prepare_cached(
+        "INSERT INTO embeddings(chunk_id,model_id,dimensions,vector) VALUES (?,?,?,?)",
+    )?;
+    for (index, row) in chunks.iter().enumerate() {
+        let id = chunk.insert(params![
+            row.reference,
+            row.source.as_str(),
+            row.file_kind.map(crate::classify::FileKind::as_str),
+            row.role,
+            row.repo,
+            row.rev,
+            row.path,
+            i64::try_from(row.lines.first)?,
+            i64::try_from(row.lines.last)?,
+            row.date,
+            row.title,
+            row.body
+        ])?;
+        if let Some((model_id, rows)) = vectors {
+            let vector = &rows[index];
+            let bytes: Vec<u8> = vector
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect();
+            embed.execute(params![id, model_id, i64::try_from(vector.len())?, bytes])?;
+        }
+    }
+    Ok(())
+}
+
+/// Persist a build property without modifying unrelated metadata.
+pub fn set_meta(tx: &Transaction<'_>, key: &str, value: &str) -> Result<()> {
+    tx.execute("INSERT INTO metadata(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        params![key, value])?;
+    Ok(())
+}
+
+/// Delete a property when a replacement build has no value for it.
+pub fn remove_meta(tx: &Transaction<'_>, key: &str) -> Result<()> {
+    tx.execute("DELETE FROM metadata WHERE key=?", [key])?;
+    Ok(())
+}
+
+/// Read one persisted build property, if present.
+pub fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
+    Ok(conn
+        .query_row("SELECT value FROM metadata WHERE key=?", [key], |row| {
+            row.get(0)
+        })
+        .optional()?)
+}
+
+/// Searchable fields for one indexed result.
+#[derive(Debug, Serialize)]
+pub struct Hit {
+    /// Stable reference accepted by show.
+    pub reference: String,
+    /// Indexed source category.
+    pub source: String,
+    /// Redacted result title.
+    pub title: String,
+    /// Redacted chunk text.
+    pub body: String,
+}
+
+/// Decode a hit row projected by either id or ref.
+fn hit(row: &rusqlite::Row<'_>) -> rusqlite::Result<Hit> {
+    Ok(Hit {
+        reference: row.get(0)?,
+        source: row.get(1)?,
+        title: row.get(2)?,
+        body: row.get(3)?,
+    })
+}
+
+/// Load a hit by its SQLite id.
+pub fn by_id(conn: &Connection, id: i64) -> Result<Hit> {
+    Ok(conn
+        .prepare_cached("SELECT ref,source,title,body FROM chunks WHERE id=?")?
+        .query_row([id], hit)?)
+}
+
+/// Load indexed prose by its exact displayed ref.
+pub fn by_ref(conn: &Connection, reference: &str) -> Result<Option<Hit>> {
+    Ok(conn
+        .query_row(
+            "SELECT ref,source,title,body FROM chunks WHERE ref=?",
+            [reference],
+            hit,
+        )
+        .optional()?)
+}
+
+/// Return FTS5 BM25 rank with deterministic ties.
+pub fn lexical(conn: &Connection, expression: &str, limit: usize) -> Result<Vec<i64>> {
+    if expression.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut query = conn.prepare_cached(
+        "SELECT rowid FROM lexical WHERE lexical MATCH ? ORDER BY bm25(lexical, 2, 1), rowid LIMIT ?",
+    )?;
+    Ok(query
+        .query_map(params![expression, i64::try_from(limit)?], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Refuse symlinks and world-readable state files.
+pub fn private_file(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(meta.is_file(), "workspace state must be a regular file");
+    #[cfg(unix)]
+    ensure!(
+        meta.permissions().mode() & 0o007 == 0,
+        "workspace state file must have private permissions"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chunk::{Origin, chunks};
+
+    /// Verify private index creation, FTS consistency, vector cascade and failed rebuild rollback.
+    #[test]
+    fn atomic_rebuild_and_fts() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("test.sqlite");
+        let mut writer = writable(&path)?;
+        let rows = chunks(Origin::Report { id: "one" }, None, "Heading", "needle");
+        let tx = rebuild(&mut writer)?;
+        insert(&tx, &rows, Some(("stub", &[vec![1.0, 0.0]])))?;
+        tx.commit()?;
+        let reader = readable(&path)?;
+        let ids = lexical(&reader, "\"needle\"", 10)?;
+        assert_eq!(ids.len(), 1);
+        assert!(by_ref(&reader, "one#1")?.is_some());
+        assert_eq!(
+            reader.query_row("SELECT hex(vector) FROM embeddings", [], |row| row
+                .get::<_, String>(0))?,
+            "0000803F00000000"
+        );
+
+        let tx = rebuild(&mut writer)?;
+        assert_eq!(lexical(&reader, "needle", 10)?, ids);
+        insert(&tx, &rows, None)?;
+        assert!(insert(&tx, &rows, None).is_err());
+        drop(tx);
+        assert_eq!(lexical(&reader, "needle", 10)?, ids);
+
+        rebuild(&mut writer)?.commit()?;
+        assert!(lexical(&reader, "needle", 10)?.is_empty());
+        assert_eq!(
+            reader.query_row("SELECT COUNT(*) FROM embeddings", [], |row| row
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    }
+
+    /// Reject a pre-existing SQLite file from a different application.
+    #[test]
+    fn unrelated_database() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("other.sqlite");
+        let file = tempfile::NamedTempFile::new_in(dir.path())?;
+        fs::rename(file.path(), &path)?;
+        Connection::open(&path)?.execute("CREATE TABLE unrelated (id INTEGER)", [])?;
+        assert!(writable(&path).is_err());
+        Ok(())
+    }
+}

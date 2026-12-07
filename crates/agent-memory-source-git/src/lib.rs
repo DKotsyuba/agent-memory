@@ -1,0 +1,539 @@
+//! Git-object source for documents, code, configuration, and commit history.
+
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, ChildStdout, Command, Stdio},
+};
+
+use agent_memory_core::{
+    chunk::{Origin, chunks, prefix},
+    classify::{Classifier, FileKind},
+    language::LanguagePlugin,
+    redact::{Redactor, eligible, safe_identifier},
+    reference::{FileRef, valid_oid},
+    source::{Repo, SourceBatch, SourcePlugin},
+};
+use anyhow::{Context, Result, bail, ensure};
+
+const MAIN: &str = "refs/remotes/origin/main";
+const MAX_FILE: usize = 1_000_000;
+const MAX_TREE_LOG: usize = 64 * 1024 * 1024;
+
+/// Git source configured independently for one workspace.
+pub struct GitSource<'a> {
+    /// Member repositories and selected worktrees.
+    pub repos: &'a [Repo],
+    /// Optional project-local doc roots, as absolute paths.
+    pub docs_roots: &'a [PathBuf],
+    /// Workspace glob rules.
+    pub classifier: &'a Classifier,
+    /// Number of days of commit messages to index.
+    pub commit_days: u32,
+    /// Registered language plug-ins for optional language observations.
+    pub languages: &'a [&'a dyn LanguagePlugin],
+}
+
+impl SourcePlugin for GitSource<'_> {
+    fn collect(&self, redactor: &Redactor) -> Result<SourceBatch> {
+        let mut snapshot = SourceBatch::default();
+        for repo in self.repos {
+            ensure!(
+                safe_identifier(redactor, &repo.name),
+                "repository name contains credential text"
+            );
+            self.repo(&mut snapshot, repo, redactor)
+                .with_context(|| format!("snapshot {}", repo.name))?;
+        }
+        Ok(snapshot)
+    }
+}
+
+impl GitSource<'_> {
+    /// Classify a Git path using configured globs and optional docs root filters.
+    fn file_kind(&self, repo: &Repo, path: &str) -> Option<FileKind> {
+        let kind = self.classifier.kind(path)?;
+        if kind == FileKind::Doc
+            && !self.docs_roots.is_empty()
+            && !self
+                .docs_roots
+                .iter()
+                .any(|root| repo.path.join(path).starts_with(root))
+        {
+            return None;
+        }
+        Some(kind)
+    }
+
+    /// Pin origin/main and include only differing blobs and commits from unmerged HEADs.
+    fn repo(&self, snapshot: &mut SourceBatch, repo: &Repo, redactor: &Redactor) -> Result<()> {
+        let main = revision(&repo.path, MAIN)?;
+        let primary = tree(&repo.path, &main, redactor, None, |path| {
+            self.file_kind(repo, path)
+        })?;
+        let mut objects = Objects::open(&repo.path)?;
+        let mut revisions = vec![main.clone()];
+        self.files(
+            snapshot,
+            repo,
+            &main,
+            primary.iter(),
+            &mut objects,
+            redactor,
+        )?;
+        let common = common_dir(&repo.path)?;
+        for worktree in &repo.worktrees {
+            ensure!(
+                common_dir(worktree)? == common,
+                "configured worktree belongs to another repository"
+            );
+            let head = revision(worktree, "HEAD")?;
+            if revisions.contains(&head) {
+                continue;
+            }
+            let status = git(worktree)
+                .args(["merge-base", "--is-ancestor", &head, &main])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            match status.code() {
+                Some(0) => continue,
+                Some(1) => {}
+                _ => bail!("cannot determine worktree ancestry"),
+            }
+            let files = tree(worktree, &head, redactor, None, |path| {
+                self.file_kind(repo, path)
+            })?;
+            self.files(
+                snapshot,
+                repo,
+                &head,
+                files
+                    .iter()
+                    .filter(|(path, oid)| primary.get(*path) != Some(*oid)),
+                &mut objects,
+                redactor,
+            )?;
+            revisions.push(head);
+        }
+        self.commits(snapshot, repo, &revisions, self.commit_days, redactor)?;
+        snapshot.revisions.insert(repo.name.clone(), revisions);
+        Ok(())
+    }
+
+    /// Read tracked text blobs by object ID through one Git process per repository.
+    fn files<'a>(
+        &self,
+        snapshot: &mut SourceBatch,
+        repo: &Repo,
+        rev: &str,
+        files: impl Iterator<Item = (&'a String, &'a Blob)>,
+        objects: &mut Objects,
+        redactor: &Redactor,
+    ) -> Result<()> {
+        for (path, blob) in files {
+            if let Some(content) = text_file(objects.blob(&blob.oid)?) {
+                let mut rows = chunks(
+                    Origin::GitFile {
+                        repo: &repo.name,
+                        rev,
+                        path,
+                        kind: blob.kind,
+                    },
+                    None,
+                    &format!("{} {path}", repo.name),
+                    &redactor.text(&content),
+                );
+                let source_path = Path::new(path);
+                if blob.kind == FileKind::Code
+                    && self
+                        .languages
+                        .iter()
+                        .find(|lang| lang.matches(source_path))
+                        .is_some_and(|lang| lang.is_test(source_path, &content))
+                {
+                    for row in &mut rows {
+                        row.role = "test";
+                    }
+                }
+                snapshot.chunks.extend(rows);
+            }
+        }
+        Ok(())
+    }
+
+    /// Index recent commit messages reachable from the selected snapshots, with Git deduplication.
+    fn commits(
+        &self,
+        snapshot: &mut SourceBatch,
+        repo: &Repo,
+        revisions: &[String],
+        days: u32,
+        redactor: &Redactor,
+    ) -> Result<()> {
+        let data = capture(
+            git(&repo.path)
+                .args([
+                    "log",
+                    "-z",
+                    "--format=%H%x00%cs%x00%B",
+                    &format!("--since-as-filter={days}.days"),
+                    "--no-notes",
+                    "--no-show-signature",
+                ])
+                .args(revisions)
+                .arg("--"),
+            MAX_TREE_LOG,
+            "read commit history",
+        )?;
+        let mut fields = git_fields(&data);
+        while let Some(oid) = fields.next() {
+            let oid = std::str::from_utf8(oid)?;
+            ensure!(valid_oid(oid, 40), "invalid Git log object ID");
+            let date = std::str::from_utf8(fields.next().context("missing Git log date")?)?;
+            let body = String::from_utf8_lossy(fields.next().context("missing Git log message")?);
+            let body = redactor.text(&body);
+            let subject = prefix(body.lines().next().unwrap_or_default(), 512);
+            snapshot.chunks.extend(chunks(
+                Origin::Commit {
+                    repo: &repo.name,
+                    rev: oid,
+                },
+                Some(date),
+                &format!("{} {subject}", repo.name),
+                &body,
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resolve full source from the requested Git tree, bypassing any dirty worktree content.
+    pub fn show(&self, reference: &FileRef<'_>, redactor: &Redactor) -> Result<String> {
+        let repo = self
+            .repos
+            .iter()
+            .find(|repo| repo.name == reference.repo)
+            .context("repository is not configured")?;
+        let rev = revision(
+            &repo.path,
+            if reference.rev == "origin/main" {
+                MAIN
+            } else {
+                reference.rev
+            },
+        )?;
+        let files = tree(&repo.path, &rev, redactor, Some(reference.path), |path| {
+            self.file_kind(repo, path)
+        })?;
+        let blob = files
+            .get(reference.path)
+            .context("source blob missing, excluded, or too large")?;
+        let bytes = Objects::open(&repo.path)?.blob(&blob.oid)?;
+        let source = text_file(bytes).context("source blob is not supported UTF-8 text")?;
+        Ok(redactor.text(&source))
+    }
+}
+
+/// Run local Git object reads without lazy fetches, replacements, or global trust changes.
+pub(crate) fn git(path: &Path) -> Command {
+    let mut safe_dir = std::ffi::OsString::from("safe.directory=");
+    safe_dir.push(path.canonicalize().as_deref().unwrap_or(path));
+    let mut command = Command::new("git");
+    command
+        .args(["--no-replace-objects", "--no-pager", "-c"])
+        .arg(safe_dir)
+        .arg("-C")
+        .arg(path)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+
+/// Peel a controlled revision to a full commit object ID.
+fn revision(repo: &Path, rev: &str) -> Result<String> {
+    let bytes = capture(
+        git(repo).args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{rev}^{{commit}}"),
+        ]),
+        256,
+        "resolve Git revision",
+    )?;
+    let value = std::str::from_utf8(&bytes)?.trim();
+    ensure!(valid_oid(value, 40), "unexpected Git commit ID");
+    Ok(value.to_owned())
+}
+
+/// Resolve the common object repository for normal and linked worktrees.
+fn common_dir(path: &Path) -> Result<std::path::PathBuf> {
+    let bytes = capture(
+        git(path).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+        8192,
+        "resolve Git common directory",
+    )?;
+    Ok(Path::new(std::str::from_utf8(&bytes)?.trim_end_matches('\n')).canonicalize()?)
+}
+
+/// A classified regular blob in a committed tree.
+#[derive(PartialEq, Eq)]
+struct Blob {
+    oid: String,
+    kind: FileKind,
+}
+
+/// Read the eligible path-to-object mapping without following Git symlinks or submodules.
+fn tree(
+    repo: &Path,
+    rev: &str,
+    redactor: &Redactor,
+    path: Option<&str>,
+    classify: impl Fn(&str) -> Option<FileKind>,
+) -> Result<BTreeMap<String, Blob>> {
+    let mut command = git(repo);
+    command.args(["ls-tree", "-r", "-l", "-z", "--full-tree", rev, "--"]);
+    if let Some(path) = path {
+        command.arg(format!(":(literal){path}"));
+    }
+    let bytes = capture(&mut command, MAX_TREE_LOG, "read Git tree")?;
+    let mut files = BTreeMap::new();
+    for entry in git_fields(&bytes) {
+        let Some(separator) = entry.iter().position(|byte| *byte == b'\t') else {
+            bail!("malformed Git tree entry");
+        };
+        let Ok(name) = std::str::from_utf8(&entry[separator + 1..]) else {
+            continue;
+        };
+        if !eligible(name) || !safe_identifier(redactor, name) {
+            continue;
+        }
+        let Some(kind) = classify(name) else { continue };
+        let mut fields = std::str::from_utf8(&entry[..separator])?.split_whitespace();
+        if !matches!(fields.next(), Some("100644" | "100755")) || fields.next() != Some("blob") {
+            continue;
+        }
+        let oid = fields.next().context("missing Git tree object ID")?;
+        let size: usize = fields
+            .next()
+            .context("missing Git tree blob size")?
+            .parse()?;
+        ensure!(valid_oid(oid, 40), "unexpected Git tree object ID");
+        if size <= MAX_FILE {
+            files.insert(
+                name.to_owned(),
+                Blob {
+                    oid: oid.to_owned(),
+                    kind,
+                },
+            );
+        }
+    }
+    Ok(files)
+}
+
+/// Read NUL-separated Git fields without discarding empty fields inside a record.
+fn git_fields(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split_inclusive(|b| *b == 0)
+        .map(|field| field.strip_suffix(b"\0").unwrap_or(field))
+}
+
+/// Persistent Git batch reader. Its child is always reaped.
+struct Objects {
+    child: Child,
+    out: BufReader<ChildStdout>,
+}
+
+impl Objects {
+    /// Start a reader with requests sent as checked object IDs.
+    fn open(repo: &Path) -> Result<Self> {
+        let mut child = git(repo)
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let out = child
+            .stdout
+            .take()
+            .context("Git batch output unavailable")?;
+        Ok(Self {
+            child,
+            out: BufReader::new(out),
+        })
+    }
+
+    /// Read one exact blob and validate the response before allocating its body.
+    fn blob(&mut self, oid: &str) -> Result<Vec<u8>> {
+        ensure!(valid_oid(oid, 40), "invalid blob ID");
+        let input = self
+            .child
+            .stdin
+            .as_mut()
+            .context("Git batch input closed")?;
+        writeln!(input, "{oid}")?;
+        input.flush()?;
+        let mut header = String::new();
+        self.out.by_ref().take(256).read_line(&mut header)?;
+        let mut fields = header.split_whitespace();
+        ensure!(
+            header.ends_with('\n') && fields.next() == Some(oid) && fields.next() == Some("blob"),
+            "Git cannot read indexed blob"
+        );
+        let size: usize = fields
+            .next()
+            .context("missing Git batch blob size")?
+            .parse()?;
+        ensure!(size <= MAX_FILE, "Git blob exceeds size limit");
+        let mut data = vec![0; size];
+        self.out.read_exact(&mut data)?;
+        let mut separator = [0];
+        self.out.read_exact(&mut separator)?;
+        ensure!(separator == *b"\n", "invalid Git batch terminator");
+        Ok(data)
+    }
+}
+
+impl Drop for Objects {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Fetch a bounded command result without exposing subprocess diagnostics or source bytes.
+fn capture(command: &mut Command, limit: usize, operation: &str) -> Result<Vec<u8>> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| operation.to_owned())?;
+    let mut bytes = Vec::new();
+    let result = child
+        .stdout
+        .take()
+        .context("missing subprocess stdout")?
+        .take(u64::try_from(limit)? + 1)
+        .read_to_end(&mut bytes);
+    if result.is_err() || bytes.len() > limit {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    result.with_context(|| operation.to_owned())?;
+    ensure!(
+        bytes.len() <= limit,
+        "{operation}: output exceeds size limit"
+    );
+    ensure!(status.success(), "{operation}: {status}");
+    Ok(bytes)
+}
+
+/// Ignore oversized, binary, and non-UTF-8 source files.
+fn text_file(bytes: Vec<u8>) -> Option<String> {
+    if bytes.len() > MAX_FILE || bytes.contains(&0) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Keep every relevant checkout's info/exclude current, including newly configured members.
+pub fn ensure_git_exclusions(root: &Path, members: impl Iterator<Item = PathBuf>) -> Result<()> {
+    let checkouts = std::iter::once(root.to_owned()).chain(members);
+    let mut excludes = BTreeSet::new();
+    for path in checkouts {
+        if let Some(exclude) = git_exclude(&path)? {
+            excludes.insert(exclude);
+        }
+    }
+    for exclude in excludes {
+        exclude_memory(&exclude)?;
+    }
+    Ok(())
+}
+
+/// Get the Git info/exclude for a real checkout and reject already tracked workspace files.
+fn git_exclude(path: &Path) -> Result<Option<PathBuf>> {
+    let dotgit = path.join(".git");
+    if !(dotgit.is_file() || dotgit.join("HEAD").is_file()) {
+        return Ok(None);
+    }
+    let probe = git(path)
+        .args(["rev-parse", "--show-toplevel"])
+        .stderr(std::process::Stdio::null())
+        .output()?;
+    if !probe.status.success() {
+        bail!("open Git checkout in {}", path.display());
+    }
+    let tracked = git(path)
+        .args(["ls-files", "-z", "--", ".agent-memory"])
+        .output()?;
+    ensure!(
+        tracked.status.success(),
+        "check tracked workspace paths in {}",
+        path.display()
+    );
+    ensure!(
+        tracked.stdout.is_empty(),
+        ".agent-memory has tracked files in {}",
+        path.display()
+    );
+    let location = git(path)
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-path",
+            "info/exclude",
+        ])
+        .output()?;
+    ensure!(
+        location.status.success(),
+        "resolve .git/info/exclude in {}",
+        path.display()
+    );
+    Ok(Some(PathBuf::from(
+        std::str::from_utf8(&location.stdout)?.trim_end_matches('\n'),
+    )))
+}
+
+/// Append an anchored directory rule without changing .gitignore.
+fn exclude_memory(path: &Path) -> Result<()> {
+    const RULE: &str = "/.agent-memory/";
+    let existing = match fs::read_to_string(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+    };
+    if existing.lines().any(|line| line == RULE) {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut out = options
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("update {}", path.display()))?;
+    let separator = if existing.is_empty() || existing.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    out.write_all(format!("{separator}{RULE}\n").as_bytes())?;
+    Ok(())
+}
