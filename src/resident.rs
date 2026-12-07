@@ -636,9 +636,14 @@ async fn listen(
         owner: uid,
         allowed_uids: settings.allowed_uids.clone(),
     });
+    let mut connections = JoinSet::new();
     let mut workers = JoinSet::new();
     let mut entries = Vec::new();
     for target in workspaces {
+        if !target.bm25 {
+            let warm = Arc::clone(&target);
+            connections.spawn_blocking(move || warm_provider(&warm));
+        }
         let (status, state) = watch::channel("awaiting source check".to_owned());
         let pages = Arc::new(ResponseCache::default());
         let readers = std::array::from_fn(|_| {
@@ -664,7 +669,6 @@ async fn listen(
         });
     }
     let entries = Arc::new(entries);
-    let mut connections = JoinSet::new();
     let capacity = Arc::new(Semaphore::new(64));
     let result: Result<()> = loop {
         tokio::select! {
@@ -702,6 +706,25 @@ async fn listen(
         }
     }
     result
+}
+
+/// Open the provider connection without delaying admission of read-only tools.
+fn warm_provider(target: &Target) {
+    let warm = || -> Result<()> {
+        let conn = store::readable(&target.workspace.db)?;
+        let Some(stored) = store::meta(&conn, "embedding_fingerprint")? else {
+            return Ok(());
+        };
+        let stored: agent_memory_core::embedding::Fingerprint = serde_json::from_str(&stored)?;
+        let (embedding, redactor) = target.context(false)?;
+        if stored.provider == embedding.provider
+            && let Some(client) = registry::embedder(&embedding.provider, &redactor, false)
+        {
+            let _ = agent_memory_core::embedding::Fingerprint::sample(client.as_ref());
+        }
+        Ok(())
+    };
+    let _ = warm();
 }
 
 struct Ingress {
@@ -914,7 +937,7 @@ fn render<'a>(
             crate::render_show(
                 &mut text,
                 Some(conn),
-                |r| backend.blobs.load(workspace, redactor, r),
+                |r| backend.blobs.load(workspace, Some(conn), redactor, r),
                 &args.reference,
                 query,
                 full,

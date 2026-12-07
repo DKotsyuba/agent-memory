@@ -546,9 +546,9 @@ fn search_collapses_snapshot_and_symbol_families() -> Result<()> {
     let langs: &[&dyn LanguagePlugin] = &[&agent_memory_lang_rust::Rust];
     let bindings = graph::index(&tx, &mut data, langs, &redactor)?;
     refresh::stage(&tx, &data.chunks, None)?;
-    bindings.attach(&tx)?;
     store::set_meta(&tx,"last_build",&serde_json::json!({"revisions":{"ledger":[main,work]},"worktrees":{"ledger":{work:"experiment"}}}).to_string())?;
     refresh::finish(&tx, None)?;
+    bindings.reconcile(&tx)?;
     tx.commit()?;
     let query = "Where does the fetch_ledger function read ledgerproof?";
     let mut search = Search::new(&conn, None, &redactor)?;

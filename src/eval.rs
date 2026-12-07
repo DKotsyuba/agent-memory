@@ -372,7 +372,7 @@ impl Evaluation<'_> {
 
     fn question(&mut self, search: &mut Search<'_>, row: &Question) -> Result<Case> {
         let started = Instant::now();
-        let hits = search.query(&row.question, 10)?;
+        let hits = search.query_with_graph(&row.question, 10, true)?;
         let default_hits = &hits[..hits.len().min(5)];
         let _related = search.related(&row.question, default_hits, 5)?;
         let chains = search.chains(&row.question, default_hits)?;
@@ -471,7 +471,10 @@ impl Evaluation<'_> {
             crate::render_show(
                 &mut text,
                 Some(self.conn),
-                |r| self.blobs.load(self.workspace, self.redactor, r),
+                |r| {
+                    self.blobs
+                        .load(self.workspace, Some(self.conn), self.redactor, r)
+                },
                 seed,
                 Some(&row.question),
                 false,
@@ -574,10 +577,15 @@ impl Evaluation<'_> {
             .nodes(self.conn, self.labels)?
             .into_iter()
             .collect();
-        let mut stmt = self.conn.prepare_cached(
+        let sql = if hop.kind.is_some() {
+            "SELECT dst,type FROM edges WHERE src=?1
+             UNION ALL SELECT dst,'serves '||protocol FROM contract_hops WHERE src=?1"
+        } else {
             "SELECT dst,type FROM edges WHERE src=?1 UNION ALL SELECT src,type FROM edges WHERE dst=?1
              UNION ALL SELECT dst,'serves '||protocol FROM contract_hops WHERE src=?1
-             UNION ALL SELECT src,'serves '||protocol FROM contract_hops WHERE dst=?1")?;
+             UNION ALL SELECT src,'serves '||protocol FROM contract_hops WHERE dst=?1"
+        };
+        let mut stmt = self.conn.prepare_cached(sql)?;
         for id in from {
             let mut edges = stmt.query([id])?;
             while let Some(edge) = edges.next()? {
@@ -607,7 +615,8 @@ fn walks(chains: &[Chain], row: &Question, expected: &GoldHop, span: bool) -> bo
         chain.hops.iter().any(|hop| {
             let matched = row.gold[expected.from].matches(from, span)
                 && row.gold[expected.to].matches(&hop.target, span)
-                && kind_matches(expected.kind.as_deref(), &hop.kind);
+                && kind_matches(expected.kind.as_deref(), &hop.kind)
+                && (expected.kind.is_none() || hop.direction == "→");
             from = &hop.target;
             matched
         })
@@ -634,6 +643,7 @@ fn hop_coverage(chains: &[Chain], row: &Question, hops: &[GoldHop], span: bool) 
                 row.gold[expected.from].matches(from, span)
                     && row.gold[expected.to].matches(&hop.target, span)
                     && kind_matches(expected.kind.as_deref(), &hop.kind)
+                    && (expected.kind.is_none() || hop.direction == "→")
             }));
             from = &hop.target;
         }

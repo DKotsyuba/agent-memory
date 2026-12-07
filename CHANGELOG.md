@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.2.1
+
+- Reconcile candidate graph snapshots by stable reference, preserving unchanged live graph rows and chunk associations.
+- Serve complete redacted source from the SQLite snapshot and fetch remaining pack files concurrently.
+- Warm pooled HTTP/2 transport at startup, prepare exact graph neighborhoods during embedding requests, and expose the request latency in search JSON.
+- Use supporting chunks within the same file and reachable contract anchors to rank evidence.
+
 ## 0.2.0
 
 - Serve repeated evidence requests from a workspace cache tied to the published index generation.

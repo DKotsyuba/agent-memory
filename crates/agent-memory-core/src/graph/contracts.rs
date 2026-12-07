@@ -133,6 +133,7 @@ impl Index<'_> {
         let mut specialized = HashMap::<(usize, usize, String), i64>::new();
         let mut handoffs = Vec::new();
         let mut written = Vec::new();
+        let mut position_by_line = HashMap::<(usize, usize), usize>::new();
         let mut distinct = HashSet::new();
         for fact in endpoints {
             let Some(file) = self.files.get(fact.file) else {
@@ -155,6 +156,9 @@ impl Index<'_> {
             {
                 continue;
             }
+            let position = position_by_line.entry((fact.file, fact.line)).or_insert(0);
+            let ordinal = *position;
+            *position += 1;
             let key = fact.key.as_deref();
             let evidence = file_ref(
                 file.file,
@@ -171,7 +175,7 @@ impl Index<'_> {
                         first: fact.line,
                         last: fact.line,
                     }),
-                    Some(600_000 + written.len()),
+                    Some(600_000 + ordinal),
                 );
                 let id = writer.node(Node {
                     reference: &reference,
@@ -202,7 +206,7 @@ impl Index<'_> {
             } else {
                 self.owner_at(fact.file, fact.line)
             };
-            let reference = format!("{evidence}#{}", 700_000 + written.len());
+            let reference = format!("{evidence}#{}", 700_000 + ordinal);
             let endpoint = writer.node(Node {
                 reference: &reference,
                 kind: "contract endpoint",

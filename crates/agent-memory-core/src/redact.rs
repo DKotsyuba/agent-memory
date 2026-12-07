@@ -2,6 +2,7 @@
 
 use anyhow::Result;
 use regex::Regex;
+use sha2::{Digest, Sha256};
 
 /// Compiled credential patterns plus the exact configured credential, when available.
 pub struct Redactor {
@@ -29,11 +30,23 @@ impl Redactor {
         self.api_key.as_deref()
     }
 
+    /// Identify the redaction policy for private cached source.
+    pub(crate) fn source_tag(&self) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"agent-memory/source-redaction/v1\0");
+        if let Some(key) = self.key() {
+            digest.update(key.as_bytes());
+        }
+        format!("{:x}", digest.finalize())
+    }
+
     /// Remove recognized secrets while preserving source line numbering.
     pub fn text(&self, input: &str) -> String {
         let input = match &self.api_key {
-            Some(key) => std::borrow::Cow::Owned(input.replace(key, "[REDACTED]")),
-            None => std::borrow::Cow::Borrowed(input),
+            Some(key) if input.contains(key) => {
+                std::borrow::Cow::Owned(input.replace(key, "[REDACTED]"))
+            }
+            _ => std::borrow::Cow::Borrowed(input),
         };
         self.secret
             .replace_all(&input, |matches: &regex::Captures<'_>| {
@@ -91,7 +104,13 @@ pub fn eligible(path: &str) -> bool {
 
 /// Keep literal secret matches out of identifiers whose spelling must remain exact.
 pub fn safe_identifier(redactor: &Redactor, value: &str) -> bool {
-    redactor.text(value) == value
+    !redactor
+        .key()
+        .is_some_and(|key| key != "[REDACTED]" && value.contains(key))
+        && !redactor.secret.is_match(value)
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t' | '\r'))
 }
 
 #[cfg(test)]

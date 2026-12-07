@@ -16,7 +16,9 @@ use sha2::{Digest, Sha256};
 use crate::{
     chunk::{Chunk, Origin, Source, chunks, prefix},
     classify::FileKind,
-    language::{Catalog, Facts, Key, LanguagePlugin, Location, Resolve, Site, Symbol, Target},
+    language::{
+        Catalog, Facts, Key, LanguagePlugin, Link, Location, Resolve, Site, Symbol, Target,
+    },
     redact::{Redactor, safe_identifier},
     reference::{FileRef, Lines},
     source::{Change, HistoryMatch, HistoryProjection, SnapshotFile, SourceBatch},
@@ -30,6 +32,11 @@ impl ChunkLinks {
     /// Wall time for the individual graph passes, excluding chunk staging.
     pub fn timings(&self) -> impl Iterator<Item = (&'static str, f64)> + '_ {
         self.1.iter().copied()
+    }
+
+    /// Reconcile chunk associations after a candidate graph has been published.
+    pub fn reconcile(self, tx: &Transaction<'_>) -> Result<()> {
+        super::publication::reconcile_bindings(tx, &self.0)
     }
 
     /// Attach indexed chunks to their graph targets inside the same writer transaction.
@@ -155,6 +162,8 @@ impl Catalog for Index<'_> {
 struct Writer<'a> {
     tx: &'a Transaction<'a>,
     bindings: ChunkLinks,
+    staged: bool,
+    declaration_order: std::cell::RefCell<HashMap<i64, usize>>,
 }
 
 struct Node<'a> {
@@ -173,19 +182,54 @@ impl Writer<'_> {
     /// Insert a typed node and its role and exact location.
     fn node(&self, row: Node<'_>) -> Result<i64> {
         let file = row.file;
-        let id = self.tx.prepare_cached(
+        let sql = if self.staged {
+            "INSERT INTO nodes(id,ref,kind,repo,rev,path,language,symbol_key,title,body)
+             VALUES ((SELECT id FROM main.nodes WHERE ref=?1),?1,?2,?3,?4,?5,?6,?7,?8,?9)
+             ON CONFLICT(ref) DO UPDATE SET ref=excluded.ref RETURNING id"
+        } else {
             "INSERT INTO nodes(ref,kind,repo,rev,path,language,symbol_key,title,body) VALUES(?,?,?,?,?,?,?,?,?)
-            ON CONFLICT(ref) DO UPDATE SET ref=excluded.ref RETURNING id",
-        )?.query_row(params![row.reference,row.kind,file.map(|f| &f.repo),file.map(|f| &f.rev),
-            file.map(|f| &f.path),row.language,row.key,row.title,row.body], |row| row.get(0))?;
+             ON CONFLICT(ref) DO UPDATE SET ref=excluded.ref RETURNING id"
+        };
+        let id = self.tx.prepare_cached(sql)?.query_row(
+            params![
+                row.reference,
+                row.kind,
+                file.map(|f| &f.repo),
+                file.map(|f| &f.rev),
+                file.map(|f| &f.path),
+                row.language,
+                row.key,
+                row.title,
+                row.body
+            ],
+            |row| row.get(0),
+        )?;
+        let mut order = self.declaration_order.borrow_mut();
+        let ordinal = order.len();
+        order.entry(id).or_insert(ordinal);
         if let Some(role) = row.role {
             self.tx
                 .prepare_cached("INSERT OR IGNORE INTO node_roles(node_id,role) VALUES(?,?)")?
                 .execute(params![id, role])?;
         }
         if let Some(site) = row.site {
-            self.tx.prepare_cached("INSERT INTO spans(node_id,kind,first_line,last_line,first_byte,end_byte) VALUES(?,?,?,?,?,?)")?
-                .execute(params![id,row.kind,site.lines.first as i64,site.lines.last as i64,site.start as i64,site.end as i64])?;
+            let sql = if self.staged {
+                "INSERT INTO spans(id,node_id,kind,first_line,last_line,first_byte,end_byte) VALUES(
+                   (SELECT old.id FROM main.spans old WHERE old.node_id=?1 AND old.kind=?2 AND
+                        old.first_line=?3 AND old.last_line=?4 AND old.first_byte=?5 AND old.end_byte=?6
+                        AND NOT EXISTS (SELECT 1 FROM temp.spans n WHERE n.id=old.id)
+                    ORDER BY old.id LIMIT 1),?1,?2,?3,?4,?5,?6)"
+            } else {
+                "INSERT INTO spans(node_id,kind,first_line,last_line,first_byte,end_byte) VALUES(?,?,?,?,?,?)"
+            };
+            self.tx.prepare_cached(sql)?.execute(params![
+                id,
+                row.kind,
+                site.lines.first as i64,
+                site.lines.last as i64,
+                site.start as i64,
+                site.end as i64,
+            ])?;
         }
         Ok(id)
     }
@@ -259,6 +303,12 @@ pub fn index_with_ready_chunks(
     let mut writer = Writer {
         tx,
         bindings: ChunkLinks::default(),
+        declaration_order: std::cell::RefCell::default(),
+        staged: tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name='graph_sequence')",
+            [],
+            |row| row.get(0),
+        )?,
     };
     let mut graph = Index::default();
     let files = &batch.files;
@@ -718,95 +768,120 @@ impl<'a> Index<'a> {
         Ok(())
     }
 
-    /// Resolve all syntax links against the assembled catalog.
+    /// Resolve local observations per file, then apply them in deterministic file order.
     fn links(&self, writer: &Writer<'_>, redactor: &Redactor) -> Result<()> {
-        for (index, file) in self.files.iter().enumerate() {
-            for (plugin, facts) in file
-                .plugin
-                .into_iter()
-                .map(|p| (p, &file.facts))
-                .chain(file.extras.iter().map(|(p, f)| (*p, f)))
-            {
-                for link in &facts.links {
-                    if link.target.is_empty() || !safe_identifier(redactor, &link.target) {
-                        continue;
+        let planned: Vec<_> = {
+            let order = writer.declaration_order.borrow();
+            let stable: &HashMap<i64, usize> = &order;
+            self.files
+                .par_iter()
+                .enumerate()
+                .map(|(index, file)| self.resolve_links(index, file, redactor, stable))
+                .collect()
+        };
+        for (file, observations) in self.files.iter().zip(planned) {
+            for (link, source, mut targets) in observations {
+                let evidence = format!(
+                    "{} [{}]",
+                    file_ref(file.file, Some(link.site.lines), None),
+                    prefix(&link.target, 160)
+                );
+                if targets.is_empty()
+                    && matches!(link.kind, "imports" | "depends_on")
+                    && external_name(&link.target)
+                {
+                    let name = prefix(&link.target, 160);
+                    let reference = format!("external:{}:{name}", link.namespace);
+                    targets.push(writer.node(Node {
+                        reference: &reference,
+                        kind: "external package/module",
+                        file: None,
+                        language: file.language,
+                        key: None,
+                        title: name,
+                        body: None,
+                        role: None,
+                        site: None,
+                    })?);
+                }
+                if targets.len() == 1
+                    || matches!(link.kind, "styles")
+                    || link.namespace.starts_with("dom-")
+                    || link.namespace == "i18n-label"
+                {
+                    for target in targets.iter().take(16) {
+                        let (src, dst) = if link.reverse {
+                            (*target, source)
+                        } else {
+                            (source, *target)
+                        };
+                        writer.edge(src, dst, link.kind, link.confidence, &evidence)?;
                     }
-                    let owner = enclosing(&file.facts.symbols, link.site);
-                    let source = owner.map_or(file.node, |n| file.symbols[n]);
-                    let context = Resolve {
-                        catalog: self,
-                        file: index,
-                        facts,
-                        owner: owner.map(|n| &file.facts.symbols[n]),
-                    };
-                    let evidence = format!(
-                        "{} [{}]",
-                        file_ref(file.file, Some(link.site.lines), None),
-                        prefix(&link.target, 160)
-                    );
-                    let mut targets: Vec<_> = plugin
-                        .resolve(&context, link)
-                        .into_iter()
-                        .map(|target| match target {
-                            Target::Node(id) => id,
-                            Target::File(idx) => self.files[idx].node,
-                        })
-                        .filter(|&id| id != source)
-                        .collect();
-                    targets.sort_unstable();
-                    targets.dedup();
-                    if targets.is_empty()
-                        && matches!(link.kind, "imports" | "depends_on")
-                        && external_name(&link.target)
-                    {
-                        let name = prefix(&link.target, 160);
-                        let reference = format!("external:{}:{name}", link.namespace);
-                        targets.push(writer.node(Node {
-                            reference: &reference,
-                            kind: "external package/module",
-                            file: None,
-                            language: file.language,
-                            key: None,
-                            title: name,
-                            body: None,
-                            role: None,
-                            site: None,
-                        })?);
-                    }
-                    if targets.len() == 1
-                        || matches!(link.kind, "styles")
-                        || link.namespace.starts_with("dom-")
-                        || link.namespace == "i18n-label"
-                    {
-                        for target in targets.iter().take(16) {
-                            let (src, dst) = if link.reverse {
-                                (*target, source)
-                            } else {
-                                (source, *target)
-                            };
-                            writer.edge(src, dst, link.kind, link.confidence, &evidence)?;
-                        }
-                    }
-                    if targets.len() != 1
-                        && (!(matches!(link.kind, "styles") || link.namespace == "i18n-label")
-                            || targets.is_empty())
-                    {
-                        writer.unresolved(
-                            source,
-                            link.kind,
-                            &link.target,
-                            &evidence,
-                            if targets.is_empty() {
-                                "no indexed target"
-                            } else {
-                                "ambiguous target"
-                            },
-                        )?;
-                    }
+                }
+                if targets.len() != 1
+                    && (!(matches!(link.kind, "styles") || link.namespace == "i18n-label")
+                        || targets.is_empty())
+                {
+                    writer.unresolved(
+                        source,
+                        link.kind,
+                        &link.target,
+                        &evidence,
+                        if targets.is_empty() {
+                            "no indexed target"
+                        } else {
+                            "ambiguous target"
+                        },
+                    )?;
                 }
             }
         }
         Ok(())
+    }
+
+    fn resolve_links<'b>(
+        &self,
+        index: usize,
+        file: &'b File<'_>,
+        redactor: &Redactor,
+        order: &HashMap<i64, usize>,
+    ) -> Vec<(&'b Link, i64, Vec<i64>)> {
+        let mut links = Vec::new();
+        for (plugin, facts) in file
+            .plugin
+            .into_iter()
+            .map(|p| (p, &file.facts))
+            .chain(file.extras.iter().map(|(p, f)| (*p, f)))
+        {
+            for link in &facts.links {
+                if link.target.is_empty() || !safe_identifier(redactor, &link.target) {
+                    continue;
+                }
+                let owner = enclosing(&file.facts.symbols, link.site);
+                let source = owner.map_or(file.node, |n| file.symbols[n]);
+                let context = Resolve {
+                    catalog: self,
+                    file: index,
+                    facts,
+                    owner: owner.map(|n| &file.facts.symbols[n]),
+                };
+                let mut targets: Vec<_> = plugin
+                    .resolve(&context, link)
+                    .into_iter()
+                    .map(|target| match target {
+                        Target::Node(id) => id,
+                        Target::File(index) => self.files[index].node,
+                    })
+                    .filter(|&id| id != source)
+                    .collect();
+                targets.sort_unstable_by_key(|target| {
+                    order.get(target).copied().unwrap_or(usize::MAX)
+                });
+                targets.dedup();
+                links.push((link, source, targets));
+            }
+        }
+        links
     }
 
     /// Link factual path, symbol, and commit mentions grounded in prose.

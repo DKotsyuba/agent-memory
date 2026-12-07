@@ -13,7 +13,7 @@ use serde::Serialize;
 use crate::{reference::Lines, search::RankedHit};
 
 /// A related node with an explicit one-hop provenance path.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Related {
     /// Seed or explicit file reference that led to this node.
     pub from: String,
@@ -97,7 +97,7 @@ pub fn show_links(
     })
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Candidate {
     pub(super) node: i64,
     pub(super) chunk: Option<i64>,
@@ -115,6 +115,18 @@ pub fn related(
     query: &str,
     limit: usize,
     cosine: impl Fn(i64) -> Option<f64>,
+) -> Result<Vec<Related>> {
+    related_cached(conn, seeds, query, limit, cosine, None)
+}
+
+/// Expand using a read snapshot's previously loaded graph neighborhoods.
+pub(crate) fn related_cached(
+    conn: &Connection,
+    seeds: &[RankedHit],
+    query: &str,
+    limit: usize,
+    cosine: impl Fn(i64) -> Option<f64>,
+    graph: Option<&Neighborhoods>,
 ) -> Result<Vec<Related>> {
     if limit == 0 {
         return Ok(Vec::new());
@@ -195,7 +207,7 @@ pub fn related(
         || query.to_ascii_lowercase().contains("imported by");
     let mut pool = HashMap::<i64, Related>::new();
     for (node, reference) in roots {
-        let mut nearby = adjacent(conn, node, &reference, 56)?;
+        let mut nearby = neighbors(graph, conn, node, &reference, 56)?;
         for cand in &mut nearby {
             let title = format!("{} {}", cand.item.title, cand.body).to_ascii_lowercase();
             let lexical = terms
@@ -226,7 +238,8 @@ pub fn related(
             b.item
                 .score
                 .total_cmp(&a.item.score)
-                .then(a.node.cmp(&b.node))
+                .then(a.item.reference.cmp(&b.item.reference))
+                .then(a.item.edge.cmp(&b.item.edge))
         });
         let mut mentions = 0;
         for cand in nearby
@@ -263,6 +276,57 @@ pub fn related(
     Ok(ranked)
 }
 
+/// Bounded exact adjacency from a search session's pinned SQLite snapshot.
+#[derive(Default)]
+pub(crate) struct Neighborhoods(std::cell::RefCell<HashMap<(i64, usize), Vec<Candidate>>>);
+
+impl Neighborhoods {
+    /// Warm a few likely lexical roots while the provider processes the query.
+    pub(crate) fn warm(&self, conn: &Connection, lexical: &[i64]) -> Result<()> {
+        let mut lookup = conn.prepare_cached(
+            "SELECT node_id FROM chunk_nodes WHERE chunk_id=? ORDER BY node_id LIMIT 2",
+        )?;
+        let mut nodes = HashSet::new();
+        for chunk in lexical.iter().take(6) {
+            for node in lookup.query_map([chunk], |row| row.get::<_, i64>(0))? {
+                nodes.insert(node?);
+            }
+        }
+        for node in nodes {
+            neighbors(Some(self), conn, node, "", 32)?;
+            neighbors(Some(self), conn, node, "", 56)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn neighbors(
+    cache: Option<&Neighborhoods>,
+    conn: &Connection,
+    node: i64,
+    from: &str,
+    limit: usize,
+) -> Result<Vec<Candidate>> {
+    let Some(cache) = cache else {
+        return adjacent(conn, node, from, limit);
+    };
+    let mut cache = cache.0.borrow_mut();
+    let mut found = if let Some(known) = cache.get(&(node, limit)) {
+        known.clone()
+    } else {
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        let items = adjacent(conn, node, "", limit)?;
+        cache.insert((node, limit), items.clone());
+        items
+    };
+    for candidate in &mut found {
+        candidate.item.from = from.into();
+    }
+    Ok(found)
+}
+
 /// Query both directions in one bounded statement.
 /// The explicit loop order keeps endpoint lookup anchored to candidate IDs instead
 /// of letting SQLite scan the full node/contract index for a small neighborhood.
@@ -293,7 +357,7 @@ pub(super) fn adjacent(
            GROUP BY c.node,c.label,c.contract_key ORDER BY cross_repo DESC,
                CASE WHEN label LIKE '%serves%' THEN 0 WHEN label LIKE '%translates' THEN 1
                WHEN label LIKE '%calls' THEN 2 WHEN label LIKE '%defines' THEN 7 ELSE 4 END,
-               confidence DESC,c.node,c.label LIMIT ?2
+               confidence DESC,n.ref,c.label,c.contract_key LIMIT ?2
          ), reps AS (
            SELECT g.*, (SELECT min(chunk_id) FROM chunk_nodes WHERE node_id=g.node) chunk FROM grouped g
          )

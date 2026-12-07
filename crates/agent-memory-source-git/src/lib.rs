@@ -36,6 +36,8 @@ pub struct GitSource<'a> {
     pub classifier: &'a Classifier,
     /// Number of days of commit messages to index.
     pub commit_days: u32,
+    /// Optional published index for reusing already redacted immutable blobs.
+    pub index: Option<&'a Path>,
     /// Registered language plug-ins for optional language observations.
     pub languages: &'a [&'a dyn LanguagePlugin],
 }
@@ -58,14 +60,23 @@ impl SourcePlugin for GitSource<'_> {
     }
 
     fn history(&self, commits: &[CommitSource], redactor: &Redactor) -> Result<Vec<Change>> {
+        let mut revisions: BTreeMap<&str, Vec<&CommitSource>> = BTreeMap::new();
+        for commit in commits {
+            revisions.entry(&commit.repo).or_default().push(commit);
+        }
         let groups: Vec<_> = self
             .repos
             .par_iter()
-            .map(|repo| {
+            .filter_map(|repo| {
+                revisions
+                    .get(repo.name.as_str())
+                    .map(|commits| (repo, commits))
+            })
+            .map(|(repo, commits)| {
                 let mut objects = Objects::open(&repo.path)?;
                 let mut variants = BTreeMap::new();
                 let mut changes = Vec::new();
-                for commit in commits.iter().filter(|c| c.repo == repo.name) {
+                for commit in commits {
                     self.history(
                         repo,
                         (&commit.rev, commit.parent.as_deref()),
@@ -108,6 +119,11 @@ impl SourcePlugin for GitSource<'_> {
     }
 }
 
+struct FileInput {
+    objects: Objects,
+    cached: Option<rusqlite::Connection>,
+}
+
 impl GitSource<'_> {
     /// Classify a Git path using configured globs and optional docs root filters.
     fn file_kind(&self, repo: &Repo, path: &str) -> Option<FileKind> {
@@ -130,16 +146,14 @@ impl GitSource<'_> {
         let primary = tree(&repo.path, &main, redactor, None, |path| {
             self.file_kind(repo, path)
         })?;
-        let mut objects = Objects::open(&repo.path)?;
+        let mut input = FileInput {
+            objects: Objects::open(&repo.path)?,
+            cached: self
+                .index
+                .and_then(|path| agent_memory_core::store::readable(path).ok()),
+        };
         let mut revisions = vec![main.clone()];
-        self.files(
-            snapshot,
-            repo,
-            &main,
-            primary.iter(),
-            &mut objects,
-            redactor,
-        )?;
+        self.files(snapshot, repo, &main, primary.iter(), &mut input, redactor)?;
         let common = common_dir(&repo.path)?;
         for worktree in &repo.worktrees {
             ensure!(
@@ -170,7 +184,7 @@ impl GitSource<'_> {
                 files
                     .iter()
                     .filter(|(path, oid)| primary.get(*path) != Some(*oid)),
-                &mut objects,
+                &mut input,
                 redactor,
             )?;
             if let Some(name) = worktree
@@ -198,19 +212,37 @@ impl GitSource<'_> {
         repo: &Repo,
         rev: &str,
         files: impl Iterator<Item = (&'a String, &'a Blob)>,
-        objects: &mut Objects,
+        input: &mut FileInput,
         redactor: &Redactor,
     ) -> Result<()> {
         for (path, blob) in files {
-            if let Some(content) = text_file(objects.blob(&blob.oid)?) {
-                snapshot.files.push(SnapshotFile {
-                    repo: repo.name.clone(),
-                    rev: rev.into(),
-                    path: path.clone(),
-                    kind: blob.kind,
-                    body: redactor.text(&content),
-                });
-            }
+            let cached = input.cached.as_ref().and_then(|conn| {
+                let reference = FileRef {
+                    repo: &repo.name,
+                    rev,
+                    path,
+                    lines: None,
+                    part: None,
+                };
+                agent_memory_core::store::snapshot_source(conn, &reference, redactor)
+                    .ok()
+                    .flatten()
+            });
+            let body = if let Some(body) = cached {
+                body
+            } else {
+                let Some(content) = text_file(input.objects.blob(&blob.oid)?) else {
+                    continue;
+                };
+                redactor.text(&content)
+            };
+            snapshot.files.push(SnapshotFile {
+                repo: repo.name.clone(),
+                rev: rev.into(),
+                path: path.clone(),
+                kind: blob.kind,
+                body,
+            });
         }
         Ok(())
     }

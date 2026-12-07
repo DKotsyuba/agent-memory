@@ -48,6 +48,8 @@ pub(crate) struct BuildReport {
     #[serde(default)]
     pub history_commits_read: usize,
     #[serde(default)]
+    pub graph_delta: graph::GraphDelta,
+    #[serde(default)]
     pub pool_records: usize,
     #[serde(default)]
     pub retired_pool_records: usize,
@@ -99,6 +101,7 @@ pub(crate) fn build(
         report.mode = "unchanged".into();
         report.reused_vectors = report.embedded_chunks;
         report.history_commits_read = 0;
+        report.graph_delta = graph::GraphDelta::default();
         report.seconds = start.elapsed().as_secs_f64();
         report.timings.clear();
         report.embedding_tokens = sampled.as_ref().map_or(0, |(_, _, tokens)| *tokens);
@@ -148,6 +151,9 @@ pub(crate) fn build(
     snapshot
         .chunks
         .extend(archive::report_chunks(&tx, &archive)?);
+    let cached = Instant::now();
+    refresh::stage_sources(&tx, &snapshot.files, redactor)?;
+    timings.insert("source_blobs".into(), cached.elapsed().as_secs_f64());
     timings.insert("sources".into(), phase.elapsed().as_secs_f64());
     let phase = Instant::now();
     store::set_meta(&tx, "embedding_provider", &serde_json::to_string(provider)?)?;
@@ -291,9 +297,11 @@ pub(crate) fn build(
         }
         Ok((bindings, generated, reused, tokens + probe_tokens))
     })?;
-    refresh::finish(&tx, model_id.as_deref())?;
+    let published = Instant::now();
+    let graph_delta = refresh::finish(&tx, model_id.as_deref())?;
+    timings.insert("graph_publish".into(), published.elapsed().as_secs_f64());
     let embedded = reused + generated;
-    bindings.attach(&tx)?;
+    bindings.reconcile(&tx)?;
     let mut sources = BTreeMap::new();
     for row in &snapshot.chunks {
         *sources.entry(row.source.as_str().to_owned()).or_default() += 1;
@@ -312,6 +320,7 @@ pub(crate) fn build(
         reports: snapshot.reports,
         unavailable_reports: snapshot.unavailable_reports,
         history_commits_read,
+        graph_delta,
         archived_reports: archive
             .iter()
             .filter(|row| row.record.source == RecordSource::Report)

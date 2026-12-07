@@ -68,6 +68,7 @@ fn git(workspace: &Workspace) -> agent_memory_source_git::GitSource<'_> {
         docs_roots: &workspace.docs_roots,
         classifier: &workspace.classifier,
         commit_days: workspace.commit_days,
+        index: Some(&workspace.db),
         languages: LANGUAGES,
     }
 }

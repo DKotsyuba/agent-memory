@@ -218,7 +218,7 @@ either kind of ID.
 
 ### Release bundle
 
-`cargo xtask package --out NEW_DIRECTORY` builds version 0.2.0 and verifies the
+`cargo xtask package --out NEW_DIRECTORY` builds version 0.2.1 and verifies the
 family bundle under `NEW_DIRECTORY/release/`. The outer directory contains the
 user and system unit templates, service configuration, README, and changelog.
 A package from a modified worktree carries a `LOCAL-BUILD.txt` marker. Its
@@ -238,7 +238,18 @@ model fingerprint and a digest of the redacted input. The embedding probe
 remains mandatory before using a cached vector. New questions still depend on
 provider latency. Build retains redacted first-parent syntax projections in
 `history-projections.sqlite` and reads Git patches only for missing commits.
-Both caches live alongside the workspace index.
+Both caches live alongside the workspace index. Refresh computes a candidate graph
+and reconciles the live rows by stable identity. This preserves existing rows for
+unchanged observations and keeps publication atomic. Complete redacted file
+bodies are deduplicated in the index so show and pack can skip Git reads for
+pinned snapshots. Missing bodies still resolve through Git.
+
+The OpenAI transport shares pooled connections across readers and negotiates
+HTTP/2 on supporting HTTPS endpoints. The resident warms the connection with
+the configured probe independently of socket request admission. A fresh query
+can prepare bounded graph neighborhoods while awaiting the vector. The
+newline-delimited search JSON reports the embedding request and decode time
+as `embedding_ms` when it calls the provider.
 
 Run the evaluator against an existing index with a development dataset.
 

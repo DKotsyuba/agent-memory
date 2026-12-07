@@ -10,8 +10,8 @@ use std::{
     fmt::Write as _,
 };
 
-use super::view::{Candidate, adjacent, has_contracts, isolated_contracts, words};
-use crate::reference::FileRef;
+use super::view::{Candidate, Neighborhoods, has_contracts, isolated_contracts, neighbors, words};
+use crate::reference::{FileRef, Lines};
 
 /// One ranked path with source-backed directional hops and an optional stopping reason.
 #[derive(Debug, Clone, Serialize)]
@@ -85,7 +85,7 @@ pub(super) fn locate(conn: &Connection, reference: &str) -> Result<Option<i64>> 
     let base: Option<(i64, String)> = conn
         .prepare_cached(
             "SELECT id,rev FROM nodes WHERE repo=?1 AND path=?2 AND kind IN ('file','migration')
-         AND (?3='origin/main' OR rev LIKE ?3||'%') ORDER BY id LIMIT 1",
+         AND (?3='origin/main' OR rev LIKE ?3||'%') ORDER BY ref LIMIT 1",
         )?
         .query_row(params![file.repo, file.path, file.rev], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -100,7 +100,7 @@ pub(super) fn locate(conn: &Connection, reference: &str) -> Result<Option<i64>> 
              WHERE n.repo=? AND n.rev=? AND n.path=? AND n.kind IN ('symbol','source span','contract anchor')
              AND s.first_line<=?4 AND s.last_line>=?5
              ORDER BY (s.first_line<=?5 AND s.last_line>=?4) DESC,
-                min(s.last_line,?4)-max(s.first_line,?5) DESC,s.last_line-s.first_line,n.id LIMIT 1")?
+                min(s.last_line,?4)-max(s.first_line,?5) DESC,s.last_line-s.first_line,n.ref LIMIT 1")?
             .query_row(params![file.repo,rev,file.path,lines.last as i64,lines.first as i64],|r|r.get(0)).optional()?;
         return Ok(smallest.or(Some(id)));
     }
@@ -116,6 +116,7 @@ struct Walk {
     files: Vec<String>,
     score: f64,
     first_contract: bool,
+    focus: Option<Lines>,
 }
 
 const BEAM: usize = 4;
@@ -123,7 +124,7 @@ const FILE_VISITS: usize = 4;
 
 /// Traverse at most two directional paths with a bounded typed beam.
 pub fn trace(conn: &Connection, refs: &[&str], query: &str, depth: usize) -> Result<Vec<Chain>> {
-    trace_ranked(conn, refs, query, depth, |_| None)
+    trace_ranked(conn, refs, query, depth, |_| None, None)
 }
 
 /// Rank lexical evidence and reuse the search session's handler similarity when available.
@@ -133,6 +134,7 @@ pub(crate) fn trace_ranked(
     query: &str,
     depth: usize,
     cosine: impl Fn(i64) -> Option<f64>,
+    graph: Option<&Neighborhoods>,
 ) -> Result<Vec<Chain>> {
     let intent = Intent::new(query);
     let mut roots = roots(conn, refs, &intent, &cosine)?;
@@ -147,7 +149,7 @@ pub(crate) fn trace_ranked(
             let neighbors = match cache.entry(current.id) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let mut found = adjacent(conn, current.id, &current.root, 32)?;
+                    let mut found = neighbors(graph, conn, current.id, &current.root, 32)?;
                     if level == 0
                         && !intent.topics.is_empty()
                         && found.iter().all(|node| {
@@ -285,7 +287,71 @@ fn roots(
             files: vec![filename],
             score,
             first_contract: false,
+            focus: FileRef::parse(reference).ok().and_then(|file| file.lines),
         });
+    }
+    if !intent.topics.is_empty() && has_contracts(conn)? {
+        // Start at a relevant call site declared by the seed's own symbol. A
+        // same-file endpoint outside that declaration remains ineligible here.
+        let mut anchors = conn.prepare_cached(
+            "SELECT a.id,a.ref,h.key,h.evidence FROM edges e
+             JOIN nodes a ON a.id=e.dst
+             JOIN contract_hops h ON h.src=a.id
+             WHERE e.src=? AND e.type='defines' AND a.kind IN ('contract anchor','symbol')
+             AND NOT EXISTS(SELECT 1 FROM node_roles r WHERE r.node_id=a.id AND r.role='test')
+             ORDER BY h.confidence DESC,a.ref,h.dst LIMIT 12",
+        )?;
+        let mut inside = Vec::new();
+        for root in &roots {
+            let entries = anchors.query_map([root.id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            let mut candidates = Vec::new();
+            for entry in entries {
+                let (id, reference, key, evidence) = entry?;
+                let fit = intent.contract_fit(&key, &evidence);
+                if fit >= 0.75 && !visited.contains(&id) {
+                    candidates.push(Walk {
+                        id,
+                        files: vec![file_of(&reference)],
+                        root: reference,
+                        hops: Vec::new(),
+                        visited: vec![id],
+                        score: root.score + fit.min(4.0) - 0.6,
+                        first_contract: false,
+                        focus: root.focus,
+                    });
+                }
+            }
+            rank(&mut candidates);
+            for candidate in candidates.into_iter().take(2) {
+                if visited.insert(candidate.id) {
+                    inside.push(candidate);
+                }
+            }
+        }
+        roots.extend(inside);
+    }
+    if !intent.topics.is_empty() && has_contracts(conn)? {
+        let mut outgoing = conn.prepare_cached(
+            "SELECT key,evidence FROM contract_hops WHERE src=? ORDER BY confidence DESC,dst LIMIT 12",
+        )?;
+        for root in &mut roots {
+            let mut rows = outgoing.query([root.id])?;
+            let mut fit = 0.0_f64;
+            while let Some(row) = rows.next()? {
+                fit = fit
+                    .max(intent.contract_fit(row.get_ref(0)?.as_str()?, row.get_ref(1)?.as_str()?));
+            }
+            if fit >= 0.75 {
+                root.score += fit.min(4.0) + 2.0;
+            }
+        }
     }
     let mut per_file = HashMap::new();
     rank(&mut roots);
@@ -333,10 +399,29 @@ fn step(
     if isolated && !current.hops.is_empty() {
         return None;
     }
+    if level == 0
+        && let Some(focus) = current.focus
+    {
+        let start = file_of(&current.root);
+        // Prefer evidence in the explicitly selected source range while still
+        // allowing a verified call elsewhere in its containing declaration.
+        if let Some(lines) = evidence_site(&node.item.evidence, &start) {
+            weight += if lines.first <= focus.last && focus.first <= lines.last {
+                1.8
+            } else {
+                -0.9
+            };
+        }
+    }
     let cross = node.cross_repo && matches!(typ, "serves" | "calls" | "translates");
     if let Some(key) = &node.contract_key {
         let fit = intent.contract_fit(key, &node.item.evidence);
-        if !intent.topics.is_empty() && fit < 1.0 {
+        let threshold = if isolated || node.item.edge.starts_with('←') {
+            1.0
+        } else {
+            0.75
+        };
+        if !intent.topics.is_empty() && fit < threshold {
             return None;
         }
         weight += fit.min(8.0) + f64::from(!current.first_contract) * 0.6;
@@ -358,6 +443,13 @@ fn step(
     } else {
         "→"
     };
+    if matches!(typ, "calls" | "serves" | "translates") {
+        weight += if (direction == "←") == intent.incoming {
+            0.75
+        } else {
+            -0.5
+        };
+    }
     if let Some(previous) = current.hops.last() {
         if previous.direction != direction && matches!(typ, "calls" | "references" | "imports") {
             weight -= 1.8;
@@ -403,7 +495,22 @@ fn step(
 }
 
 fn rank(paths: &mut [Walk]) {
-    paths.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
+    let score = |path: &Walk| path.score + if path.first_contract { 2.0 } else { 0.0 };
+    paths.sort_by(|a, b| {
+        score(b)
+            .total_cmp(&score(a))
+            .then(a.root.cmp(&b.root))
+            .then_with(|| {
+                a.hops
+                    .iter()
+                    .map(|hop| (&hop.target, &hop.kind, hop.direction))
+                    .cmp(
+                        b.hops
+                            .iter()
+                            .map(|hop| (&hop.target, &hop.kind, hop.direction)),
+                    )
+            })
+    });
 }
 
 /// Repository and package containers are not evidence hops.
@@ -420,6 +527,18 @@ fn edge_kind(edge: &str) -> &str {
         .split_whitespace()
         .next()
         .unwrap_or(edge)
+}
+
+/// Extract a reference's source coordinates from the evidence that established a hop.
+fn evidence_site(evidence: &str, file: &str) -> Option<Lines> {
+    let offsets = evidence
+        .strip_prefix(file)
+        .or_else(|| evidence.split_once(file).map(|(_, tail)| tail))?;
+    let range = offsets.strip_prefix(':')?;
+    let end = range
+        .find(|ch: char| !ch.is_ascii_digit() && ch != '-')
+        .unwrap_or(range.len());
+    range[..end].parse().ok()
 }
 
 fn file_of(reference: &str) -> String {
@@ -448,6 +567,7 @@ fn semantic_title<'a>(reference: &str, title: &'a str) -> &'a str {
 struct Intent {
     topics: BTreeSet<String>,
     surface: BTreeSet<String>,
+    incoming: bool,
 }
 
 impl Intent {
@@ -459,7 +579,21 @@ impl Intent {
                 matches!(term.as_str(), "web" | "terminal" | "cli" | "server")
             })
             .collect();
-        Self { topics, surface }
+        let lower = query.to_ascii_lowercase();
+        let incoming = [
+            "who calls",
+            "what calls",
+            "called by",
+            "who imports",
+            "imported by",
+        ]
+        .iter()
+        .any(|pattern| lower.contains(pattern));
+        Self {
+            topics,
+            surface,
+            incoming,
+        }
     }
 
     fn overlap(&self, text: &str) -> usize {

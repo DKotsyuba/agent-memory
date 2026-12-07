@@ -18,6 +18,24 @@ const BATCH: usize = 160;
 const INPUT_BYTES: usize = 4096;
 const MAX_RESPONSE: u64 = 6 * 1024 * 1024;
 
+/// Reuse negotiated HTTP/2 sessions across the workspace's reader lanes. The
+/// provider and its credential are still attached to each request independently.
+fn pooled_transport() -> Result<Client> {
+    static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = Client::builder()
+        .redirect(Policy::none())
+        .no_proxy()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(20))
+        .pool_idle_timeout(Duration::from_secs(180))
+        .tcp_keepalive(Duration::from_secs(30))
+        .build()?;
+    Ok(CLIENT.get_or_init(|| built).clone())
+}
+
 /// OpenAI embedding service using only the fixed verified HTTPS endpoint.
 pub struct OpenAi<'a> {
     client: Client,
@@ -54,12 +72,7 @@ impl<'a> OpenAi<'a> {
         let mut auth = HeaderValue::from_str(&format!("Bearer {key}"))
             .context("invalid embedding key format")?;
         auth.set_sensitive(true);
-        let client = Client::builder()
-            .redirect(Policy::none())
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(20))
-            .build()?;
+        let client = pooled_transport()?;
         Ok(Some(Self {
             client,
             provider,

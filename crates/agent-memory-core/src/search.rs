@@ -1,6 +1,6 @@
 //! Hybrid FTS5 and in-memory cosine search with a bounded query embedding cache.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
@@ -23,7 +23,7 @@ const CACHE_SIZE: usize = 128;
 /// A ranked seed with its fused score and index record.
 #[derive(Debug, Serialize)]
 pub struct RankedHit {
-    /// Reciprocal rank fusion score.
+    /// Exact fusion score with bounded evidence preferences.
     pub score: f64,
     #[serde(flatten)]
     /// The corresponding stored text and reference.
@@ -190,6 +190,8 @@ pub struct Search<'a> {
     persistent: Option<&'a QueryCache>,
     degraded: bool,
     verification_failed: bool,
+    graph: crate::graph::Neighborhoods,
+    embedding_ms: Option<f64>,
     redactor: &'a Redactor,
     labels: Labels,
 }
@@ -234,6 +236,8 @@ impl<'a> Search<'a> {
             persistent,
             degraded: false,
             verification_failed,
+            graph: crate::graph::Neighborhoods::default(),
+            embedding_ms: None,
             redactor,
             labels: Labels::from_snapshot(conn)?,
         })
@@ -241,6 +245,17 @@ impl<'a> Search<'a> {
 
     /// Return the top fused seeds, with lexical ranking when query encoding fails.
     pub fn query(&mut self, text: &str, limit: usize) -> Result<Vec<RankedHit>> {
+        self.query_with_graph(text, limit, false)
+    }
+
+    /// Overlap exact neighborhood preparation with provider encoding for unseen questions.
+    pub fn query_with_graph(
+        &mut self,
+        text: &str,
+        limit: usize,
+        expand: bool,
+    ) -> Result<Vec<RankedHit>> {
+        self.embedding_ms = None;
         let redacted = self.redactor.text(text);
         let text = prefix(redacted.trim(), 4096);
         ensure!(!text.is_empty(), "search query must be nonempty");
@@ -250,39 +265,49 @@ impl<'a> Search<'a> {
         self.degraded = self.verification_failed;
         let semantic = if let Some(client) = self.embedder.filter(|_| !self.vectors.ids.is_empty())
         {
-            let vector = if let Some(position) =
-                self.cache.iter().position(|(query, _)| query == text)
-            {
-                if let Some(entry) = self.cache.remove(position) {
-                    self.cache.push_back(entry);
-                }
-                Ok(None)
-            } else {
-                let durable = self.persistent.and_then(|cache| {
-                    cache
-                        .get(&self.vectors.model_id, text, self.vectors.dimensions)
-                        .ok()
-                        .flatten()
-                });
-                let vector = if let Some(vector) = durable {
-                    Ok(vector)
-                } else {
-                    let result = std::thread::scope(|scope| {
-                        let query = scope.spawn(|| encode(client, text, self.vectors.dimensions));
-                        lexical_result = Some(lexical());
-                        query
-                            .join()
-                            .map_err(|_| anyhow::anyhow!("query embedding worker panicked"))?
-                    });
-                    if let Ok(vector) = &result
-                        && let Some(cache) = self.persistent
-                    {
-                        let _ = cache.put(&self.vectors.model_id, text, vector);
+            let vector =
+                if let Some(position) = self.cache.iter().position(|(query, _)| query == text) {
+                    if let Some(entry) = self.cache.remove(position) {
+                        self.cache.push_back(entry);
                     }
-                    result
+                    Ok(None)
+                } else {
+                    let durable = self.persistent.and_then(|cache| {
+                        cache
+                            .get(&self.vectors.model_id, text, self.vectors.dimensions)
+                            .ok()
+                            .flatten()
+                    });
+                    let vector = if let Some(vector) = durable {
+                        Ok(vector)
+                    } else {
+                        let (result, elapsed) = std::thread::scope(|scope| {
+                            let query = scope.spawn(|| {
+                                let started = std::time::Instant::now();
+                                let vector = encode(client, text, self.vectors.dimensions);
+                                (vector, started.elapsed().as_secs_f64() * 1000.0)
+                            });
+                            lexical_result = Some(lexical());
+                            if expand
+                                && !query.is_finished()
+                                && let Some(Ok(ids)) = &lexical_result
+                            {
+                                let _ = self.graph.warm(self.conn, ids);
+                            }
+                            query
+                                .join()
+                                .map_err(|_| anyhow::anyhow!("query embedding worker panicked"))
+                        })?;
+                        self.embedding_ms = Some(elapsed);
+                        if let Ok(vector) = &result
+                            && let Some(cache) = self.persistent
+                        {
+                            let _ = cache.put(&self.vectors.model_id, text, vector);
+                        }
+                        result
+                    };
+                    vector.and_then(QueryVector::new).map(Some)
                 };
-                vector.and_then(QueryVector::new).map(Some)
-            };
             match vector {
                 Ok(new) => {
                     if let Some(vector) = new {
@@ -311,8 +336,15 @@ impl<'a> Search<'a> {
         let prefer_data = prefer_code && data_flow_query(text);
         let rationale = text.trim_start().to_ascii_lowercase().starts_with("why ");
         let named = query_repos(text, &self.labels);
+        let explicit = text.contains(['`', '_']) || text.contains("::");
+        let semantic_weight =
+            if !explicit && text.trim_start().to_ascii_lowercase().starts_with("if ") {
+                1.3
+            } else {
+                1.0
+            };
         let mut ranked = Vec::new();
-        for (id, score) in rrf(&lexical, &semantic) {
+        for (id, score) in rrf(&lexical, &semantic, semantic_weight) {
             let (mut id, mut also_in) = self.canonical(id)?;
             let (role, mut kind, tag, mut parent, owner) = self.details(id)?;
             let alias = if let Some(owner) = owner {
@@ -374,14 +406,16 @@ impl<'a> Search<'a> {
                 },
             ));
         }
-        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.score.total_cmp(&a.2.score)));
+        let comparator = |a: &(usize, i64, RankedHit), b: &(usize, i64, RankedHit)| {
+            a.0.cmp(&b.0).then_with(|| b.2.score.total_cmp(&a.2.score))
+        };
+        ranked.sort_by(comparator);
         let mut seen = BTreeSet::new();
-        Ok(ranked
-            .into_iter()
-            .filter(|row| seen.insert(row.1))
-            .take(limit)
-            .map(|row| row.2)
-            .collect())
+        ranked.retain(|row| seen.insert(row.1));
+        if !explicit {
+            promote_supported_file(&mut ranked, prefer_code);
+        }
+        Ok(ranked.into_iter().take(limit).map(|row| row.2).collect())
     }
 
     /// Prefer the origin/main copy of a byte-identical excerpt. The indexed embedding
@@ -462,11 +496,18 @@ impl<'a> Search<'a> {
             .iter()
             .find(|(text, _)| text == query)
             .map(|(_, vector)| vector);
-        crate::graph::trace_ranked(self.conn, &refs, query, 4, |id| {
-            let vector = vector?;
-            let index = self.vectors.ids.binary_search(&id).ok()?;
-            Some(f64::from(self.vectors.score(index, vector)))
-        })
+        crate::graph::trace_ranked(
+            self.conn,
+            &refs,
+            query,
+            4,
+            |id| {
+                let vector = vector?;
+                let index = self.vectors.ids.binary_search(&id).ok()?;
+                Some(f64::from(self.vectors.score(index, vector)))
+            },
+            Some(&self.graph),
+        )
     }
 
     /// Expand preserved seeds without requesting a second query embedding.
@@ -483,11 +524,23 @@ impl<'a> Search<'a> {
             .iter()
             .find(|(text, _)| text == query)
             .map(|(_, vector)| vector);
-        crate::graph::related(self.conn, seeds, query, limit, |id| {
-            let vector = vector?;
-            let idx = self.vectors.ids.binary_search(&id).ok()?;
-            Some(f64::from(self.vectors.score(idx, vector)))
-        })
+        crate::graph::related_cached(
+            self.conn,
+            seeds,
+            query,
+            limit,
+            |id| {
+                let vector = vector?;
+                let idx = self.vectors.ids.binary_search(&id).ok()?;
+                Some(f64::from(self.vectors.score(idx, vector)))
+            },
+            Some(&self.graph),
+        )
+    }
+
+    /// Wall time of the last uncached embedding request, including provider time and response decoding.
+    pub fn embedding_ms(&self) -> Option<f64> {
+        self.embedding_ms
     }
 
     /// Identify a temporary provider failure so the resident can avoid caching the degraded response.
@@ -545,6 +598,49 @@ fn verified_vectors(conn: &Connection, client: &dyn Embedder) -> Result<Vectors>
         );
         vectors
     })
+}
+
+/// Choose a corroborated lead while keeping the remaining fused evidence in order.
+fn promote_supported_file(ranked: &mut [(usize, i64, RankedHit)], implementation: bool) {
+    let identity = |reference: &str| {
+        crate::reference::FileRef::parse(reference)
+            .ok()
+            .map(|file| (file.repo.to_owned(), file.path.to_owned()))
+    };
+    let mut support = HashMap::<(String, String), (usize, f64)>::new();
+    for (rank, (_, _, hit)) in ranked.iter().take(10).enumerate() {
+        let Some(file) = identity(&hit.hit.reference) else {
+            continue;
+        };
+        let entry = support.entry(file).or_default();
+        if (1..=3).contains(&entry.0) {
+            entry.1 += 1.0 / ((rank + 1) as f64).powf(0.7);
+        }
+        entry.0 += 1;
+    }
+    let Some(priority) = ranked.first().map(|row| row.0) else {
+        return;
+    };
+    let mut best = None::<(usize, f64)>;
+    for (index, (_, _, hit)) in ranked
+        .iter()
+        .take_while(|row| row.0 == priority)
+        .enumerate()
+    {
+        let corroboration = identity(&hit.hit.reference)
+            .and_then(|file| support.get(&file))
+            .map_or(0.0, |entry| 0.007 * entry.1);
+        let executable = implementation
+            && (hit.hit.title.ends_with("(function)") || hit.hit.title.ends_with("(method)"));
+        let score = hit.score + corroboration + if executable { 0.001 } else { 0.0 };
+        if best.is_none_or(|(_, current)| score > current) {
+            best = Some((index, score));
+        }
+    }
+    if let Some((index, score)) = best {
+        ranked[index].2.score = score;
+        ranked[..=index].rotate_right(1);
+    }
 }
 
 /// Recognize explicit project names without treating ordinary lower-case verbs as repositories.
@@ -662,11 +758,11 @@ fn expression(question: &str) -> String {
 }
 
 /// Fuse rank lists with equal weight and prefer lexical position for equal scores.
-fn rrf(lexical: &[i64], semantic: &[i64]) -> Vec<(i64, f64)> {
-    let mut scores = BTreeMap::new();
-    for ranking in [lexical, semantic] {
+fn rrf(lexical: &[i64], semantic: &[i64], semantic_weight: f64) -> Vec<(i64, f64)> {
+    let mut scores = BTreeMap::<i64, f64>::new();
+    for (ranking, weight) in [(lexical, 1.0), (semantic, semantic_weight)] {
         for (index, id) in ranking.iter().copied().enumerate() {
-            *scores.entry(id).or_insert(0.0) += 1.0 / (RRF_OFFSET + (index + 1) as f64);
+            *scores.entry(id).or_insert(0.0) += weight / (RRF_OFFSET + (index + 1) as f64);
         }
     }
     let lexical_rank: BTreeMap<_, _> = lexical
@@ -700,7 +796,7 @@ mod tests {
     /// Verify agreement beats a single first-place hit and ties retain lexical order.
     #[test]
     fn fusion_and_expression() {
-        let ranked = rrf(&[8, 3, 5], &[7, 3]);
+        let ranked = rrf(&[8, 3, 5], &[7, 3], 1.0);
         assert_eq!(
             ranked.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             [3, 8, 7, 5]

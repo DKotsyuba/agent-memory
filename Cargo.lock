@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-mcp-presentation",
  "agent-memory-core",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "globset",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-embed-openai"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-css"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-go"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-html"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-python"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -142,7 +142,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-rust"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-typescript"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-mcp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-mcp-presentation",
  "anyhow",
@@ -182,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-config"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-http"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-mcp"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-rpc"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-sql"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -229,16 +229,17 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-source-git"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-memory-core",
  "anyhow",
  "rayon",
+ "rusqlite",
 ]
 
 [[package]]
 name = "agent-memory-source-pool"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -250,7 +251,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-source-run"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -649,6 +650,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
+name = "fnv"
+version = "1.0.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
+
+[[package]]
 name = "foldhash"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -812,6 +819,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "h2"
+version = "0.4.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b634322c4924093fe6a6e05ecbe5717cd3c6014934455f4ae8e5cf14ba3264a8"
+dependencies = [
+ "atomic-waker",
+ "bytes",
+ "fnv",
+ "futures-core",
+ "futures-sink",
+ "http",
+ "indexmap",
+ "slab",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -893,6 +919,7 @@ dependencies = [
  "bytes",
  "futures-channel",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "httparse",
@@ -1425,6 +1452,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -2502,7 +2530,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "agent-mcp-delivery",
  "agent-memory-core",

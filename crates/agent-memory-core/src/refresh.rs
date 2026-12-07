@@ -10,17 +10,7 @@ use crate::chunk::Chunk;
 pub fn begin(conn: &mut Connection) -> Result<Transaction<'_>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     crate::archive::preserve_legacy(&tx)?;
-    // Clearing children in bulk avoids an individual cascade for every old node.
-    tx.execute_batch(
-        "DELETE FROM contract_hops;
-         DELETE FROM unresolved_links;
-         DELETE FROM endpoints;
-         DELETE FROM chunk_nodes;
-         DELETE FROM edges;
-         DELETE FROM spans;
-         DELETE FROM node_roles;
-         DELETE FROM nodes;",
-    )?;
+    crate::graph::publication::stage(&tx)?;
     tx.execute_batch(
         "CREATE TEMP TABLE live_chunks(id INTEGER PRIMARY KEY);
          CREATE TEMP TABLE old_vectors(digest BLOB PRIMARY KEY,chunk_id INTEGER NOT NULL) WITHOUT ROWID;",
@@ -36,6 +26,45 @@ pub fn prepare_vectors(tx: &Transaction<'_>, model_id: &str) -> Result<()> {
          WHERE e.model_id=? AND c.input_digest IS NOT NULL GROUP BY c.input_digest",
         [model_id],
     )?;
+    Ok(())
+}
+
+/// Keep complete redacted source blobs from the published snapshots for first evidence reads.
+pub fn stage_sources(
+    tx: &Transaction<'_>,
+    files: &[crate::source::SnapshotFile],
+    redactor: &crate::redact::Redactor,
+) -> Result<()> {
+    let identity = redactor.source_tag();
+    if crate::store::meta(tx, "source_redaction")?.as_deref() != Some(identity.as_str()) {
+        tx.execute("DELETE FROM source_files", [])?;
+    }
+    tx.execute_batch(
+        "CREATE TEMP TABLE live_source_files AS SELECT * FROM source_files WHERE false;
+        CREATE UNIQUE INDEX temp.live_source_key ON live_source_files(repo,rev,path);",
+    )?;
+    {
+        let mut keep = tx.prepare_cached(
+            "INSERT INTO live_source_files SELECT * FROM source_files WHERE repo=? AND rev=? AND path=?",
+        )?;
+        let mut add = tx.prepare_cached("INSERT INTO live_source_files VALUES(?,?,?,?)")?;
+        let mut blob = tx.prepare_cached("INSERT OR IGNORE INTO source_blobs VALUES(?,?)")?;
+        for file in files {
+            if keep.execute(params![file.repo, file.rev, file.path])? == 0 {
+                let digest = Sha256::digest(file.body.as_bytes());
+                blob.execute(params![digest.as_slice(), file.body])?;
+                add.execute(params![file.repo, file.rev, file.path, digest.as_slice()])?;
+            }
+        }
+    }
+    tx.execute_batch(
+        "DELETE FROM source_files AS old WHERE NOT EXISTS(
+           SELECT 1 FROM live_source_files c WHERE c.repo=old.repo AND c.rev=old.rev AND c.path=old.path);
+         INSERT OR IGNORE INTO source_files SELECT * FROM live_source_files;
+         DELETE FROM source_blobs AS b WHERE NOT EXISTS(SELECT 1 FROM source_files WHERE digest=b.digest);
+         DROP TABLE live_source_files;",
+    )?;
+    crate::store::set_meta(tx, "source_redaction", &identity)?;
     Ok(())
 }
 
@@ -227,7 +256,8 @@ pub fn copy_duplicates(tx: &Transaction<'_>, model_id: &str) -> Result<usize> {
 }
 
 /// Prune obsolete refs and unverified models before commit.
-pub fn finish(tx: &Transaction<'_>, model_id: Option<&str>) -> Result<()> {
+pub fn finish(tx: &Transaction<'_>, model_id: Option<&str>) -> Result<crate::graph::GraphDelta> {
+    let delta = crate::graph::publication::publish(tx)?;
     tx.execute(
         "DELETE FROM chunks WHERE id NOT IN(SELECT id FROM live_chunks)",
         [],
@@ -238,7 +268,7 @@ pub fn finish(tx: &Transaction<'_>, model_id: Option<&str>) -> Result<()> {
         tx.execute("DELETE FROM embeddings", [])?;
     }
     tx.execute_batch("DROP TABLE live_chunks; DROP TABLE old_vectors;")?;
-    Ok(())
+    Ok(delta)
 }
 
 /// Keep the same bounded embedding input across fresh and incremental builds.

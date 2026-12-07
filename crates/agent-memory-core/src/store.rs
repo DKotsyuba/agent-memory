@@ -19,7 +19,7 @@ use crate::chunk::Chunk;
 
 const APPLICATION_ID: i32 = 0x414D454D; // AMEM
 /// Highest SQLite state schema written by this release.
-pub const SCHEMA_VERSION: i32 = 7;
+pub const SCHEMA_VERSION: i32 = 8;
 
 /// Open or create a private writable index and run the migration hook.
 pub fn writable(path: &Path) -> Result<Connection> {
@@ -111,7 +111,7 @@ fn migrate(conn: &mut Connection) -> Result<bool> {
         (APPLICATION_ID, 4) => {
             tx.execute_batch(include_str!("graph/v5.sql"))?;
         }
-        (APPLICATION_ID, 5 | 6) => {}
+        (APPLICATION_ID, 5..=7) => {}
         (APPLICATION_ID, SCHEMA_VERSION) => {}
         _ => bail!("database is not an agent-memory index with a supported version ({version})"),
     }
@@ -119,8 +119,11 @@ fn migrate(conn: &mut Connection) -> Result<bool> {
     if version < 6 {
         compact_embeddings(&tx)?;
     }
-    if updated {
+    if version < 7 {
         tx.execute_batch(include_str!("graph/v7.sql"))?;
+    }
+    if updated {
+        tx.execute_batch(include_str!("graph/v8.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;
@@ -340,6 +343,29 @@ pub fn lexical(conn: &Connection, expression: &str, limit: usize) -> Result<Vec<
     Ok(query
         .query_map(params![expression, i64::try_from(limit)?], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Read source from the current pinned snapshot only when redaction policy agrees.
+pub fn snapshot_source(
+    conn: &Connection,
+    reference: &crate::reference::FileRef<'_>,
+    redactor: &crate::redact::Redactor,
+) -> Result<Option<String>> {
+    if reference.rev.len() < 40
+        || meta(conn, "source_redaction")?.as_deref() != Some(&redactor.source_tag())
+    {
+        return Ok(None);
+    }
+    Ok(conn
+        .prepare_cached(
+            "SELECT b.body FROM source_files f JOIN source_blobs b ON f.digest=b.digest
+         WHERE f.repo=? AND f.rev=? AND f.path=?",
+        )?
+        .query_row(
+            params![reference.repo, reference.rev, reference.path],
+            |row| row.get(0),
+        )
+        .optional()?)
 }
 
 /// Refuse symlinks and world-readable state files.

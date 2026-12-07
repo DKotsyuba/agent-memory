@@ -174,6 +174,8 @@ enum Operation {
 #[derive(Serialize)]
 struct QueryResult {
     elapsed_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    embedding_ms: Option<f64>,
     hits: Vec<search::RankedHit>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     related: Vec<graph::Related>,
@@ -370,7 +372,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             render_show(
                 out,
                 index.as_ref(),
-                |r| registry::show(&workspace, r, &redactor).map(std::sync::Arc::<str>::from),
+                |r| SourceCache::default().load(&workspace, index.as_ref(), &redactor, r),
                 &reference,
                 query.as_deref(),
                 full,
@@ -523,7 +525,7 @@ fn run_query(
     expand: bool,
 ) -> Result<QueryResult> {
     let started = Instant::now();
-    let mut hits = search.query(query, limit)?;
+    let mut hits = search.query_with_graph(query, limit, expand)?;
     let mut related = if expand {
         search.related(query, &hits, limit.min(10))?
     } else {
@@ -550,6 +552,7 @@ fn run_query(
     }
     Ok(QueryResult {
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        embedding_ms: search.embedding_ms(),
         hits,
         related,
         chains,
@@ -601,10 +604,62 @@ fn evidence_sources_cached(
     blobs: &mut SourceCache,
 ) -> Result<Vec<graph::EvidenceSource>> {
     let labels = Labels::from_snapshot(conn)?;
-    references
-        .iter()
-        .map(|reference| evidence_with_labels(workspace, conn, redactor, reference, &labels, blobs))
-        .collect()
+    use rayon::prelude::*;
+
+    let mut missing = std::collections::BTreeSet::new();
+    let mut keys = std::collections::BTreeMap::new();
+    let mut loaded = std::collections::BTreeMap::new();
+    for reference in references {
+        let pinned = labels.pin(reference);
+        if let Ok(file) = FileRef::parse(&pinned) {
+            let key = SourceCache::key(file);
+            if !blobs.entries.iter().any(|(cached, _)| cached == &key) && !loaded.contains_key(&key)
+            {
+                if let Some(body) = store::snapshot_source(conn, &FileRef::parse(&key)?, redactor)?
+                {
+                    loaded.insert(key.clone(), std::sync::Arc::<str>::from(body));
+                } else {
+                    missing.insert(key.clone());
+                }
+            }
+            keys.insert(reference.as_str(), key);
+        }
+    }
+    // Git reads and redaction are independent across immutable files. A small
+    // batch limits concurrent subprocesses even for a long evidence pack.
+    for batch in missing.into_iter().collect::<Vec<_>>().chunks(4) {
+        let files = batch
+            .par_iter()
+            .map(|key| {
+                let body = registry::show(workspace, key, redactor)?;
+                Ok::<_, anyhow::Error>((key.clone(), std::sync::Arc::<str>::from(body)))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        loaded.extend(files);
+    }
+
+    let mut sources = Vec::with_capacity(references.len());
+    for reference in references {
+        if let Some(key) = keys.get(reference.as_str())
+            && let Some(body) = loaded.get(key)
+        {
+            sources.push(graph::EvidenceSource {
+                reference: labels.display(reference),
+                body: body.clone(),
+                range: FileRef::parse(&labels.pin(reference))?.lines,
+            });
+        } else {
+            sources.push(evidence_with_labels(
+                workspace, conn, redactor, reference, &labels, blobs,
+            )?);
+        }
+    }
+    for (key, body) in loaded {
+        if FileRef::parse(&key)?.rev.len() >= 40 {
+            blobs.remember(key, body);
+        }
+    }
+    Ok(sources)
 }
 
 fn evidence_source(
@@ -635,6 +690,7 @@ impl SourceCache {
     fn load(
         &mut self,
         workspace: &config::Workspace,
+        index: Option<&rusqlite::Connection>,
         redactor: &Redactor,
         reference: &str,
     ) -> Result<std::sync::Arc<str>> {
@@ -643,12 +699,7 @@ impl SourceCache {
         if parsed.rev.len() < 40 {
             return Ok(registry::show(workspace, reference, redactor)?.into());
         }
-        let key = FileRef {
-            lines: None,
-            part: None,
-            ..parsed
-        }
-        .to_string();
+        let key = Self::key(parsed);
         if let Some(at) = self.entries.iter().position(|(file, _)| file == &key)
             && let Some(entry) = self.entries.remove(at)
         {
@@ -656,7 +707,27 @@ impl SourceCache {
             self.entries.push_back(entry);
             return Ok(body);
         }
-        let body: std::sync::Arc<str> = registry::show(workspace, &key, redactor)?.into();
+        let cached = index
+            .map(|conn| store::snapshot_source(conn, &FileRef::parse(&key)?, redactor))
+            .transpose()?
+            .flatten();
+        let body: std::sync::Arc<str> = cached
+            .map_or_else(|| registry::show(workspace, &key, redactor), Ok)?
+            .into();
+        self.remember(key, body.clone());
+        Ok(body)
+    }
+
+    fn key(file: FileRef<'_>) -> String {
+        FileRef {
+            lines: None,
+            part: None,
+            ..file
+        }
+        .to_string()
+    }
+
+    fn remember(&mut self, key: String, body: std::sync::Arc<str>) {
         while self.bytes + body.len() > 8 * 1024 * 1024 || self.entries.len() >= 64 {
             let Some((_, old)) = self.entries.pop_front() else {
                 break;
@@ -664,8 +735,7 @@ impl SourceCache {
             self.bytes -= old.len();
         }
         self.bytes += body.len();
-        self.entries.push_back((key, body.clone()));
-        Ok(body)
+        self.entries.push_back((key, body));
     }
 }
 
@@ -680,7 +750,10 @@ fn evidence_with_labels(
 ) -> Result<graph::EvidenceSource> {
     let pinned = labels.pin(reference);
     let (body, range) = if let Ok(parsed) = FileRef::parse(&pinned) {
-        (blobs.load(workspace, redactor, &pinned)?, parsed.lines)
+        (
+            blobs.load(workspace, Some(conn), redactor, &pinned)?,
+            parsed.lines,
+        )
     } else if let Some(record) =
         archive::get(conn, RecordSource::from_reference(reference), reference)?
     {
