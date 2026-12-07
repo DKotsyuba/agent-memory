@@ -274,17 +274,19 @@ impl GitSource<'_> {
             .iter()
             .find(|repo| repo.name == reference.repo)
             .context("repository is not configured")?;
-        let rev = revision(
+        let rev = if reference.rev == "origin/main" {
+            MAIN
+        } else {
+            reference.rev
+        };
+        let commit = format!("{rev}^{{commit}}");
+        let files = tree(
             &repo.path,
-            if reference.rev == "origin/main" {
-                MAIN
-            } else {
-                reference.rev
-            },
+            &commit,
+            redactor,
+            Some(reference.path),
+            |path| self.file_kind(repo, path),
         )?;
-        let files = tree(&repo.path, &rev, redactor, Some(reference.path), |path| {
-            self.file_kind(repo, path)
-        })?;
         let blob = files
             .get(reference.path)
             .context("source blob missing, excluded, or too large")?;

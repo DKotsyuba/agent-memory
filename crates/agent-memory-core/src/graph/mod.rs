@@ -7,6 +7,8 @@ mod view;
 
 pub(crate) use chains::trace_ranked;
 pub use chains::{Chain, Hop, trace};
-pub use index::{ChunkLinks, index, index_with_protocols, index_with_ready_chunks};
+pub use index::{
+    ChunkLinks, index, index_with_protocols, index_with_ready_chunks, project_history,
+};
 pub use pack::{EvidencePage, EvidenceSource, evidence_pack, pack_refs};
 pub use view::{Related, ShowLinks, evidence_windows, related, show_links, stats};

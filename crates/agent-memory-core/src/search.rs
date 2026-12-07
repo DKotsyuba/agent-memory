@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use anyhow::{Result, ensure};
+use rayon::prelude::*;
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
@@ -10,6 +11,7 @@ use crate::{
     chunk::prefix,
     embedding::{Embedder, Fingerprint, from_blob},
     packed::{self, Quantized},
+    query_cache::QueryCache,
     redact::Redactor,
     reference::Labels,
     store::{self, Hit},
@@ -73,6 +75,7 @@ struct Vectors {
     exact: Vec<f32>,
     scales: Vec<f32>,
     dimensions: usize,
+    model_id: String,
 }
 
 impl Vectors {
@@ -81,9 +84,11 @@ impl Vectors {
         let mut query = conn.prepare(
             "SELECT chunk_id, vector FROM embeddings WHERE model_id=? ORDER BY chunk_id",
         )?;
-        let mut rows = query.query([fingerprint.model_id()?])?;
+        let model_id = fingerprint.model_id()?;
+        let mut rows = query.query([&model_id])?;
         let mut index = Self {
             dimensions: fingerprint.provider.dimensions,
+            model_id: model_id.clone(),
             ..Self::default()
         };
         let schema: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -147,12 +152,17 @@ impl Vectors {
 
     /// Rank candidate IDs by cosine similarity, with deterministic ties.
     fn cosine(&self, query: &QueryVector, limit: usize) -> Vec<i64> {
-        let mut scores: Vec<_> = self
-            .ids
-            .iter()
-            .enumerate()
-            .map(|(i, &id)| (id, self.score(i, query)))
-            .collect();
+        let scores = |(i, &id)| (id, self.score(i, query));
+        let mut scores: Vec<_> = if self.ids.len() * self.dimensions >= 12_000_000 {
+            self.ids
+                .par_iter()
+                .with_min_len(4096)
+                .enumerate()
+                .map(scores)
+                .collect()
+        } else {
+            self.ids.iter().enumerate().map(scores).collect()
+        };
         let order = |a: &(i64, f32), b: &(i64, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
         if scores.len() > limit {
             scores.select_nth_unstable_by(limit, order);
@@ -177,6 +187,9 @@ pub struct Search<'a> {
     embedder: Option<&'a dyn Embedder>,
     vectors: Vectors,
     cache: VecDeque<(String, QueryVector)>,
+    persistent: Option<&'a QueryCache>,
+    degraded: bool,
+    verification_failed: bool,
     redactor: &'a Redactor,
     labels: Labels,
 }
@@ -188,6 +201,17 @@ impl<'a> Search<'a> {
         embedder: Option<&'a dyn Embedder>,
         redactor: &'a Redactor,
     ) -> Result<Self> {
+        Self::with_query_cache(conn, embedder, redactor, None)
+    }
+
+    /// Share a workspace's durable verified embeddings across resident readers.
+    pub fn with_query_cache(
+        conn: &'a Connection,
+        embedder: Option<&'a dyn Embedder>,
+        redactor: &'a Redactor,
+        persistent: Option<&'a QueryCache>,
+    ) -> Result<Self> {
+        let mut verification_failed = false;
         let vectors = match embedder
             .map(|client| verified_vectors(conn, client))
             .transpose()
@@ -198,6 +222,7 @@ impl<'a> Search<'a> {
                 eprintln!(
                     "vector search disabled for this workspace: {error:#}; run agent-memory build with the intended provider to rebuild"
                 );
+                verification_failed = true;
                 Vectors::default()
             }
         };
@@ -206,6 +231,9 @@ impl<'a> Search<'a> {
             embedder,
             vectors,
             cache: VecDeque::new(),
+            persistent,
+            degraded: false,
+            verification_failed,
             redactor,
             labels: Labels::from_snapshot(conn)?,
         })
@@ -217,19 +245,72 @@ impl<'a> Search<'a> {
         let text = prefix(redacted.trim(), 4096);
         ensure!(!text.is_empty(), "search query must be nonempty");
         let candidates = (limit * 4).clamp(64, 400);
-        let lexical = store::lexical(self.conn, &expression(text), candidates)?;
-        let semantic = match self.vector_rank(text, candidates) {
-            Ok(ranks) => ranks,
-            Err(error) => {
-                eprintln!(
-                    "vector search disabled for this workspace session: {error:#}; rebuild if the provider or model changed"
-                );
-                self.embedder = None;
-                Vec::new()
+        let lexical = || store::lexical(self.conn, &expression(text), candidates);
+        let mut lexical_result = None;
+        self.degraded = self.verification_failed;
+        let semantic = if let Some(client) = self.embedder.filter(|_| !self.vectors.ids.is_empty())
+        {
+            let vector = if let Some(position) =
+                self.cache.iter().position(|(query, _)| query == text)
+            {
+                if let Some(entry) = self.cache.remove(position) {
+                    self.cache.push_back(entry);
+                }
+                Ok(None)
+            } else {
+                let durable = self.persistent.and_then(|cache| {
+                    cache
+                        .get(&self.vectors.model_id, text, self.vectors.dimensions)
+                        .ok()
+                        .flatten()
+                });
+                let vector = if let Some(vector) = durable {
+                    Ok(vector)
+                } else {
+                    let result = std::thread::scope(|scope| {
+                        let query = scope.spawn(|| encode(client, text, self.vectors.dimensions));
+                        lexical_result = Some(lexical());
+                        query
+                            .join()
+                            .map_err(|_| anyhow::anyhow!("query embedding worker panicked"))?
+                    });
+                    if let Ok(vector) = &result
+                        && let Some(cache) = self.persistent
+                    {
+                        let _ = cache.put(&self.vectors.model_id, text, vector);
+                    }
+                    result
+                };
+                vector.and_then(QueryVector::new).map(Some)
+            };
+            match vector {
+                Ok(new) => {
+                    if let Some(vector) = new {
+                        if self.cache.len() == CACHE_SIZE {
+                            self.cache.pop_front();
+                        }
+                        self.cache.push_back((text.to_owned(), vector));
+                    }
+                    self.cache.back().map_or_else(Vec::new, |(_, vector)| {
+                        self.vectors.cosine(vector, candidates)
+                    })
+                }
+                Err(error) => {
+                    eprintln!(
+                        "using lexical search for this request: query embedding failed: {error:#}"
+                    );
+                    self.degraded = true;
+                    Vec::new()
+                }
             }
+        } else {
+            Vec::new()
         };
+        let lexical = lexical_result.unwrap_or_else(lexical)?;
         let prefer_code = code_query(text);
         let prefer_data = prefer_code && data_flow_query(text);
+        let rationale = text.trim_start().to_ascii_lowercase().starts_with("why ");
+        let named = query_repos(text, &self.labels);
         let mut ranked = Vec::new();
         for (id, score) in rrf(&lexical, &semantic) {
             let (mut id, mut also_in) = self.canonical(id)?;
@@ -247,9 +328,32 @@ impl<'a> Search<'a> {
                 id
             };
             let hit = store::by_id(self.conn, id)?;
-            let styles = crate::reference::FileRef::parse(&hit.reference)
-                .ok()
+            let file = crate::reference::FileRef::parse(&hit.reference).ok();
+            let styles = file
+                .as_ref()
                 .is_some_and(|file| file.path.ends_with(".css") || file.path.ends_with(".scss"));
+            let repo = hit.reference.split_once('@').map(|(repo, _)| repo);
+            let mut score = score;
+            if repo.is_some_and(|repo| named.contains(repo)) {
+                score *= 1.12;
+            }
+            if rationale {
+                score *= match hit.source.as_str() {
+                    "doc" => 1.32,
+                    "report" | "pool" => 0.85,
+                    _ => 1.0,
+                };
+            }
+            if prefer_code
+                && file
+                    .as_ref()
+                    .and_then(|file| file.lines)
+                    .is_some_and(|lines| lines.last - lines.first < 2)
+                && hit.body.trim().len() < 120
+                && kind.as_deref() != Some("source span")
+            {
+                score *= 0.81;
+            }
             let priority = match (prefer_code, role.as_str(), styles && prefer_data) {
                 (true, "production", false) => 0,
                 (true, "test", _) => 3,
@@ -270,7 +374,7 @@ impl<'a> Search<'a> {
                 },
             ));
         }
-        ranked.sort_by_key(|row| row.0);
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.score.total_cmp(&a.2.score)));
         let mut seen = BTreeSet::new();
         Ok(ranked
             .into_iter()
@@ -322,7 +426,7 @@ impl<'a> Search<'a> {
     fn details(&self, id: i64) -> Result<SeedDetails> {
         let mut role=self.conn.prepare_cached(
             "SELECT c.role,n.kind,n.symbol_key,p.ref,
-              (SELECT min(chunk_id) FROM chunk_nodes r WHERE r.node_id=CASE WHEN n.kind IN ('commit','agent report') THEN n.id ELSE p.id END)
+              (SELECT min(chunk_id) FROM chunk_nodes r WHERE r.node_id=CASE WHEN n.kind IN ('commit','agent report','pool record') THEN n.id ELSE p.id END)
              FROM chunks c LEFT JOIN chunk_nodes j ON c.id=j.chunk_id LEFT JOIN nodes n ON j.node_id=n.id
              LEFT JOIN edges e ON e.src=n.id AND ((n.kind='doc comment' AND e.type='documents') OR e.type='part_of')
              LEFT JOIN nodes p ON p.id=e.dst AND p.kind='symbol'
@@ -386,39 +490,29 @@ impl<'a> Search<'a> {
         })
     }
 
-    /// Reuse a cached normalized query vector or encode it once.
-    fn vector_rank(&mut self, text: &str, limit: usize) -> Result<Vec<i64>> {
-        let Some(client) = self.embedder.filter(|_| !self.vectors.ids.is_empty()) else {
-            return Ok(Vec::new());
-        };
-        if let Some(position) = self.cache.iter().position(|(query, _)| query == text)
-            && let Some(entry) = self.cache.remove(position)
-        {
-            let ranks = self.vectors.cosine(&entry.1, limit);
-            self.cache.push_back(entry);
-            return Ok(ranks);
-        }
-        let mut response = client.embed(&[text.to_owned()])?;
-        ensure!(
-            response.vectors.len() == 1,
-            "query embedding returned an unexpected number of vectors"
-        );
-        let vector = response
-            .vectors
-            .pop()
-            .ok_or_else(|| anyhow::anyhow!("empty query embedding response"))?;
-        ensure!(
-            vector.len() == self.vectors.dimensions,
-            "query embedding dimensions do not match index"
-        );
-        let vector = QueryVector::new(vector)?;
-        let ranks = self.vectors.cosine(&vector, limit);
-        if self.cache.len() == CACHE_SIZE {
-            self.cache.pop_front();
-        }
-        self.cache.push_back((text.to_owned(), vector));
-        Ok(ranks)
+    /// Identify a temporary provider failure so the resident can avoid caching the degraded response.
+    pub fn degraded(&self) -> bool {
+        self.degraded
     }
+}
+
+/// Obtain one provider vector without holding the index connection on the worker thread.
+fn encode(client: &dyn Embedder, text: &str, dimensions: usize) -> Result<Vec<f32>> {
+    let mut response = client.embed(&[text.to_owned()])?;
+    ensure!(
+        response.vectors.len() == 1,
+        "query embedding returned an unexpected number of vectors"
+    );
+    let vector = response
+        .vectors
+        .pop()
+        .ok_or_else(|| anyhow::anyhow!("empty query embedding response"))?;
+    ensure!(
+        vector.len() == dimensions,
+        "query embedding dimensions do not match index"
+    );
+    crate::embedding::validate(&vector)?;
+    Ok(vector)
 }
 
 /// Validate the stored identity before sending a fixed probe, then verify drift and load its tagged rows.
@@ -453,10 +547,33 @@ fn verified_vectors(conn: &Connection, client: &dyn Embedder) -> Result<Vectors>
     })
 }
 
+/// Recognize explicit project names without treating ordinary lower-case verbs as repositories.
+fn query_repos<'a>(question: &str, labels: &'a Labels) -> BTreeSet<&'a str> {
+    let literal = question.to_ascii_lowercase();
+    let proper: BTreeSet<_> = question
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| word.chars().next().is_some_and(char::is_uppercase))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    labels
+        .repositories()
+        .filter(|repo| {
+            let short = repo.strip_prefix("agent-").unwrap_or(repo);
+            literal
+                .split(|ch: char| !(ch.is_alphanumeric() || ch == '-'))
+                .any(|word| word == *repo)
+                || proper.contains(short)
+        })
+        .collect()
+}
+
 /// Recognize implementation questions without demoting tests in explicit test searches.
 fn code_query(question: &str) -> bool {
     let q = question.to_lowercase();
-    if q.contains("test ") || q.contains("tests ") || q.contains("fixture") {
+    if q.starts_with("why ")
+        || q.split(|ch: char| !ch.is_alphanumeric())
+            .any(|token| matches!(token, "test" | "tests" | "fixture" | "fixtures"))
+    {
         return false;
     }
     [
@@ -466,6 +583,10 @@ fn code_query(question: &str) -> bool {
         "how do ",
         "which code ",
         "where is ",
+        "when ",
+        "if ",
+        "after ",
+        "what ",
     ]
     .iter()
     .any(|stem| q.starts_with(stem))
@@ -662,6 +783,21 @@ mod tests {
             assert_eq!(engine.query("semantic", 1)?[0].hit.reference, "b#1");
         }
         assert_eq!(client.calls.load(Ordering::Relaxed), 2);
+        let path = dir.path().join("queries.sqlite");
+        {
+            let cache = QueryCache::open(&path)?;
+            let mut persistent =
+                Search::with_query_cache(&conn, Some(&client), &redactor, Some(&cache))?;
+            assert_eq!(persistent.query("semantic", 1)?[0].hit.reference, "b#1");
+        }
+        assert_eq!(client.calls.load(Ordering::Relaxed), 4);
+        {
+            let cache = QueryCache::open(&path)?;
+            let mut restarted =
+                Search::with_query_cache(&conn, Some(&client), &redactor, Some(&cache))?;
+            assert_eq!(restarted.query(" semantic ", 1)?[0].hit.reference, "b#1");
+        }
+        assert_eq!(client.calls.load(Ordering::Relaxed), 5);
         let drifted = Fixed {
             drift: true,
             ..client
@@ -669,7 +805,7 @@ mod tests {
         let mut fallback = Search::new(&conn, Some(&drifted), &redactor)?;
         assert!(fallback.query("semantic", 1)?.is_empty());
         assert_eq!(fallback.query("different", 1)?[0].hit.reference, "b#1");
-        assert_eq!(drifted.calls.load(Ordering::Relaxed), 3);
+        assert_eq!(drifted.calls.load(Ordering::Relaxed), 6);
         Ok(())
     }
 }

@@ -212,6 +212,22 @@ fn graph_connects_workspace_fixtures() -> Result<()> {
                 "src/lib.rs",
                 "use external_alias::Client; pub fn run(client: &Client) {\n client.ping();\n Client::ping(client);\n }",
             ),
+            source(
+                "consumer",
+                "src/wire.rs",
+                r#"
+struct Packet {
+    #[serde(rename = "wire_status")]
+    status: u8,
+}
+trait Decode { fn decode(&self) -> u8; }
+macro_rules! identity { ($x:expr) => { $x } }
+impl Decode for Packet {
+    fn decode(&self) -> u8 { let status = self.status; identity!(status) }
+}
+fn number(packet: Packet) -> u8 { packet.status }
+"#,
+            ),
             source("consumer", "src/handler.rs", &large),
             source(
                 "consumer",
@@ -276,6 +292,9 @@ fn graph_connects_workspace_fixtures() -> Result<()> {
         )?)
     };
     assert_eq!(count("calls", "src/lib.rs", "src/api.rs")?, 2);
+    assert_eq!(count("references", "src/wire.rs", "src/wire.rs")?, 2);
+    assert_eq!(count("implements", "src/wire.rs", "src/wire.rs")?, 1);
+    assert_eq!(count("expands", "src/wire.rs", "src/wire.rs")?, 1);
     assert_eq!(count("calls", "go/app.go", "go/lib/api.go")?, 2);
     assert_eq!(count("imports", "web/src/app.tsx", "web/src/helper.ts")?, 1);
     assert_eq!(count("imports", "web/index.html", "web/src/app.tsx")?, 1);
@@ -299,7 +318,7 @@ fn graph_connects_workspace_fixtures() -> Result<()> {
         + 1;
     let guard = agent_memory_core::graph::EvidenceSource {
         reference: format!("consumer@{rev_a}:src/handler.rs:{line}-{line}"),
-        body: large.clone(),
+        body: large.clone().into(),
         range: Some(agent_memory_core::reference::Lines {
             first: line,
             last: line,

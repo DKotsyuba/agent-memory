@@ -10,7 +10,17 @@ use crate::chunk::Chunk;
 pub fn begin(conn: &mut Connection) -> Result<Transaction<'_>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     crate::archive::preserve_legacy(&tx)?;
-    tx.execute("DELETE FROM nodes", [])?;
+    // Clearing children in bulk avoids an individual cascade for every old node.
+    tx.execute_batch(
+        "DELETE FROM contract_hops;
+         DELETE FROM unresolved_links;
+         DELETE FROM endpoints;
+         DELETE FROM chunk_nodes;
+         DELETE FROM edges;
+         DELETE FROM spans;
+         DELETE FROM node_roles;
+         DELETE FROM nodes;",
+    )?;
     tx.execute_batch(
         "CREATE TEMP TABLE live_chunks(id INTEGER PRIMARY KEY);
          CREATE TEMP TABLE old_vectors(digest BLOB PRIMARY KEY,chunk_id INTEGER NOT NULL) WITHOUT ROWID;",

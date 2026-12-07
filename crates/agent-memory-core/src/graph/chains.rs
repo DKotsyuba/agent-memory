@@ -314,6 +314,7 @@ fn step(
         "serves" => 5.5,
         "translates" => 5.2,
         "calls" => 3.4,
+        "implements" | "expands" => 2.8,
         "reads" | "writes" => 3.0,
         "part_of" | "references" | "configures" | "declared_in" => 1.9,
         "imports" | "documents" => 1.1,

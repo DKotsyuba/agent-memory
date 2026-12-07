@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.2.0
+
+- Serve repeated evidence requests from a workspace cache tied to the published index generation.
+- Reuse exact query embeddings and first-parent syntax projections across sessions. Overlap lexical retrieval with embedding requests and score large vector matrices in parallel.
+- Improve project and intent-aware ranking, attach explicit Rust field, trait and macro evidence, and merge overlapping pack windows.
+- Add a JSON evaluator for seed ranking, chain and trace coverage, evidence-line coverage, and latency.
+
 ## 0.1.1
 
 - Add group-accessible resident sockets with an explicit caller UID allowlist for shared read tools.

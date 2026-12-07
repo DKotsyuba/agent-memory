@@ -46,6 +46,8 @@ pub(crate) struct BuildReport {
     pub retired_reports: usize,
     pub imported_reports: usize,
     #[serde(default)]
+    pub history_commits_read: usize,
+    #[serde(default)]
     pub pool_records: usize,
     #[serde(default)]
     pub retired_pool_records: usize,
@@ -96,6 +98,7 @@ pub(crate) fn build(
     {
         report.mode = "unchanged".into();
         report.reused_vectors = report.embedded_chunks;
+        report.history_commits_read = 0;
         report.seconds = start.elapsed().as_secs_f64();
         report.timings.clear();
         report.embedding_tokens = sampled.as_ref().map_or(0, |(_, _, tokens)| *tokens);
@@ -115,8 +118,9 @@ pub(crate) fn build(
         [],
         |r| r.get(0),
     )?;
+    let phase = Instant::now();
     let tx = refresh::begin(&mut store)?;
-    let mut timings = BTreeMap::new();
+    let mut timings = BTreeMap::from([("graph_reset".into(), phase.elapsed().as_secs_f64())]);
     let phase = Instant::now();
     let mut snapshot = SourceBatch::default();
     let excluded = workspace.excluded_runs()?;
@@ -159,18 +163,15 @@ pub(crate) fn build(
     }
     let commits = std::mem::take(&mut snapshot.commits);
     let cancelled = AtomicBool::new(false);
+    let mut history_commits_read = 0;
     let (bindings, generated, reused, tokens) = std::thread::scope(|scope| -> Result<_> {
         let history = scope.spawn(|| {
             let started = Instant::now();
             let history_pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
-            let changes = history_pool.install(|| {
-                let mut changes = Vec::new();
-                for plugin in plugins {
-                    changes.extend(plugin.history(&commits, redactor)?);
-                }
-                Ok::<_, anyhow::Error>(changes)
+            let (changes, read) = history_pool.install(|| {
+                crate::history_cache::collect(&workspace.db, &commits, plugins, redactor)
             })?;
-            Ok::<_, anyhow::Error>((changes, started.elapsed().as_secs_f64()))
+            Ok::<_, anyhow::Error>((changes, started.elapsed().as_secs_f64(), read))
         });
         let mut embedding = None;
         let mut reused = 0;
@@ -229,10 +230,11 @@ pub(crate) fn build(
                     embedding =
                         Some(scope.spawn(move || embed_to_spool(file, &inputs, client, cancel)));
                 }
-                let (changes, seconds) = history
+                let (changes, seconds, read) = history
                     .join()
                     .map_err(|_| anyhow::anyhow!("source history worker panicked"))??;
                 timings.insert("history_read".into(), seconds);
+                history_commits_read = read;
                 Ok(changes)
             },
         );
@@ -240,6 +242,11 @@ pub(crate) fn build(
             cancelled.store(true, Ordering::Relaxed);
         }
         let bindings = index?;
+        timings.extend(
+            bindings
+                .timings()
+                .map(|(phase, elapsed)| (phase.to_owned(), elapsed)),
+        );
         timings.insert("graph_and_stage".into(), phase.elapsed().as_secs_f64());
         snapshot.files.clear();
         snapshot.changes.clear();
@@ -304,6 +311,7 @@ pub(crate) fn build(
         worktrees: snapshot.worktrees,
         reports: snapshot.reports,
         unavailable_reports: snapshot.unavailable_reports,
+        history_commits_read,
         archived_reports: archive
             .iter()
             .filter(|row| row.record.source == RecordSource::Report)
@@ -345,6 +353,7 @@ pub(crate) fn build(
         store::remove_meta(&tx, "refresh_stamp")?;
     }
     store::set_meta(&tx, "last_build", &serde_json::to_string(&report)?)?;
+    store::mark_generation(&tx)?;
     tx.commit()?;
     Ok(report)
 }

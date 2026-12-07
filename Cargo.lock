@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-mcp-presentation",
  "agent-memory-core",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "globset",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-embed-openai"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-css"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-go"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-html"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-python"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -142,7 +142,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-rust"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-typescript"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-mcp"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-mcp-presentation",
  "anyhow",
@@ -182,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-config"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-http"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-mcp"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-rpc"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -221,7 +221,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-sql"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-source-git"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-source-pool"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-source-run"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -2502,7 +2502,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "agent-mcp-delivery",
  "agent-memory-core",

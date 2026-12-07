@@ -176,6 +176,7 @@ pub(crate) fn import_prototype(
         let bindings = graph::index(&tx, &mut snapshot, LANGUAGES, _redactor)?;
         store::insert(&tx, &snapshot.chunks, None)?;
         bindings.attach(&tx)?;
+        store::mark_generation(&tx)?;
         tx.commit()?;
         Ok(count)
     }

@@ -218,7 +218,7 @@ either kind of ID.
 
 ### Release bundle
 
-`cargo xtask package --out NEW_DIRECTORY` builds version 0.1.1 and verifies the
+`cargo xtask package --out NEW_DIRECTORY` builds version 0.2.0 and verifies the
 family bundle under `NEW_DIRECTORY/release/`. The outer directory contains the
 user and system unit templates, service configuration, README, and changelog.
 A package from a modified worktree carries a `LOCAL-BUILD.txt` marker. Its
@@ -227,3 +227,36 @@ with `~/.config/agent-memory/config.toml`. Omit `service.socket`, `socket_gid`, 
 `allowed_uids` in the user configuration for private access in the user runtime directory. The system template uses
 `/usr/local/bin`, `/etc/agent-memory/config.toml`, and the dobi service account
 `agent-mcp`. The embedding key stays in an external private file.
+
+
+## Profiling and evaluation
+
+The resident overlaps lexical retrieval with a fresh embedding request. It
+caches completed evidence pages by index generation and request. Its
+`query-cache.sqlite` stores a bounded set of exact embedding vectors keyed by
+model fingerprint and a digest of the redacted input. The embedding probe
+remains mandatory before using a cached vector. New questions still depend on
+provider latency. Build retains redacted first-parent syntax projections in
+`history-projections.sqlite` and reads Git patches only for missing commits.
+Both caches live alongside the workspace index.
+
+Run the evaluator against an existing index with a development dataset.
+
+```sh
+agent-memory eval dev-set.json > results.json
+```
+
+A dataset is a JSON array with `id`, `type`, `question`, and `gold` for each
+case. Gold contains `repo`, `path`, inclusive `start_line` and `end_line`,
+and an optional `role`. Repository commits can use `repo` and `commit`.
+An optional `hops` list names `from` and `to` as zero-based positions in
+`gold` plus an optional edge `kind`. For chain and impact questions without
+typed hops, the report uses adjacent gold spans in dataset order as a proxy.
+
+The JSON report includes file and span hit rates and MRR up to ten seeds.
+Chain measures the best returned search path. Show uses the first seed, pack
+uses that chain and the first five seeds, and trace starts from the first
+seed. Recall counts distinct gold evidence covered and precision counts the
+matching lines or hops among all lines or hops shown. Latencies exclude
+process startup and socket transport. Diagnostics identify unindexed gold,
+ranked-out evidence, absent graph hops, and missed windows.

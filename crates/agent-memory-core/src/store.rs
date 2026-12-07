@@ -19,7 +19,7 @@ use crate::chunk::Chunk;
 
 const APPLICATION_ID: i32 = 0x414D454D; // AMEM
 /// Highest SQLite state schema written by this release.
-pub const SCHEMA_VERSION: i32 = 6;
+pub const SCHEMA_VERSION: i32 = 7;
 
 /// Open or create a private writable index and run the migration hook.
 pub fn writable(path: &Path) -> Result<Connection> {
@@ -72,6 +72,7 @@ pub fn readable(path: &Path) -> Result<Connection> {
         "index schema is unsupported (version {version})"
     );
     conn.pragma_update(None, "mmap_size", 1_073_741_824_i64)?;
+    conn.set_prepared_statement_cache_capacity(96);
     Ok(conn)
 }
 
@@ -110,17 +111,20 @@ fn migrate(conn: &mut Connection) -> Result<bool> {
         (APPLICATION_ID, 4) => {
             tx.execute_batch(include_str!("graph/v5.sql"))?;
         }
-        (APPLICATION_ID, 5) => {}
+        (APPLICATION_ID, 5 | 6) => {}
         (APPLICATION_ID, SCHEMA_VERSION) => {}
         _ => bail!("database is not an agent-memory index with a supported version ({version})"),
     }
     let updated = version < SCHEMA_VERSION;
-    if updated {
+    if version < 6 {
         compact_embeddings(&tx)?;
+    }
+    if updated {
+        tx.execute_batch(include_str!("graph/v7.sql"))?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;
-    Ok(updated)
+    Ok(version < 6)
 }
 
 /// Convert existing exact vectors without modifying chunk IDs or model provenance.
@@ -219,6 +223,16 @@ pub fn set_meta(tx: &Transaction<'_>, key: &str, value: &str) -> Result<()> {
 /// Delete a property when a replacement build has no value for it.
 pub fn remove_meta(tx: &Transaction<'_>, key: &str) -> Result<()> {
     tx.execute("DELETE FROM metadata WHERE key=?", [key])?;
+    Ok(())
+}
+
+/// Generate a fresh identity for a published snapshot or archive mutation.
+pub fn mark_generation(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "INSERT INTO metadata(key,value) VALUES ('generation',lower(hex(randomblob(16))))
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [],
+    )?;
     Ok(())
 }
 

@@ -86,6 +86,7 @@ impl GitSource<'_> {
                             path: file.into(),
                             ranges: Vec::new(),
                             body: None,
+                            projection: None,
                         });
                     }
                 }
@@ -157,6 +158,7 @@ impl GitSource<'_> {
                     path: path.into(),
                     ranges,
                     body,
+                    projection: None,
                 });
                 emitted = true;
             }
@@ -168,6 +170,7 @@ impl GitSource<'_> {
                     path: path.into(),
                     ranges: Vec::new(),
                     body: None,
+                    projection: None,
                 });
             }
         }

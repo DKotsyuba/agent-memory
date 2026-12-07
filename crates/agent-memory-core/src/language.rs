@@ -20,7 +20,9 @@ pub struct Grammar {
 }
 
 /// Exact coordinates in the redacted snapshot text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct Site {
     /// Inclusive UTF-8 byte offset.
     pub start: usize,
@@ -277,6 +279,11 @@ pub fn normalize(path: &Path) -> PathBuf {
 
 /// Parser and name resolution for one language or related set of grammars.
 pub trait LanguagePlugin: Sync {
+    /// Identify the concrete parser in a local cache namespace.
+    fn parser_id(&self) -> &'static str {
+        std::any::type_name::<Self>()
+    }
+
     /// Select a grammar by the committed path.
     fn grammar(&self, path: &Path) -> Option<&'static Grammar>;
 

@@ -5,7 +5,9 @@ use std::{fmt, str::FromStr};
 use anyhow::{Context, Result, ensure};
 
 /// Inclusive one-based source line coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct Lines {
     /// First line, inclusive.
     pub first: usize,
@@ -165,6 +167,11 @@ impl Labels {
             return FileRef { rev, ..file }.to_string();
         }
         reference.into()
+    }
+
+    /// Repositories with a primary revision in this index snapshot.
+    pub(crate) fn repositories(&self) -> impl Iterator<Item = &str> {
+        self.primary.keys().map(String::as_str)
     }
 
     /// Check whether an exact hash denotes this index's origin/main snapshot.

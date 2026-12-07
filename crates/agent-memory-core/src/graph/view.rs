@@ -127,8 +127,9 @@ pub fn related(
          JOIN nodes n ON j.node_id=n.id WHERE c.ref=? LIMIT 4",
     )?;
     let mut family = conn.prepare_cached(
-        "SELECT src FROM edges WHERE dst=?1 AND type IN ('documents','part_of')
-         AND src IN(SELECT id FROM nodes WHERE kind IN ('doc comment','source span'))",
+        "SELECT e.src FROM edges e JOIN nodes sibling ON sibling.id=e.src
+         WHERE e.dst=?1 AND e.type IN ('documents','part_of')
+           AND sibling.kind IN ('doc comment','source span')",
     )?;
     for seed in seeds.iter().take(24) {
         let rows = seed_stmt.query_map([&seed.hit.reference], |r| {

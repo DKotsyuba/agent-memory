@@ -1,7 +1,7 @@
 //! Owner-authenticated Unix service and MCP client dispatch.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     env, fs,
     io::{self, Write},
     os::unix::{
@@ -10,18 +10,19 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
-use agent_memory_core::{graph, redact::Redactor, search::Search, store};
+use agent_memory_core::{graph, query_cache::QueryCache, redact::Redactor, search::Search, store};
 use agent_memory_mcp::{
     ExchangeError, MAX_FRAME, MAX_TEXT, Method, Page, Request, ResidentError, Response, Selection,
     VERSION,
 };
 use anyhow::{Context, Result, bail, ensure};
+use rusqlite::OptionalExtension;
 use sha2::{Digest, Sha256};
 use tokio::{
     io::AsyncWriteExt,
@@ -334,7 +335,11 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
                             &target,
                             &tx,
                             &redactor,
-                            client.as_deref(),
+                            ReadInputs {
+                                client: client.as_deref(),
+                                cache: None,
+                                blobs: &mut crate::SourceCache::default(),
+                            },
                             &mut search,
                             request,
                             "in-process read-only",
@@ -388,7 +393,47 @@ impl Resident {
     }
 }
 
-fn read_worker(target: &Target, jobs: &mut mpsc::Receiver<Job>, refresh: &watch::Receiver<String>) {
+type PageKey = ([u8; 32], [u8; 32]);
+
+/// Immutable pages shared by the workspace's SQLite readers.
+#[derive(Default)]
+struct ResponseCache(RwLock<VecDeque<(PageKey, Page)>>);
+
+impl ResponseCache {
+    fn get(&self, generation: [u8; 32], query: [u8; 32]) -> Option<Page> {
+        self.0
+            .read()
+            .ok()?
+            .iter()
+            .find(|(key, _)| *key == (generation, query))
+            .map(|(_, page)| page.clone())
+    }
+
+    fn put(&self, generation: [u8; 32], query: [u8; 32], page: &Page) {
+        if let Ok(mut pages) = self.0.write() {
+            if pages.iter().any(|(key, _)| *key == (generation, query)) {
+                return;
+            }
+            if pages.len() >= 256 {
+                pages.pop_front();
+            }
+            pages.push_back(((generation, query), page.clone()));
+        }
+    }
+
+    fn clear(&self) {
+        if let Ok(mut pages) = self.0.write() {
+            pages.clear();
+        }
+    }
+}
+
+fn read_worker(
+    target: &Target,
+    jobs: &mut mpsc::Receiver<Job>,
+    refresh: &watch::Receiver<String>,
+    pages: &ResponseCache,
+) {
     while let Some((request, reply)) = jobs.blocking_recv() {
         let ready = (|| {
             Ok((
@@ -404,30 +449,68 @@ fn read_worker(target: &Target, jobs: &mut mpsc::Receiver<Job>, refresh: &watch:
             }
         };
         let client = registry::embedder(&embedding.provider, &redactor, target.bm25);
+        let cache = client.as_ref().and_then(|_| {
+            QueryCache::open(&target.workspace.db.with_file_name("query-cache.sqlite"))
+                .map_err(|error| eprintln!("query embedding cache unavailable: {error:#}"))
+                .ok()
+        });
         let mut search = None;
+        let mut blobs = crate::SourceCache::default();
         let mut version = None;
+        let mut generation = [0; 32];
         let mut job = Some((request, reply));
         while let Some((request, reply)) = job.take() {
             if !reply.is_closed() {
                 let state = refresh.borrow().clone();
                 let page = (|| {
                     let tx = conn.unchecked_transaction()?;
-                    // Data version changes for builds and maintenance from another connection.
+                    // Reading the publication identity pins the SQLite snapshot used below.
+                    let version_key = tx
+                        .prepare_cached(
+                            "SELECT value FROM metadata WHERE key='generation'
+                         UNION ALL SELECT value FROM metadata WHERE key='last_build' LIMIT 1",
+                        )?
+                        .query_row([], |row| row.get::<_, String>(0))
+                        .optional()?;
+                    let key_generation =
+                        Sha256::digest(version_key.as_deref().unwrap_or("").as_bytes()).into();
                     let current =
                         tx.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?;
-                    if version != Some(current) {
+                    if version != Some(current) || generation != key_generation {
                         search = None;
+                        if version.is_some() && generation == key_generation {
+                            pages.clear();
+                        }
                         version = Some(current);
+                        generation = key_generation;
                     }
-                    render(
+                    let key = page_key(&request)?;
+                    if let Some(key) = key
+                        && let Some(page) = pages.get(generation, key)
+                    {
+                        return Ok(page);
+                    }
+                    let is_search = matches!(request.method, Method::Search(_));
+                    let page = render(
                         target,
                         &conn,
                         &redactor,
-                        client.as_deref(),
+                        ReadInputs {
+                            client: client.as_deref(),
+                            cache: cache.as_ref(),
+                            blobs: &mut blobs,
+                        },
                         &mut search,
                         request,
                         &state,
-                    )
+                    )?;
+                    if let Some(key) = key
+                        && (!is_search
+                            || search.as_ref().is_some_and(|session| !session.degraded()))
+                    {
+                        pages.put(generation, key, &page);
+                    }
+                    Ok(page)
                 })();
                 let _ = reply.send(page);
             }
@@ -557,11 +640,13 @@ async fn listen(
     let mut entries = Vec::new();
     for target in workspaces {
         let (status, state) = watch::channel("awaiting source check".to_owned());
+        let pages = Arc::new(ResponseCache::default());
         let readers = std::array::from_fn(|_| {
             let (send, mut recv) = mpsc::channel(8);
             let current = Arc::clone(&target);
             let state = state.clone();
-            workers.spawn_blocking(move || read_worker(&current, &mut recv, &state));
+            let pages = Arc::clone(&pages);
+            workers.spawn_blocking(move || read_worker(&current, &mut recv, &state, &pages));
             send
         });
         let (refresh, signals) = mpsc::channel(1);
@@ -766,12 +851,27 @@ impl Drop for Socket {
     }
 }
 
+/// Cache only immutable evidence responses, scoped to this reader's pinned generation.
+fn page_key(request: &Request) -> Result<Option<[u8; 32]>> {
+    if matches!(request.method, Method::Status | Method::Refresh) {
+        return Ok(None);
+    }
+    let bytes = serde_json::to_vec(&(&request.method, &request.cursor))?;
+    Ok(Some(Sha256::digest(bytes).into()))
+}
+
+struct ReadInputs<'a, 'b> {
+    client: Option<&'a dyn agent_memory_core::embedding::Embedder>,
+    cache: Option<&'a QueryCache>,
+    blobs: &'b mut crate::SourceCache,
+}
+
 /// Produce bounded pages from the same renderers as the one-shot CLI.
 fn render<'a>(
     target: &Target,
     conn: &'a rusqlite::Connection,
     redactor: &'a Redactor,
-    client: Option<&'a dyn agent_memory_core::embedding::Embedder>,
+    backend: ReadInputs<'a, '_>,
     search: &mut Option<Search<'a>>,
     request: Request,
     status: &str,
@@ -786,12 +886,23 @@ fn render<'a>(
                 "invalid search size"
             );
             if search.is_none() {
-                *search = Some(Search::new(conn, client, redactor)?);
+                *search = Some(Search::with_query_cache(
+                    conn,
+                    backend.client,
+                    redactor,
+                    backend.cache,
+                )?);
             }
             let search = search.as_mut().context("search session unavailable")?;
             let result =
                 crate::run_query(search, &args.query, k as usize, args.graph.unwrap_or(true))?;
-            text = crate::presentation::search(&result, true)?.into_bytes();
+            if search.degraded() {
+                writeln!(
+                    text,
+                    "Lexical fallback. The query embedding was unavailable."
+                )?;
+            }
+            text.extend_from_slice(crate::presentation::search(&result, true)?.as_bytes());
         }
         Method::Show(args) => {
             ensure!(
@@ -802,9 +913,8 @@ fn render<'a>(
             let query = args.query.as_deref().or((!full).then_some(""));
             crate::render_show(
                 &mut text,
-                workspace,
                 Some(conn),
-                redactor,
+                |r| backend.blobs.load(workspace, redactor, r),
                 &args.reference,
                 query,
                 full,
@@ -831,7 +941,8 @@ fn render<'a>(
                 !refs.is_empty() && refs.len() <= 24,
                 "invalid evidence references"
             );
-            let sources = crate::evidence_sources(workspace, conn, redactor, &refs)?;
+            let sources =
+                crate::evidence_sources_cached(workspace, conn, redactor, &refs, backend.blobs)?;
             let budget = args.budget.unwrap_or(MAX_TEXT as u32) as usize;
             ensure!(
                 (128..=MAX_TEXT).contains(&budget),
@@ -864,7 +975,7 @@ fn render<'a>(
 }
 
 /// Bind continuation to the exact rendered content and only cut at UTF-8 boundaries.
-fn paginate(text: String, cursor: Option<&str>) -> Result<Page> {
+pub(super) fn paginate(text: String, cursor: Option<&str>) -> Result<Page> {
     let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
     let start = if let Some(cursor) = cursor {
         let (offset, id) = cursor.split_once(':').context("invalid continuation")?;

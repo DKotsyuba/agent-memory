@@ -4,12 +4,14 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::Path,
     sync::{Arc, LazyLock},
+    time::Instant,
 };
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use regex::Regex;
 use rusqlite::{Transaction, params};
+use sha2::{Digest, Sha256};
 
 use crate::{
     chunk::{Chunk, Origin, Source, chunks, prefix},
@@ -17,14 +19,19 @@ use crate::{
     language::{Catalog, Facts, Key, LanguagePlugin, Location, Resolve, Site, Symbol, Target},
     redact::{Redactor, safe_identifier},
     reference::{FileRef, Lines},
-    source::{Change, SnapshotFile, SourceBatch},
+    source::{Change, HistoryMatch, HistoryProjection, SnapshotFile, SourceBatch},
 };
 
 /// Chunk-to-node associations to attach after chunk rows and embeddings are inserted.
 #[derive(Default)]
-pub struct ChunkLinks(Vec<(String, i64)>);
+pub struct ChunkLinks(Vec<(String, i64)>, Vec<(&'static str, f64)>);
 
 impl ChunkLinks {
+    /// Wall time for the individual graph passes, excluding chunk staging.
+    pub fn timings(&self) -> impl Iterator<Item = (&'static str, f64)> + '_ {
+        self.1.iter().copied()
+    }
+
     /// Attach indexed chunks to their graph targets inside the same writer transaction.
     pub fn attach(self, tx: &Transaction<'_>) -> Result<()> {
         let mut insert = tx.prepare_cached(
@@ -255,10 +262,16 @@ pub fn index_with_ready_chunks(
     };
     let mut graph = Index::default();
     let files = &batch.files;
+    let started = Instant::now();
     let prepared: Vec<_> = files
         .par_iter()
         .map(|file| analyze(file, languages))
         .collect::<Result<_>>()?;
+    writer
+        .bindings
+        .1
+        .push(("language_parse", started.elapsed().as_secs_f64()));
+    let started = Instant::now();
     for (i, (file, (plugin, language, facts, extras))) in files.iter().zip(prepared).enumerate() {
         let primary = batch
             .revisions
@@ -298,14 +311,38 @@ pub fn index_with_ready_chunks(
         graph.declare_file(i, &mut writer, &mut batch.chunks)?;
     }
     graph.bind_prose(&mut writer, &batch.chunks)?;
+    writer
+        .bindings
+        .1
+        .push(("declare", started.elapsed().as_secs_f64()));
     let changes = ready(&batch.chunks)?;
+    let started = Instant::now();
     graph.links(&writer, redactor)?;
+    writer
+        .bindings
+        .1
+        .push(("syntax_links", started.elapsed().as_secs_f64()));
+    let started = Instant::now();
     graph.mentions(&writer, &batch.chunks)?;
+    writer
+        .bindings
+        .1
+        .push(("mentions", started.elapsed().as_secs_f64()));
+    let started = Instant::now();
     if !batch.changes.is_empty() {
         graph.history(&writer, &batch.changes, languages)?;
     }
     graph.history(&writer, &changes, languages)?;
+    writer
+        .bindings
+        .1
+        .push(("history_graph", started.elapsed().as_secs_f64()));
+    let started = Instant::now();
     graph.contracts(&writer, protocols, redactor)?;
+    writer
+        .bindings
+        .1
+        .push(("protocols", started.elapsed().as_secs_f64()));
     Ok(writer.bindings)
 }
 
@@ -479,28 +516,32 @@ impl<'a> Index<'a> {
                 1.0,
                 &reference,
             )?;
-            output.push(graph_chunk(
-                file,
-                reference,
-                title,
-                body,
-                symbol.site.lines,
-                role,
-            ));
-            writer.bind(&output.last().context("missing symbol chunk")?.reference, n);
+            if symbol.kind != "field" {
+                output.push(graph_chunk(
+                    file,
+                    reference,
+                    title,
+                    body,
+                    symbol.site.lines,
+                    role,
+                ));
+                writer.bind(&output.last().context("missing symbol chunk")?.reference, n);
+            }
             symbols.push(n);
             symbol_roles.push(role);
             self.node_file.insert(n, idx);
-            if parsed.primary {
-                self.names
-                    .entry(symbol.name.clone())
+            if symbol.kind != "field" {
+                if parsed.primary {
+                    self.names
+                        .entry(symbol.name.clone())
+                        .or_default()
+                        .push((idx, n));
+                }
+                self.symbols
+                    .entry((idx, symbol.name.clone()))
                     .or_default()
-                    .push((idx, n));
+                    .push((n, symbol.owner.clone()));
             }
-            self.symbols
-                .entry((idx, symbol.name.clone()))
-                .or_default()
-                .push((n, symbol.owner.clone()));
             for key in &symbol.keys {
                 self.keys
                     .entry(key.clone())
@@ -791,13 +832,18 @@ impl<'a> Index<'a> {
                 "mentions"
             };
             for (offset, line) in row.body.lines().enumerate() {
-                let evidence = format!("{}:{}", row.reference, row.lines.first + offset);
-                for m in PATH.captures_iter(line) {
+                let evidence = std::cell::OnceCell::new();
+                let tell = |dst, kind, confidence| {
+                    let evidence = evidence
+                        .get_or_init(|| format!("{}:{}", row.reference, row.lines.first + offset));
+                    writer.edge(source, dst, kind, confidence, evidence)
+                };
+                for m in PATH.captures_iter(if line.contains('.') { line } else { "" }) {
                     if let Some(path) = m.get(1)
                         && let Some(file) = self.prose_path(row, path.as_str())
                     {
                         let target = &self.files[file];
-                        writer.edge(source, target.node, edge, 0.95, &evidence)?;
+                        tell(target.node, edge, 0.95)?;
                         if let Some(number) =
                             m.get(2).and_then(|n| n.as_str().parse::<usize>().ok())
                             && let Some((_, id)) = target
@@ -810,11 +856,11 @@ impl<'a> Index<'a> {
                                 })
                                 .min_by_key(|(s, _)| s.site.end - s.site.start)
                         {
-                            writer.edge(source, *id, "mentions", 0.9, &evidence)?;
+                            tell(*id, "mentions", 0.9)?;
                         }
                     }
                 }
-                for m in COMMIT.find_iter(line) {
+                for m in COMMIT.find_iter(if line.contains('@') { line } else { "" }) {
                     let token = m.as_str();
                     let mut found = self
                         .commits
@@ -823,10 +869,10 @@ impl<'a> Index<'a> {
                     if let Some((_, id)) = found.next()
                         && found.next().is_none()
                     {
-                        writer.edge(source, *id, "mentions", 1.0, &evidence)?;
+                        tell(*id, "mentions", 1.0)?;
                     }
                 }
-                if row.source != Source::Commit {
+                if row.source != Source::Commit && line.contains('`') {
                     for m in BACKTICK.captures_iter(line) {
                         let name = m
                             .get(1)
@@ -845,7 +891,7 @@ impl<'a> Index<'a> {
                             _ => None,
                         };
                         if let Some(id) = choice {
-                            writer.edge(source, id, edge, 0.7, &evidence)?;
+                            tell(id, edge, 0.7)?;
                         }
                     }
                 }
@@ -887,35 +933,9 @@ impl<'a> Index<'a> {
         languages: &[&dyn LanguagePlugin],
     ) -> Result<()> {
         let mut historical = HashMap::<String, i64>::new();
-        let mut variants = HashMap::new();
-        for change in changes {
-            let Some(body) = &change.body else { continue };
-            if self
-                .file(&change.repo, &change.rev, Path::new(&change.path))
-                .is_some_and(|idx| self.files[idx].file.body == body.as_ref())
-            {
-                continue;
-            }
-            if let Some(grammar) = languages
-                .iter()
-                .find_map(|lang| lang.grammar(Path::new(&change.path)))
-            {
-                variants
-                    .entry((Arc::as_ptr(body).cast::<u8>() as usize, grammar.name))
-                    .or_insert((grammar, body));
-            }
-        }
-        let parsed: HashMap<_, _> = variants
-            .into_par_iter()
-            .map(|(key, (grammar, body))| {
-                let mut facts = grammar.parse(body)?.1;
-                facts.docs.clear();
-                facts.links.clear();
-                facts.spans.clear();
-                Ok::<_, anyhow::Error>((key, facts))
-            })
-            .collect::<Result<_>>()?;
-        for change in changes {
+        let mut current_digests = HashMap::new();
+        let fallback = project_history(changes, languages)?;
+        for (change, fallback) in changes.iter().zip(fallback) {
             let commit = format!("{}@{}", change.repo, change.commit);
             let Some(&id) = self.commits.get(&commit) else {
                 continue;
@@ -955,81 +975,152 @@ impl<'a> Index<'a> {
                 1.0,
                 &format!("{commit}:{}", change.path),
             )?;
-            let Some(body) = &change.body else { continue };
-            let active = current.filter(|&i| self.files[i].file.body == body.as_ref());
-            let plugin = languages
-                .iter()
-                .find(|p| p.grammar(Path::new(&change.path)).is_some());
-            let facts = if let Some(i) = active {
-                &self.files[i].facts
-            } else if let Some(plugin) = plugin {
-                let grammar = plugin
-                    .grammar(Path::new(&change.path))
-                    .context("missing historical grammar")?;
-                let key = (Arc::as_ptr(body).cast::<u8>() as usize, grammar.name);
-                &parsed[&key]
-            } else {
+            let Some(projection) = change.projection.as_ref().or(fallback.as_ref()) else {
                 continue;
             };
-            for hunk in &change.ranges {
-                let mut possible = Vec::new();
-                for (i, symbol) in facts.symbols.iter().enumerate() {
-                    let lines = symbol.site.lines;
-                    if lines.first <= hunk.last && hunk.first <= lines.last {
-                        possible.push(i);
-                    }
-                }
-                let evidence = format!("{location}:{}-{}", hunk.first, hunk.last);
-                for &i in &possible {
-                    let s = &facts.symbols[i];
-                    if possible.iter().any(|&other| {
-                        let other = &facts.symbols[other];
-                        s.site != other.site && s.site.contains(other.site)
-                    }) {
-                        continue;
-                    }
-                    let node = if let Some(idx) = active {
-                        self.files[idx].symbols[i]
-                    } else {
-                        let f = SnapshotFile {
-                            repo: change.repo.clone(),
-                            rev: change.rev.clone(),
-                            path: change.path.clone(),
-                            kind: FileKind::Code,
-                            body: String::new(),
-                        };
-                        let reference = file_ref(&f, Some(s.site.lines), Some(100_000 + i));
-                        if let Some(&id) = historical.get(&reference) {
-                            id
-                        } else {
-                            let n = writer.node(Node {
-                                reference: &reference,
-                                kind: "symbol",
-                                file: Some(&f),
-                                language: plugin
-                                    .and_then(|p| p.grammar(Path::new(&change.path)))
-                                    .map(|g| g.name),
-                                key: Some(&s.name),
-                                title: &s.name,
-                                body: Some(prefix(s.site.text(body), 1600)),
-                                role: Some(if s.test || test_path(&change.path) {
-                                    "test"
-                                } else {
-                                    "production"
-                                }),
-                                site: Some(s.site),
-                            })?;
-                            writer.edge(file, n, "defines", 1.0, &reference)?;
-                            historical.insert(reference, n);
-                            n
-                        }
+            let active = current.filter(|&i| {
+                *current_digests.entry(i).or_insert_with(|| {
+                    <[u8; 32]>::from(Sha256::digest(self.files[i].file.body.as_bytes()))
+                }) == projection.digest
+            });
+            let active_matches;
+            let matches = if let Some(i) = active {
+                let active_file = &self.files[i];
+                active_matches = history_matches(
+                    &active_file.file.body,
+                    &active_file.facts.symbols,
+                    &change.ranges,
+                );
+                active_matches.as_slice()
+            } else {
+                projection.matches.as_slice()
+            };
+            for found in matches {
+                let evidence = format!("{location}:{}-{}", found.hunk.first, found.hunk.last);
+                let node = if let Some(idx) = active {
+                    self.files[idx].symbols[found.ordinal]
+                } else {
+                    let f = SnapshotFile {
+                        repo: change.repo.clone(),
+                        rev: change.rev.clone(),
+                        path: change.path.clone(),
+                        kind: FileKind::Code,
+                        body: String::new(),
                     };
-                    writer.edge(id, node, "changes", 1.0, &evidence)?;
-                }
+                    let reference =
+                        file_ref(&f, Some(found.site.lines), Some(100_000 + found.ordinal));
+                    if let Some(&node) = historical.get(&reference) {
+                        node
+                    } else {
+                        let n = writer.node(Node {
+                            reference: &reference,
+                            kind: "symbol",
+                            file: Some(&f),
+                            language: languages
+                                .iter()
+                                .find_map(|p| p.grammar(Path::new(&change.path)))
+                                .map(|g| g.name),
+                            key: Some(&found.name),
+                            title: &found.name,
+                            body: Some(&found.preview),
+                            role: Some(if found.test || test_path(&change.path) {
+                                "test"
+                            } else {
+                                "production"
+                            }),
+                            site: Some(found.site),
+                        })?;
+                        writer.edge(file, n, "defines", 1.0, &reference)?;
+                        historical.insert(reference, n);
+                        n
+                    }
+                };
+                writer.edge(id, node, "changes", 1.0, &evidence)?;
             }
         }
         Ok(())
     }
+}
+
+/// Parse each distinct historical blob once and retain only declarations that intersect its hunks.
+pub fn project_history(
+    changes: &[Change],
+    languages: &[&dyn LanguagePlugin],
+) -> Result<Vec<Option<HistoryProjection>>> {
+    let variants: HashMap<_, _> = changes
+        .iter()
+        .filter(|row| row.projection.is_none())
+        .filter_map(|row| {
+            let body = row.body.as_ref()?;
+            let grammar = languages
+                .iter()
+                .find_map(|lang| lang.grammar(Path::new(&row.path)))?;
+            Some((
+                (Arc::as_ptr(body).cast::<u8>() as usize, grammar.name),
+                (grammar, body),
+            ))
+        })
+        .collect();
+    let parsed: HashMap<_, _> = variants
+        .into_par_iter()
+        .map(|(key, (grammar, body))| {
+            let facts = grammar.parse(body)?.1;
+            Ok::<_, anyhow::Error>((
+                key,
+                (
+                    <[u8; 32]>::from(Sha256::digest(body.as_bytes())),
+                    facts.symbols,
+                ),
+            ))
+        })
+        .collect::<Result<_>>()?;
+    Ok(changes
+        .iter()
+        .map(|row| {
+            if row.projection.is_some() {
+                return None;
+            }
+            let body = row.body.as_ref()?;
+            let grammar = languages
+                .iter()
+                .find_map(|lang| lang.grammar(Path::new(&row.path)))?;
+            let (digest, symbols) =
+                parsed.get(&(Arc::as_ptr(body).cast::<u8>() as usize, grammar.name))?;
+            Some(HistoryProjection {
+                digest: *digest,
+                matches: history_matches(body, symbols, &row.ranges),
+            })
+        })
+        .collect())
+}
+
+fn history_matches(body: &str, symbols: &[Symbol], ranges: &[Lines]) -> Vec<HistoryMatch> {
+    let mut matched = Vec::new();
+    for &hunk in ranges {
+        let possible: Vec<_> = symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, symbol)| {
+                symbol.site.lines.first <= hunk.last && hunk.first <= symbol.site.lines.last
+            })
+            .collect();
+        for &(ordinal, symbol) in &possible {
+            if !possible
+                .iter()
+                .any(|(_, other)| symbol.site != other.site && symbol.site.contains(other.site))
+            {
+                matched.push(HistoryMatch {
+                    ordinal,
+                    hunk,
+                    site: symbol.site,
+                    name: symbol.name.clone(),
+                    preview: prefix(symbol.site.text(body), 1600).into(),
+                    test: symbol.test,
+                });
+            }
+        }
+    }
+    matched
 }
 
 static PATH: LazyLock<Regex> = LazyLock::new(|| {

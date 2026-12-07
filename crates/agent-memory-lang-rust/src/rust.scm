@@ -6,6 +6,8 @@
 (mod_item name: (_) @name) @symbol.module
 (impl_item type: (_) @name) @symbol.impl
 (type_item name: (_) @name) @symbol.type
+(field_declaration name: (_) @name) @symbol.field
+(macro_definition name: (_) @name) @symbol.macro
 (const_item name: (_) @name) @symbol.constant
 (static_item name: (_) @name) @symbol.constant
 (line_comment (doc_comment)) @doc

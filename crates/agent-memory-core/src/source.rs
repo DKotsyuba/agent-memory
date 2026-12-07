@@ -87,6 +87,34 @@ pub struct Change {
     pub ranges: Vec<crate::reference::Lines>,
     /// Redacted historical blob, when locally available.
     pub body: Option<std::sync::Arc<str>>,
+    /// Cached declaration evidence when this source has already been parsed.
+    pub projection: Option<HistoryProjection>,
+}
+
+/// Source identity and exact syntax matches for immutable historical hunks.
+#[derive(Serialize, Deserialize)]
+pub struct HistoryProjection {
+    /// Digest of the redacted historical blob.
+    pub digest: [u8; 32],
+    /// Matches ordered by hunk and then declaration ordinal.
+    pub matches: Vec<HistoryMatch>,
+}
+
+/// A syntax declaration directly intersecting a historical hunk.
+#[derive(Serialize, Deserialize)]
+pub struct HistoryMatch {
+    /// Declaration ordinal at the historical revision.
+    pub ordinal: usize,
+    /// Original diff coordinates.
+    pub hunk: crate::reference::Lines,
+    /// Declaration coordinates.
+    pub site: crate::language::Site,
+    /// Source name at this revision.
+    pub name: String,
+    /// Redacted declaration excerpt.
+    pub preview: String,
+    /// Explicit test declaration.
+    pub test: bool,
 }
 
 /// Verified commit identity passed to a source's historical evidence reader.

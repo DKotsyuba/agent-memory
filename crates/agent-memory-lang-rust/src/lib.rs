@@ -51,6 +51,12 @@ impl LanguagePlugin for Rust {
             };
             let mut here = node.parent();
             while let Some(parent) = here {
+                if symbol.kind == "field" && matches!(parent.kind(), "struct_item" | "union_item") {
+                    symbol.owner = parent
+                        .child_by_field_name("name")
+                        .map(|name| text(name, source).into());
+                    break;
+                }
                 if matches!(parent.kind(), "impl_item" | "trait_item") {
                     symbol.owner = parent
                         .child_by_field_name("type")
@@ -63,10 +69,31 @@ impl LanguagePlugin for Rust {
                 }
                 here = parent.parent();
             }
-            if let Some(owner) = &symbol.owner {
+            if symbol.kind == "struct" {
                 symbol
                     .keys
-                    .push(Key("rust-method", format!("{owner}::{}", symbol.name)));
+                    .push(Key("rust-field-owner", symbol.name.clone()));
+            }
+            if let Some(owner) = &symbol.owner {
+                let namespace = if symbol.kind == "field" {
+                    "rust-field"
+                } else {
+                    "rust-method"
+                };
+                symbol
+                    .keys
+                    .push(Key(namespace, format!("{owner}::{}", symbol.name)));
+                if symbol.kind == "field" {
+                    for attr in attributes(node, source) {
+                        if attr.starts_with("#[serde")
+                            && let Some(alias) = serde_rename(attr)
+                        {
+                            symbol
+                                .keys
+                                .push(Key(namespace, format!("{owner}::{alias}")));
+                        }
+                    }
+                }
             }
             symbol.test = attributes(node, source)
                 .iter()
@@ -183,6 +210,55 @@ impl LanguagePlugin for Rust {
                     }
                 }
             }
+            "function_item" => {
+                if let Some(name) = node.child_by_field_name("name")
+                    && let Some(implementation) = node
+                        .parent()
+                        .and_then(|block| block.parent())
+                        .filter(|item| item.kind() == "impl_item")
+                    && let Some(trait_name) = implementation.child_by_field_name("trait")
+                {
+                    let target = format!(
+                        "{}::{}",
+                        compact(text(trait_name, source)),
+                        text(name, source)
+                    );
+                    if path_syntax(&target) {
+                        facts.links.push(Link::new(
+                            "implements",
+                            "rust-symbol",
+                            target,
+                            Site::from_node(name),
+                            0.96,
+                        ));
+                    }
+                }
+            }
+            "macro_invocation" => {
+                if let Some(name) = node.child_by_field_name("macro") {
+                    let path = compact(text(name, source));
+                    if path_syntax(&path) {
+                        facts.links.push(Link::new(
+                            "expands",
+                            "rust-macro",
+                            path,
+                            Site::from_node(name),
+                            0.95,
+                        ));
+                    }
+                }
+            }
+            "field_expression" | "field_initializer" => {
+                if let Some(target) = field_target(node, source, &facts.symbols) {
+                    facts.links.push(Link::new(
+                        "references",
+                        "rust-field",
+                        target,
+                        Site::from_node(node),
+                        0.91,
+                    ));
+                }
+            }
             "scoped_identifier" | "scoped_type_identifier" if !inside_path(node) => {
                 let target = compact(text(node, source));
                 if path_syntax(&target) {
@@ -250,6 +326,8 @@ impl LanguagePlugin for Rust {
 
     fn resolve(&self, cx: &Resolve<'_>, link: &Link) -> Vec<Target> {
         match link.namespace {
+            "rust-field" => resolve_field(cx, &link.target),
+            "rust-macro" => resolve_macro(cx, &link.target),
             "cargo-package" => package(cx, cx.file, &link.target, link.hint.as_deref())
                 .into_iter()
                 .collect(),
@@ -334,6 +412,99 @@ fn uses(node: Node<'_>, prefix: &str, source: &str, out: &mut Vec<Link>) {
             }
         }
     }
+}
+
+/// Keep literal, direction-independent Serde names attached to their declaration.
+fn serde_rename(attribute: &str) -> Option<&str> {
+    static RENAME: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"\brename\s*=\s*"([A-Za-z_][A-Za-z0-9_-]*)""#)
+            .unwrap_or_else(|error| panic!("checked serde field rename pattern: {error}"))
+    });
+    RENAME.captures(attribute)?.get(1).map(|name| name.as_str())
+}
+
+/// Resolve explicit field observations while leaving unknown receiver types unresolved.
+fn field_target(node: Node<'_>, source: &str, symbols: &[Symbol]) -> Option<String> {
+    let field = node.child_by_field_name("field")?;
+    let field = text(field, source);
+    if !path_syntax(field) || field.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let owner = if node.kind() == "field_initializer" {
+        let structure = node.parent()?.parent()?;
+        if structure.kind() != "struct_expression" {
+            return None;
+        }
+        type_name(text(structure.child_by_field_name("name")?, source))
+    } else {
+        if node.parent().is_some_and(|parent| {
+            matches!(parent.kind(), "call_expression" | "generic_function")
+                && parent.child_by_field_name("function") == Some(node)
+        }) {
+            return None;
+        }
+        let receiver = text(node.child_by_field_name("value")?, source);
+        if !path_syntax(receiver) || receiver.contains("::") {
+            return None;
+        }
+        let scope = symbols.iter().rev().find(|symbol| {
+            matches!(symbol.kind.as_str(), "function" | "method")
+                && symbol.site.contains(Site::from_node(node))
+        })?;
+        if receiver == "self" {
+            scope.owner.as_deref()?
+        } else {
+            type_name(receiver_type(scope.site.text(source), receiver)?)
+        }
+    };
+    (path_syntax(owner) && !owner.contains("::")).then(|| format!("{owner}::{field}"))
+}
+
+/// Scope a field link to the uniquely resolved declaration of its receiver type.
+fn resolve_field(cx: &Resolve<'_>, target: &str) -> Vec<Target> {
+    let Some((owner, field)) = target.rsplit_once("::") else {
+        return Vec::new();
+    };
+    let candidates = resolve_symbol(cx, owner);
+    let declarations: Vec<_> = cx
+        .catalog
+        .keyed(&Key("rust-field-owner", type_name(owner).into()))
+        .into_iter()
+        .filter(|target| candidates.contains(target))
+        .collect();
+    let [declared] = declarations.as_slice() else {
+        return Vec::new();
+    };
+    let Some(file) = cx.catalog.target_file(*declared) else {
+        return Vec::new();
+    };
+    cx.catalog
+        .keyed(&Key("rust-field", format!("{}::{field}", type_name(owner))))
+        .into_iter()
+        .filter(|target| cx.catalog.target_file(*target) == Some(file))
+        .collect()
+}
+
+/// Resolve a macro through normal imports and keep only concrete macro declarations.
+fn resolve_macro(cx: &Resolve<'_>, name: &str) -> Vec<Target> {
+    resolve_symbol(cx, name)
+        .into_iter()
+        .filter(|target| {
+            let Some(file) = cx.catalog.target_file(*target) else {
+                return false;
+            };
+            cx.catalog
+                .facts(file)
+                .symbols
+                .iter()
+                .filter(|symbol| symbol.kind == "macro")
+                .any(|symbol| {
+                    cx.catalog
+                        .symbols(file, &symbol.name, symbol.owner.as_deref())
+                        .contains(target)
+                })
+        })
+        .collect()
 }
 
 /// Avoid duplicate scopes and imports already handled by their outer syntax.
@@ -773,6 +944,50 @@ fn exported(
 
 #[cfg(test)]
 mod tests {
+    /// Capture concrete Rust edge evidence without assigning unknown receivers a type.
+    #[test]
+    fn typed_fields_traits_and_macro_sites() -> anyhow::Result<()> {
+        let source = r#"
+struct Packet {
+    #[serde(rename = "wire_status")]
+    status: u8,
+}
+trait Decode { fn decode(&self) -> u8; }
+macro_rules! identity { ($x:expr) => { $x } }
+impl Decode for Packet {
+    fn decode(&self) -> u8 { identity!(self.status) }
+}
+fn number(packet: Packet) -> u8 { packet.status }
+"#;
+        let facts = super::Rust.analyze(std::path::Path::new("example.rs"), source)?;
+        assert!(facts.symbols.iter().any(|symbol| {
+            symbol.kind == "field"
+                && symbol
+                    .keys
+                    .iter()
+                    .any(|key| key.0 == "rust-field" && key.1 == "Packet::wire_status")
+        }));
+        assert!(
+            facts
+                .links
+                .iter()
+                .any(|link| link.namespace == "rust-field" && link.target == "Packet::status")
+        );
+        assert!(
+            facts
+                .links
+                .iter()
+                .any(|link| link.kind == "implements" && link.target == "Decode::decode")
+        );
+        assert!(
+            facts
+                .links
+                .iter()
+                .any(|link| link.kind == "expands" && link.target == "identity")
+        );
+        Ok(())
+    }
+
     use super::*;
 
     /// Resolve grouped imports and keep doc, guard, and test ownership.

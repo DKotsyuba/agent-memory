@@ -3,7 +3,10 @@
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, fmt::Write as _};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write as _,
+};
 
 use super::{chains::locate, view::words};
 use crate::reference::{FileRef, Lines};
@@ -13,7 +16,7 @@ pub struct EvidenceSource {
     /// Source reference attached to each evidence window.
     pub reference: String,
     /// Full redacted text.
-    pub body: String,
+    pub body: std::sync::Arc<str>,
     /// Limit candidate hits to a selected declaration or range.
     pub range: Option<Lines>,
 }
@@ -65,6 +68,7 @@ pub fn evidence_pack(
 ) -> Result<EvidencePage> {
     let terms = words(query);
     let mut signature = Sha256::new();
+    signature.update(b"agent-memory/pack/v2\0");
     signature.update(query.as_bytes());
     for source in sources {
         signature.update([0]);
@@ -168,20 +172,48 @@ pub fn evidence_pack(
             .then(a.source.cmp(&b.source))
             .then(a.lines.cmp(&b.lines))
     });
+    // Combine overlapping fragments from separate refs on the same immutable file.
+    // Keep distinct long guards whole and let the existing shared budget decide what fits.
+    let keys: Vec<_> = sources
+        .iter()
+        .map(|source| {
+            FileRef::parse(&source.reference).map_or_else(
+                |_| source.reference.clone(),
+                |r| format!("{}@{}:{}", r.repo, r.rev, r.path),
+            )
+        })
+        .collect();
+    let mut merged: Vec<Window> = Vec::new();
+    let mut by_file = HashMap::<&str, Vec<usize>>::new();
+    for window in windows {
+        let known = by_file.entry(&keys[window.source]).or_default();
+        let same = known.iter().copied().find(|&at| {
+            let other = &merged[at];
+            let combined =
+                other.lines.last.max(window.lines.last) - other.lines.first.min(window.lines.first);
+            window.lines.first <= other.lines.last
+                && other.lines.first <= window.lines.last
+                && combined
+                    <= 120
+                        .max(other.lines.last - other.lines.first)
+                        .max(window.lines.last - window.lines.first)
+        });
+        if let Some(at) = same {
+            let other = &mut merged[at];
+            other.lines.first = other.lines.first.min(window.lines.first);
+            other.lines.last = other.lines.last.max(window.lines.last);
+        } else {
+            known.push(merged.len());
+            merged.push(window);
+        }
+    }
     let mut text = String::new();
-    let mut seen = HashSet::new();
     let mut stop = None;
     let reserve = 92;
-    ensure!(offset <= windows.len(), "invalid continuation offset");
-    for (index, window) in windows.into_iter().enumerate() {
+    ensure!(offset <= merged.len(), "invalid continuation offset");
+    for (index, window) in merged.into_iter().enumerate().skip(offset) {
         let source = &sources[window.source];
-        let key = FileRef::parse(&source.reference).map_or_else(
-            |_| source.reference.clone(),
-            |r| format!("{}@{}:{}", r.repo, r.rev, r.path),
-        );
-        if !seen.insert((key.clone(), window.lines.first, window.lines.last)) || index < offset {
-            continue;
-        }
+        let key = &keys[window.source];
         let mut block = format!("⟨{key}⟩ {}-{}\n", window.lines.first, window.lines.last);
         for (i, line) in source
             .body

@@ -2,6 +2,8 @@
 
 mod build;
 mod config;
+mod eval;
+mod history_cache;
 mod presentation;
 mod registry;
 mod resident;
@@ -156,6 +158,14 @@ enum Operation {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Evaluate search and evidence quality on verified gold references.
+    Eval {
+        /// JSON development dataset.
+        dataset: PathBuf,
+        /// Run lexical-only evaluation.
+        #[arg(long)]
+        bm25: bool,
+    },
     /// Show workspace coverage, snapshot revisions and on-disk index size.
     Status,
 }
@@ -236,6 +246,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
         };
         let removed = archive::forget(&tx, source, id)?;
         store::remove_meta(&tx, "refresh_stamp")?;
+        store::mark_generation(&tx)?;
         tx.commit()?;
         writeln!(out, "Forgot {removed} archived records for {id}")?;
         return Ok(());
@@ -310,6 +321,10 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 out.write_all(presentation::search(&result, false)?.as_bytes())?;
             }
         }
+        Operation::Eval { dataset, bm25 } => {
+            let client = registry::embedder(&embedding.provider, &redactor, bm25);
+            eval::run(out, &workspace, &redactor, client.as_deref(), &dataset)?;
+        }
         Operation::ImportPrototype { database } => {
             let count = registry::import_prototype(&workspace, &database, &redactor)?;
             writeln!(out, "Imported {count} prototype reports")?;
@@ -354,9 +369,8 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             let index = store::readable(&workspace.db).ok();
             render_show(
                 out,
-                &workspace,
                 index.as_ref(),
-                &redactor,
+                |r| registry::show(&workspace, r, &redactor).map(std::sync::Arc::<str>::from),
                 &reference,
                 query.as_deref(),
                 full,
@@ -377,15 +391,10 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
 }
 
 /// Render one exact source or archive reference for both CLI and MCP.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "The CLI and MCP share this rendering boundary"
-)]
 fn render_show(
     out: &mut impl Write,
-    workspace: &config::Workspace,
     index: Option<&rusqlite::Connection>,
-    redactor: &Redactor,
+    load: impl FnOnce(&str) -> Result<std::sync::Arc<str>>,
     reference: &str,
     query: Option<&str>,
     full: bool,
@@ -417,8 +426,24 @@ fn render_show(
         }
     } else {
         let parsed = FileRef::parse(&reference)?;
-        let body = registry::show(workspace, &reference, redactor)?;
-        let bounds = if full { None } else { range.or(parsed.lines) };
+        let body = load(&reference)?;
+        let bounds = if full {
+            None
+        } else {
+            range.or_else(|| {
+                parsed.lines.map(|lines| {
+                    // Very small indexed fragments need surrounding source context.
+                    if query.is_some() && lines.last - lines.first < 3 {
+                        Lines {
+                            first: lines.first.saturating_sub(3).max(1),
+                            last: lines.last.saturating_add(3),
+                        }
+                    } else {
+                        lines
+                    }
+                })
+            })
+        };
         write_source(out, &body, query, bounds, full)?;
         if let Some(conn) = index {
             let rev: Option<String> = if parsed.rev == "origin/main" {
@@ -558,13 +583,27 @@ fn evidence_sources(
     redactor: &Redactor,
     references: &[String],
 ) -> Result<Vec<graph::EvidenceSource>> {
+    evidence_sources_cached(
+        workspace,
+        conn,
+        redactor,
+        references,
+        &mut SourceCache::default(),
+    )
+}
+
+/// Resolve pack references with a bounded cache of immutable source files.
+fn evidence_sources_cached(
+    workspace: &config::Workspace,
+    conn: &rusqlite::Connection,
+    redactor: &Redactor,
+    references: &[String],
+    blobs: &mut SourceCache,
+) -> Result<Vec<graph::EvidenceSource>> {
     let labels = Labels::from_snapshot(conn)?;
-    let mut blobs = std::collections::BTreeMap::new();
     references
         .iter()
-        .map(|reference| {
-            evidence_with_labels(workspace, conn, redactor, reference, &labels, &mut blobs)
-        })
+        .map(|reference| evidence_with_labels(workspace, conn, redactor, reference, &labels, blobs))
         .collect()
 }
 
@@ -581,8 +620,53 @@ fn evidence_source(
         redactor,
         reference,
         &labels,
-        &mut std::collections::BTreeMap::new(),
+        &mut SourceCache::default(),
     )
+}
+
+/// Share completed Git reads across evidence tools within a workspace reader.
+#[derive(Default)]
+struct SourceCache {
+    entries: std::collections::VecDeque<(String, std::sync::Arc<str>)>,
+    bytes: usize,
+}
+
+impl SourceCache {
+    fn load(
+        &mut self,
+        workspace: &config::Workspace,
+        redactor: &Redactor,
+        reference: &str,
+    ) -> Result<std::sync::Arc<str>> {
+        let parsed = FileRef::parse(reference)?;
+        // A short hash can become ambiguous when the object store grows.
+        if parsed.rev.len() < 40 {
+            return Ok(registry::show(workspace, reference, redactor)?.into());
+        }
+        let key = FileRef {
+            lines: None,
+            part: None,
+            ..parsed
+        }
+        .to_string();
+        if let Some(at) = self.entries.iter().position(|(file, _)| file == &key)
+            && let Some(entry) = self.entries.remove(at)
+        {
+            let body = entry.1.clone();
+            self.entries.push_back(entry);
+            return Ok(body);
+        }
+        let body: std::sync::Arc<str> = registry::show(workspace, &key, redactor)?.into();
+        while self.bytes + body.len() > 8 * 1024 * 1024 || self.entries.len() >= 64 {
+            let Some((_, old)) = self.entries.pop_front() else {
+                break;
+            };
+            self.bytes -= old.len();
+        }
+        self.bytes += body.len();
+        self.entries.push_back((key, body.clone()));
+        Ok(body)
+    }
 }
 
 /// Read each immutable source blob once per pack even when several hops share a file.
@@ -592,33 +676,21 @@ fn evidence_with_labels(
     redactor: &Redactor,
     reference: &str,
     labels: &Labels,
-    blobs: &mut std::collections::BTreeMap<String, String>,
+    blobs: &mut SourceCache,
 ) -> Result<graph::EvidenceSource> {
     let pinned = labels.pin(reference);
     let (body, range) = if let Ok(parsed) = FileRef::parse(&pinned) {
-        let key = FileRef {
-            lines: None,
-            part: None,
-            ..parsed
-        }
-        .to_string();
-        let body = match blobs.entry(key) {
-            std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                let body = registry::show(workspace, entry.key(), redactor)?;
-                entry.insert(body).clone()
-            }
-        };
-        (body, parsed.lines)
+        (blobs.load(workspace, redactor, &pinned)?, parsed.lines)
     } else if let Some(record) =
         archive::get(conn, RecordSource::from_reference(reference), reference)?
     {
-        (record.body.to_string(), None)
+        (record.body, None)
     } else {
         (
             store::by_ref(conn, reference)?
                 .context("evidence ref is not indexed")?
-                .body,
+                .body
+                .into(),
             None,
         )
     };

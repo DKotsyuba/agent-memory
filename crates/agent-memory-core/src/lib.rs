@@ -8,6 +8,7 @@ pub mod graph;
 pub mod language;
 mod packed;
 pub mod protocol;
+pub mod query_cache;
 pub mod redact;
 pub mod reference;
 pub mod refresh;
