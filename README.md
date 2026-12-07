@@ -148,14 +148,23 @@ Configure `agent-memory mcp` as a stdio MCP server. The five read tools are
 `memory_status`. Each accepts an optional `workspace`, `cwd`, or continuation
 `cursor`. Workspace selection uses an explicit name first, then an unambiguous
 MCP root or the caller's working directory. Supply the returned cursor with the
-same arguments to continue. A changed result can invalidate a cursor.
+same arguments to continue, or copy `structuredContent.next_arguments` directly
+into the same tool. A changed result can invalidate a cursor.
 `memory_show` defaults to focused evidence and grouped links. Supply `query`
 to select relevant lines. Use it with `full: true` to look for evidence across
 the full source. An explicit reference range always limits a full MCP show.
-`memory_pack` clamps budgets above the MCP ceiling and returns a continuation
-if more evidence remains.
-Default search prints the best chain first and keeps ordinary five-hit responses
-within 3 KiB. Every MCP text response is capped at 8 KiB.
+`memory_pack` defaults to 6 KiB and clamps larger requests to the 8 KiB MCP
+ceiling. Explicit refs get first-page slots before the remaining windows fill
+the page. Coverage identifies refs that lack query evidence on that page.
+Default packs excerpt unusually long lines. A budget above 6 KiB can continue
+the full lines, and every window carries a ref for an exact read.
+Copy decorated or bare refs from any tool. Pack headings include the exact
+line range and work in show and trace.
+
+MCP search leads with numbered source lines for the first three hits when
+available and suggests one copyable multi-ref pack. It shows a boundary only
+when the graph records a verified cross-layer hop. The default focused show
+labels omitted ranges and lists at most three navigable links.
 
 The socket defaults to `$XDG_RUNTIME_DIR/agent-memory/memory.sock`. With no
 runtime directory it uses the user's state directory. By default, the socket
@@ -239,7 +248,7 @@ prefix to `run.workdirs` in older family configs to cover this product's work.
 
 ### Release bundle
 
-`cargo xtask package --out NEW_DIRECTORY` builds version 0.4.0 and verifies the
+`cargo xtask package --out NEW_DIRECTORY` builds version 0.5.0 and verifies the
 family bundle under `NEW_DIRECTORY/release/`. The outer directory contains the
 user and system unit templates, service configuration, README, and changelog.
 A package from a modified worktree carries a `LOCAL-BUILD.txt` marker. Its

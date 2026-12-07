@@ -29,6 +29,9 @@ pub const VERSION: u32 = 1;
 /// The family MCP text ceiling, including continuation instructions.
 pub const MAX_TEXT: usize = agent_mcp_presentation::MAX_TEXT_BYTES;
 
+/// Default budget for a focused multi-source evidence page.
+pub const DEFAULT_PACK_BYTES: usize = 6 * 1024;
+
 /// Index selection by configured workspace name or caller directory.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Selection {
@@ -420,16 +423,43 @@ impl Memory {
                 selection.cwd = Some(self.cwd.clone());
             }
         }
-        let result = (self.backend)(Request {
+        let request = Request {
             version: VERSION,
             selection,
             cursor,
             method,
-        })
-        .await
-        .and_then(Page::render);
+        };
+        let result = (self.backend)(request.clone()).await.and_then(|page| {
+            let continuation = page
+                .cursor
+                .clone()
+                .map(|cursor| {
+                    let mut next = serde_json::to_value(&request.method)?;
+                    let mut arguments = next
+                        .get_mut("arguments")
+                        .map(serde_json::Value::take)
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    if let Some(fields) = arguments.as_object_mut() {
+                        fields.retain(|_, value| !value.is_null());
+                    }
+                    arguments["cursor"] = cursor.into();
+                    // Reuse the resolved workspace selection and every original tool argument.
+                    if let Some(workspace) = &request.selection.workspace {
+                        arguments["workspace"] = workspace.clone().into();
+                    } else if let Some(cwd) = &request.selection.cwd {
+                        arguments["cwd"] = serde_json::to_value(cwd)?;
+                    }
+                    Ok::<_, serde_json::Error>(serde_json::json!({"next_arguments":arguments}))
+                })
+                .transpose()?;
+            Ok((page.render()?, continuation))
+        });
         Ok(match result {
-            Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+            Ok((text, continuation)) => {
+                let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
+                result.structured_content = continuation;
+                result
+            }
             Err(error) => {
                 eprintln!("agent-memory MCP request failed: {error:#}");
                 let message = error
@@ -475,26 +505,26 @@ impl ServerHandler for Memory {
         Ok(ListToolsResult::with_all_items(vec![
             definition(
                 "memory_search",
-                "Search workspace sources and archived reports.",
+                "Find evidence (5 hits by default). Read inline lines first, then pack multiple refs in one call.",
                 &["query"],
                 json!({
-                    "query":{"type":"string"}, "k":{"type":"integer","minimum":1,"maximum":20}, "graph":{"type":"boolean"}
+                    "query":{"type":"string"}, "k":{"type":"integer","minimum":1,"maximum":20,"default":5}, "graph":{"type":"boolean","default":true}
                 }),
             ),
             definition(
                 "memory_show",
-                "Read committed or archived source evidence.",
+                "Read one ref or exact line range. Omit full for focused evidence. Full with query searches the full requested range.",
                 &["reference"],
                 json!({
-                    "reference":{"type":"string"}, "query":{"type":"string"}, "full":{"type":"boolean"}
+                    "reference":{"type":"string"}, "query":{"type":"string"}, "full":{"type":"boolean","default":false}
                 }),
             ),
             definition(
                 "memory_pack",
-                "Pack query-focused evidence across references.",
+                "Read several refs at once. Budget is in bytes, defaults to 6144, and is capped at 8192. Repeat next_arguments as returned.",
                 &["refs", "query"],
                 json!({
-                    "refs":{"type":"array","items":{"type":"string"}}, "query":{"type":"string"}, "budget":{"type":"integer"}
+                    "refs":{"type":"array","items":{"type":"string"}}, "query":{"type":"string"}, "budget":{"type":"integer","minimum":128,"default":DEFAULT_PACK_BYTES}
                 }),
             ),
             definition(
@@ -502,7 +532,7 @@ impl ServerHandler for Memory {
                 "Trace typed graph hops from a reference.",
                 &["reference"],
                 json!({
-                    "reference":{"type":"string"}, "query":{"type":"string"}, "depth":{"type":"integer","minimum":1,"maximum":6}
+                    "reference":{"type":"string"}, "query":{"type":"string"}, "depth":{"type":"integer","minimum":1,"maximum":6,"default":4}
                 }),
             ),
             definition(

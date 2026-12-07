@@ -35,26 +35,32 @@ pub fn pack_refs(values: &[String]) -> Vec<String> {
     values
         .iter()
         .flat_map(|value| {
-            if value.contains('⟨') {
+            let copied = crate::reference::normalize_copy(value);
+            if crate::reference::openable(&copied) {
+                vec![copied.into_owned()]
+            } else if value.contains('⟨') {
                 value
                     .split('⟨')
                     .skip(1)
-                    .filter_map(|piece| piece.split_once('⟩').map(|(r, _)| r))
-                    .collect::<Vec<_>>()
+                    .filter_map(|piece| piece.split_once('⟩').map(|(r, _)| r.to_owned()))
+                    .collect()
             } else {
-                value.split(',').map(str::trim).collect::<Vec<_>>()
+                value
+                    .split(',')
+                    .map(|part| part.trim().to_owned())
+                    .collect()
             }
         })
-        .filter(|r| !r.is_empty() && seen.insert(*r))
+        .filter(|reference| !reference.is_empty() && seen.insert(reference.clone()))
         .take(20)
-        .map(str::to_owned)
         .collect()
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Window {
     source: usize,
     lines: Lines,
+    center: usize,
     score: f64,
 }
 
@@ -78,9 +84,24 @@ pub fn evidence_pack(
     budget: usize,
     cursor: Option<&str>,
 ) -> Result<EvidencePage> {
+    evidence_pack_prioritized(conn, sources, query, budget, 0, cursor)
+}
+
+/// Allocate the first evidence page across explicit refs before spending on other windows.
+pub fn evidence_pack_prioritized(
+    conn: &Connection,
+    sources: &[EvidenceSource],
+    query: &str,
+    budget: usize,
+    explicit: usize,
+    cursor: Option<&str>,
+) -> Result<EvidencePage> {
+    let explicit = explicit.min(sources.len());
     let terms = words(query);
     let mut signature = Sha256::new();
-    signature.update(b"agent-memory/pack/v4\0");
+    signature.update(b"agent-memory/pack/v5\0");
+    signature.update(budget.to_le_bytes());
+    signature.update(explicit.to_le_bytes());
     signature.update(query.as_bytes());
     for source in sources {
         signature.update([0]);
@@ -158,6 +179,7 @@ pub fn evidence_pack(
             candidates.push(Window {
                 source: i,
                 lines,
+                center: line,
                 score,
             });
         }
@@ -168,6 +190,7 @@ pub fn evidence_pack(
                     first: lo,
                     last: if whole { hi } else { (lo + 6).min(hi) },
                 },
+                center: lo,
                 score: 0.0,
             });
         }
@@ -201,7 +224,12 @@ pub fn evidence_pack(
     let keys: Vec<_> = sources
         .iter()
         .map(|source| {
-            FileRef::parse(&source.reference).map_or_else(
+            let canonical = if explicit > 0 {
+                labels.canonical(&source.reference)
+            } else {
+                source.reference.clone()
+            };
+            FileRef::parse(&canonical).map_or_else(
                 |_| source.reference.clone(),
                 |r| format!("{}@{}:{}", r.repo, r.rev, r.path),
             )
@@ -233,47 +261,247 @@ pub fn evidence_pack(
     }
     let mut text = String::new();
     let mut stop = None;
-    // Include the separator, numeric positions, digest and cursor instruction.
-    let limit = budget - 100;
+    // Keep room for the continuation and the shorter first-page coverage line.
+    let limit = budget
+        - if explicit > 0 && budget >= 512 {
+            220
+        } else {
+            100
+        };
+    // Keep dense default pages from spending their budget on one minified or generated
+    // line. An explicit larger budget continues full text without clipping.
+    let excerpts = (explicit > 0 && budget <= 6 * 1024).then_some(&terms);
+    let mut prepared: Vec<_> = merged
+        .into_iter()
+        .map(|window| {
+            let block = render_window(sources, &keys, &window, explicit > 0, excerpts);
+            (window, block)
+        })
+        .collect();
+    if explicit > 0 {
+        prepared = first_page_order(prepared, sources, &keys, explicit, limit, excerpts);
+    }
     ensure!(
-        offset < merged.len() || (offset == merged.len() && start == 0),
+        offset < prepared.len() || (offset == prepared.len() && start == 0),
         PackCursorError
     );
-    for (index, window) in merged.into_iter().enumerate().skip(offset) {
-        let source = &sources[window.source];
-        let key = &keys[window.source];
-        let mut block = format!("⟨{key}⟩ {}-{}\n", window.lines.first, window.lines.last);
-        for (i, line) in source
-            .body
-            .lines()
-            .enumerate()
-            .skip(window.lines.first - 1)
-            .take(window.lines.last - window.lines.first + 1)
-        {
-            let _ = writeln!(block, "{:>5}  {line}", i + 1);
-        }
-        block.push('\n');
+    let mut covered = vec![false; explicit];
+    for (index, (window, block)) in prepared.into_iter().enumerate().skip(offset) {
         let byte = if index == offset { start } else { 0 };
         let block = block.get(byte..).ok_or(PackCursorError)?;
         if text.len() + block.len() > limit {
-            if text.is_empty() {
-                // A window can exceed even the maximum MCP page. Keep exact source
-                // line boundaries where possible and split a single long line by UTF-8 bytes.
-                let prefix = crate::chunk::prefix(block, limit);
-                let end = prefix.rfind('\n').map_or(prefix.len(), |at| at + 1);
-                text.push_str(&prefix[..end]);
-                stop = Some((index, byte + end));
+            let room = limit - text.len();
+            let prefix = crate::chunk::prefix(block, room);
+            let line_end = prefix.rfind('\n').map_or(0, |at| at + 1);
+            let end = if text.is_empty() {
+                if line_end > 0 { line_end } else { prefix.len() }
+            } else if explicit > 0 && room >= 160 && prefix[..line_end].lines().count() >= 3 {
+                // Add a partial window only after all whole windows that fit were considered.
+                line_end
             } else {
-                stop = Some((index, byte));
-            }
+                0
+            };
+            text.push_str(&prefix[..end]);
+            stop = Some((index, byte + end));
             break;
         }
         text.push_str(block);
+        if window.score > 0.0 && byte == 0 {
+            for (i, present) in covered.iter_mut().enumerate() {
+                *present |= covers(sources, &keys, &window, i);
+            }
+        }
+    }
+    if explicit > 0 && budget >= 512 {
+        let count = covered.iter().filter(|present| **present).count();
+        let missing: Vec<_> = covered
+            .iter()
+            .enumerate()
+            .filter(|(_, present)| !**present)
+            .map(|(i, _)| (i + 1).to_string())
+            .collect();
+        let _ = write!(
+            text,
+            "Coverage {count}/{explicit} requested refs on this page"
+        );
+        if !missing.is_empty() {
+            let _ = write!(
+                text,
+                "; missing query evidence for refs {}",
+                missing.join(",")
+            );
+        }
+        text.push_str(".\n");
     }
     Ok(EvidencePage {
         text,
         next: stop.map(|(index, byte)| format!("{index}.{byte}:{signature}")),
     })
+}
+
+/// Keep complete short windows and leave any oversized remainders for continuation.
+fn first_page_order(
+    mut available: Vec<(Window, String)>,
+    sources: &[EvidenceSource],
+    keys: &[String],
+    explicit: usize,
+    limit: usize,
+    excerpts: Option<&std::collections::BTreeSet<String>>,
+) -> Vec<(Window, String)> {
+    let count = explicit.min(5);
+    let slice = limit / count;
+    let mut first: Vec<(Window, String)> = Vec::new();
+    let mut rest = Vec::new();
+    for facet in 0..count {
+        if first
+            .iter()
+            .any(|(window, _)| covers(sources, keys, window, facet))
+        {
+            continue;
+        }
+        let Some(index) = available
+            .iter()
+            .position(|(window, _)| covers(sources, keys, window, facet))
+        else {
+            continue;
+        };
+        let (window, block) = available.remove(index);
+        if block.len() <= slice || (count == 1 && block.len() <= limit) {
+            first.push((window, block));
+            continue;
+        }
+        let mut focus = window;
+        focus.lines = Lines {
+            first: window.center,
+            last: window.center,
+        };
+        let mut excerpt = render_window(sources, keys, &focus, true, excerpts);
+        if excerpt.len() > slice {
+            available.insert(index, (window, block));
+            continue;
+        }
+        let centered = Window {
+            lines: Lines {
+                first: window.center.saturating_sub(2).max(window.lines.first),
+                last: window.center.saturating_add(2).min(window.lines.last),
+            },
+            ..focus
+        };
+        let context = render_window(sources, keys, &centered, true, excerpts);
+        if context.len() <= slice {
+            focus = centered;
+            excerpt = context;
+        }
+        first.push((focus, excerpt));
+        if window.lines.first < focus.lines.first {
+            let before = Window {
+                lines: Lines {
+                    last: focus.lines.first - 1,
+                    ..window.lines
+                },
+                ..window
+            };
+            rest.push((
+                before,
+                render_window(sources, keys, &before, true, excerpts),
+            ));
+        }
+        if window.lines.last > focus.lines.last {
+            let after = Window {
+                lines: Lines {
+                    first: focus.lines.last + 1,
+                    ..window.lines
+                },
+                ..window
+            };
+            rest.push((after, render_window(sources, keys, &after, true, excerpts)));
+        }
+    }
+    let mut used: usize = first.iter().map(|(_, block)| block.len()).sum();
+    let mut deferred = Vec::new();
+    for value in available.into_iter().chain(rest) {
+        if used + value.1.len() <= limit {
+            used += value.1.len();
+            first.push(value);
+        } else {
+            deferred.push(value);
+        }
+    }
+    first.extend(deferred);
+    first
+}
+
+fn covers(sources: &[EvidenceSource], keys: &[String], window: &Window, facet: usize) -> bool {
+    window.source == facet
+        || (keys[facet] == keys[window.source]
+            && sources[facet].range.is_some_and(|range| {
+                window.lines.first <= range.last && range.first <= window.lines.last
+            }))
+}
+
+fn render_window(
+    sources: &[EvidenceSource],
+    keys: &[String],
+    window: &Window,
+    exact_heading: bool,
+    excerpts: Option<&std::collections::BTreeSet<String>>,
+) -> String {
+    let key = &keys[window.source];
+    let mut block = if !exact_heading {
+        format!("⟨{key}⟩ {}-{}\n", window.lines.first, window.lines.last)
+    } else if FileRef::parse(key).is_ok() {
+        format!("⟨{key}:{}-{}⟩\n", window.lines.first, window.lines.last)
+    } else {
+        format!("⟨{key}⟩\n")
+    };
+    let rows = sources[window.source]
+        .body
+        .lines()
+        .enumerate()
+        .skip(window.lines.first - 1)
+        .take(window.lines.last - window.lines.first + 1);
+    let common_indent = if excerpts.is_some() {
+        rows.clone()
+            .filter(|(_, line)| !line.trim().is_empty())
+            .map(|(_, line)| line.as_bytes().iter().take_while(|&&ch| ch == b' ').count())
+            .min()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    for (i, line) in rows {
+        let line = line.get(common_indent..).unwrap_or(line);
+        if excerpts.is_some() {
+            let _ = write!(block, "{}  ", i + 1);
+        } else {
+            let _ = write!(block, "{:>5}  ", i + 1);
+        }
+        if let Some(terms) = excerpts.filter(|_| line.len() > 244) {
+            let lower = line.to_ascii_lowercase();
+            let at = terms
+                .iter()
+                .filter_map(|term| lower.find(term.as_str()))
+                .min()
+                .unwrap_or(0);
+            let mut start = at.saturating_sub(36);
+            while !line.is_char_boundary(start) {
+                start += 1;
+            }
+            let relevant = crate::chunk::prefix(&line[start..], 236);
+            if start > 0 {
+                block.push_str("… ");
+            }
+            block.push_str(relevant);
+            if start + relevant.len() < line.len() {
+                block.push_str(" …");
+            }
+        } else {
+            block.push_str(line);
+        }
+        block.push('\n');
+    }
+    block.push('\n');
+    block
 }
 
 /// Expand a narrow excerpt to a short enclosing executable declaration.
@@ -343,6 +571,33 @@ fn guard_ranges(conn: &Connection, reference: &str) -> Result<Vec<Lines>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_pack_page_covers_explicit_refs_before_a_large_window() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let conn = crate::store::writable(&dir.path().join("evidence.sqlite"))?;
+        let source = |name, body: String| EvidenceSource {
+            reference: format!("demo@abcdef123456:{name}.rs"),
+            body: body.into(),
+            range: None,
+        };
+        let sources = [
+            source("first", format!("quota rejected\n{}\n", "x".repeat(9000))),
+            source("second", "voter quota limit\n".into()),
+            source("branch", "quota fallback is explicit\n".into()),
+            source("optional", format!("quota limit {}\n", "x".repeat(20000))),
+            source("fitting", "quota short constant\n".into()),
+        ];
+        let page = evidence_pack_prioritized(&conn, &sources, "quota", 8192, 3, None)?;
+        assert!(page.text.contains("quota rejected"));
+        assert!(page.text.contains("voter quota limit"));
+        assert!(page.text.contains("quota fallback"));
+        assert!(page.text.contains("quota short constant"));
+        assert!(page.text.contains("Coverage 3/3"));
+        assert!(page.text.contains("⟨demo@abcdef123456:first.rs:1-1⟩"));
+        assert!(page.next.is_some());
+        Ok(())
+    }
 
     /// Resolve scope from the same commit as the supplied origin/main body.
     #[test]

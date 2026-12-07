@@ -13,7 +13,8 @@ pub use index::{
     ChunkLinks, index, index_with_protocols, index_with_ready_chunks, project_history,
 };
 pub use pack::{
-    EvidencePage, EvidenceSource, PackCursorError, evidence_pack, evidence_scope, pack_refs,
+    EvidencePage, EvidenceSource, PackCursorError, evidence_pack, evidence_pack_prioritized,
+    evidence_scope, pack_refs,
 };
 pub use publication::GraphDelta;
 pub(crate) use view::{Neighborhoods, related_cached};

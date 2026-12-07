@@ -88,6 +88,43 @@ impl fmt::Display for FileRef<'_> {
     }
 }
 
+/// Normalize a single copied evidence ref, including the legacy pack heading.
+pub fn normalize_copy(text: &str) -> std::borrow::Cow<'_, str> {
+    let text = text.trim();
+    let Some((inner, suffix)) = text.strip_prefix('⟨').and_then(|s| s.split_once('⟩')) else {
+        return text.into();
+    };
+    if suffix.trim().is_empty() {
+        return inner.into();
+    }
+    if let Ok(file) = FileRef::parse(inner)
+        && let Ok(lines) = suffix.trim().parse()
+    {
+        return FileRef {
+            lines: Some(lines),
+            part: None,
+            ..file
+        }
+        .to_string()
+        .into();
+    }
+    text.into()
+}
+
+/// Identify refs with real source rather than unresolved or external graph vertices.
+pub fn openable(reference: &str) -> bool {
+    if FileRef::parse(reference).is_ok() {
+        return true;
+    }
+    let base = reference
+        .split_once('#')
+        .map_or(reference, |(base, _)| base);
+    if let Some((repo, oid)) = base.split_once('@') {
+        return valid_repo(repo) && valid_oid(oid, 7);
+    }
+    (base.starts_with("ag-") || base.starts_with("pool-")) && crate::archive::valid_id(base)
+}
+
 /// Check the repository-name subset used in refs.
 pub fn valid_repo(name: &str) -> bool {
     !matches!(name, "" | "." | "..")
@@ -111,6 +148,20 @@ pub fn valid_oid(oid: &str, minimum: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn copied_refs_preserve_the_exact_range() {
+        let path = "agent-run@abcdef123456:src/lib.rs";
+        assert_eq!(
+            normalize_copy(&format!("⟨{path}⟩ 150-155")),
+            format!("{path}:150-155")
+        );
+        assert_eq!(
+            normalize_copy(&format!(" ⟨{path}:2-7⟩ ")),
+            format!("{path}:2-7")
+        );
+        assert!(!openable("external:rust-use:std::sync"));
+    }
 
     /// Round-trip a path with spaces and reject traversal, revision expressions and bad coordinates.
     #[test]
@@ -160,11 +211,29 @@ impl Labels {
 
     /// Reopen a displayed main alias at the revision used to build the index.
     pub fn pin(&self, reference: &str) -> String {
-        if let Ok(file) = FileRef::parse(reference)
-            && file.rev == "origin/main"
-            && let Some(rev) = self.primary.get(file.repo)
-        {
-            return FileRef { rev, ..file }.to_string();
+        if let Ok(file) = FileRef::parse(reference) {
+            if file.rev == "origin/main" {
+                if let Some(rev) = self.primary.get(file.repo) {
+                    return FileRef { rev, ..file }.to_string();
+                }
+            } else if file.rev.len() < 40 {
+                let mut candidates = self
+                    .primary
+                    .get(file.repo)
+                    .into_iter()
+                    .chain(
+                        self.worktrees
+                            .get(file.repo)
+                            .into_iter()
+                            .flat_map(|m| m.keys()),
+                    )
+                    .filter(|rev| rev.starts_with(file.rev));
+                if let Some(rev) = candidates.next()
+                    && candidates.all(|other| other == rev)
+                {
+                    return FileRef { rev, ..file }.to_string();
+                }
+            }
         }
         reference.into()
     }
@@ -218,6 +287,20 @@ impl Labels {
         }
 
         reference.into()
+    }
+
+    /// Freeze a displayed file ref to the indexed revision for copy and replay.
+    pub fn canonical(&self, reference: &str) -> String {
+        let pinned = self.pin(reference);
+        if let Ok(file) = FileRef::parse(&pinned) {
+            return FileRef {
+                rev: short(file.rev),
+                part: None,
+                ..file
+            }
+            .to_string();
+        }
+        self.display(reference)
     }
 
     /// Shorten refs embedded in evidence without changing the surrounding rule text.

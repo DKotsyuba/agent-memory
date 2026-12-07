@@ -480,9 +480,12 @@ impl Evaluation<'_> {
                         .load(self.workspace, Some(self.conn), self.redactor, r)
                 },
                 seed,
-                Some(&row.question),
-                false,
-                None,
+                crate::ShowOptions {
+                    query: Some(&row.question),
+                    full: false,
+                    range: None,
+                    compact: false,
+                },
             )?;
             let shown = crate::resident::paginate(String::from_utf8(text)?, None)?.text;
             self.record("show", started);
@@ -496,6 +499,7 @@ impl Evaluation<'_> {
                 self.conn,
                 crate::pack_reference_order(&inputs),
                 &self.redactor.text(&row.question),
+                false,
             )?;
             let sources = crate::evidence_sources_cached(
                 self.workspace,

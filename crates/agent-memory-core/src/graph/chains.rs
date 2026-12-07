@@ -123,7 +123,12 @@ const BEAM: usize = 6;
 const FILE_VISITS: usize = 4;
 
 /// Attach directly referenced constants and a topical contract's other endpoint to an evidence pack.
-pub fn evidence_dependencies(conn: &Connection, refs: &[&str], query: &str) -> Result<Vec<String>> {
+pub fn evidence_dependencies(
+    conn: &Connection,
+    refs: &[&str],
+    query: &str,
+    include_predicates: bool,
+) -> Result<Vec<String>> {
     let intent = Intent::new(query);
     if intent.topics.is_empty() {
         return Ok(Vec::new());
@@ -142,6 +147,15 @@ pub fn evidence_dependencies(conn: &Connection, refs: &[&str], query: &str) -> R
                     intent.contract_fit(key, &item.evidence)
                 } else if item.edge == "references" && item.title.ends_with("(constant)") {
                     1.0 + intent.overlap(&item.title) as f64
+                } else if include_predicates
+                    && item.edge == "calls"
+                    && item.title.split(['(', ' ']).next().is_some_and(|name| {
+                        ["is_", "has_", "can_", "should_", "validate_", "check_"]
+                            .iter()
+                            .any(|prefix| name.starts_with(prefix))
+                    })
+                {
+                    intent.overlap(&item.title) as f64
                 } else {
                     return None;
                 };

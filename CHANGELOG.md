@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.5.0
+
+- Lead MCP search with numbered evidence and suggest one copyable multi-ref pack.
+- Accept decorated and pack-heading refs, and keep focused show and navigation compact.
+- Give explicit pack refs first-page evidence, flag uncovered refs, and return continuation arguments with the original options.
+
 ## 0.4.0
 
 - Archive redacted Run briefs, orchestrator messages, agent prose and verified final answers. Resume from published transcript cursors.

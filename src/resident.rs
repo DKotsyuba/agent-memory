@@ -932,30 +932,44 @@ fn render<'a>(
                     "Lexical fallback. The query embedding was unavailable."
                 )?;
             }
-            text.extend_from_slice(crate::presentation::search(&result, true)?.as_bytes());
+            text.extend_from_slice(
+                crate::presentation::evidence_search(
+                    &result,
+                    &redactor.text(&args.query),
+                    search.labels(),
+                )?
+                .as_bytes(),
+            );
         }
         Method::Show(args) => {
             validate_reference(&args.reference)?;
             if let Some(query) = args.query.as_deref() {
                 validate_query(query, false)?;
             }
+            let reference = agent_memory_core::reference::normalize_copy(&args.reference);
             let full = args.full.unwrap_or(false);
-            let range = if full {
-                agent_memory_core::reference::FileRef::parse(&args.reference)
+            let range = if full || args.query.is_none() {
+                agent_memory_core::reference::FileRef::parse(&reference)
                     .ok()
                     .and_then(|file| file.lines)
             } else {
                 None
             };
-            let query = args.query.as_deref().or((!full).then_some(""));
+            let query = args
+                .query
+                .as_deref()
+                .or((!full && range.is_none()).then_some(""));
             crate::render_show(
                 &mut text,
                 Some(conn),
                 |r| backend.blobs.load(workspace, Some(conn), redactor, r),
-                &args.reference,
-                query,
-                full,
-                range,
+                &reference,
+                crate::ShowOptions {
+                    query,
+                    full,
+                    range,
+                    compact: !full,
+                },
             )
             .context(ResidentError::Reference)?;
         }
@@ -984,27 +998,39 @@ fn render<'a>(
             );
             validate_query(&args.query, true)?;
             let ceiling = MAX_TEXT as u64;
-            let budget = args.budget.unwrap_or(ceiling).min(ceiling) as usize;
+            let budget = args
+                .budget
+                .unwrap_or(agent_memory_mcp::DEFAULT_PACK_BYTES as u64)
+                .min(ceiling) as usize;
             ensure!(budget >= 128, ResidentError::Budget);
             let refs = crate::pack_reference_order(&args.refs);
             ensure!(!refs.is_empty(), ResidentError::References);
-            for reference in &refs {
-                validate_reference(reference).context(ResidentError::References)?;
-            }
+            let refs: Vec<_> = refs
+                .into_iter()
+                .filter(|reference| agent_memory_core::reference::openable(reference))
+                .collect();
+            ensure!(!refs.is_empty(), ResidentError::References);
+            let explicit = refs.len();
             let query = redactor.text(&args.query);
-            let refs = crate::pack_sources(conn, refs, &query)?;
+            let refs = crate::pack_sources(conn, refs, &query, true)?;
             let sources =
                 crate::evidence_sources_cached(workspace, conn, redactor, &refs, backend.blobs)
                     .context(ResidentError::References)?;
-            let page =
-                graph::evidence_pack(conn, &sources, &query, budget, request.cursor.as_deref())
-                    .map_err(|error| {
-                        if error.is::<graph::PackCursorError>() {
-                            error.context(ResidentError::Cursor)
-                        } else {
-                            error
-                        }
-                    })?;
+            let page = graph::evidence_pack_prioritized(
+                conn,
+                &sources,
+                &query,
+                budget,
+                explicit,
+                request.cursor.as_deref(),
+            )
+            .map_err(|error| {
+                if error.is::<graph::PackCursorError>() {
+                    error.context(ResidentError::Cursor)
+                } else {
+                    error
+                }
+            })?;
             return Ok(Page {
                 text: page.text,
                 cursor: page.next,

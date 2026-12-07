@@ -728,7 +728,7 @@ fn mcp_evidence_honors_budgets_ranges_and_typed_errors() -> Result<()> {
     assert!(!shown.contains("intro 1\n"));
     let ranged = read(tool(
         "memory_show",
-        json!({"reference":format!("{file}:150-155"),"full":true}),
+        json!({"reference":format!("⟨{file}⟩ 150-155"),"full":true}),
     )?)?;
     assert!(ranged.contains("150  explicit start"));
     assert!(ranged.contains("155  explicit end"));
@@ -740,7 +740,9 @@ fn mcp_evidence_honors_budgets_ranges_and_typed_errors() -> Result<()> {
     let mut collected = String::new();
     let mut finished = false;
     for i in 0..10 {
-        let page = read(tool("memory_pack", args.clone())?)?;
+        let response = tool("memory_pack", args.clone())?;
+        let next = response["result"]["structuredContent"]["next_arguments"].clone();
+        let page = read(response)?;
         assert!(page.len() <= agent_memory_mcp::MAX_TEXT);
         let Some((text, cursor)) = page.rsplit_once("\nNext cursor ") else {
             assert!(i > 0, "oversized evidence did not paginate");
@@ -752,7 +754,11 @@ fn mcp_evidence_honors_budgets_ranges_and_typed_errors() -> Result<()> {
         assert_ne!(cursor, previous);
         collected.push_str(text);
         previous = cursor.to_owned();
-        args["cursor"] = cursor.into();
+        assert_eq!(next["cursor"], cursor);
+        for field in ["refs", "query", "budget"] {
+            assert_eq!(next[field], args[field]);
+        }
+        args = next;
     }
     assert!(finished);
     assert_eq!(collected.matches('é').count(), 6100);

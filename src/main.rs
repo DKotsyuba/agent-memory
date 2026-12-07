@@ -348,7 +348,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             let refs = pack_reference_order(&refs);
             ensure!(!refs.is_empty(), "no usable evidence references");
             let conn = store::readable(&workspace.db)?;
-            let refs = pack_sources(&conn, refs, &redactor.text(&query))?;
+            let refs = pack_sources(&conn, refs, &redactor.text(&query), false)?;
             let sources = evidence_sources(&workspace, &conn, &redactor, &refs)?;
             let page = graph::evidence_pack(
                 &conn,
@@ -375,9 +375,12 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 index.as_ref(),
                 |r| SourceCache::default().load(&workspace, index.as_ref(), &redactor, r),
                 &reference,
-                query.as_deref(),
-                full,
-                range,
+                ShowOptions {
+                    query: query.as_deref(),
+                    full,
+                    range,
+                    compact: false,
+                },
             )?;
         }
         Operation::Init
@@ -394,15 +397,29 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
 }
 
 /// Render one exact source or archive reference for both CLI and MCP.
+#[derive(Clone, Copy)]
+struct ShowOptions<'a> {
+    query: Option<&'a str>,
+    full: bool,
+    range: Option<Lines>,
+    compact: bool,
+}
+
 fn render_show(
     out: &mut impl Write,
     index: Option<&rusqlite::Connection>,
     load: impl FnOnce(&str) -> Result<std::sync::Arc<str>>,
     reference: &str,
-    query: Option<&str>,
-    full: bool,
-    range: Option<Lines>,
+    options: ShowOptions<'_>,
 ) -> Result<()> {
+    let ShowOptions {
+        query,
+        full,
+        range,
+        compact,
+    } = options;
+    let copied = agent_memory_core::reference::normalize_copy(reference);
+    let reference = copied.as_ref();
     ensure!(reference.len() <= 8192, "reference exceeds size limit");
     let labels = index
         .map(Labels::from_snapshot)
@@ -421,11 +438,11 @@ fn render_show(
             if let Some(completed) = record.completed_at {
                 writeln!(out, "Completion Unix seconds {completed}")?;
             }
-            write_source(out, &record.body, query, range, full)?;
+            write_show_source(out, &record.body, query, range, full, compact)?;
         } else {
             let hit = store::by_ref(conn, &reference)?.context("reference is not indexed")?;
             writeln!(out, "{}", hit.title)?;
-            write_source(out, &hit.body, query, range, false)?;
+            write_show_source(out, &hit.body, query, range, false, compact)?;
         }
     } else {
         let parsed = FileRef::parse(&reference)?;
@@ -462,7 +479,10 @@ fn render_show(
             } else {
                 query
             };
-        write_source(out, &body, focused_query, bounds, full)?;
+        if compact {
+            writeln!(out, "{}", labels.canonical(&reference))?;
+        }
+        write_show_source(out, &body, focused_query, bounds, full, compact)?;
         if let Some(conn) = index {
             let rev: Option<String> = if parsed.rev == "origin/main" {
                 conn.query_row("SELECT rev FROM nodes WHERE repo=? AND path=? AND kind='file' ORDER BY id LIMIT 1",
@@ -481,8 +501,11 @@ fn render_show(
                 .as_ref()
                 .map(|(repo, rev, path)| (*repo, rev.as_str(), *path)),
         )?;
-        if let Some(parent) = links.parent {
+        if let Some(parent) = links.parent.filter(|_| !compact) {
             writeln!(out, "\nParent {}", labels.display(&parent))?;
+        }
+        if compact {
+            return presentation::show_navigation(out, &labels, links.links, links.unresolved);
         }
         for link in &mut links.links {
             display_link(&labels, link);
@@ -527,6 +550,7 @@ fn render_trace(
     let roots: Vec<_> = pinned.iter().map(String::as_str).collect();
     let paths = graph::trace(conn, &roots, &redactor.text(query), depth as usize)?;
     if paths.is_empty() {
+        let reference = explicit.first().map_or(reference, String::as_str);
         let source = evidence_source(workspace, conn, redactor, reference)?;
         let result = graph::Chain {
             root: labels.display(&source.reference),
@@ -620,6 +644,7 @@ fn pack_sources(
     conn: &rusqlite::Connection,
     refs: Vec<String>,
     query: &str,
+    include_predicates: bool,
 ) -> Result<Vec<String>> {
     if refs.len() >= 8 {
         return Ok(refs);
@@ -627,7 +652,7 @@ fn pack_sources(
     let labels = Labels::from_snapshot(conn)?;
     let pinned: Vec<_> = refs.iter().map(|reference| labels.pin(reference)).collect();
     let borrowed: Vec<_> = pinned.iter().map(String::as_str).collect();
-    let dependencies = graph::evidence_dependencies(conn, &borrowed, query)?;
+    let dependencies = graph::evidence_dependencies(conn, &borrowed, query, include_predicates)?;
     let mut result = refs;
     for reference in dependencies {
         let shown = labels.display(&reference);
@@ -874,6 +899,57 @@ fn write_query_links(out: &mut impl Write, links: &[graph::Related]) -> Result<(
             )?;
         }
     }
+    Ok(())
+}
+
+/// Preserve exact line numbers and disclose gaps in compact MCP evidence.
+fn write_show_source(
+    out: &mut impl Write,
+    body: &str,
+    query: Option<&str>,
+    range: Option<Lines>,
+    full: bool,
+    compact: bool,
+) -> Result<()> {
+    if !compact {
+        return write_source(out, body, query, range, full);
+    }
+    let count = body.lines().count();
+    let first = range.map_or(1, |r| r.first);
+    let last = range.map_or(count, |r| r.last.min(count));
+    let selected = match query {
+        Some(query) => graph::evidence_windows(body, query, range),
+        None => body
+            .lines()
+            .enumerate()
+            .skip(first.saturating_sub(1))
+            .take(last.saturating_sub(first) + usize::from(last >= first))
+            .map(|(i, line)| (i + 1, line.to_owned()))
+            .collect(),
+    };
+    let mut buffer = String::new();
+    let mut next = first;
+    use std::fmt::Write as _;
+    for (number, source) in selected {
+        let snippet = agent_memory_core::chunk::prefix(&source, 180);
+        if buffer.len() + snippet.len() + 80 > 2050 {
+            break;
+        }
+        if number > next {
+            writeln!(buffer, "      … lines {next}–{} omitted", number - 1)?;
+        }
+        let truncated = if snippet.len() < source.len() {
+            " …"
+        } else {
+            ""
+        };
+        writeln!(buffer, "{number:>5}  {snippet}{truncated}")?;
+        next = number + 1;
+    }
+    if next <= last {
+        writeln!(buffer, "      … lines {next}–{last} omitted")?;
+    }
+    out.write_all(buffer.as_bytes())?;
     Ok(())
 }
 
