@@ -17,9 +17,10 @@ use agent_memory_core::{
     language::LanguagePlugin,
     redact::{Redactor, eligible, safe_identifier},
     reference::{FileRef, valid_oid},
-    source::{Repo, SnapshotFile, SourceBatch, SourcePlugin},
+    source::{Change, CommitSource, Repo, SnapshotFile, SourceBatch, SourcePlugin},
 };
 use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
 
 const MAIN: &str = "refs/remotes/origin/main";
 const MAX_FILE: usize = 1_000_000;
@@ -40,15 +41,67 @@ pub struct GitSource<'a> {
 }
 
 impl SourcePlugin for GitSource<'_> {
+    fn stamp(&self) -> Result<Option<String>> {
+        let refs: Vec<_> = self
+            .repos
+            .par_iter()
+            .map(|repo| {
+                let mut out = format!("{}:{}\n", repo.name, revision(&repo.path, MAIN)?);
+                for checkout in &repo.worktrees {
+                    out.push_str(&revision(checkout, "HEAD")?);
+                    out.push('\n');
+                }
+                Ok::<_, anyhow::Error>(out)
+            })
+            .collect::<Result<_>>()?;
+        Ok(Some(refs.join("")))
+    }
+
+    fn history(&self, commits: &[CommitSource], redactor: &Redactor) -> Result<Vec<Change>> {
+        let groups: Vec<_> = self
+            .repos
+            .par_iter()
+            .map(|repo| {
+                let mut objects = Objects::open(&repo.path)?;
+                let mut variants = BTreeMap::new();
+                let mut changes = Vec::new();
+                for commit in commits.iter().filter(|c| c.repo == repo.name) {
+                    self.history(
+                        repo,
+                        (&commit.rev, commit.parent.as_deref()),
+                        redactor,
+                        &mut objects,
+                        &mut variants,
+                        &mut changes,
+                    )?;
+                }
+                Ok::<_, anyhow::Error>(changes)
+            })
+            .collect::<Result<_>>()?;
+        Ok(groups.into_iter().flatten().collect())
+    }
+
     fn collect(&self, redactor: &Redactor) -> Result<SourceBatch> {
+        let batches: Vec<_> = self
+            .repos
+            .par_iter()
+            .map(|repo| {
+                let mut batch = SourceBatch::default();
+                ensure!(
+                    safe_identifier(redactor, &repo.name),
+                    "repository name contains credential text"
+                );
+                self.repo(&mut batch, repo, redactor)
+                    .with_context(|| format!("snapshot {}", repo.name))?;
+                Ok::<_, anyhow::Error>(batch)
+            })
+            .collect::<Result<_>>()?;
         let mut snapshot = SourceBatch::default();
-        for repo in self.repos {
-            ensure!(
-                safe_identifier(redactor, &repo.name),
-                "repository name contains credential text"
-            );
-            self.repo(&mut snapshot, repo, redactor)
-                .with_context(|| format!("snapshot {}", repo.name))?;
+        for batch in batches {
+            snapshot.chunks.extend(batch.chunks);
+            snapshot.files.extend(batch.files);
+            snapshot.commits.extend(batch.commits);
+            snapshot.revisions.extend(batch.revisions);
         }
         Ok(snapshot)
     }
@@ -175,8 +228,6 @@ impl GitSource<'_> {
             "read commit history",
         )?;
         let mut fields = git_fields(&data);
-        let mut objects = Objects::open(&repo.path)?;
-        let mut variants = BTreeMap::new();
         while let Some(oid) = fields.next() {
             let oid = std::str::from_utf8(oid)?;
             ensure!(valid_oid(oid, 40), "invalid Git log object ID");
@@ -195,14 +246,11 @@ impl GitSource<'_> {
                 &format!("{} {subject}", repo.name),
                 &body,
             ));
-            self.history(
-                repo,
-                (oid, parent),
-                redactor,
-                &mut objects,
-                &mut variants,
-                &mut snapshot.changes,
-            )?;
+            snapshot.commits.push(CommitSource {
+                repo: repo.name.clone(),
+                rev: oid.into(),
+                parent: parent.map(str::to_owned),
+            });
         }
         Ok(())
     }

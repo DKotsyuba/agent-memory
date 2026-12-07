@@ -1,0 +1,19 @@
+{% for item in hits -%}
+{{ loop.index }}. [{{ item.role }}] {{ item.reference }}
+   {{ item.title }}
+   {{ item.preview }}
+{% if item.parent %}   {{ item.parent_kind }} {{ item.parent }}
+{% endif %}
+{% endfor %}
+{% if related %}
+Related
+{% for item in related -%}
+  {{ item.from }}  {{ item.edge }}  {{ item.reference }} ({{ item.confidence }})
+    {{ item.evidence }}
+{% endfor %}
+{% endif %}
+{% for chain in chains -%}
+{{ chain }}
+{% endfor %}
+{% if hits %}Next: show ⟨{{ hits[0].reference }}⟩ --query QUESTION
+{% endif %}

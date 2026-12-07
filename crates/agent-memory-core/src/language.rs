@@ -404,7 +404,7 @@ pub fn text<'a>(node: Node<'_>, source: &'a str) -> &'a str {
 }
 
 /// Traverse named descendants without recursion into arbitrary source depth.
-pub fn walk(node: Node<'_>, mut visit: impl FnMut(Node<'_>)) {
+pub fn walk<'tree>(node: Node<'tree>, mut visit: impl FnMut(Node<'tree>)) {
     let mut cursor = node.walk();
     loop {
         if cursor.node().is_named() {

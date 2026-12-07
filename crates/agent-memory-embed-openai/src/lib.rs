@@ -1,5 +1,7 @@
 //! OpenAI-compatible embedding transport and response validation.
 
+mod rate;
+
 use std::{io::Read, thread, time::Duration};
 
 use agent_memory_core::{
@@ -12,7 +14,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use reqwest::{StatusCode, blocking::Client, header::HeaderValue, redirect::Policy};
 use serde::Deserialize;
 
-const BATCH: usize = 64;
+const BATCH: usize = 160;
 const INPUT_BYTES: usize = 4096;
 const MAX_RESPONSE: u64 = 6 * 1024 * 1024;
 
@@ -22,6 +24,7 @@ pub struct OpenAi<'a> {
     provider: Provider,
     auth: HeaderValue,
     redactor: &'a Redactor,
+    rate: rate::RateGate,
 }
 
 impl<'a> OpenAi<'a> {
@@ -62,6 +65,7 @@ impl<'a> OpenAi<'a> {
             provider,
             auth,
             redactor,
+            rate: rate::RateGate::new(),
         }))
     }
 }
@@ -103,9 +107,14 @@ impl Embedder for OpenAi<'_> {
         let body = serde_json::json!({"model":self.provider.model, "input":inputs,
             "dimensions":self.provider.dimensions, "encoding_format":format});
         let endpoint = format!("{}/embeddings", self.provider.base_url);
-        let retries = if inputs.len() == 1 { 1 } else { 5 };
+        let indexing = inputs.len() > 1;
+        let input_bytes = inputs.iter().map(|text| text.len()).sum();
+        let retries = if indexing { 8 } else { 1 };
         let mut attempt = 0;
         loop {
+            if indexing {
+                self.rate.admit(input_bytes);
+            }
             let response = self
                 .client
                 .post(&endpoint)
@@ -114,6 +123,7 @@ impl Embedder for OpenAi<'_> {
                 .send();
             let delay = match response {
                 Ok(response) if response.status().is_success() => {
+                    let headers = response.headers().clone();
                     let mut bytes = Vec::new();
                     response
                         .take(MAX_RESPONSE + 1)
@@ -123,21 +133,31 @@ impl Embedder for OpenAi<'_> {
                         bytes.len() as u64 <= MAX_RESPONSE,
                         "embedding response exceeds size limit"
                     );
-                    return decode(&bytes, inputs.len(), &self.provider);
+                    let result = decode(&bytes, inputs.len(), &self.provider)?;
+                    if indexing {
+                        self.rate.observe(&headers, input_bytes, result.tokens);
+                    }
+                    return Ok(result);
                 }
                 Ok(response)
                     if attempt < retries && response.status() == StatusCode::TOO_MANY_REQUESTS =>
                 {
-                    rate_limit_delay(response.headers(), attempt, inputs.len() > 1)
+                    let delay = rate_limit_delay(response.headers(), attempt, indexing);
+                    if indexing {
+                        self.rate.cooldown(delay);
+                        Duration::ZERO
+                    } else {
+                        delay
+                    }
                 }
                 Ok(response) if attempt < retries && response.status().is_server_error() => {
-                    Duration::from_millis(500_u64 << attempt)
+                    Duration::from_millis((500_u64 << attempt).min(15_000))
                 }
                 Ok(response) => bail!("embedding provider returned HTTP {}", response.status()),
                 Err(error) if attempt >= retries || !(error.is_timeout() || error.is_connect()) => {
                     return Err(error).context("embedding provider transport failed");
                 }
-                Err(_) => Duration::from_millis(500_u64 << attempt),
+                Err(_) => Duration::from_millis((500_u64 << attempt).min(15_000)),
             };
             attempt += 1;
             thread::sleep(delay);
@@ -151,20 +171,20 @@ fn rate_limit_delay(
     attempt: u32,
     indexing: bool,
 ) -> Duration {
-    let retry_after = |key| headers.get(key).and_then(|value| value.to_str().ok());
-    let seconds = retry_after("retry-after")
+    let seconds = rate::header(headers, "retry-after")
         .and_then(|value| value.parse::<f64>().ok())
         .filter(|seconds| seconds.is_finite() && *seconds >= 0.0);
-    let fallback = if indexing {
-        (2_u64 << attempt) as f64
-    } else {
-        0.5
-    };
-    Duration::from_secs_f64(
-        seconds
-            .unwrap_or(fallback)
-            .clamp(0.25, if indexing { 60.0 } else { 1.0 }),
-    )
+    if !indexing {
+        return Duration::from_secs_f64(seconds.unwrap_or(0.5).clamp(0.25, 1.0));
+    }
+    let reset = rate::header(headers, "x-ratelimit-reset-tokens")
+        .and_then(rate::reset)
+        .unwrap_or_default();
+    let seconds = seconds
+        .unwrap_or_default()
+        .max(reset)
+        .max((2_u64 << attempt) as f64);
+    Duration::from_secs_f64(seconds.min(60.0))
 }
 
 /// Public API response fields required to map vectors and account for usage.

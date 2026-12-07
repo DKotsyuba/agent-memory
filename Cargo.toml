@@ -45,7 +45,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["source-git", "source-run", "embed-openai", "lang-rust", "lang-typescript", "lang-python", "lang-css", "lang-html", "lang-go"]
+default = ["source-git", "source-run", "embed-openai", "lang-rust", "lang-typescript", "lang-python", "lang-css", "lang-html", "lang-go", "proto-http", "proto-rpc", "proto-mcp", "proto-sql", "proto-config"]
 source-git = ["dep:agent-memory-source-git"]
 source-run = ["dep:agent-memory-source-run"]
 embed-openai = ["dep:agent-memory-embed-openai"]
@@ -57,7 +57,20 @@ lang-css = ["dep:agent-memory-lang-css"]
 lang-html = ["dep:agent-memory-lang-html"]
 lang-go = ["dep:agent-memory-lang-go"]
 
+proto-http = ["dep:agent-memory-proto-http"]
+proto-rpc = ["dep:agent-memory-proto-rpc"]
+proto-mcp = ["dep:agent-memory-proto-mcp"]
+proto-sql = ["dep:agent-memory-proto-sql"]
+proto-config = ["dep:agent-memory-proto-config"]
+
 [dependencies]
+agent-memory-proto-http = { path = "crates/agent-memory-proto-http", optional = true }
+agent-memory-proto-rpc = { path = "crates/agent-memory-proto-rpc", optional = true }
+agent-memory-proto-mcp = { path = "crates/agent-memory-proto-mcp", optional = true }
+agent-memory-proto-sql = { path = "crates/agent-memory-proto-sql", optional = true }
+agent-memory-proto-config = { path = "crates/agent-memory-proto-config", optional = true }
+agent-mcp-presentation.workspace = true
+minijinja = { version = "=2.24.0", default-features = false, features = ["serde", "fuel"] }
 agent-memory-lang-rust = { path = "crates/agent-memory-lang-rust", optional = true }
 agent-memory-lang-typescript = { path = "crates/agent-memory-lang-typescript", optional = true }
 agent-memory-lang-python = { path = "crates/agent-memory-lang-python", optional = true }
@@ -75,6 +88,7 @@ rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 url = "2"
 

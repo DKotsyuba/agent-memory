@@ -38,6 +38,19 @@ pub struct RunSource<'a> {
 }
 
 impl SourcePlugin for RunSource<'_> {
+    fn stamp(&self) -> Result<Option<String>> {
+        let conn = Connection::open_with_flags(
+            self.home.join("state.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .context("open Agent Run refresh metadata")?;
+        let rows:String=conn.query_row(
+            "SELECT json_group_array(json_array(id,finished_at,answer_sha256,answer_bytes,workdir))
+             FROM (SELECT * FROM agents WHERE finished_at IS NOT NULL AND answer_path IS NOT NULL ORDER BY id)",
+            [],|row|row.get(0))?;
+        Ok(Some(format!("{:x}", Sha256::digest(rows.as_bytes()))))
+    }
+
     /// Filter report provenance before asking Agent Run to verify an answer.
     fn collect(&self, redactor: &Redactor) -> Result<SourceBatch> {
         let mut snapshot = SourceBatch::default();

@@ -50,19 +50,12 @@ pub fn show_links(
     reference: &str,
     file: Option<(&str, &str, &str)>,
 ) -> Result<ShowLinks> {
-    let id:Option<i64>=conn.query_row("SELECT id FROM nodes WHERE ref=?",[reference],|r|r.get(0)).optional()?
-        .or(match file{
-            Some((repo,rev,path))=>conn.query_row(
-                "SELECT id FROM nodes WHERE repo=? AND rev=? AND path=? AND kind IN ('file','migration')",
-                params![repo,rev,path],|r|r.get(0)).optional()?,
-            None=>None,
-        });
-    let id = match id {
-        Some(id) => Some(id),
-        None => conn.query_row(
-            "SELECT j.node_id FROM chunks c JOIN chunk_nodes j ON c.id=j.chunk_id WHERE c.ref=? LIMIT 1",
-            [reference], |row| row.get::<_,i64>(0),
-        ).optional()?,
+    let id = super::chains::locate(conn, reference)?;
+    let id=match (id,file){
+        (None,Some((repo,rev,path)))=>conn.query_row(
+            "SELECT id FROM nodes WHERE repo=? AND rev=? AND path=? AND kind IN ('file','migration')",
+            params![repo,rev,path],|row|row.get(0)).optional()?,
+        _=>id,
     };
     let Some(id) = id else {
         return Ok(ShowLinks::default());
@@ -70,7 +63,7 @@ pub fn show_links(
     let parent=conn.query_row(
         "SELECT n.ref FROM edges e JOIN nodes n ON n.id=e.dst WHERE e.src=? AND e.type='part_of' LIMIT 1",
         [id],|r|r.get(0)).optional()?;
-    let links = adjacent(conn, id, reference, 40)?
+    let links = adjacent(conn, id, reference, 25)?
         .into_iter()
         .map(|candidate| candidate.item)
         .collect();
@@ -79,7 +72,7 @@ pub fn show_links(
         [],
         |r| r.get(0),
     )?;
-    let unresolved = if exists {
+    let mut unresolved = if exists {
         let mut query=conn.prepare_cached("SELECT type,target,reason FROM unresolved_links WHERE owner=? ORDER BY type,target LIMIT 8")?;
         query
             .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -87,6 +80,16 @@ pub fn show_links(
     } else {
         Vec::new()
     };
+    let mut protocol=conn.prepare_cached(
+        "SELECT protocol,coalesce(key,'(dynamic)'),coalesce({resolution},unresolved_reason)
+         FROM endpoints WHERE owner_id=? AND coalesce({resolution},unresolved_reason) IS NOT NULL LIMIT 8"
+            .replace("{resolution}",if has_contracts(conn)?{"resolution"}else{"NULL"}).as_str(),
+    )?;
+    unresolved.extend(
+        protocol
+            .query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?,
+    );
     Ok(ShowLinks {
         parent,
         links,
@@ -95,11 +98,13 @@ pub fn show_links(
 }
 
 #[derive(Debug)]
-struct Candidate {
-    node: i64,
-    chunk: Option<i64>,
-    body: String,
-    item: Related,
+pub(super) struct Candidate {
+    pub(super) node: i64,
+    pub(super) chunk: Option<i64>,
+    pub(super) body: String,
+    pub(super) item: Related,
+    pub(super) cross_repo: bool,
+    pub(super) test: bool,
 }
 
 /// Rank each bounded one-hop neighborhood using candidate similarity and confidence.
@@ -175,7 +180,9 @@ pub fn related(
                 .count() as f64
                 / terms.len().max(1) as f64;
             let semantic = cand.chunk.and_then(&cosine).unwrap_or(lexical).max(0.0);
-            let bias = if import_query
+            let bias = if cand.item.edge.contains("serves ") {
+                0.28
+            } else if import_query
                 && (incoming && cand.item.edge == "←imports"
                     || !incoming && cand.item.edge == "imports")
             {
@@ -226,30 +233,73 @@ pub fn related(
     Ok(ranked)
 }
 
-/// Query both indexed directions and representative chunks in a single bounded statement.
-fn adjacent(conn: &Connection, node: i64, from: &str, limit: usize) -> Result<Vec<Candidate>> {
-    let mut stmt=conn.prepare_cached(
-        "WITH candidates AS (
+/// Query both directions in one bounded statement.
+/// The explicit loop order keeps endpoint lookup anchored to candidate IDs instead
+/// of letting SQLite scan the full node/contract index for a small neighborhood.
+pub(super) fn adjacent(
+    conn: &Connection,
+    node: i64,
+    from: &str,
+    limit: usize,
+) -> Result<Vec<Candidate>> {
+    let contracts = has_contracts(conn)?;
+    let contract_edges = if contracts {
+        "UNION ALL SELECT dst,'serves '||protocol,confidence,evidence FROM contract_hops WHERE src=?1
+         UNION ALL SELECT src,'←serves '||protocol,confidence,evidence FROM contract_hops WHERE dst=?1
+         UNION ALL SELECT h.dst,'serves '||h.protocol,h.confidence*0.70,'same-file endpoint | '||h.evidence
+           FROM same_file f CROSS JOIN contract_hops h ON h.src=f.id
+         UNION ALL SELECT h.src,'←serves '||h.protocol,h.confidence*0.70,'same-file endpoint | '||h.evidence
+           FROM same_file f CROSS JOIN contract_hops h ON h.dst=f.id"
+    } else {
+        ""
+    };
+    let fallback = if contracts {
+        "same_file AS (
+            SELECT peer.id FROM nodes root JOIN nodes peer
+             ON peer.repo=root.repo AND peer.rev=root.rev AND peer.path=root.path
+            WHERE root.id=?1 AND peer.id<>?1
+              AND NOT EXISTS(SELECT 1 FROM contract_hops WHERE src=?1)
+              AND NOT EXISTS(SELECT 1 FROM contract_hops WHERE dst=?1)
+              AND (EXISTS(SELECT 1 FROM contract_hops WHERE src=peer.id)
+                   OR EXISTS(SELECT 1 FROM contract_hops WHERE dst=peer.id))
+            LIMIT 10
+        ),"
+    } else {
+        ""
+    };
+    let sql=format!(
+        "WITH {fallback} candidates AS (
            SELECT dst AS node,type AS label,confidence,evidence FROM edges WHERE src=?1
            UNION ALL
            SELECT src,'←'||type,confidence,evidence FROM edges WHERE dst=?1
+           {contract_edges}
          ), grouped AS (
-           SELECT node,label,max(confidence) confidence,min(evidence) evidence FROM candidates
-           GROUP BY node,label ORDER BY (label LIKE '%defines'), confidence DESC,node,label LIMIT ?2
+           SELECT c.node,c.label,max(c.confidence) confidence,min(c.evidence) evidence,
+                  coalesce(n.repo<>root.repo,0) cross_repo
+           FROM candidates c CROSS JOIN nodes n ON n.id=c.node CROSS JOIN nodes root ON root.id=?1
+           WHERE n.kind<>'contract endpoint' AND c.node<>?1
+           GROUP BY c.node,c.label ORDER BY cross_repo DESC,
+               CASE WHEN label LIKE '%serves%' THEN 0 WHEN label LIKE '%translates' THEN 1
+               WHEN label LIKE '%calls' THEN 2 WHEN label LIKE '%defines' THEN 7 ELSE 4 END,
+               confidence DESC,c.node,c.label LIMIT ?2
          ), reps AS (
            SELECT g.*, (SELECT min(chunk_id) FROM chunk_nodes WHERE node_id=g.node) chunk FROM grouped g
          )
          SELECT n.id,n.ref,n.kind,n.title,r.label,r.confidence,r.evidence,r.chunk,
-                substr(coalesce(c.body,n.body,''),1,1000)
+                substr(coalesce(c.body,n.body,''),1,1000),r.cross_repo,
+                EXISTS(SELECT 1 FROM node_roles WHERE node_id=n.id AND role='test')
          FROM reps r JOIN nodes n ON n.id=r.node LEFT JOIN chunks c ON c.id=r.chunk
-         ORDER BY (r.label LIKE '%defines'),r.confidence DESC,n.ref,r.label",
-    )?;
+         ORDER BY r.cross_repo DESC,(r.label LIKE '%defines'),r.confidence DESC,n.ref,r.label"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
     Ok(stmt
         .query_map(params![node, limit as i64], |r| {
             Ok(Candidate {
                 node: r.get(0)?,
                 chunk: r.get(7)?,
                 body: r.get(8)?,
+                cross_repo: r.get(9)?,
+                test: r.get(10)?,
                 item: Related {
                     from: from.into(),
                     reference: r.get(1)?,
@@ -263,6 +313,12 @@ fn adjacent(conn: &Connection, node: i64, from: &str, limit: usize) -> Result<Ve
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Older indexes can still serve file and language edges before rebuilding.
+pub(super) fn has_contracts(conn: &Connection) -> Result<bool> {
+    let mut s = conn.prepare_cached("SELECT user_version FROM pragma_user_version")?;
+    Ok(s.query_row([], |row| row.get::<_, i64>(0))? >= 4)
 }
 
 /// Clone a selected provenance result when a seed finds a stronger route.
@@ -304,8 +360,20 @@ pub fn stats(conn: &Connection) -> Result<serde_json::Value> {
     } else {
         BTreeMap::new()
     };
+    let mut endpoints = Vec::new();
+    if has_contracts(conn)? {
+        let mut stmt=conn.prepare(
+            "SELECT protocol,role,count(*),sum(resolution IS NULL) FROM endpoints GROUP BY protocol,role ORDER BY protocol,role")?;
+        endpoints=stmt.query_map([],|row|{
+            let total:i64=row.get(2)?;
+            let resolved:i64=row.get(3)?;
+            Ok(serde_json::json!({"protocol":row.get::<_,String>(0)?,"role":row.get::<_,String>(1)?,
+                "total":total,"resolved":resolved,"unresolved":total-resolved}))
+        })?.collect::<rusqlite::Result<_>>()?;
+    }
     Ok(
-        serde_json::json!({ "nodes":nodes, "edges":edges, "cross_repo":cross_repo, "roles":roles, "unresolved":unresolved }),
+        serde_json::json!({ "nodes":nodes, "edges":edges, "cross_repo":cross_repo, "roles":roles,
+        "unresolved":unresolved, "endpoints":endpoints }),
     )
 }
 
@@ -314,7 +382,7 @@ static WORDS: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// Retain meaningful query terms for local evidence scoring.
-fn words(query: &str) -> BTreeSet<String> {
+pub(super) fn words(query: &str) -> BTreeSet<String> {
     WORDS
         .find_iter(query)
         .map(|m| m.as_str().to_lowercase())

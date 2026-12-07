@@ -99,3 +99,19 @@ The Rust, TypeScript (TS/TSX/JS), Python, CSS/SCSS, HTML and Go language crates 
 ## Development
 
 Use the pinned Rust toolchain and the worktree's stable Cargo target directory. Run `cargo nextest run -p agent-memory-core --offline --locked` for core tests and `cargo xtask check` for formatting, Clippy, tests, and docs. The gate creates a private test directory under the inherited temporary directory.
+
+## Protocols, paths, and refresh
+
+The default-on HTTP, RPC/socket, MCP, SQL, and configuration plug-ins attach provider and consumer evidence to source. HTTP contracts preserve method, path template, operation, and section. Hub observer contracts preserve the resource, adapter, and native call evidence. Dynamic or ambiguous endpoints appear with their reason in graph-stats and source links.
+
+Search keeps seed order stable while adding related contracts and up to two typed chain lines. A contract match is one traversal hop. If a symbol has no direct contract, search can use an explicitly labeled same-file match.
+
+Example commands:
+
+    agent-memory trace 'agent-hub@origin/main:server/src/observations.ts:65-66' --depth 4 --query 'Quota snapshot adapter'
+    agent-memory pack 'agent-hub@origin/main:server/src/observations.ts:64-99' --query 'Quota snapshot' --budget 1600
+    agent-memory show 'agent-hub@origin/main:server/src/observations.ts:64-99' --query 'Quota snapshot'
+
+Pack also accepts an entire quoted chain line. Windows are ordered by relevance across refs, include complete indexed guards when applicable, and share a byte budget. Pass the printed --cursor with the same refs and query to continue. Give a larger budget when a complete window cannot fit.
+
+Build checks Git revisions, Run report metadata, configuration, and the embedding fingerprint before refreshing an unchanged index. Changed snapshots retain matching chunk rows and vectors, including chunks readdressed under a new Git revision. The graph is rebuilt against the new snapshot and only new or changed embedding inputs are sent to the provider.

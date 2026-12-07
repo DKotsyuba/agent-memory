@@ -18,7 +18,7 @@ use serde::Serialize;
 use crate::chunk::Chunk;
 
 const APPLICATION_ID: i32 = 0x414D454D; // AMEM
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 5;
 
 /// Open or create a private writable index and run the migration hook.
 pub fn writable(path: &Path) -> Result<Connection> {
@@ -76,15 +76,30 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.execute_batch(include_str!("graph/v2.sql"))?;
             tx.execute_batch(include_str!("graph/v3.sql"))?;
+            tx.execute_batch(include_str!("graph/v4.sql"))?;
+            tx.execute_batch(include_str!("graph/v5.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         (APPLICATION_ID, 1) => {
             tx.execute_batch(include_str!("graph/v2.sql"))?;
             tx.execute_batch(include_str!("graph/v3.sql"))?;
+            tx.execute_batch(include_str!("graph/v4.sql"))?;
+            tx.execute_batch(include_str!("graph/v5.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         (APPLICATION_ID, 2) => {
             tx.execute_batch(include_str!("graph/v3.sql"))?;
+            tx.execute_batch(include_str!("graph/v4.sql"))?;
+            tx.execute_batch(include_str!("graph/v5.sql"))?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        (APPLICATION_ID, 3) => {
+            tx.execute_batch(include_str!("graph/v4.sql"))?;
+            tx.execute_batch(include_str!("graph/v5.sql"))?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        (APPLICATION_ID, 4) => {
+            tx.execute_batch(include_str!("graph/v5.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         (APPLICATION_ID, SCHEMA_VERSION) => {}

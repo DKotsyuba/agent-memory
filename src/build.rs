@@ -1,32 +1,38 @@
 //! Rebuild a workspace snapshot in a single transaction with optional model vectors.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashSet},
+    fs::{self, File},
+    io::{BufReader, BufWriter, Seek, Write},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
-use rusqlite::Transaction;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::config::Workspace;
 use agent_memory_core::{
     archive::{self, RecordSource, RecordState},
-    chunk::Chunk,
     embedding::{Embedder, Fingerprint, Provider},
     graph,
     redact::Redactor,
+    refresh,
     source::{SourceBatch, SourcePlugin},
     store,
 };
 
-const CONCURRENCY: usize = 4;
+const CONCURRENCY: usize = 12;
 
 /// Measurements recorded with the snapshot and reported by build/status.
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 pub(crate) struct BuildReport {
     pub workspace: String,
+    pub mode: String,
+    pub reused_vectors: usize,
+    pub timings: BTreeMap<String, f64>,
     pub built_at_unix: u64,
     pub seconds: f64,
     pub chunks: usize,
@@ -53,7 +59,54 @@ pub(crate) fn build(
 ) -> Result<BuildReport> {
     let start = Instant::now();
     let mut store = store::writable(&workspace.db)?;
-    let tx = store::rebuild(&mut store)?;
+    let excluded = workspace.excluded_runs()?;
+    let stamp = stamp(workspace, provider, client.is_some(), plugins, &excluded)?;
+    let old_stamp = store::meta(&store, "refresh_stamp")?;
+    let prior = store::meta(&store, "embedding_fingerprint")?
+        .map(|json| serde_json::from_str::<Fingerprint>(&json))
+        .transpose()?;
+    let sampled = client.and_then(|client| match Fingerprint::sample(client) {
+        Ok((probe, tokens)) => Some((client, probe, tokens)),
+        Err(error) => {
+            eprintln!("using lexical search for this build: embedding probe failed: {error:#}");
+            None
+        }
+    });
+    let matching = sampled
+        .as_ref()
+        .and_then(|(_, current, _)| prior.as_ref().filter(|old| old.matches(current)));
+    if stamp.is_some()
+        && stamp == old_stamp
+        && (client.is_none()
+            || matching.is_some()
+            || sampled.is_none()
+                && prior
+                    .as_ref()
+                    .is_some_and(|fingerprint| &fingerprint.provider == provider))
+        && let Some(previous) = store::meta(&store, "last_build")?
+        && let Ok(mut report) = serde_json::from_str::<BuildReport>(&previous)
+        && report.embedded_chunks == if client.is_some() { report.chunks } else { 0 }
+    {
+        report.mode = "unchanged".into();
+        report.reused_vectors = report.embedded_chunks;
+        report.seconds = start.elapsed().as_secs_f64();
+        report.timings.clear();
+        report.embedding_tokens = sampled.as_ref().map_or(0, |(_, _, tokens)| *tokens);
+        report.estimated_embedding_usd = Some(
+            client
+                .and_then(|c| c.estimated_usd(report.embedding_tokens))
+                .unwrap_or(0.0),
+        );
+        return Ok(report);
+    }
+    let previous: bool = store.query_row(
+        "SELECT EXISTS(SELECT 1 FROM chunks WHERE input_digest IS NOT NULL)",
+        [],
+        |r| r.get(0),
+    )?;
+    let tx = refresh::begin(&mut store)?;
+    let mut timings = BTreeMap::new();
+    let phase = Instant::now();
     let mut snapshot = SourceBatch::default();
     let excluded = workspace.excluded_runs()?;
     archive::exclude(&tx, RecordSource::Report, &excluded)?;
@@ -62,6 +115,7 @@ pub(crate) fn build(
         snapshot.chunks.extend(batch.chunks);
         snapshot.files.extend(batch.files);
         snapshot.changes.extend(batch.changes);
+        snapshot.commits.extend(batch.commits);
         snapshot.revisions.extend(batch.revisions);
         snapshot.reports += batch.reports;
         snapshot.unavailable_reports += batch.unavailable_reports;
@@ -73,36 +127,148 @@ pub(crate) fn build(
     snapshot
         .chunks
         .extend(archive::report_chunks(&tx, &archive)?);
-    let bindings = graph::index(&tx, &mut snapshot, crate::registry::LANGUAGES, redactor)?;
-    // Source bodies and historical blobs are only needed while compiling the graph.
-    snapshot.files.clear();
-    snapshot.changes.clear();
-
+    timings.insert("sources".into(), phase.elapsed().as_secs_f64());
+    let phase = Instant::now();
     store::set_meta(&tx, "embedding_provider", &serde_json::to_string(provider)?)?;
     store::remove_meta(&tx, "embedding_fingerprint")?;
-    let probe = client.and_then(|client| match Fingerprint::sample(client) {
-        Ok((probe, tokens)) => Some((client, probe, tokens)),
-        Err(error) => {
-            eprintln!("using lexical search for this build: embedding probe failed: {error:#}");
-            None
+    let fingerprint = sampled
+        .as_ref()
+        .map(|(_, sample, _)| matching.unwrap_or(sample));
+    let model_id = fingerprint.map(Fingerprint::model_id).transpose()?;
+    if matching.is_some()
+        && let Some(model_id) = &model_id
+    {
+        refresh::prepare_vectors(&tx, model_id)?;
+    }
+    let commits = std::mem::take(&mut snapshot.commits);
+    let cancelled = AtomicBool::new(false);
+    let (bindings, generated, reused, tokens) = std::thread::scope(|scope| -> Result<_> {
+        let history = scope.spawn(|| {
+            let started = Instant::now();
+            let history_pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+            let changes = history_pool.install(|| {
+                let mut changes = Vec::new();
+                for plugin in plugins {
+                    changes.extend(plugin.history(&commits, redactor)?);
+                }
+                Ok::<_, anyhow::Error>(changes)
+            })?;
+            Ok::<_, anyhow::Error>((changes, started.elapsed().as_secs_f64()))
+        });
+        let mut embedding = None;
+        let mut reused = 0;
+        let mut deduplicated = false;
+        let mut staged_ids = Vec::new();
+        let launch = |indices: Vec<usize>, chunks: &[agent_memory_core::chunk::Chunk]| {
+            let file = tempfile::tempfile_in(
+                workspace
+                    .db
+                    .parent()
+                    .unwrap_or_else(|| std::path::Path::new(".")),
+            )?;
+            let mut seen = HashSet::new();
+            let count = indices.len();
+            let inputs: Vec<_> = indices
+                .into_iter()
+                .map(|index| (index as i64, refresh::embedding_input(&chunks[index])))
+                .filter(|(_, text)| seen.insert(Sha256::digest(text.as_bytes())))
+                .collect();
+            let deduplicated = inputs.len() != count;
+            Ok::<_, anyhow::Error>((file, inputs, deduplicated))
+        };
+        let index = graph::index_with_ready_chunks(
+            &tx,
+            &mut snapshot,
+            crate::registry::LANGUAGES,
+            crate::registry::PROTOCOLS,
+            redactor,
+            |chunks| {
+                timings.insert("prepare_chunks".into(), phase.elapsed().as_secs_f64());
+                // A fresh model has no matching vectors. Start its requests before FTS staging.
+                if matching.is_none()
+                    && let Some((client, _, _)) = &sampled
+                    && !chunks.is_empty()
+                {
+                    let (file, inputs, duplicates) = launch((0..chunks.len()).collect(), chunks)?;
+                    let client = *client;
+                    deduplicated = duplicates;
+                    let cancel = &cancelled;
+                    embedding =
+                        Some(scope.spawn(move || embed_to_spool(file, &inputs, client, cancel)));
+                }
+                let stage_start = Instant::now();
+                let (ids, missing, kept) = refresh::stage(&tx, chunks, model_id.as_deref())?;
+                staged_ids = ids;
+                reused = kept;
+                timings.insert("stage".into(), stage_start.elapsed().as_secs_f64());
+                if matching.is_some()
+                    && let Some((client, _, _)) = &sampled
+                    && !missing.is_empty()
+                {
+                    let (file, inputs, duplicates) = launch(missing, chunks)?;
+                    let client = *client;
+                    deduplicated = duplicates;
+                    let cancel = &cancelled;
+                    embedding =
+                        Some(scope.spawn(move || embed_to_spool(file, &inputs, client, cancel)));
+                }
+                let (changes, seconds) = history
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("source history worker panicked"))??;
+                timings.insert("history_read".into(), seconds);
+                Ok(changes)
+            },
+        );
+        if index.is_err() {
+            cancelled.store(true, Ordering::Relaxed);
         }
-    });
-    let (embedded, tokens) = match probe {
-        Some((client, probe, probe_tokens)) => {
-            let model_id = probe.model_id()?;
-            let (embedded, tokens) = insert_embedded(&tx, &snapshot.chunks, client, &model_id)?;
+        let bindings = index?;
+        timings.insert("graph_and_stage".into(), phase.elapsed().as_secs_f64());
+        snapshot.files.clear();
+        snapshot.changes.clear();
+        let phase = Instant::now();
+        let (generated, tokens) = if let Some(job) = embedding {
+            let result = job
+                .join()
+                .map_err(|_| anyhow::anyhow!("embedding worker panicked"))??;
+            timings.insert("embedding_worker".into(), result.seconds);
+            refresh::import_vectors(
+                &tx,
+                model_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("missing model ID"))?,
+                provider.dimensions,
+                result.rows,
+                &staged_ids,
+                BufReader::new(result.file),
+            )?;
+            let followers = if deduplicated {
+                refresh::copy_duplicates(
+                    &tx,
+                    model_id
+                        .as_deref()
+                        .ok_or_else(|| anyhow::anyhow!("missing model ID"))?,
+                )?
+            } else {
+                0
+            };
+            (result.rows + followers, result.tokens)
+        } else {
+            (0, 0)
+        };
+        timings.insert("embedding_tail".into(), phase.elapsed().as_secs_f64());
+        let probe_tokens = sampled.as_ref().map_or(0, |(_, _, tokens)| *tokens);
+        if let Some(fingerprint) = fingerprint {
             store::set_meta(
                 &tx,
                 "embedding_fingerprint",
-                &serde_json::to_string(&probe)?,
+                &serde_json::to_string(fingerprint)?,
             )?;
-            (embedded, tokens + probe_tokens)
         }
-        None => {
-            store::insert(&tx, &snapshot.chunks, None)?;
-            (0, 0)
-        }
-    };
+        Ok((bindings, generated, reused, tokens + probe_tokens))
+    })?;
+    refresh::finish(&tx, model_id.as_deref())?;
+    let embedded = reused + generated;
     bindings.attach(&tx)?;
     let mut sources = BTreeMap::new();
     for row in &snapshot.chunks {
@@ -110,6 +276,9 @@ pub(crate) fn build(
     }
     let report = BuildReport {
         workspace: workspace.name.clone(),
+        mode: if previous { "incremental" } else { "full" }.into(),
+        reused_vectors: reused,
+        timings,
         built_at_unix: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
         seconds: start.elapsed().as_secs_f64(),
         chunks: snapshot.chunks.len(),
@@ -135,79 +304,190 @@ pub(crate) fn build(
             client.and_then(|client| client.estimated_usd(tokens))
         },
     };
+    let current_stamp = self::stamp(workspace, provider, client.is_some(), plugins, &excluded)?;
+    if let Some(signature) = stamp.as_ref().filter(|_| stamp == current_stamp) {
+        store::set_meta(&tx, "refresh_stamp", signature)?;
+    } else {
+        store::remove_meta(&tx, "refresh_stamp")?;
+    }
     store::set_meta(&tx, "last_build", &serde_json::to_string(&report)?)?;
     tx.commit()?;
     Ok(report)
 }
 
-/// Batch embedding requests and stop requesting new batches after a provider failure.
-/// Completed vectors stay available, and every chunk still enters FTS5.
-fn insert_embedded(
-    tx: &Transaction<'_>,
-    chunks: &[Chunk],
+/// Bind the fast refresh to source revisions, accepted exclusions, config, and model policy.
+fn stamp(
+    workspace: &Workspace,
+    provider: &Provider,
+    embedded: bool,
+    plugins: &[Box<dyn SourcePlugin + '_>],
+    excluded: &BTreeSet<String>,
+) -> Result<Option<String>> {
+    let mut digest = Sha256::new();
+    digest.update(b"agent-memory graph protocol refresh v2");
+    digest.update(env!("CARGO_PKG_VERSION").as_bytes());
+    digest.update(fs::read(workspace.db.with_file_name("config.toml"))?);
+    digest.update(serde_json::to_vec(&(
+        provider,
+        embedded,
+        excluded,
+        crate::registry::LANGUAGES.len(),
+        crate::registry::PROTOCOLS.len(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / 86_400,
+    ))?);
+    for source in plugins {
+        let Some(stamp) = source.stamp()? else {
+            return Ok(None);
+        };
+        digest.update(stamp.len().to_le_bytes());
+        digest.update(stamp.as_bytes());
+    }
+    Ok(Some(format!("{:x}", digest.finalize())))
+}
+
+/// Bound batches both by input count and conservatively estimated maximum tokens.
+fn batches(inputs: &[(i64, String)], limit: usize) -> Vec<&[(i64, String)]> {
+    let mut result = Vec::new();
+    let mut from = 0;
+    let mut bytes = 0;
+    for (i, (_, input)) in inputs.iter().enumerate() {
+        let size = input.len().min(4096);
+        if i - from >= limit || bytes + size > 280_000 {
+            result.push(&inputs[from..i]);
+            from = i;
+            bytes = 0;
+        }
+        bytes += size;
+    }
+    if from < inputs.len() {
+        result.push(&inputs[from..]);
+    }
+    result
+}
+
+struct Spool {
+    file: File,
+    rows: usize,
+    tokens: u64,
+    seconds: f64,
+}
+
+/// Embed while graph writing proceeds. The private spool contains only row IDs and vectors.
+fn embed_to_spool(
+    file: File,
+    inputs: &[(i64, String)],
     client: &dyn Embedder,
-    model_id: &str,
-) -> Result<(usize, u64)> {
+    cancel: &AtomicBool,
+) -> Result<Spool> {
+    let start = Instant::now();
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(CONCURRENCY)
         .build()?;
-    let mut embedded = 0;
-    let mut tokens = 0;
-    let mut provider_failed = false;
-    // The first request catches missing permissions and other persistent failures
-    // without sending a concurrent wave of otherwise identical requests.
     let batch_size = client.batch_size();
     ensure!(
         (1..=2048).contains(&batch_size),
         "provider returned an invalid embedding batch size"
     );
-    let first = chunks.len().min(batch_size);
-    let groups = [&chunks[..first]]
-        .into_iter()
-        .chain(chunks[first..].chunks(batch_size * CONCURRENCY));
-    for group in groups.filter(|group| !group.is_empty()) {
-        if provider_failed {
-            store::insert(tx, group, None)?;
-            continue;
-        }
-        let batches: Vec<_> = group.chunks(batch_size).collect();
-        let results: Vec<_> = pool.install(|| {
-            batches
-                .par_iter()
-                .map(|batch| {
-                    let inputs: Vec<_> = batch
-                        .iter()
-                        .map(|row| format!("{}\n\n{}", row.title, row.body))
-                        .collect();
-                    client.embed(&inputs)
-                })
-                .collect()
-        });
-        for (batch, result) in batches.into_iter().zip(results) {
-            match result {
-                Ok(result) => {
-                    let width = result.vectors.first().map_or(0, Vec::len);
-                    ensure!(
-                        width > 0
-                            && result.vectors.iter().all(|vector| vector.len() == width)
-                            && client.provider().dimensions == width,
-                        "embedding dimensions changed during build"
-                    );
-                    store::insert(tx, batch, Some((model_id, &result.vectors)))?;
-                    tokens += result.tokens;
-                    embedded += batch.len();
-                }
-                Err(error) => {
-                    if !provider_failed {
-                        eprintln!(
-                            "using lexical search for remaining unembedded chunks: {error:#}"
-                        );
+    let batches = batches(inputs, batch_size);
+    let mut tally = (0, 0);
+    let mut output = BufWriter::new(file);
+    if let Some((first, remaining)) = batches.split_first() {
+        let initial = client.embed(
+            &first
+                .iter()
+                .map(|(_, text)| text.clone())
+                .collect::<Vec<_>>(),
+        );
+        match initial {
+            Ok(initial) => {
+                spool_batch(
+                    &mut output,
+                    first,
+                    initial,
+                    client.provider().dimensions,
+                    &mut tally,
+                )?;
+                std::thread::scope(|scope| -> Result<()> {
+                    let (send, recv) = std::sync::mpsc::sync_channel(CONCURRENCY);
+                    let failed = AtomicBool::new(false);
+                    let job = scope.spawn(move || {
+                        pool.install(|| {
+                            remaining.par_iter().for_each(|batch| {
+                                if !cancel.load(Ordering::Relaxed)
+                                    && !failed.load(Ordering::Relaxed)
+                                {
+                                    let texts: Vec<_> =
+                                        batch.iter().map(|(_, text)| text.clone()).collect();
+                                    let result = client.embed(&texts);
+                                    if result.is_err() {
+                                        failed.store(true, Ordering::Relaxed);
+                                    }
+                                    if send.send((*batch, result)).is_err() {
+                                        failed.store(true, Ordering::Relaxed);
+                                    }
+                                }
+                            })
+                        })
+                    });
+                    let mut warned = false;
+                    while let Ok((batch, response)) = recv.recv() {
+                        match response {
+                            Ok(response) => spool_batch(
+                                &mut output,
+                                batch,
+                                response,
+                                client.provider().dimensions,
+                                &mut tally,
+                            )?,
+                            Err(error) if !warned => {
+                                eprintln!(
+                                    "using lexical search for remaining unembedded chunks: {error:#}"
+                                );
+                                warned = true;
+                            }
+                            Err(_) => {}
+                        }
                     }
-                    provider_failed = true;
-                    store::insert(tx, batch, None)?;
-                }
+                    job.join()
+                        .map_err(|_| anyhow::anyhow!("embedding request pool panicked"))?;
+                    Ok(())
+                })?;
+            }
+            Err(error) => {
+                eprintln!("using lexical search for remaining unembedded chunks: {error:#}")
             }
         }
     }
-    Ok((embedded, tokens))
+    let (rows, tokens) = tally;
+    let mut file = output.into_inner()?;
+    file.rewind()?;
+    Ok(Spool {
+        file,
+        rows,
+        tokens,
+        seconds: start.elapsed().as_secs_f64(),
+    })
+}
+
+/// Write one checked response and preserve exact input row IDs.
+fn spool_batch(
+    out: &mut impl Write,
+    batch: &[(i64, String)],
+    response: agent_memory_core::embedding::Embeddings,
+    dimensions: usize,
+    tally: &mut (usize, u64),
+) -> Result<()> {
+    ensure!(
+        response.vectors.len() == batch.len()
+            && response.vectors.iter().all(|v| v.len() == dimensions),
+        "embedding response changed during build"
+    );
+    for ((id, _), vector) in batch.iter().zip(response.vectors) {
+        out.write_all(&id.to_le_bytes())?;
+        let bytes: Vec<_> = vector.iter().flat_map(|x| x.to_le_bytes()).collect();
+        out.write_all(&bytes)?;
+    }
+    tally.0 += batch.len();
+    tally.1 += response.tokens;
+    Ok(())
 }

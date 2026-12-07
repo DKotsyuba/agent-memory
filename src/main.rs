@@ -2,6 +2,7 @@
 
 mod build;
 mod config;
+mod presentation;
 mod registry;
 
 use std::{
@@ -18,7 +19,7 @@ use serde::Serialize;
 
 use agent_memory_core::{
     archive::{self, RecordSource},
-    chunk, graph,
+    graph,
     redact::Redactor,
     reference::{FileRef, Lines},
     search, store,
@@ -89,6 +90,32 @@ enum Operation {
         /// Optional one-based FIRST-LAST line selection.
         range: Option<String>,
     },
+    /// Follow typed graph paths from a source or report reference.
+    Trace {
+        /// File, line range, chunk, or report reference.
+        reference: String,
+        /// Maximum number of graph hops.
+        #[arg(long,default_value_t=4,value_parser=clap::value_parser!(u32).range(1..=6))]
+        depth: u32,
+        /// Query to guide path selection.
+        #[arg(long, default_value = "")]
+        query: String,
+    },
+    /// Pack query-focused source windows across one or more refs.
+    Pack {
+        /// Source refs or a copied chain.
+        #[arg(required=true,num_args=1..)]
+        refs: Vec<String>,
+        /// Query to rank evidence windows.
+        #[arg(long)]
+        query: String,
+        /// Shared UTF-8 byte budget.
+        #[arg(long,default_value_t=8192,value_parser=clap::value_parser!(u32).range(128..=65536))]
+        budget: u32,
+        /// Resume after the last printed window.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
     /// Report graph nodes, edges, roles, and unresolved observations.
     GraphStats,
     /// Import the prototype's archived Run reports once in this workspace.
@@ -112,6 +139,8 @@ struct QueryResult {
     hits: Vec<search::RankedHit>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     related: Vec<graph::Related>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    chains: Vec<graph::Chain>,
 }
 
 /// Dispatch the CLI and handle errors at the terminal boundary.
@@ -164,6 +193,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         archive::preserve_legacy(&tx)?;
         let removed = archive::forget(&tx, RecordSource::Report, id)?;
+        store::remove_meta(&tx, "refresh_stamp")?;
         tx.commit()?;
         writeln!(out, "Forgot {removed} archived reports for {id}")?;
         return Ok(());
@@ -234,38 +264,57 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                     limit as usize,
                     !no_graph,
                 )?;
-                for ranked in result.hits {
-                    let hit = ranked.hit;
-                    let preview = chunk::prefix(hit.body.trim(), 420);
-                    writeln!(
-                        out,
-                        "{} {} {:.4} {}\n{}\n{}",
-                        hit.source, ranked.role, ranked.score, hit.reference, hit.title, preview
-                    )?;
-                    if let Some(parent) = ranked.parent {
-                        writeln!(
-                            out,
-                            "  {} {parent}",
-                            if ranked.kind.as_deref() == Some("source span") {
-                                "part_of"
-                            } else {
-                                "documents"
-                            }
-                        )?;
-                    }
-                    writeln!(out)?;
-                }
-                if !result.related.is_empty() {
-                    writeln!(out, "Related")?;
-                    for link in &result.related {
-                        write_link(out, link)?;
-                    }
-                }
+                out.write_all(presentation::search(&result)?.as_bytes())?;
             }
         }
         Operation::ImportPrototype { database } => {
             let count = registry::import_prototype(&workspace, &database, &redactor)?;
             writeln!(out, "Imported {count} prototype reports")?;
+        }
+        Operation::Trace {
+            reference,
+            depth,
+            query,
+        } => {
+            let conn = store::readable(&workspace.db)?;
+            let paths = graph::trace(&conn, &[&reference], &redactor.text(&query), depth as usize)?;
+            if paths.is_empty() {
+                let source = evidence_source(&workspace, &conn, &redactor, &reference)?;
+                let result = graph::Chain {
+                    root: source.reference,
+                    hops: Vec::new(),
+                    unresolved: Some("no indexed graph evidence for this ref".into()),
+                };
+                writeln!(out, "{}", result.render("trace:"))?;
+            }
+            for path in paths {
+                writeln!(out, "{}", path.render("trace:"))?;
+            }
+        }
+        Operation::Pack {
+            refs,
+            query,
+            budget,
+            cursor,
+        } => {
+            let refs = graph::pack_refs(&refs);
+            ensure!(!refs.is_empty(), "no usable evidence references");
+            let conn = store::readable(&workspace.db)?;
+            let sources = refs
+                .iter()
+                .map(|reference| evidence_source(&workspace, &conn, &redactor, reference))
+                .collect::<Result<Vec<_>>>()?;
+            let page = graph::evidence_pack(
+                &conn,
+                &sources,
+                &redactor.text(&query),
+                budget as usize,
+                cursor.as_deref(),
+            )?;
+            out.write_all(page.text.as_bytes())?;
+            if let Some(next) = page.next {
+                writeln!(out, "Next cursor {next}")?;
+            }
         }
         Operation::Show {
             reference,
@@ -323,8 +372,12 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 }
                 if !links.links.is_empty() {
                     writeln!(out, "\nLinks")?;
-                    for link in &links.links {
-                        write_link(out, link)?;
+                    if query.is_some() {
+                        write_query_links(out, &links.links)?;
+                    } else {
+                        for link in &links.links {
+                            write_link(out, link)?;
+                        }
                     }
                 }
                 for (kind, target, reason) in links.unresolved {
@@ -353,10 +406,45 @@ fn run_query(
     } else {
         Vec::new()
     };
+    let chains = if expand {
+        search.chains(query, &hits)?
+    } else {
+        Vec::new()
+    };
     Ok(QueryResult {
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         hits,
         related,
+        chains,
+    })
+}
+
+/// Load committed or archived text for a pack ref without reading a worktree file.
+fn evidence_source(
+    workspace: &config::Workspace,
+    conn: &rusqlite::Connection,
+    redactor: &Redactor,
+    reference: &str,
+) -> Result<graph::EvidenceSource> {
+    let (body, range) = if let Ok(parsed) = FileRef::parse(reference) {
+        (
+            registry::show(workspace, reference, redactor)?,
+            parsed.lines,
+        )
+    } else if let Some(record) = archive::get(conn, RecordSource::Report, reference)? {
+        (record.body.to_string(), None)
+    } else {
+        (
+            store::by_ref(conn, reference)?
+                .context("evidence ref is not indexed")?
+                .body,
+            None,
+        )
+    };
+    Ok(graph::EvidenceSource {
+        reference: reference.into(),
+        body,
+        range,
     })
 }
 
@@ -368,6 +456,36 @@ fn write_link(out: &mut impl Write, link: &graph::Related) -> Result<()> {
         link.from, link.edge, link.reference, link.confidence
     )?;
     writeln!(out, "    {}", link.evidence)?;
+    Ok(())
+}
+
+/// Keep source-query links grouped by direction and type, with cross-repo links first.
+fn write_query_links(out: &mut impl Write, links: &[graph::Related]) -> Result<()> {
+    let mut groups = std::collections::BTreeMap::<(bool, &str), Vec<&graph::Related>>::new();
+    for link in links {
+        let local = match (FileRef::parse(&link.from), FileRef::parse(&link.reference)) {
+            (Ok(a), Ok(b)) => a.repo == b.repo,
+            _ => true,
+        };
+        groups.entry((local, &link.edge)).or_default().push(link);
+    }
+    for ((_, edge), items) in groups {
+        writeln!(out, "  {edge}")?;
+        for link in items {
+            let proof = link
+                .evidence
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            writeln!(
+                out,
+                "    {} [{:.2}] {}",
+                link.reference,
+                link.confidence,
+                agent_memory_core::chunk::prefix(&proof, 120)
+            )?;
+        }
+    }
     Ok(())
 }
 

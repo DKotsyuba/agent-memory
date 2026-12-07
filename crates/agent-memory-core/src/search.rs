@@ -196,6 +196,15 @@ impl<'a> Search<'a> {
             .collect()
     }
 
+    /// Trace preserved ranked seeds without reranking them or calling the embedding provider.
+    pub fn chains(&self, text: &str, seeds: &[RankedHit]) -> Result<Vec<crate::graph::Chain>> {
+        let refs: Vec<_> = seeds
+            .iter()
+            .map(|seed| seed.hit.reference.as_str())
+            .collect();
+        crate::graph::trace(self.conn, &refs, &self.redactor.text(text), 3)
+    }
+
     /// Expand preserved seeds without requesting a second query embedding.
     pub fn related(
         &self,

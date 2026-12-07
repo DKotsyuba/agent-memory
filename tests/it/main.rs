@@ -92,6 +92,9 @@ fn cli_uses_committed_workspace_sources() -> Result<()> {
     };
     let output = execute(memory().args(["build", "--bm25"]))?;
     let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    let unchanged: serde_json::Value =
+        serde_json::from_slice(&execute(memory().args(["build", "--bm25"]))?.stdout)?;
+    assert_eq!(unchanged["mode"], "unchanged");
     assert_eq!(
         report["revisions"]["family"].as_array().map(Vec::len),
         Some(2)
@@ -289,6 +292,24 @@ fn graph_connects_workspace_fixtures() -> Result<()> {
     );
     assert!(count("part_of", "src/handler.rs", "src/handler.rs")? > 0);
 
+    let line = large
+        .lines()
+        .position(|line| line.contains("sentinelguard"))
+        .ok_or_else(|| anyhow::anyhow!("fixture has no guard anchor"))?
+        + 1;
+    let guard = agent_memory_core::graph::EvidenceSource {
+        reference: format!("consumer@{rev_a}:src/handler.rs:{line}-{line}"),
+        body: large.clone(),
+        range: Some(agent_memory_core::reference::Lines {
+            first: line,
+            last: line,
+        }),
+    };
+    let packed =
+        agent_memory_core::graph::evidence_pack(&store, &[guard], "sentinelguard", 512, None)?;
+    assert!(packed.text.contains("if value < 0 {"));
+    assert!(packed.text.contains("return -77"));
+    assert!(packed.text.len() <= 512);
     let mut search = Search::new(&store, None, &redactor)?;
     let query = "where does the validate_handler function check sentinelguard";
     let seeds = search.query(query, 6)?;
@@ -309,5 +330,125 @@ fn graph_connects_workspace_fixtures() -> Result<()> {
             .map(|s| s.hit.reference)
             .collect::<Vec<_>>()
     );
+    Ok(())
+}
+
+/// Resolve independent protocol plug-ins through typed, source-backed graph hops.
+#[cfg(all(
+    feature = "lang-rust",
+    feature = "proto-rpc",
+    feature = "proto-mcp",
+    feature = "proto-sql",
+    feature = "proto-config",
+    feature = "proto-http"
+))]
+#[test]
+fn contracts_trace_and_budgeted_pack() -> anyhow::Result<()> {
+    use agent_memory_core::reference::Lines;
+    use agent_memory_core::{
+        classify::FileKind,
+        graph,
+        language::LanguagePlugin,
+        protocol::ProtocolPlugin,
+        redact::Redactor,
+        source::{SnapshotFile, SourceBatch},
+        store,
+    };
+    let temp = tempfile::tempdir()?;
+    let mut conn = store::writable(&temp.path().join("contracts.sqlite"))?;
+    let tx = store::rebuild(&mut conn)?;
+    let redactor = Redactor::with_key(None)?;
+    const REV_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const REV_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let file = |repo: &str, path: &str, body: &str, kind| SnapshotFile {
+        repo: repo.into(),
+        rev: if repo == "client" { REV_A } else { REV_B }.into(),
+        path: path.into(),
+        kind,
+        body: body.into(),
+    };
+    let client_source = "fn show_work() {\n    run_rpc(socket, \"inventory\");\n}\n";
+    let mut batch = SourceBatch {
+        revisions: [
+            ("client".into(), vec![REV_A.into()]),
+            ("agent-run".into(), vec![REV_B.into()]),
+        ]
+        .into_iter()
+        .collect(),
+        files: vec![
+            file("client", "src/lib.rs", client_source, FileKind::Code),
+            file(
+                "client",
+                "docs/tool.md",
+                "Use mcp__agent_run__list_work for a work listing.",
+                FileKind::Doc,
+            ),
+            file(
+                "agent-run",
+                "schemas/tools.json",
+                r#"{ "tools": [{"name": "list_work", "description": "Work", "inputSchema": {}}] }"#,
+                FileKind::Schema,
+            ),
+            file(
+                "agent-run",
+                "src/dispatch.rs",
+                "fn call(method: &str) {\n    match method {\n        \"inventory\" => read_rows(),\n        _ => (),\n    }\n}\nfn read_rows() {\n    conn.query_row(\"SELECT name FROM inventory\", f);\n}",
+                FileKind::Code,
+            ),
+            file(
+                "agent-run",
+                "migrations/001.sql",
+                "CREATE TABLE inventory (\n name TEXT NOT NULL,\n count INTEGER\n);",
+                FileKind::Migration,
+            ),
+            file(
+                "agent-run",
+                "other.ts",
+                "router.get('/internal/:id', handler);\nfetch('/internal/{entity}');",
+                FileKind::Code,
+            ),
+        ],
+        ..SourceBatch::default()
+    };
+    let languages: &[&dyn LanguagePlugin] = &[&agent_memory_lang_rust::Rust];
+    let protocols: &[&dyn ProtocolPlugin] = &[
+        &agent_memory_proto_rpc::Rpc,
+        &agent_memory_proto_mcp::Mcp,
+        &agent_memory_proto_http::Http,
+        &agent_memory_proto_sql::Sql,
+        &agent_memory_proto_config::Config,
+    ];
+    let bindings = graph::index_with_protocols(&tx, &mut batch, languages, protocols, &redactor)?;
+    store::insert(&tx, &batch.chunks, None)?;
+    bindings.attach(&tx)?;
+    tx.commit()?;
+    let matched = |protocol: &str| {
+        conn.query_row(
+        "SELECT count(*) FROM endpoints WHERE protocol=? AND role='consumer' AND resolution IS NULL",
+        [protocol],|r|r.get::<_,i64>(0))
+    };
+    assert_eq!(matched("rpc")?, 1);
+    assert_eq!(matched("mcp")?, 1);
+    assert_eq!(matched("http")?, 1);
+    assert!(matched("sql")? >= 2);
+    let paths = graph::trace(
+        &conn,
+        &["client@origin/main:src/lib.rs:2-2"],
+        "inventory RPC",
+        2,
+    )?;
+    assert!(paths.iter().any(|path| {
+        path.hops
+            .first()
+            .is_some_and(|hop| hop.kind == "serves rpc" && hop.target.starts_with("agent-run@"))
+    }));
+    let sources = [graph::EvidenceSource {
+        reference: format!("client@{REV_A}:src/lib.rs:1-3"),
+        body: client_source.into(),
+        range: Some(Lines { first: 1, last: 3 }),
+    }];
+    let page = graph::evidence_pack(&conn, &sources, "inventory", 512, None)?;
+    assert!(page.text.contains("run_rpc"));
+    assert!(page.text.len() <= 512);
     Ok(())
 }

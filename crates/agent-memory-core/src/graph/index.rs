@@ -219,6 +219,36 @@ pub fn index(
     languages: &[&dyn LanguagePlugin],
     redactor: &Redactor,
 ) -> Result<ChunkLinks> {
+    index_with_protocols(tx, batch, languages, &[], redactor)
+}
+
+/// Index language and protocol facts against the same immutable snapshots.
+pub fn index_with_protocols(
+    tx: &Transaction<'_>,
+    batch: &mut SourceBatch,
+    languages: &[&dyn LanguagePlugin],
+    protocols: &[&dyn crate::protocol::ProtocolPlugin],
+    redactor: &Redactor,
+) -> Result<ChunkLinks> {
+    index_with_ready_chunks(
+        tx,
+        batch,
+        languages,
+        protocols,
+        redactor,
+        |_| Ok(Vec::new()),
+    )
+}
+
+/// Publish the finished chunk inputs before resolving history and contract relations.
+pub fn index_with_ready_chunks(
+    tx: &Transaction<'_>,
+    batch: &mut SourceBatch,
+    languages: &[&dyn LanguagePlugin],
+    protocols: &[&dyn crate::protocol::ProtocolPlugin],
+    redactor: &Redactor,
+    ready: impl FnOnce(&[Chunk]) -> Result<Vec<Change>>,
+) -> Result<ChunkLinks> {
     let mut writer = Writer {
         tx,
         bindings: ChunkLinks::default(),
@@ -268,9 +298,14 @@ pub fn index(
         graph.declare_file(i, &mut writer, &mut batch.chunks)?;
     }
     graph.bind_prose(&mut writer, &batch.chunks)?;
+    let changes = ready(&batch.chunks)?;
     graph.links(&writer, redactor)?;
     graph.mentions(&writer, &batch.chunks)?;
-    graph.history(&writer, &batch.changes, languages)?;
+    if !batch.changes.is_empty() {
+        graph.history(&writer, &batch.changes, languages)?;
+    }
+    graph.history(&writer, &changes, languages)?;
+    graph.contracts(&writer, protocols, redactor)?;
     Ok(writer.bindings)
 }
 
@@ -850,7 +885,34 @@ impl<'a> Index<'a> {
         languages: &[&dyn LanguagePlugin],
     ) -> Result<()> {
         let mut historical = HashMap::<String, i64>::new();
-        let mut parsed = HashMap::<(*const u8, &str), Facts>::new();
+        let mut variants = HashMap::new();
+        for change in changes {
+            let Some(body) = &change.body else { continue };
+            if self
+                .file(&change.repo, &change.rev, Path::new(&change.path))
+                .is_some_and(|idx| self.files[idx].file.body == body.as_ref())
+            {
+                continue;
+            }
+            if let Some(grammar) = languages
+                .iter()
+                .find_map(|lang| lang.grammar(Path::new(&change.path)))
+            {
+                variants
+                    .entry((Arc::as_ptr(body).cast::<u8>() as usize, grammar.name))
+                    .or_insert((grammar, body));
+            }
+        }
+        let parsed: HashMap<_, _> = variants
+            .into_par_iter()
+            .map(|(key, (grammar, body))| {
+                let mut facts = grammar.parse(body)?.1;
+                facts.docs.clear();
+                facts.links.clear();
+                facts.spans.clear();
+                Ok::<_, anyhow::Error>((key, facts))
+            })
+            .collect::<Result<_>>()?;
         for change in changes {
             let commit = format!("{}@{}", change.repo, change.commit);
             let Some(&id) = self.commits.get(&commit) else {
@@ -902,10 +964,7 @@ impl<'a> Index<'a> {
                 let grammar = plugin
                     .grammar(Path::new(&change.path))
                     .context("missing historical grammar")?;
-                let key = (Arc::as_ptr(body).cast::<u8>(), grammar.name);
-                if let std::collections::hash_map::Entry::Vacant(entry) = parsed.entry(key) {
-                    entry.insert(grammar.parse(body)?.1);
-                }
+                let key = (Arc::as_ptr(body).cast::<u8>() as usize, grammar.name);
                 &parsed[&key]
             } else {
                 continue;
@@ -1104,3 +1163,6 @@ fn external_name(name: &str) -> bool {
         && !name.starts_with("super::")
         && !name.contains([' ', '\n', '{', '}'])
 }
+
+#[path = "contracts.rs"]
+mod contracts;

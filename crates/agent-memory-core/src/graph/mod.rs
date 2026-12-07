@@ -1,7 +1,11 @@
 //! Workspace-local graph construction and bounded retrieval.
 
+mod chains;
 mod index;
+mod pack;
 mod view;
 
-pub use index::{ChunkLinks, index};
+pub use chains::{Chain, Hop, trace};
+pub use index::{ChunkLinks, index, index_with_protocols, index_with_ready_chunks};
+pub use pack::{EvidencePage, EvidenceSource, evidence_pack, pack_refs};
 pub use view::{Related, ShowLinks, evidence_windows, related, show_links, stats};

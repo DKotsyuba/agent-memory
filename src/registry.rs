@@ -26,6 +26,20 @@ pub(crate) static LANGUAGES: &[&dyn LanguagePlugin] = &[
     &agent_memory_lang_go::Go,
 ];
 
+/// Independent default-on contract detectors.
+pub(crate) static PROTOCOLS: &[&dyn agent_memory_core::protocol::ProtocolPlugin] = &[
+    #[cfg(feature = "proto-http")]
+    &agent_memory_proto_http::Http,
+    #[cfg(feature = "proto-rpc")]
+    &agent_memory_proto_rpc::Rpc,
+    #[cfg(feature = "proto-mcp")]
+    &agent_memory_proto_mcp::Mcp,
+    #[cfg(feature = "proto-sql")]
+    &agent_memory_proto_sql::Sql,
+    #[cfg(feature = "proto-config")]
+    &agent_memory_proto_config::Config,
+];
+
 /// Register the source implementations compiled into this binary.
 pub(crate) fn sources(_workspace: &Workspace) -> Result<Vec<Box<dyn SourcePlugin + '_>>> {
     let entries: [Option<Box<dyn SourcePlugin + '_>>; _] = [
@@ -130,6 +144,7 @@ pub(crate) fn import_prototype(
         archive::preserve_legacy(&tx)?;
         archive::exclude(&tx, RecordSource::Report, &excluded)?;
         let count = archive::import(&tx, &records, &excluded)?;
+        store::remove_meta(&tx, "refresh_stamp")?;
         let mut available = Vec::new();
         let mut existing = tx.prepare_cached("SELECT id FROM chunks WHERE ref=?")?;
         for row in archive::all(&tx)?

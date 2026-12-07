@@ -1,0 +1,289 @@
+//! Preserve unchanged chunks and verified vectors while publishing a new graph.
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
+
+use crate::chunk::Chunk;
+
+/// Begin a graph rebuild while leaving previous chunk identities available for reuse.
+pub fn begin(conn: &mut Connection) -> Result<Transaction<'_>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    crate::archive::preserve_legacy(&tx)?;
+    tx.execute("DELETE FROM nodes", [])?;
+    tx.execute_batch(
+        "CREATE TEMP TABLE live_chunks(id INTEGER PRIMARY KEY);
+         CREATE TEMP TABLE old_vectors(digest BLOB PRIMARY KEY,chunk_id INTEGER NOT NULL) WITHOUT ROWID;",
+    )?;
+    Ok(tx)
+}
+
+/// Stage a compact index of prior vector row IDs for use after source refs move.
+pub fn prepare_vectors(tx: &Transaction<'_>, model_id: &str) -> Result<()> {
+    tx.execute(
+        "INSERT INTO old_vectors(digest,chunk_id)
+         SELECT c.input_digest,min(c.id) FROM chunks c JOIN embeddings e ON e.chunk_id=c.id
+         WHERE e.model_id=? AND c.input_digest IS NOT NULL GROUP BY c.input_digest",
+        [model_id],
+    )?;
+    Ok(())
+}
+
+/// Assign stable chunk IDs and preserve matching FTS and model entries.
+pub fn stage(
+    tx: &Transaction<'_>,
+    chunks: &[Chunk],
+    model_id: Option<&str>,
+) -> Result<(Vec<i64>, Vec<usize>, usize)> {
+    let mut same = tx.prepare_cached(
+        "SELECT id,input_digest,title,body,role,record_id,date,file_kind FROM chunks WHERE ref=?",
+    )?;
+    let mut ancestors=tx.prepare_cached(
+        "SELECT id,ref FROM chunks WHERE input_digest=?1 AND repo IS ?2 AND path IS ?3 AND source=?4
+         AND first_line=?5 AND last_line=?6 AND id NOT IN(SELECT id FROM live_chunks) ORDER BY id LIMIT 8",
+    )?;
+    let references: std::collections::HashSet<_> =
+        chunks.iter().map(|row| row.reference.as_str()).collect();
+    let mut insert=tx.prepare_cached(
+        "INSERT INTO chunks(ref,source,file_kind,record_id,role,repo,rev,path,first_line,last_line,date,title,body,input_digest)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(ref) DO UPDATE SET
+          source=excluded.source,file_kind=excluded.file_kind,record_id=excluded.record_id,role=excluded.role,
+          repo=excluded.repo,rev=excluded.rev,path=excluded.path,first_line=excluded.first_line,last_line=excluded.last_line,
+          date=excluded.date,title=excluded.title,body=excluded.body,input_digest=excluded.input_digest RETURNING id",
+    )?;
+    let mut live = tx.prepare_cached("INSERT INTO live_chunks VALUES(?)")?;
+    let mut copy=tx.prepare_cached(
+        "INSERT OR IGNORE INTO embeddings(chunk_id,model_id,dimensions,vector)
+         SELECT ?1,e.model_id,e.dimensions,e.vector FROM old_vectors old JOIN embeddings e ON e.chunk_id=old.chunk_id
+         WHERE old.digest=?2 AND e.model_id=?3",
+    )?;
+    let mut present = tx.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM embeddings WHERE chunk_id=? AND model_id=?)",
+    )?;
+    let mut ids = Vec::with_capacity(chunks.len());
+    let mut missing = Vec::new();
+    let mut reused = 0;
+    for (index, row) in chunks.iter().enumerate() {
+        let digest = digest(row);
+        let mut old = same
+            .query_row([&row.reference], |r| {
+                let previous: Option<Vec<u8>> = r.get(1)?;
+                let body = r.get_ref(3)?.as_str()?;
+                let title = r.get_ref(2)?.as_str()?;
+                let metadata = r.get_ref(4)?.as_str()? == row.role
+                    && r.get::<_, Option<i64>>(5)? == row.record_id
+                    && r.get::<_, Option<String>>(6)? == row.date
+                    && r.get::<_, Option<String>>(7)?.as_deref()
+                        == row.file_kind.map(crate::classify::FileKind::as_str);
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    previous,
+                    title == row.title && body == row.body,
+                    metadata,
+                ))
+            })
+            .optional()?;
+        if old.is_none() && row.path.is_some() {
+            let mut candidates = ancestors.query(params![
+                digest.as_slice(),
+                row.repo,
+                row.path,
+                row.source.as_str(),
+                row.lines.first as i64,
+                row.lines.last as i64
+            ])?;
+            while let Some(candidate) = candidates.next()? {
+                if references.contains(candidate.get_ref(1)?.as_str()?) {
+                    continue;
+                }
+                let id: i64 = candidate.get(0)?;
+                tx.prepare_cached("UPDATE chunks SET ref=?,rev=?,role=?,record_id=?,date=?,file_kind=? WHERE id=?")?
+                    .execute(params![row.reference,row.rev,row.role,row.record_id,row.date,row.file_kind.map(crate::classify::FileKind::as_str),id])?;
+                old = Some((id, Some(digest.to_vec()), true, true));
+                break;
+            }
+        }
+        // A changed input policy invalidates the old vector even if the full displayed text is identical.
+        if let Some((id, previous, _, _)) = old.as_ref()
+            && previous.as_deref() != Some(digest.as_slice())
+        {
+            tx.prepare_cached("DELETE FROM embeddings WHERE chunk_id=?")?
+                .execute([id])?;
+        }
+        let id = if let Some((id, Some(previous), true, true)) = old.as_ref()
+            && previous.as_slice() == digest
+        {
+            *id
+        } else {
+            insert.query_row(
+                params![
+                    row.reference,
+                    row.source.as_str(),
+                    row.file_kind.map(crate::classify::FileKind::as_str),
+                    row.record_id,
+                    row.role,
+                    row.repo,
+                    row.rev,
+                    row.path,
+                    row.lines.first as i64,
+                    row.lines.last as i64,
+                    row.date,
+                    row.title,
+                    row.body,
+                    digest.as_slice()
+                ],
+                |r| r.get(0),
+            )?
+        };
+        live.execute([id])?;
+        ids.push(id);
+        if let Some(model_id) = model_id {
+            let carried = old.is_some()
+                && present.query_row(params![id, model_id], |r| r.get::<_, bool>(0))?;
+            if carried || copy.execute(params![id, digest.as_slice(), model_id])? > 0 {
+                reused += 1;
+            } else {
+                missing.push(index);
+            }
+        }
+    }
+    Ok((ids, missing, reused))
+}
+
+/// Store vectors generated only for changed inputs.
+pub fn write_vectors(
+    tx: &Transaction<'_>,
+    model_id: &str,
+    ids: impl Iterator<Item = i64>,
+    vectors: &[Vec<f32>],
+) -> Result<()> {
+    let mut insert = tx.prepare_cached(
+        "INSERT OR REPLACE INTO embeddings(chunk_id,model_id,dimensions,vector) VALUES(?,?,?,?)",
+    )?;
+    let mut ids = ids;
+    for vector in vectors {
+        let id = ids.next().context("missing chunk for returned vector")?;
+        let bytes: Vec<_> = vector.iter().flat_map(|x| x.to_le_bytes()).collect();
+        insert.execute(params![id, model_id, vector.len() as i64, bytes])?;
+    }
+    anyhow::ensure!(ids.next().is_none(), "embedding count mismatch");
+    Ok(())
+}
+
+/// Import completed binary rows from the private embedding spool.
+pub fn import_vectors(
+    tx: &Transaction<'_>,
+    model_id: &str,
+    dimensions: usize,
+    records: usize,
+    staged_ids: &[i64],
+    mut input: impl std::io::Read,
+) -> Result<()> {
+    let mut insert = tx.prepare_cached(
+        "INSERT OR REPLACE INTO embeddings(chunk_id,model_id,dimensions,vector) VALUES(?,?,?,?)",
+    )?;
+    let mut bytes = vec![0; dimensions * 4];
+    for _ in 0..records {
+        let mut id = [0; 8];
+        input.read_exact(&mut id)?;
+        input.read_exact(&mut bytes)?;
+        let row = usize::try_from(i64::from_le_bytes(id))?;
+        let id = staged_ids
+            .get(row)
+            .context("invalid staged vector ordinal")?;
+        insert.execute(params![id, model_id, dimensions as i64, &bytes])?;
+    }
+    Ok(())
+}
+
+/// Fan one verified vector out to staged chunks with an identical embedding input.
+pub fn copy_duplicates(tx: &Transaction<'_>, model_id: &str) -> Result<usize> {
+    let copied = tx.execute(
+        "WITH representatives AS MATERIALIZED(
+           SELECT c.input_digest,min(c.id) AS id
+           FROM live_chunks live JOIN chunks c ON c.id=live.id
+           JOIN embeddings e ON e.chunk_id=c.id AND e.model_id=?1
+           GROUP BY c.input_digest
+         )
+         INSERT OR IGNORE INTO embeddings(chunk_id,model_id,dimensions,vector)
+           SELECT c.id,e.model_id,e.dimensions,e.vector FROM representatives r
+           JOIN chunks c ON c.input_digest=r.input_digest JOIN live_chunks live ON live.id=c.id
+           JOIN embeddings e ON e.chunk_id=r.id AND e.model_id=?1 WHERE c.id<>r.id",
+        [model_id],
+    )?;
+    Ok(copied)
+}
+
+/// Prune obsolete refs and unverified models before commit.
+pub fn finish(tx: &Transaction<'_>, model_id: Option<&str>) -> Result<()> {
+    tx.execute(
+        "DELETE FROM chunks WHERE id NOT IN(SELECT id FROM live_chunks)",
+        [],
+    )?;
+    if let Some(model) = model_id {
+        tx.execute("DELETE FROM embeddings WHERE model_id<>?", [model])?;
+    } else {
+        tx.execute("DELETE FROM embeddings", [])?;
+    }
+    tx.execute_batch("DROP TABLE live_chunks; DROP TABLE old_vectors;")?;
+    Ok(())
+}
+
+/// Keep the same bounded embedding input across fresh and incremental builds.
+pub fn embedding_input(row: &Chunk) -> String {
+    let mut input = format!("{}\n\n{}", row.title, row.body);
+    input.truncate(input.floor_char_boundary(input.len().min(1_800)));
+    input
+}
+
+/// Fingerprint the exact displayed prefix sent to the embedding model.
+fn digest(row: &Chunk) -> [u8; 32] {
+    Sha256::digest(embedding_input(row).as_bytes()).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        chunk::{Origin, chunks},
+        classify::FileKind,
+        store,
+    };
+
+    /// Keep a vector and chunk row when an unchanged blob is readdressed by a new commit.
+    #[test]
+    fn unchanged_payload_keeps_row_and_vector() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut conn = store::writable(&dir.path().join("refresh.sqlite"))?;
+        let chunk = |rev| {
+            chunks(
+                Origin::GitFile {
+                    repo: "repo",
+                    rev,
+                    path: "src/lib.rs",
+                    kind: FileKind::Code,
+                },
+                None,
+                "source",
+                "pub fn original() {}",
+            )
+        };
+        let tx = begin(&mut conn)?;
+        let (ids, missing, reused) = stage(&tx, &chunk("aaaaaaa"), Some("test-model"))?;
+        assert_eq!((missing, reused), (vec![0], 0));
+        write_vectors(&tx, "test-model", ids.iter().copied(), &[vec![1.0, 2.0]])?;
+        finish(&tx, Some("test-model"))?;
+        tx.commit()?;
+        let tx = begin(&mut conn)?;
+        prepare_vectors(&tx, "test-model")?;
+        let (after, missing, reused) = stage(&tx, &chunk("bbbbbbb"), Some("test-model"))?;
+        assert_eq!(ids, after);
+        assert!(missing.is_empty());
+        assert_eq!(reused, 1);
+        finish(&tx, Some("test-model"))?;
+        assert_eq!(store::lexical(&tx, "original", 5)?, after);
+        assert!(store::by_ref(&tx, "repo@aaaaaaa:src/lib.rs:1-1")?.is_none());
+        tx.commit()?;
+        Ok(())
+    }
+}

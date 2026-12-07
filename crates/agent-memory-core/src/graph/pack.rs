@@ -1,0 +1,237 @@
+//! Shared-budget evidence windows with deterministic continuation.
+
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
+use std::{collections::HashSet, fmt::Write as _};
+
+use super::{chains::locate, view::words};
+use crate::reference::{FileRef, Lines};
+
+/// Committed or archived source and the selected ref's coordinates.
+pub struct EvidenceSource {
+    /// Source reference attached to each evidence window.
+    pub reference: String,
+    /// Full redacted text.
+    pub body: String,
+    /// Limit candidate hits to a selected declaration or range.
+    pub range: Option<Lines>,
+}
+
+/// One globally relevance-ranked page.
+pub struct EvidencePage {
+    /// Formatted evidence within the requested UTF-8 byte budget.
+    pub text: String,
+    /// Continuation position bound to matching inputs and snapshot.
+    pub next: Option<String>,
+}
+
+/// Extract exact refs from copied chain output or separately supplied CLI arguments.
+pub fn pack_refs(values: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    values
+        .iter()
+        .flat_map(|value| {
+            if value.contains('⟨') {
+                value
+                    .split('⟨')
+                    .skip(1)
+                    .filter_map(|piece| piece.split_once('⟩').map(|(r, _)| r))
+                    .collect::<Vec<_>>()
+            } else {
+                value.split(',').map(str::trim).collect::<Vec<_>>()
+            }
+        })
+        .filter(|r| !r.is_empty() && seen.insert(*r))
+        .take(20)
+        .map(str::to_owned)
+        .collect()
+}
+
+#[derive(Debug)]
+struct Window {
+    source: usize,
+    lines: Lines,
+    score: f64,
+}
+
+/// Rank, merge, and paginate decisive windows across all supplied source refs.
+pub fn evidence_pack(
+    conn: &Connection,
+    sources: &[EvidenceSource],
+    query: &str,
+    budget: usize,
+    cursor: Option<&str>,
+) -> Result<EvidencePage> {
+    let terms = words(query);
+    let mut signature = Sha256::new();
+    signature.update(query.as_bytes());
+    for source in sources {
+        signature.update([0]);
+        signature.update(source.reference.as_bytes());
+        signature.update(Sha256::digest(source.body.as_bytes()));
+    }
+    let signature = format!("{:x}", signature.finalize());
+    let offset = if let Some(cursor) = cursor {
+        let (offset, key) = cursor
+            .split_once(':')
+            .context("invalid continuation cursor")?;
+        ensure!(
+            key == signature,
+            "cursor belongs to a different evidence request"
+        );
+        offset
+            .parse::<usize>()
+            .context("invalid continuation position")?
+    } else {
+        0
+    };
+    ensure!(budget >= 128, "evidence budget must be at least 128 bytes");
+    let mut windows = Vec::new();
+    for (i, source) in sources.iter().enumerate() {
+        let rows: Vec<_> = source.body.lines().collect();
+        let lo = source.range.map_or(1, |r| r.first).max(1);
+        let hi = source.range.map_or(rows.len(), |r| r.last).min(rows.len());
+        if lo > hi {
+            continue;
+        }
+        let guards = guard_ranges(conn, &source.reference)?;
+        let mut candidates = Vec::new();
+        for line in lo..=hi {
+            let text = rows[line - 1].to_lowercase();
+            let overlap = terms
+                .iter()
+                .filter(|term| text.contains(term.as_str()))
+                .count();
+            if overlap == 0 {
+                continue;
+            }
+            let important = [
+                "return", "guard", "error", "limit", "reject", "match", "throw",
+            ]
+            .iter()
+            .any(|token| text.contains(token));
+            let complete = guards
+                .iter()
+                .copied()
+                .filter(|g| g.first <= line && line <= g.last)
+                .min_by_key(|g| g.last - g.first);
+            let default = Lines {
+                first: line.saturating_sub(3).max(lo),
+                last: line.saturating_add(3).min(hi),
+            };
+            let lines = complete.map_or(default, |guard| Lines {
+                first: guard.first.min(default.first),
+                last: guard.last.max(default.last),
+            });
+            let score = overlap as f64
+                + if important { 0.25 } else { 0.0 }
+                + if complete.is_some() { 0.3 } else { 0.0 };
+            candidates.push(Window {
+                source: i,
+                lines,
+                score,
+            });
+        }
+        if candidates.is_empty() {
+            candidates.push(Window {
+                source: i,
+                lines: Lines {
+                    first: lo,
+                    last: (lo + 6).min(hi),
+                },
+                score: 0.0,
+            });
+        }
+        candidates.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.lines.cmp(&b.lines)));
+        let mut kept: Vec<Window> = Vec::new();
+        for choice in candidates {
+            if let Some(window) = kept.iter_mut().find(|win| {
+                win.lines.first <= choice.lines.last && choice.lines.first <= win.lines.last
+            }) {
+                let combined = Lines {
+                    first: window.lines.first.min(choice.lines.first),
+                    last: window.lines.last.max(choice.lines.last),
+                };
+                if combined.last - combined.first < 120 {
+                    window.lines = combined;
+                }
+            } else if kept.len() < 4 {
+                kept.push(choice);
+            }
+        }
+        windows.extend(kept);
+    }
+    windows.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then(a.source.cmp(&b.source))
+            .then(a.lines.cmp(&b.lines))
+    });
+    let mut text = String::new();
+    let mut seen = HashSet::new();
+    let mut stop = None;
+    let reserve = 92;
+    ensure!(offset <= windows.len(), "invalid continuation offset");
+    for (index, window) in windows.into_iter().enumerate() {
+        let source = &sources[window.source];
+        let key = FileRef::parse(&source.reference).map_or_else(
+            |_| source.reference.clone(),
+            |r| format!("{}@{}:{}", r.repo, r.rev, r.path),
+        );
+        if !seen.insert((key.clone(), window.lines.first, window.lines.last)) || index < offset {
+            continue;
+        }
+        let mut block = format!("⟨{key}⟩ {}-{}\n", window.lines.first, window.lines.last);
+        for (i, line) in source
+            .body
+            .lines()
+            .enumerate()
+            .skip(window.lines.first - 1)
+            .take(window.lines.last - window.lines.first + 1)
+        {
+            let _ = writeln!(block, "{:>5}  {line}", i + 1);
+        }
+        block.push('\n');
+        if text.len() + block.len() + reserve > budget {
+            if text.is_empty() {
+                let notice = format!("Need {} bytes. Increase --budget.\n", block.len() + reserve);
+                text.push_str(&notice);
+                stop = Some(index);
+            } else {
+                stop = Some(index);
+            }
+            break;
+        }
+        text.push_str(&block);
+    }
+    Ok(EvidencePage {
+        text,
+        next: stop.map(|index| format!("{index}:{signature}")),
+    })
+}
+
+/// Find whole indexed syntax guards in a file, even when the input ref is a symbol.
+fn guard_ranges(conn: &Connection, reference: &str) -> Result<Vec<Lines>> {
+    let Some(node) = locate(conn, reference)? else {
+        return Ok(Vec::new());
+    };
+    let position: Option<(String, String, String)> = conn
+        .prepare_cached("SELECT repo,rev,path FROM nodes WHERE id=? AND path IS NOT NULL")?
+        .query_row([node], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let Some((repo, rev, path)) = position else {
+        return Ok(Vec::new());
+    };
+    let mut stmt=conn.prepare_cached(
+        "SELECT s.first_line,s.last_line FROM nodes n JOIN spans s ON s.node_id=n.id
+         WHERE n.repo=? AND n.rev=? AND n.path=? AND n.kind='source span' AND n.symbol_key IN ('guard','match-arm')")?;
+    Ok(stmt
+        .query_map(params![repo, rev, path], |row| {
+            Ok(Lines {
+                first: row.get::<_, i64>(0)? as usize,
+                last: row.get::<_, i64>(1)? as usize,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}

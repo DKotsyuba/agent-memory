@@ -29,6 +29,8 @@ pub struct SourceBatch {
     pub files: Vec<SnapshotFile>,
     /// Verified file and hunk observations from committed history.
     pub changes: Vec<Change>,
+    /// Immutable commits whose source changes can be collected separately.
+    pub commits: Vec<CommitSource>,
     /// Verified, full-text records from a successfully collected durable source.
     pub records: Option<(crate::archive::RecordSource, Vec<crate::archive::Record>)>,
     /// Immutable snapshot revisions by workspace-local repository name.
@@ -40,7 +42,17 @@ pub struct SourceBatch {
 }
 
 /// Collect immutable or verified source data for one local workspace.
-pub trait SourcePlugin {
+pub trait SourcePlugin: Sync {
+    /// Cheap immutable source identity used to admit an unchanged refresh.
+    fn stamp(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Collect source reachability evidence after the snapshot contents are available.
+    fn history(&self, _commits: &[CommitSource], _redactor: &Redactor) -> Result<Vec<Change>> {
+        Ok(Vec::new())
+    }
+
     /// Read and redact a source's snapshot, or return an error for a required source failure.
     fn collect(&self, redactor: &Redactor) -> Result<SourceBatch>;
 }
@@ -73,4 +85,14 @@ pub struct Change {
     pub ranges: Vec<crate::reference::Lines>,
     /// Redacted historical blob, when locally available.
     pub body: Option<std::sync::Arc<str>>,
+}
+
+/// Verified commit identity passed to a source's historical evidence reader.
+pub struct CommitSource {
+    /// Workspace member name.
+    pub repo: String,
+    /// Full commit object ID.
+    pub rev: String,
+    /// First parent, when present.
+    pub parent: Option<String>,
 }

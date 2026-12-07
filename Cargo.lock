@@ -3,9 +3,20 @@
 version = 4
 
 [[package]]
+name = "agent-mcp-presentation"
+version = "0.1.0"
+source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=bab67012f88415827031f34c1d8fac1ebb94f0f8#bab67012f88415827031f34c1d8fac1ebb94f0f8"
+dependencies = [
+ "minijinja",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "agent-memory"
 version = "0.1.0"
 dependencies = [
+ "agent-mcp-presentation",
  "agent-memory-core",
  "agent-memory-embed-openai",
  "agent-memory-lang-css",
@@ -14,14 +25,21 @@ dependencies = [
  "agent-memory-lang-python",
  "agent-memory-lang-rust",
  "agent-memory-lang-typescript",
+ "agent-memory-proto-config",
+ "agent-memory-proto-http",
+ "agent-memory-proto-mcp",
+ "agent-memory-proto-rpc",
+ "agent-memory-proto-sql",
  "agent-memory-source-git",
  "agent-memory-source-run",
  "anyhow",
  "clap",
+ "minijinja",
  "rayon",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "toml",
  "url",
@@ -133,11 +151,59 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-memory-proto-config"
+version = "0.1.0"
+dependencies = [
+ "agent-memory-core",
+ "regex",
+ "toml",
+]
+
+[[package]]
+name = "agent-memory-proto-http"
+version = "0.1.0"
+dependencies = [
+ "agent-memory-core",
+ "regex",
+ "tree-sitter",
+ "tree-sitter-javascript",
+ "tree-sitter-typescript",
+]
+
+[[package]]
+name = "agent-memory-proto-mcp"
+version = "0.1.0"
+dependencies = [
+ "agent-memory-core",
+ "regex",
+ "serde_json",
+]
+
+[[package]]
+name = "agent-memory-proto-rpc"
+version = "0.1.0"
+dependencies = [
+ "agent-memory-core",
+ "regex",
+ "tree-sitter",
+ "tree-sitter-rust",
+]
+
+[[package]]
+name = "agent-memory-proto-sql"
+version = "0.1.0"
+dependencies = [
+ "agent-memory-core",
+ "regex",
+]
+
+[[package]]
 name = "agent-memory-source-git"
 version = "0.1.0"
 dependencies = [
  "agent-memory-core",
  "anyhow",
+ "rayon",
 ]
 
 [[package]]
@@ -891,6 +957,22 @@ name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
+
+[[package]]
+name = "memo-map"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5449c8c750f1a07ea702bbd212bd999fceece9b3d1508b17023b3e174583124b"
+
+[[package]]
+name = "minijinja"
+version = "2.24.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86886cf6dbf4e614b19c9a1eec9775f021869d7eadde0fc73921a81b90c9b4c9"
+dependencies = [
+ "memo-map",
+ "serde",
+]
 
 [[package]]
 name = "mio"
