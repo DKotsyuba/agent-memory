@@ -155,13 +155,32 @@ Default search prints the best chain first and keeps ordinary five-hit responses
 within 3 KiB. Every MCP text response is capped at 8 KiB.
 
 The socket defaults to `$XDG_RUNTIME_DIR/agent-memory/memory.sock`. With no
-runtime directory it uses the user's state directory. Both peers verify the
-service UID, and the socket directory is private. The version-one API uses a
-single newline-delimited JSON request and reply per connection. For example,
+runtime directory it uses the user's state directory. By default, the socket
+and its directory are private. The version-one API uses a single
+newline-delimited JSON request and reply per connection. For example,
 `{"version":1,"selection":{"workspace":"agent-mcp"},"method":"status"}`
-returns a result page or a safe error code. MCP opens the local index read-only
-when no resident is listening. Requests rejected by a running resident return
-the service error.
+returns a result page or a safe error code.
+
+For shared access on dobi, add these settings to the existing `[service]` section
+and keep `workspaces` set to the registered project roots.
+
+```toml
+socket_gid = 986
+socket_mode = 0o660
+socket_uid = 1003
+allowed_uids = [1000, 1001, 1002, 1003]
+```
+
+The system unit uses `RuntimeDirectoryMode=0750` and
+`SupplementaryGroups=agent-run`. The resident sets the runtime directory
+and socket group from `socket_gid`. Group membership permits a connection.
+The kernel peer UID must also be on the allowlist. The service UID always has
+access and retains exclusive access to refresh. The service config must be
+readable by clients. Keep the embedding key and all workspace state private.
+MCP authenticates the resident using `socket_uid` when supplied or the owner
+of a protected shared runtime directory. Shared callers select only registered
+workspaces and receive an unavailable error when the resident is down. The
+service UID can fall back to in-process read-only access.
 
 Periodic refresh reads local `origin/main` and configured worktree HEADs. It
 reads already-fetched refs and relies on the operator or stack to update them. The
@@ -199,12 +218,12 @@ either kind of ID.
 
 ### Release bundle
 
-`cargo xtask package --out NEW_DIRECTORY` builds version 0.1.0 and verifies the
+`cargo xtask package --out NEW_DIRECTORY` builds version 0.1.1 and verifies the
 family bundle under `NEW_DIRECTORY/release/`. The outer directory contains the
 user and system unit templates, service configuration, README, and changelog.
 A package from a modified worktree carries a `LOCAL-BUILD.txt` marker. Its
 manifest identifies the base commit. The user unit runs from `~/.local/bin`
-with `~/.config/agent-memory/config.toml`. Omit `service.socket` in the user
-configuration to use the user runtime directory. The system template uses
+with `~/.config/agent-memory/config.toml`. Omit `service.socket`, `socket_gid`, `socket_mode`, `socket_uid`, and
+`allowed_uids` in the user configuration for private access in the user runtime directory. The system template uses
 `/usr/local/bin`, `/etc/agent-memory/config.toml`, and the dobi service account
 `agent-mcp`. The embedding key stays in an external private file.

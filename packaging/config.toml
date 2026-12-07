@@ -2,6 +2,10 @@
 [service]
 workspaces = ["/home/pluto/projects/agent-mcp"]
 socket = "/run/agent-memory/memory.sock"
+socket_gid = 986
+socket_mode = 0o660
+socket_uid = 1003
+allowed_uids = [1000, 1001, 1002, 1003]
 refresh_seconds = 30
 # Set to true for a lexical-only deployment.
 bm25 = false

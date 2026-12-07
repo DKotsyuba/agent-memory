@@ -6,9 +6,10 @@ After=network-online.target
 Type=exec
 User=agent-mcp
 Group=agent-mcp
+SupplementaryGroups=agent-run
 UMask=0077
 RuntimeDirectory=agent-memory
-RuntimeDirectoryMode=0700
+RuntimeDirectoryMode=0750
 StateDirectory=agent-memory
 StateDirectoryMode=0700
 Environment=TMPDIR=/var/lib/agent-memory/tmp

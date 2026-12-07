@@ -509,6 +509,10 @@ struct ServiceConfig {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ResidentSettings {
     pub socket: Option<PathBuf>,
+    pub socket_gid: Option<u32>,
+    pub socket_mode: Option<u32>,
+    pub socket_uid: Option<u32>,
+    pub allowed_uids: BTreeSet<u32>,
     pub workspaces: Vec<PathBuf>,
     pub refresh_seconds: u64,
     pub bm25: bool,
@@ -518,10 +522,49 @@ impl Default for ResidentSettings {
     fn default() -> Self {
         Self {
             socket: None,
+            socket_gid: None,
+            socket_mode: None,
+            socket_uid: None,
+            allowed_uids: BTreeSet::new(),
             workspaces: Vec::new(),
             refresh_seconds: 30,
             bm25: false,
         }
+    }
+}
+
+impl ResidentSettings {
+    /// Resolve socket file permissions for private or group ingress.
+    pub(crate) fn socket_mode(&self) -> u32 {
+        self.socket_mode.unwrap_or(if self.socket_gid.is_some() {
+            0o660
+        } else {
+            0o600
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(self.refresh_seconds > 0, "refresh_seconds must be positive");
+        ensure!(
+            self.socket_gid != Some(u32::MAX)
+                && self.socket_uid != Some(u32::MAX)
+                && !self.allowed_uids.contains(&u32::MAX),
+            "invalid resident socket UID or GID"
+        );
+        ensure!(
+            matches!(self.socket_mode(), 0o600 | 0o660),
+            "socket_mode must be 0o600 or 0o660"
+        );
+        ensure!(
+            self.socket_gid.is_some()
+                || (self.socket_mode() == 0o600 && self.allowed_uids.is_empty()),
+            "shared socket permissions and allowed_uids require socket_gid"
+        );
+        ensure!(
+            self.socket_gid.is_none() || !self.workspaces.is_empty(),
+            "a shared resident requires registered service.workspaces"
+        );
+        Ok(())
     }
 }
 
@@ -550,10 +593,7 @@ fn service_settings(path: Option<&Path>) -> Result<(ServiceConfig, PathBuf)> {
 /// Resolve socket configuration identically for the server and both clients.
 pub(crate) fn resident_settings(path: Option<&Path>) -> Result<ResidentSettings> {
     let (service, _) = service_settings(path)?;
-    ensure!(
-        service.service.refresh_seconds > 0,
-        "refresh_seconds must be positive"
-    );
+    service.service.validate()?;
     Ok(service.service)
 }
 
@@ -694,6 +734,22 @@ fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TOML group ingress stays opt-in and accepts Unix octal modes.
+    #[test]
+    fn resident_group_settings() -> Result<()> {
+        let settings: ServiceConfig = toml::from_str(
+            "[service]\nworkspaces = [\"/project\"]\nsocket_gid = 986\nsocket_mode = 0o660\nallowed_uids = [1000, 1003]",
+        )?;
+        settings.service.validate()?;
+        assert_eq!(settings.service.socket_mode(), 0o660);
+        assert_eq!(ResidentSettings::default().socket_mode(), 0o600);
+        let invalid: ServiceConfig = toml::from_str("[service]\nsocket_mode = 0o666")?;
+        assert!(invalid.service.validate().is_err());
+        let invalid: ServiceConfig = toml::from_str("[service]\nsocket_gid = 986")?;
+        assert!(invalid.service.validate().is_err());
+        Ok(())
+    }
 
     /// Resolve service defaults, scoped credentials, and strict project overrides.
     #[test]

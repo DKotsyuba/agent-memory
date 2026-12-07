@@ -1,13 +1,14 @@
 //! Owner-authenticated Unix service and MCP client dispatch.
 
 use std::{
+    collections::BTreeSet,
     env, fs,
     io::{self, Write},
     os::unix::{
-        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, lchown},
         net::UnixStream as BlockingStream,
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -17,7 +18,8 @@ use std::{
 
 use agent_memory_core::{graph, redact::Redactor, search::Search, store};
 use agent_memory_mcp::{
-    ExchangeError, MAX_FRAME, MAX_TEXT, Method, Page, Request, Response, Selection, VERSION,
+    ExchangeError, MAX_FRAME, MAX_TEXT, Method, Page, Request, ResidentError, Response, Selection,
+    VERSION,
 };
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
@@ -55,8 +57,9 @@ pub(super) fn run(cli: Cli) -> Result<()> {
                 _ => unreachable!(),
             };
             ensure!(
-                socket.is_absolute(),
-                "resident socket must be an absolute path"
+                socket.is_absolute()
+                    && !socket.components().any(|part| part == Component::ParentDir),
+                "resident socket must be an absolute path without parent traversal"
             );
             match &cli.command {
                 Operation::Serve {
@@ -76,6 +79,7 @@ pub(super) fn run(cli: Cli) -> Result<()> {
                 Operation::Refresh { .. } => {
                     let page = agent_memory_mcp::exchange(
                         &socket,
+                        resident_uid(&settings, &socket)?,
                         &Request {
                             version: VERSION,
                             selection: Selection {
@@ -163,6 +167,41 @@ impl Target {
     }
 }
 
+/// Pin the peer UID explicitly or derive it from a protected shared runtime directory.
+fn resident_uid(settings: &config::ResidentSettings, socket: &Path) -> Result<u32> {
+    if let Some(uid) = settings.socket_uid {
+        return Ok(uid);
+    }
+    let Some(gid) = settings.socket_gid else {
+        return Ok(rustix::process::geteuid().as_raw());
+    };
+    let parent = socket
+        .parent()
+        .context("missing resident socket directory")?;
+    let dir = parent.symlink_metadata().map_err(|error| {
+        if error.kind() == io::ErrorKind::PermissionDenied {
+            ResidentError::Unauthorized
+        } else {
+            ResidentError::Unavailable
+        }
+    })?;
+    ensure!(
+        dir.is_dir() && dir.gid() == gid && dir.mode() & 0o7777 == 0o750,
+        "shared resident socket directory has unexpected ownership or mode"
+    );
+    let owner = dir.uid();
+    for ancestor in parent.ancestors().skip(1) {
+        let entry = ancestor.symlink_metadata()?;
+        ensure!(
+            entry.is_dir()
+                && (entry.uid() == 0 || entry.uid() == owner)
+                && entry.mode() & 0o022 == 0,
+            "shared socket has an untrusted ancestor; configure service.socket_uid"
+        );
+    }
+    Ok(owner)
+}
+
 /// Follow the nearest registered project even when its worktree lives elsewhere.
 fn select<T>(entries: &[T], choice: &Selection, target: impl Fn(&T) -> &Target) -> Result<usize> {
     if let Some(name) = &choice.workspace {
@@ -202,9 +241,10 @@ fn targets(
     extra: &[PathBuf],
 ) -> Result<Vec<Arc<Target>>> {
     let mut list = Vec::new();
-    if cli.root.is_some()
-        || cli.index_dir.is_some()
-        || (settings.workspaces.is_empty() && extra.is_empty())
+    if settings.socket_gid.is_none()
+        && (cli.root.is_some()
+            || cli.index_dir.is_some()
+            || (settings.workspaces.is_empty() && extra.is_empty()))
     {
         list.push(config::discover(
             cli.root.as_deref(),
@@ -255,9 +295,13 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
             if request.selection.workspace.is_none() {
                 request.selection.workspace.clone_from(&cli.workspace);
             }
-            match agent_memory_mcp::exchange(&socket, &request).await {
+            let owner = resident_uid(&settings, &socket)?;
+            match agent_memory_mcp::exchange(&socket, owner, &request).await {
                 Ok(page) => Ok(page),
                 Err(ExchangeError::Failed(error)) => Err(error),
+                Err(ExchangeError::Absent) if rustix::process::geteuid().as_raw() != owner => {
+                    Err(ResidentError::Unavailable.into())
+                }
                 Err(ExchangeError::Absent) => {
                     let permit = capacity
                         .try_acquire_owned()
@@ -479,10 +523,36 @@ async fn listen(
     socket: &Path,
     seconds: u64,
 ) -> Result<()> {
+    let uid = rustix::process::geteuid().as_raw();
+    ensure!(
+        settings.socket_uid.is_none_or(|expected| expected == uid),
+        "service.socket_uid must match the resident's effective UID"
+    );
+    ensure!(
+        settings.socket_gid.is_none()
+            || (more.is_empty() && cli.root.is_none() && cli.index_dir.is_none()),
+        "shared residents take workspace roots from service.workspaces"
+    );
     let workspaces = targets(cli, settings, more)?;
+    if settings.socket_gid.is_some() {
+        let parent = socket.parent().context("socket has no parent directory")?;
+        let directory = parent.canonicalize().unwrap_or_else(|_| parent.to_owned());
+        ensure!(
+            workspaces.iter().all(|target| target
+                .workspace
+                .db
+                .parent()
+                .is_none_or(|state| !directory.starts_with(state))),
+            "shared socket directory must be outside workspace index directories"
+        );
+    }
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let (listener, _socket) = Socket::bind(socket)?;
+    let (listener, _socket) = Socket::bind(socket, settings)?;
+    let access = Arc::new(Ingress {
+        owner: uid,
+        allowed_uids: settings.allowed_uids.clone(),
+    });
     let mut workers = JoinSet::new();
     let mut entries = Vec::new();
     for target in workspaces {
@@ -525,9 +595,10 @@ async fn listen(
                 Ok((stream, _)) => {
                     if let Ok(permit) = Arc::clone(&capacity).try_acquire_owned() {
                         let entries = Arc::clone(&entries);
+                        let access = Arc::clone(&access);
                         connections.spawn(async move {
                             let _permit = permit;
-                            if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(30), handle(stream, &entries)).await {
+                            if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(30), handle(stream, &entries, &access)).await {
                                 eprintln!("resident request: {error:#}");
                             }
                         });
@@ -548,14 +619,28 @@ async fn listen(
     result
 }
 
-async fn handle(mut stream: UnixStream, entries: &[Resident]) -> Result<()> {
-    ensure!(
-        stream.peer_cred()?.uid() == rustix::process::geteuid().as_raw(),
-        "resident peer UID mismatch"
-    );
+struct Ingress {
+    owner: u32,
+    allowed_uids: BTreeSet<u32>,
+}
+
+impl Ingress {
+    fn allows(&self, uid: u32) -> bool {
+        uid == self.owner || self.allowed_uids.contains(&uid)
+    }
+}
+
+async fn handle(mut stream: UnixStream, entries: &[Resident], access: &Ingress) -> Result<()> {
+    let uid = stream.peer_cred()?.uid();
+    if !access.allows(uid) {
+        return reply(&mut stream, None, Some("unauthorized")).await;
+    }
     let request: Request =
         serde_json::from_slice(&agent_memory_mcp::read_frame(&mut stream).await?)
             .map_err(|_| anyhow::anyhow!("invalid resident request"))?;
+    if uid != access.owner && matches!(request.method, Method::Refresh) {
+        return reply(&mut stream, None, Some("unauthorized")).await;
+    }
     let result = async {
         ensure!(request.version == VERSION, "unsupported resident protocol");
         let index = select(entries, &request.selection, |entry| &entry.target)?;
@@ -566,13 +651,17 @@ async fn handle(mut stream: UnixStream, entries: &[Resident]) -> Result<()> {
         Ok(page) => (Some(page), None),
         Err(error) => {
             eprintln!("resident method failed: {error:#}");
-            (None, Some("request_unavailable".into()))
+            (None, Some("request_unavailable"))
         }
     };
+    reply(&mut stream, result, error).await
+}
+
+async fn reply(stream: &mut UnixStream, result: Option<Page>, error: Option<&str>) -> Result<()> {
     let mut output = serde_json::to_vec(&Response {
         version: VERSION,
         result,
-        error,
+        error: error.map(str::to_owned),
     })?;
     ensure!(
         output.len() < MAX_FRAME,
@@ -591,7 +680,7 @@ struct Socket {
 
 impl Socket {
     /// Keep a private ownership lease across stale-socket inspection and service shutdown.
-    fn bind(path: &Path) -> Result<(UnixListener, Self)> {
+    fn bind(path: &Path, settings: &config::ResidentSettings) -> Result<(UnixListener, Self)> {
         let parent = path.parent().context("socket has no parent directory")?;
         if !parent.exists() {
             fs::DirBuilder::new()
@@ -600,10 +689,21 @@ impl Socket {
                 .create(parent)?;
         }
         let uid = rustix::process::geteuid().as_raw();
-        let dir = parent.symlink_metadata()?;
+        let dir = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(
+                (rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW).bits() as i32,
+            )
+            .open(parent)?;
+        let directory = dir.metadata()?;
+        let forbidden = if settings.socket_gid.is_some() {
+            0o7027
+        } else {
+            0o7077
+        };
         ensure!(
-            dir.is_dir() && dir.uid() == uid && dir.mode() & 0o077 == 0,
-            "resident socket directory must be private and owner-controlled"
+            directory.uid() == uid && directory.mode() & forbidden == 0,
+            "resident socket directory must be owner-controlled"
         );
         let lease = fs::OpenOptions::new()
             .read(true)
@@ -643,7 +743,13 @@ impl Socket {
             inode: (meta.dev(), meta.ino()),
             _lease: lease,
         };
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+        if let Some(gid) = settings.socket_gid {
+            lchown(path, None, Some(gid)).context("set resident socket group")?;
+            rustix::fs::fchown(&dir, None, Some(rustix::process::Gid::from_raw(gid)))
+                .context("set resident socket directory group")?;
+            dir.set_permissions(fs::Permissions::from_mode(0o750))?;
+        }
+        fs::set_permissions(path, fs::Permissions::from_mode(settings.socket_mode()))?;
         Ok((listener, guard))
     }
 }
@@ -802,21 +908,97 @@ mod tests {
         Ok(())
     }
 
+    /// Authenticate real peer credentials before reading requests and reserve refresh for the owner.
+    #[tokio::test]
+    async fn shared_peer_uid_admission() -> Result<()> {
+        let uid = rustix::process::geteuid().as_raw();
+        let other = if uid == 42 { 43 } else { 42 };
+        let mut policy = Ingress {
+            owner: other,
+            allowed_uids: BTreeSet::from([other]),
+        };
+        let (mut client, server) = UnixStream::pair()?;
+        // A denied connection receives an error before it sends any request.
+        handle(server, &[], &policy).await?;
+        let denied: Response =
+            serde_json::from_slice(&agent_memory_mcp::read_frame(&mut client).await?)?;
+        assert_eq!(denied.error.as_deref(), Some("unauthorized"));
+
+        policy.allowed_uids.insert(uid);
+        for (method, code) in [
+            (Method::Status, "request_unavailable"),
+            (Method::Refresh, "unauthorized"),
+        ] {
+            let (mut client, server) = UnixStream::pair()?;
+            let mut request = serde_json::to_vec(&Request {
+                version: VERSION,
+                selection: Selection {
+                    workspace: Some("absent-project".into()),
+                    cwd: None,
+                },
+                cursor: None,
+                method,
+            })?;
+            request.push(b'\n');
+            client.write_all(&request).await?;
+            handle(server, &[], &policy).await?;
+            let response: Response =
+                serde_json::from_slice(&agent_memory_mcp::read_frame(&mut client).await?)?;
+            assert_eq!(response.error.as_deref(), Some(code));
+        }
+        let owner_only = Ingress {
+            owner: uid,
+            allowed_uids: BTreeSet::new(),
+        };
+        assert!(owner_only.allows(uid));
+        assert!(!owner_only.allows(other));
+        Ok(())
+    }
+
+    /// Keep the group-visible runtime directory separate from the owner-only lease.
+    #[tokio::test]
+    async fn shared_socket_permissions() -> Result<()> {
+        let dir = tempfile::Builder::new().prefix("g").tempdir()?;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
+        let socket = dir.path().join("s");
+        let uid = rustix::process::geteuid().as_raw();
+        let gid = rustix::process::getegid().as_raw();
+        let settings = config::ResidentSettings {
+            socket_gid: Some(gid),
+            socket_uid: Some(uid),
+            ..config::ResidentSettings::default()
+        };
+        let (_listener, _guard) = Socket::bind(&socket, &settings)?;
+        let directory = fs::metadata(dir.path())?;
+        let endpoint = fs::symlink_metadata(&socket)?;
+        let lease = fs::metadata(socket.with_extension("lock"))?;
+        assert_eq!(
+            (directory.uid(), directory.gid(), directory.mode() & 0o7777),
+            (uid, gid, 0o750)
+        );
+        assert_eq!(
+            (endpoint.uid(), endpoint.gid(), endpoint.mode() & 0o7777),
+            (uid, gid, 0o660)
+        );
+        assert_eq!(lease.mode() & 0o7777, 0o600);
+        Ok(())
+    }
+
     /// Reject a competing owner, and remove only the bound endpoint at shutdown.
     #[tokio::test]
     async fn private_socket_lease() -> Result<()> {
         let dir = tempfile::Builder::new().prefix("s").tempdir()?;
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
         let socket = dir.path().join("s");
-        let (listener, guard) = Socket::bind(&socket)?;
-        assert!(Socket::bind(&socket).is_err());
+        let (listener, guard) = Socket::bind(&socket, &config::ResidentSettings::default())?;
+        assert!(Socket::bind(&socket, &config::ResidentSettings::default()).is_err());
         assert_eq!(fs::metadata(&socket)?.mode() & 0o777, 0o600);
         drop(listener);
         drop(guard);
         assert!(!socket.exists());
         let stale = std::os::unix::net::UnixListener::bind(&socket)?;
         drop(stale);
-        let (_listener, _guard) = Socket::bind(&socket)?;
+        let (_listener, _guard) = Socket::bind(&socket, &config::ResidentSettings::default())?;
         Ok(())
     }
 }

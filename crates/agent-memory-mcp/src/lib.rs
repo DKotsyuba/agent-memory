@@ -170,9 +170,30 @@ pub async fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>> {
     Ok(buffer)
 }
 
-/// Call an owner-authenticated resident using one request and response.
+/// Safe connection failures that may be shown directly to MCP clients.
+#[derive(Debug)]
+pub enum ResidentError {
+    /// The caller needs a running resident to access registered indexes.
+    Unavailable,
+    /// The socket or resident policy refused this caller.
+    Unauthorized,
+}
+
+impl std::fmt::Display for ResidentError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(match self {
+            Self::Unavailable => "Agent Memory resident is unavailable. Access to the private index requires the resident service.",
+            Self::Unauthorized => "Agent Memory resident denied access. Check the socket group and UID allowlist.",
+        })
+    }
+}
+
+impl std::error::Error for ResidentError {}
+
+/// Call a resident, checking its kernel UID before sending any request bytes.
 pub async fn exchange(
     socket: &Path,
+    expected_uid: u32,
     request: &Request,
 ) -> std::result::Result<Page, ExchangeError> {
     let mut stream = match UnixStream::connect(socket).await {
@@ -185,11 +206,14 @@ pub async fn exchange(
         {
             return Err(ExchangeError::Absent);
         }
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(ExchangeError::Failed(ResidentError::Unauthorized.into()));
+        }
         Err(error) => return Err(ExchangeError::Failed(error.into())),
     };
     let run = async {
         ensure!(
-            stream.peer_cred()?.uid() == rustix::process::geteuid().as_raw(),
+            stream.peer_cred()?.uid() == expected_uid,
             "resident peer UID mismatch"
         );
         let mut data = serde_json::to_vec(request)?;
@@ -200,7 +224,10 @@ pub async fn exchange(
         ensure!(response.version == VERSION, "unsupported resident protocol");
         match (response.result, response.error) {
             (Some(page), None) => Ok(page),
-            (None, Some(error)) => bail!("resident refused request ({error})"),
+            (None, Some(error)) if error == "unauthorized" => {
+                Err(ResidentError::Unauthorized.into())
+            }
+            (None, Some(_)) => bail!("resident refused request"),
             _ => bail!("invalid resident response"),
         }
     };
@@ -290,9 +317,14 @@ impl Memory {
             Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
             Err(error) => {
                 eprintln!("agent-memory MCP request failed: {error:#}");
-                CallToolResult::error(vec![ContentBlock::text(
-                    "Memory request unavailable. Check workspace, reference, or continuation.",
-                )])
+                let message = error.downcast_ref::<ResidentError>().map_or_else(
+                    || {
+                        "Memory request unavailable. Check workspace, reference, or continuation."
+                            .into()
+                    },
+                    ToString::to_string,
+                );
+                CallToolResult::error(vec![ContentBlock::text(message)])
             }
         })
     }
