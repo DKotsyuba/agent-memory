@@ -102,6 +102,7 @@ impl SourcePlugin for GitSource<'_> {
             snapshot.files.extend(batch.files);
             snapshot.commits.extend(batch.commits);
             snapshot.revisions.extend(batch.revisions);
+            snapshot.worktrees.extend(batch.worktrees);
         }
         Ok(snapshot)
     }
@@ -172,6 +173,17 @@ impl GitSource<'_> {
                 &mut objects,
                 redactor,
             )?;
+            if let Some(name) = worktree
+                .file_name()
+                .and_then(|part| part.to_str())
+                .filter(|name| safe_identifier(redactor, name))
+            {
+                snapshot
+                    .worktrees
+                    .entry(repo.name.clone())
+                    .or_default()
+                    .insert(head.clone(), name.into());
+            }
             revisions.push(head);
         }
         self.commits(snapshot, repo, &revisions, self.commit_days, redactor)?;

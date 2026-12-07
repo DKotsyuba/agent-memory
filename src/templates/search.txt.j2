@@ -1,6 +1,5 @@
 {% for item in hits -%}
-{{ loop.index }}. [{{ item.role }}] {{ item.reference }}
-   {{ item.title }}
+{{ loop.index }}. [{{ item.role }}] {{ item.reference }}{% if item.also_in %} (also in {{ item.also_in }}){% endif %}{{ "\n" }}   {{ item.title }}
    {{ item.preview }}
 {% if item.parent %}   {{ item.parent_kind }} {{ item.parent }}
 {% endif %}

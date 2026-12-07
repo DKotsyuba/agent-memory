@@ -22,6 +22,7 @@ pub(crate) fn search(result: &QueryResult) -> Result<String> {
             reference: &row.hit.reference,
             title: &row.hit.title,
             role: &row.role,
+            also_in: row.also_in.join(", "),
             preview: agent_memory_core::chunk::prefix(row.hit.body.trim(), 220),
             parent: row.parent.as_deref(),
             parent_kind: if row.kind.as_deref() == Some("source span") {
@@ -45,6 +46,7 @@ struct Hit<'a> {
     reference: &'a str,
     title: &'a str,
     role: &'a str,
+    also_in: String,
     preview: &'a str,
     parent: Option<&'a str>,
     parent_kind: &'a str,

@@ -131,3 +131,118 @@ mod tests {
         Ok(())
     }
 }
+
+/// Snapshot labels for rendering external refs while retaining exact indexed IDs.
+#[derive(Debug, Default)]
+pub struct Labels {
+    primary: std::collections::BTreeMap<String, String>,
+    worktrees: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+}
+
+impl Labels {
+    /// Read the primary revision and configured checkout names from snapshot metadata.
+    pub fn from_snapshot(conn: &rusqlite::Connection) -> Result<Self> {
+        let Some(snapshot) = crate::store::meta(conn, "last_build")? else {
+            return Ok(Self::default());
+        };
+        let model: serde_json::Value = serde_json::from_str(&snapshot)?;
+        let primary = model["revisions"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(repo, revs)| Some((repo.clone(), revs.get(0)?.as_str()?.into())))
+            .collect();
+        let worktrees = serde_json::from_value(model["worktrees"].clone()).unwrap_or_default();
+        Ok(Self { primary, worktrees })
+    }
+
+    /// Reopen a displayed main alias at the revision used to build the index.
+    pub fn pin(&self, reference: &str) -> String {
+        if let Ok(file) = FileRef::parse(reference)
+            && file.rev == "origin/main"
+            && let Some(rev) = self.primary.get(file.repo)
+        {
+            return FileRef { rev, ..file }.to_string();
+        }
+        reference.into()
+    }
+
+    /// Check whether an exact hash denotes this index's origin/main snapshot.
+    pub fn is_primary(&self, repo: &str, rev: &str) -> bool {
+        self.primary.get(repo).is_some_and(|sha| sha == rev)
+    }
+
+    /// Display a configured checkout name or its short commit SHA.
+    pub fn worktree(&self, repo: &str, rev: &str) -> String {
+        self.worktrees
+            .get(repo)
+            .and_then(|refs| refs.get(rev))
+            .cloned()
+            .unwrap_or_else(|| short(rev).into())
+    }
+
+    /// Send exact coordinates with a short alias and no internal chunk disambiguator.
+    pub fn display(&self, reference: &str) -> String {
+        if let Ok(file) = FileRef::parse(reference) {
+            let rev = if self.is_primary(file.repo, file.rev) {
+                "origin/main"
+            } else {
+                short(file.rev)
+            };
+            return FileRef {
+                rev,
+                part: None,
+                ..file
+            }
+            .to_string();
+        }
+        if let Some((repo, commit)) = reference.split_once('@') {
+            let hash = commit.split_once('#').map_or(commit, |(sha, _)| sha);
+            if valid_repo(repo) && valid_oid(hash, 7) {
+                return format!("{repo}@{}", short(hash));
+            }
+        }
+        if let Some((id, part)) = reference.split_once('#')
+            && id.starts_with("ag-")
+            && !part.is_empty()
+            && part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return id.into();
+        }
+
+        reference.into()
+    }
+
+    /// Shorten refs embedded in evidence without changing the surrounding rule text.
+    pub fn evidence(&self, text: &str) -> String {
+        static REVS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(?P<repo>[A-Za-z0-9_.-]+)@(?P<sha>[0-9a-f]{40,64})(?::|#|\b)")
+                .unwrap_or_else(|e| panic!("checked revision expression: {e}"))
+        });
+        static PARTS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"(:[0-9]+-[0-9]+)#[0-9]+\b")
+                .unwrap_or_else(|e| panic!("checked part expression: {e}"))
+        });
+        let rendered = REVS.replace_all(text, |m: &regex::Captures<'_>| {
+            let repo = &m["repo"];
+            let sha = &m["sha"];
+            let suffix = m[0]
+                .strip_prefix(repo)
+                .and_then(|part| part.strip_prefix('@'))
+                .and_then(|part| part.strip_prefix(sha))
+                .unwrap_or("");
+            let rev = if suffix == ":" && self.is_primary(repo, sha) {
+                "origin/main"
+            } else {
+                short(sha)
+            };
+            format!("{repo}@{rev}{suffix}")
+        });
+        PARTS.replace_all(&rendered, "$1").into_owned()
+    }
+}
+
+/// Keep explicit shortened Git commitments copyable across CLI commands.
+fn short(rev: &str) -> &str {
+    if valid_oid(rev, 13) { &rev[..12] } else { rev }
+}

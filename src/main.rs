@@ -21,7 +21,7 @@ use agent_memory_core::{
     archive::{self, RecordSource},
     graph,
     redact::Redactor,
-    reference::{FileRef, Lines},
+    reference::{FileRef, Labels, Lines},
     search, store,
 };
 
@@ -277,17 +277,20 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             query,
         } => {
             let conn = store::readable(&workspace.db)?;
-            let paths = graph::trace(&conn, &[&reference], &redactor.text(&query), depth as usize)?;
+            let labels = Labels::from_snapshot(&conn)?;
+            let pinned = labels.pin(&reference);
+            let paths = graph::trace(&conn, &[&pinned], &redactor.text(&query), depth as usize)?;
             if paths.is_empty() {
                 let source = evidence_source(&workspace, &conn, &redactor, &reference)?;
                 let result = graph::Chain {
-                    root: source.reference,
+                    root: labels.display(&source.reference),
                     hops: Vec::new(),
                     unresolved: Some("no indexed graph evidence for this ref".into()),
                 };
                 writeln!(out, "{}", result.render("trace:"))?;
             }
-            for path in paths {
+            for mut path in paths {
+                display_chain(&labels, &mut path);
                 writeln!(out, "{}", path.render("trace:"))?;
             }
         }
@@ -325,6 +328,12 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             ensure!(reference.len() <= 8192, "reference exceeds size limit");
             let range = range.as_deref().map(str::parse::<Lines>).transpose()?;
             let index = store::readable(&workspace.db).ok();
+            let labels = index
+                .as_ref()
+                .map(Labels::from_snapshot)
+                .transpose()?
+                .unwrap_or_default();
+            let reference = labels.pin(&reference);
             let mut location = None;
             if !reference.contains(':') {
                 let conn = index.as_ref().context("index unavailable")?;
@@ -360,7 +369,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 }
             }
             if let Some(conn) = &index {
-                let links = graph::show_links(
+                let mut links = graph::show_links(
                     conn,
                     &reference,
                     location
@@ -368,7 +377,10 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                         .map(|(repo, rev, path)| (*repo, rev.as_str(), *path)),
                 )?;
                 if let Some(parent) = links.parent {
-                    writeln!(out, "\nParent {parent}")?;
+                    writeln!(out, "\nParent {}", labels.display(&parent))?;
+                }
+                for link in &mut links.links {
+                    display_link(&labels, link);
                 }
                 if !links.links.is_empty() {
                     writeln!(out, "\nLinks")?;
@@ -400,23 +412,57 @@ fn run_query(
     expand: bool,
 ) -> Result<QueryResult> {
     let started = Instant::now();
-    let hits = search.query(query, limit)?;
-    let related = if expand {
+    let mut hits = search.query(query, limit)?;
+    let mut related = if expand {
         search.related(query, &hits, limit.min(10))?
     } else {
         Vec::new()
     };
-    let chains = if expand {
+    let mut chains = if expand {
         search.chains(query, &hits)?
     } else {
         Vec::new()
     };
+    let labels = search.labels();
+    for seed in &mut hits {
+        seed.hit.reference = labels.display(&seed.hit.reference);
+        seed.parent = seed
+            .parent
+            .as_deref()
+            .map(|reference| labels.display(reference));
+    }
+    for link in &mut related {
+        display_link(labels, link);
+    }
+    for chain in &mut chains {
+        display_chain(labels, chain);
+    }
     Ok(QueryResult {
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         hits,
         related,
         chains,
     })
+}
+
+/// Keep internal exact refs available during retrieval and compact only the rendered link.
+fn display_link(labels: &Labels, link: &mut graph::Related) {
+    link.from = labels.display(&link.from);
+    link.reference = labels.display(&link.reference);
+    link.evidence = labels.evidence(&link.evidence);
+}
+
+/// Expose machine-parseable short refs for each traversed hop.
+fn display_chain(labels: &Labels, chain: &mut graph::Chain) {
+    chain.root = labels.display(&chain.root);
+    for hop in &mut chain.hops {
+        hop.target = labels.display(&hop.target);
+        hop.evidence = labels.evidence(&hop.evidence);
+    }
+    chain.unresolved = chain
+        .unresolved
+        .as_deref()
+        .map(|reason| labels.evidence(reason));
 }
 
 /// Load committed or archived text for a pack ref without reading a worktree file.
@@ -426,11 +472,10 @@ fn evidence_source(
     redactor: &Redactor,
     reference: &str,
 ) -> Result<graph::EvidenceSource> {
-    let (body, range) = if let Ok(parsed) = FileRef::parse(reference) {
-        (
-            registry::show(workspace, reference, redactor)?,
-            parsed.lines,
-        )
+    let labels = Labels::from_snapshot(conn)?;
+    let pinned = labels.pin(reference);
+    let (body, range) = if let Ok(parsed) = FileRef::parse(&pinned) {
+        (registry::show(workspace, &pinned, redactor)?, parsed.lines)
     } else if let Some(record) = archive::get(conn, RecordSource::Report, reference)? {
         (record.body.to_string(), None)
     } else {
@@ -442,7 +487,7 @@ fn evidence_source(
         )
     };
     Ok(graph::EvidenceSource {
-        reference: reference.into(),
+        reference: labels.display(reference),
         body,
         range,
     })

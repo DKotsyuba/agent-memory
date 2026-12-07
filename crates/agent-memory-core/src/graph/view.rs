@@ -125,6 +125,10 @@ pub fn related(
         "SELECT n.id,n.repo,n.rev,n.path,n.kind FROM chunks c JOIN chunk_nodes j ON c.id=j.chunk_id
          JOIN nodes n ON j.node_id=n.id WHERE c.ref=? LIMIT 4",
     )?;
+    let mut family = conn.prepare_cached(
+        "SELECT src FROM edges WHERE dst=?1 AND type IN ('documents','part_of')
+         AND src IN(SELECT id FROM nodes WHERE kind IN ('doc comment','source span'))",
+    )?;
     for seed in seeds.iter().take(24) {
         let rows = seed_stmt.query_map([&seed.hit.reference], |r| {
             Ok((
@@ -141,6 +145,24 @@ pub fn related(
                 .entry(id)
                 .or_insert_with(|| seed.hit.reference.clone());
             excluded.insert(id);
+            let parent = seed
+                .parent
+                .as_deref()
+                .map(|reference| super::chains::locate(conn, reference))
+                .transpose()?
+                .flatten();
+            let owner = parent.unwrap_or(id);
+            if let Some(parent) = parent {
+                excluded.insert(parent);
+                roots.remove(&id);
+                roots
+                    .entry(parent)
+                    .or_insert_with(|| seed.hit.reference.clone());
+            }
+            for linked in family.query_map([owner], |row| row.get::<_, i64>(0))? {
+                excluded.insert(linked?);
+            }
+
             if import_query && kind!="file" && let (Some(repo),Some(rev),Some(path))=(repo,rev,path)
                 && let Some(file)=conn.query_row(
                     "SELECT id FROM nodes WHERE repo=? AND rev=? AND path=? AND kind='file' LIMIT 1",
@@ -180,13 +202,18 @@ pub fn related(
                 .count() as f64
                 / terms.len().max(1) as f64;
             let semantic = cand.chunk.and_then(&cosine).unwrap_or(lexical).max(0.0);
-            let bias = if cand.item.edge.contains("serves ") {
+            let edge = cand.item.edge.trim_start_matches('←');
+            let bias = if edge.starts_with("serves ") || edge == "translates" {
                 0.28
             } else if import_query
                 && (incoming && cand.item.edge == "←imports"
                     || !incoming && cand.item.edge == "imports")
             {
                 0.35
+            } else if matches!(edge, "calls" | "imports" | "styles" | "references") {
+                0.12
+            } else if edge == "defines" {
+                -0.18
             } else {
                 0.0
             };
@@ -204,6 +231,7 @@ pub fn related(
             .into_iter()
             .filter(|cand| {
                 !excluded.contains(&cand.node)
+                    && !matches!(cand.item.edge.trim_start_matches('←'), "part_of")
                     && !matches!(cand.item.kind.as_str(), "repo" | "external package/module")
             })
             .take(10)

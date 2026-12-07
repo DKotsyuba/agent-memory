@@ -475,3 +475,102 @@ fn contracts_trace_and_budgeted_pack() -> anyhow::Result<()> {
     assert!(page.text.len() <= 512);
     Ok(())
 }
+
+/// Rank one primary symbol ahead of test matches and expand through its production calls.
+#[cfg(feature = "lang-rust")]
+#[test]
+fn search_collapses_snapshot_and_symbol_families() -> Result<()> {
+    use agent_memory_core::{
+        classify::FileKind,
+        graph,
+        language::LanguagePlugin,
+        redact::Redactor,
+        refresh,
+        search::Search,
+        source::{SnapshotFile, SourceBatch},
+        store,
+    };
+    let temp = tempfile::tempdir()?;
+    let mut conn = store::writable(&temp.path().join("lookup.sqlite"))?;
+    let main = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let work = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let path = "src/ledger.rs";
+    let body = "/// Fetches ledgerproof for a request.\nfn fetch_ledger() { load_remote(); }";
+    let file = |rev: &str, path: &str, body: &str| SnapshotFile {
+        repo: "ledger".into(),
+        rev: rev.into(),
+        path: path.into(),
+        kind: FileKind::Code,
+        body: body.into(),
+    };
+    let mut data = SourceBatch {
+        files: vec![
+            file(main, path, &format!("{body}\nfn load_remote() {{}}")),
+            file(
+                work,
+                path,
+                &format!("{body}\nfn load_remote() {{}}\nconst EXPERIMENT: u32=42;"),
+            ),
+            file(
+                main,
+                "tests/ledger.rs",
+                "#[test]\nfn ledgerproof() { let ledgerproof = \"ledgerproof\"; }",
+            ),
+        ],
+        revisions: [("ledger".into(), vec![main.into(), work.into()])]
+            .into_iter()
+            .collect(),
+        ..SourceBatch::default()
+    };
+    let redactor = Redactor::with_key(None)?;
+    let tx = refresh::begin(&mut conn)?;
+    let langs: &[&dyn LanguagePlugin] = &[&agent_memory_lang_rust::Rust];
+    let bindings = graph::index(&tx, &mut data, langs, &redactor)?;
+    refresh::stage(&tx, &data.chunks, None)?;
+    bindings.attach(&tx)?;
+    store::set_meta(&tx,"last_build",&serde_json::json!({"revisions":{"ledger":[main,work]},"worktrees":{"ledger":{work:"experiment"}}}).to_string())?;
+    refresh::finish(&tx, None)?;
+    tx.commit()?;
+    let query = "Where does the fetch_ledger function read ledgerproof?";
+    let mut search = Search::new(&conn, None, &redactor)?;
+    let hits = search.query(query, 10)?;
+    assert_eq!(
+        hits.first().map(|seed| seed.role.as_str()),
+        Some("production")
+    );
+    let best = hits
+        .iter()
+        .find(|seed| seed.hit.title.contains("fetch_ledger"))
+        .ok_or_else(|| anyhow::anyhow!("no fetch_ledger hit"))?;
+    assert_eq!(best.role, "production");
+    assert_eq!(best.kind.as_deref(), Some("symbol"));
+    assert_eq!(
+        search.labels().display(&best.hit.reference),
+        "ledger@origin/main:src/ledger.rs:2-2"
+    );
+    assert_eq!(best.also_in, ["experiment"]);
+    assert_eq!(
+        hits.iter()
+            .filter(|hit| hit.hit.title.contains("fetch_ledger"))
+            .count(),
+        1
+    );
+    let links = search.related(query, std::slice::from_ref(best), 5)?;
+    assert!(links.iter().any(|link| link.edge == "calls"));
+    assert!(
+        links
+            .iter()
+            .all(|link| link.kind != "doc comment" && link.edge != "part_of")
+    );
+    let again = search.query(query, 10)?;
+    assert_eq!(
+        hits.iter()
+            .map(|seed| &seed.hit.reference)
+            .collect::<Vec<_>>(),
+        again
+            .iter()
+            .map(|seed| &seed.hit.reference)
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}

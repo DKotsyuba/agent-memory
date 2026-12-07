@@ -75,6 +75,10 @@ pub(super) fn locate(conn: &Connection, reference: &str) -> Result<Option<i64>> 
     if exact.is_some() {
         return Ok(exact);
     }
+    if let Some(commit) = crate::store::commit_ref(conn, reference)? {
+        return Ok(conn.prepare_cached("SELECT j.node_id FROM chunks c JOIN chunk_nodes j ON c.id=j.chunk_id WHERE c.ref=? LIMIT 1")?
+            .query_row([commit],|r|r.get(0)).optional()?);
+    }
     let Ok(file) = FileRef::parse(reference) else {
         return Ok(None);
     };

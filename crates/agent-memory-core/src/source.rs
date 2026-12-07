@@ -35,6 +35,8 @@ pub struct SourceBatch {
     pub records: Option<(crate::archive::RecordSource, Vec<crate::archive::Record>)>,
     /// Immutable snapshot revisions by workspace-local repository name.
     pub revisions: BTreeMap<String, Vec<String>>,
+    /// Configured checkout names by repository and selected exact revision.
+    pub worktrees: BTreeMap<String, BTreeMap<String, String>>,
     /// Number of verified report records indexed.
     pub reports: usize,
     /// Number of unavailable or unverifiable report records skipped.

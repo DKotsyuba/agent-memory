@@ -163,7 +163,7 @@ pub fn write_vectors(
     let mut ids = ids;
     for vector in vectors {
         let id = ids.next().context("missing chunk for returned vector")?;
-        let bytes: Vec<_> = vector.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let bytes = crate::packed::Quantized::new(vector)?.encode();
         insert.execute(params![id, model_id, vector.len() as i64, bytes])?;
     }
     anyhow::ensure!(ids.next().is_none(), "embedding count mismatch");
@@ -191,7 +191,9 @@ pub fn import_vectors(
         let id = staged_ids
             .get(row)
             .context("invalid staged vector ordinal")?;
-        insert.execute(params![id, model_id, dimensions as i64, &bytes])?;
+        let compact =
+            crate::packed::Quantized::new(&crate::embedding::from_blob(&bytes)?)?.encode();
+        insert.execute(params![id, model_id, dimensions as i64, compact])?;
     }
     Ok(())
 }

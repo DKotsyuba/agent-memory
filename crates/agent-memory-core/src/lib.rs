@@ -6,6 +6,7 @@ pub mod classify;
 pub mod embedding;
 pub mod graph;
 pub mod language;
+mod packed;
 pub mod protocol;
 pub mod redact;
 pub mod reference;

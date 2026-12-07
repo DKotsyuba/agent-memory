@@ -115,3 +115,7 @@ Example commands:
 Pack also accepts an entire quoted chain line. Windows are ordered by relevance across refs, include complete indexed guards when applicable, and share a byte budget. Pass the printed --cursor with the same refs and query to continue. Give a larger budget when a complete window cannot fit.
 
 Build checks Git revisions, Run report metadata, configuration, and the embedding fingerprint before refreshing an unchanged index. Changed snapshots retain matching chunk rows and vectors, including chunks readdressed under a new Git revision. The graph is rebuilt against the new snapshot and only new or changed embedding inputs are sent to the provider.
+
+Search consolidates identical excerpts across indexed snapshots and labels matching worktrees. It gives each symbol one seed slot shared with its doc comments and evidence spans. Displayed refs use the index's pinned origin/main revision or a 12-character commit prefix. Existing full refs still work.
+
+Run build once on an older index to migrate its stored search vectors to normalized int8. The provider fingerprint probe remains f32 and is checked against a fresh f32 embedding. Migration keeps the original chunk and model identities and compacts the SQLite file when there are enough free pages to reclaim. An unmigrated read-only index continues to use its original f32 vectors.

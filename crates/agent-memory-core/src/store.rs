@@ -18,7 +18,7 @@ use serde::Serialize;
 use crate::chunk::Chunk;
 
 const APPLICATION_ID: i32 = 0x414D454D; // AMEM
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 
 /// Open or create a private writable index and run the migration hook.
 pub fn writable(path: &Path) -> Result<Connection> {
@@ -40,7 +40,18 @@ pub fn writable(path: &Path) -> Result<Connection> {
     )?;
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    migrate(&mut conn)?;
+    let migrated = migrate(&mut conn)?;
+    if migrated {
+        // Reclaim overflow pages from the one-time vector migration.
+        let free: i64 = conn.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
+        let pages: i64 = conn.pragma_query_value(None, "page_count", |row| row.get(0))?;
+        if free > 16_384
+            && free > pages / 4
+            && let Err(error) = conn.execute_batch("VACUUM")
+        {
+            eprintln!("index compaction deferred: {error}");
+        }
+    }
     conn.pragma_update(None, "journal_mode", "WAL")?;
     Ok(conn)
 }
@@ -59,11 +70,12 @@ pub fn readable(path: &Path) -> Result<Connection> {
         identity == APPLICATION_ID && (1..=SCHEMA_VERSION).contains(&version),
         "index schema is unsupported (version {version})"
     );
+    conn.pragma_update(None, "mmap_size", 1_073_741_824_i64)?;
     Ok(conn)
 }
 
 /// Apply ordered migrations inside a writer transaction and reject unrelated databases.
-fn migrate(conn: &mut Connection) -> Result<()> {
+fn migrate(conn: &mut Connection) -> Result<bool> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let identity: i32 = tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
     let version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -78,34 +90,65 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             tx.execute_batch(include_str!("graph/v3.sql"))?;
             tx.execute_batch(include_str!("graph/v4.sql"))?;
             tx.execute_batch(include_str!("graph/v5.sql"))?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         (APPLICATION_ID, 1) => {
             tx.execute_batch(include_str!("graph/v2.sql"))?;
             tx.execute_batch(include_str!("graph/v3.sql"))?;
             tx.execute_batch(include_str!("graph/v4.sql"))?;
             tx.execute_batch(include_str!("graph/v5.sql"))?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         (APPLICATION_ID, 2) => {
             tx.execute_batch(include_str!("graph/v3.sql"))?;
             tx.execute_batch(include_str!("graph/v4.sql"))?;
             tx.execute_batch(include_str!("graph/v5.sql"))?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         (APPLICATION_ID, 3) => {
             tx.execute_batch(include_str!("graph/v4.sql"))?;
             tx.execute_batch(include_str!("graph/v5.sql"))?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         (APPLICATION_ID, 4) => {
             tx.execute_batch(include_str!("graph/v5.sql"))?;
-            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
+        (APPLICATION_ID, 5) => {}
         (APPLICATION_ID, SCHEMA_VERSION) => {}
         _ => bail!("database is not an agent-memory index with a supported version ({version})"),
     }
+    let updated = version < SCHEMA_VERSION;
+    if updated {
+        compact_embeddings(&tx)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    }
     tx.commit()?;
+    Ok(updated)
+}
+
+/// Convert existing exact vectors without modifying chunk IDs or model provenance.
+fn compact_embeddings(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(include_str!("graph/v6.sql"))?;
+    {
+        let mut select = tx.prepare(
+            "SELECT chunk_id,model_id,dimensions,vector FROM embeddings_v5 ORDER BY chunk_id",
+        )?;
+        let mut rows = select.query([])?;
+        let mut insert = tx.prepare("INSERT INTO embeddings VALUES(?,?,?,?)")?;
+        while let Some(row) = rows.next()? {
+            let raw = row.get_ref(3)?.as_blob()?;
+            let dim = row.get::<_, i64>(2)?;
+            let vector = crate::embedding::from_blob(raw)?;
+            ensure!(
+                i64::try_from(vector.len())? == dim,
+                "inconsistent legacy vector dimensions"
+            );
+            let compact = crate::packed::Quantized::new(&vector)?.encode();
+            insert.execute(params![
+                row.get::<_, i64>(0)?,
+                row.get_ref(1)?.as_str()?,
+                dim,
+                compact
+            ])?;
+        }
+    }
+    tx.execute_batch("DROP TABLE embeddings_v5;")?;
     Ok(())
 }
 
@@ -219,13 +262,56 @@ pub fn by_id(conn: &Connection, id: i64) -> Result<Hit> {
 
 /// Load indexed prose by its exact displayed ref.
 pub fn by_ref(conn: &Connection, reference: &str) -> Result<Option<Hit>> {
-    Ok(conn
-        .query_row(
-            "SELECT ref,source,title,body FROM chunks WHERE ref=?",
-            [reference],
-            hit,
-        )
-        .optional()?)
+    let mut statement =
+        conn.prepare_cached("SELECT ref,source,title,body FROM chunks WHERE ref=?")?;
+    if let Some(hit) = statement.query_row([reference], hit).optional()? {
+        return Ok(Some(hit));
+    }
+    let Some(full) = commit_ref(conn, reference)? else {
+        return Ok(None);
+    };
+    let Some(mut found) = statement.query_row([&full], hit).optional()? else {
+        return Ok(None);
+    };
+    if !reference.contains('#') {
+        let base = full.split_once('#').map_or(full.as_str(), |(stem, _)| stem);
+        let mut stmt=conn.prepare_cached(
+            "SELECT body FROM chunks WHERE source='commit' AND ref>=? AND ref<? ORDER BY first_line,id")?;
+        found.body = stmt
+            .query_map(params![format!("{base}#"), format!("{base}$")], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .join("\n");
+        found.reference = base.into();
+    }
+    Ok(Some(found))
+}
+
+/// Expand an abbreviated commit chunk only if it identifies one indexed commit.
+pub(crate) fn commit_ref(conn: &Connection, reference: &str) -> Result<Option<String>> {
+    let Some((repo, commit)) = reference.split_once('@') else {
+        return Ok(None);
+    };
+    let (sha, part) = commit
+        .split_once('#')
+        .map_or((commit, None), |(sha, part)| (sha, Some(part)));
+    if !crate::reference::valid_repo(repo)
+        || !crate::reference::valid_oid(sha, 7)
+        || part.is_some_and(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Ok(None);
+    }
+    let lower = format!("{repo}@{}", sha.to_ascii_lowercase());
+    let upper = format!("{lower}g");
+    let mut stmt=conn.prepare_cached(
+        "SELECT min(ref) FROM chunks WHERE ref>=? AND ref<? AND source='commit'
+         AND (?3 IS NULL OR substr(ref,instr(ref,'#')+1)=?3) GROUP BY substr(ref,1,instr(ref,'#')-1) LIMIT 2")?;
+    let found = stmt
+        .query_map(params![lower, upper, part], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    ensure!(found.len() <= 1, "ambiguous abbreviated commit reference");
+    Ok(found.into_iter().next())
 }
 
 /// Return FTS5 BM25 rank with deterministic ties.

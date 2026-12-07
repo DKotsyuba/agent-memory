@@ -3,13 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use anyhow::{Result, ensure};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::{
     chunk::prefix,
     embedding::{Embedder, Fingerprint, from_blob},
+    packed::{self, Quantized},
     redact::Redactor,
+    reference::Labels,
     store::{self, Hit},
 };
 
@@ -32,13 +34,44 @@ pub struct RankedHit {
     pub tag: Option<String>,
     /// Parent reference for an embedded source span or attached documentation.
     pub parent: Option<String>,
+    /// Configured branch snapshots containing the same matched content.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also_in: Vec<String>,
+}
+
+/// Keep the normalized f32 query alongside its compact search projection.
+struct QueryVector {
+    exact: Vec<f32>,
+    compact: Quantized,
+}
+
+impl QueryVector {
+    /// Normalize the live f32 input and prepare its integer projection.
+    fn new(mut vector: Vec<f32>) -> Result<Self> {
+        let norm = vector
+            .iter()
+            .map(|&f| f64::from(f) * f64::from(f))
+            .sum::<f64>()
+            .sqrt();
+        ensure!(norm.is_finite() && norm > 0.0, "invalid embedding norm");
+        for value in &mut vector {
+            *value = (f64::from(*value) / norm) as f32;
+        }
+        let compact = Quantized::new(&vector)?;
+        Ok(Self {
+            exact: vector,
+            compact,
+        })
+    }
 }
 
 /// Vector rows pinned to the same SQLite read snapshot used for lexical queries.
 #[derive(Default)]
 struct Vectors {
     ids: Vec<i64>,
-    matrix: Vec<f32>,
+    matrix: Vec<i8>,
+    exact: Vec<f32>,
+    scales: Vec<f32>,
     dimensions: usize,
 }
 
@@ -53,33 +86,72 @@ impl Vectors {
             dimensions: fingerprint.provider.dimensions,
             ..Self::default()
         };
+        let schema: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         while let Some(row) = rows.next()? {
             let id = row.get(0)?;
             let blob = row.get_ref(1)?.as_blob()?;
-            let mut vector = from_blob(blob)?;
-            ensure!(
-                vector.len() == index.dimensions,
-                "stored embeddings have inconsistent dimensions"
-            );
-            normalize(&mut vector)?;
+            // Keep a legacy read-only f32 index exact until its next writable build.
+            if schema < 6 {
+                let mut values = from_blob(blob)?;
+                ensure!(
+                    values.len() == index.dimensions,
+                    "inconsistent legacy vector dimensions"
+                );
+                let inverse = 1.0
+                    / values
+                        .iter()
+                        .map(|&v| f64::from(v) * f64::from(v))
+                        .sum::<f64>()
+                        .sqrt();
+                for value in &mut values {
+                    *value = (f64::from(*value) * inverse) as f32;
+                }
+                index.exact.extend(values);
+                index.ids.push(id);
+                continue;
+            }
+            let (scale, values) = if blob.len() == 4 * index.dimensions {
+                let quantized = Quantized::new(&from_blob(blob)?)?;
+                let scale = quantized.inverse_norm;
+                index.matrix.extend(quantized.values);
+                (scale, None)
+            } else {
+                let (scale, bytes) = packed::layout(blob, index.dimensions)?;
+                (scale, Some(bytes))
+            };
             index.ids.push(id);
-            index.matrix.extend(vector);
+            index.scales.push(scale);
+            if let Some(bytes) = values {
+                index.matrix.extend(bytes.iter().map(|&value| value as i8));
+            }
         }
         Ok(index)
     }
 
     /// Rank candidate IDs by cosine similarity, with deterministic ties.
-    fn cosine(&self, query: &[f32], limit: usize) -> Vec<i64> {
+    fn score(&self, index: usize, query: &QueryVector) -> f32 {
+        let begin = index * self.dimensions;
+        let end = begin + self.dimensions;
+        if self.exact.is_empty() {
+            packed::dot(&self.matrix[begin..end], &query.compact.values) as f32
+                * self.scales[index]
+                * query.compact.inverse_norm
+        } else {
+            self.exact[begin..end]
+                .iter()
+                .zip(&query.exact)
+                .map(|(a, b)| a * b)
+                .sum()
+        }
+    }
+
+    /// Rank candidate IDs by cosine similarity, with deterministic ties.
+    fn cosine(&self, query: &QueryVector, limit: usize) -> Vec<i64> {
         let mut scores: Vec<_> = self
             .ids
             .iter()
-            .copied()
-            .zip(self.matrix.chunks_exact(self.dimensions).map(|row| {
-                row.iter()
-                    .zip(query)
-                    .map(|(value, query)| value * query)
-                    .sum::<f32>()
-            }))
+            .enumerate()
+            .map(|(i, &id)| (id, self.score(i, query)))
             .collect();
         let order = |a: &(i64, f32), b: &(i64, f32)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
         if scores.len() > limit {
@@ -91,13 +163,22 @@ impl Vectors {
     }
 }
 
+type SeedDetails = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<i64>,
+);
+
 /// A search session reuses model vectors and successful embeddings between queries.
 pub struct Search<'a> {
     conn: &'a Connection,
     embedder: Option<&'a dyn Embedder>,
     vectors: Vectors,
-    cache: VecDeque<(String, Vec<f32>)>,
+    cache: VecDeque<(String, QueryVector)>,
     redactor: &'a Redactor,
+    labels: Labels,
 }
 
 impl<'a> Search<'a> {
@@ -126,6 +207,7 @@ impl<'a> Search<'a> {
             vectors,
             cache: VecDeque::new(),
             redactor,
+            labels: Labels::from_snapshot(conn)?,
         })
     }
 
@@ -134,7 +216,7 @@ impl<'a> Search<'a> {
         let redacted = self.redactor.text(text);
         let text = prefix(redacted.trim(), 4096);
         ensure!(!text.is_empty(), "search query must be nonempty");
-        let candidates = limit.max(50);
+        let candidates = (limit * 4).clamp(64, 400);
         let lexical = store::lexical(self.conn, &expression(text), candidates)?;
         let semantic = match self.vector_rank(text, candidates) {
             Ok(ranks) => ranks,
@@ -146,63 +228,130 @@ impl<'a> Search<'a> {
                 Vec::new()
             }
         };
-        let mut role = self.conn.prepare_cached(
-            "SELECT c.role,n.kind,e.dst,n.id,n.symbol_key,p.ref FROM chunks c
-             LEFT JOIN chunk_nodes j ON c.id=j.chunk_id LEFT JOIN nodes n ON j.node_id=n.id
-             LEFT JOIN edges e ON e.src=n.id AND ((n.kind='doc comment' AND e.type='documents') OR e.type='part_of')
-             LEFT JOIN nodes p ON p.id=e.dst WHERE c.id=? LIMIT 1",
-        )?;
         let prefer_code = code_query(text);
-        let mut candidates = Vec::new();
+        let prefer_data = prefer_code && data_flow_query(text);
+        let mut ranked = Vec::new();
         for (id, score) in rrf(&lexical, &semantic) {
-            let (role, kind, target, node, tag, parent) = role.query_row([id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, Option<i64>>(2)?,
-                    row.get::<_, Option<i64>>(3)?,
-                    row.get::<_, Option<String>>(4)?,
-                    row.get::<_, Option<String>>(5)?,
-                ))
-            })?;
-            let priority = match (prefer_code, role.as_str()) {
-                (true, "production") => 0,
-                (true, "test") => 2,
+            let (mut id, mut also_in) = self.canonical(id)?;
+            let (role, mut kind, tag, mut parent, owner) = self.details(id)?;
+            let alias = if let Some(owner) = owner {
+                let (canonical, copies) = self.canonical(owner)?;
+                if prefer_code && kind.as_deref() == Some("doc comment") {
+                    id = canonical;
+                    also_in = copies;
+                    kind = Some("symbol".into());
+                    parent = None;
+                }
+                canonical
+            } else {
+                id
+            };
+            let hit = store::by_id(self.conn, id)?;
+            let styles = crate::reference::FileRef::parse(&hit.reference)
+                .ok()
+                .is_some_and(|file| file.path.ends_with(".css") || file.path.ends_with(".scss"));
+            let priority = match (prefer_code, role.as_str(), styles && prefer_data) {
+                (true, "production", false) => 0,
+                (true, "test", _) => 3,
+                (true, "production", true) => 2,
                 _ => 1,
             };
-            let alias = match kind.as_deref() {
-                Some("doc comment") => target,
-                Some("symbol") => node,
-                _ => None,
-            };
-            candidates.push((priority, id, score, alias, role, kind, tag, parent));
-        }
-        candidates.sort_by_key(|row| row.0);
-        let mut seen = BTreeSet::new();
-        candidates
-            .into_iter()
-            .filter(|row| row.3.is_none_or(|alias| seen.insert(alias)))
-            .take(limit)
-            .map(|(_, id, score, _, role, kind, tag, parent)| {
-                Ok(RankedHit {
+            ranked.push((
+                priority,
+                alias,
+                RankedHit {
                     score,
-                    hit: store::by_id(self.conn, id)?,
+                    hit,
                     role,
                     kind,
                     tag,
                     parent,
-                })
-            })
-            .collect()
+                    also_in,
+                },
+            ));
+        }
+        ranked.sort_by_key(|row| row.0);
+        let mut seen = BTreeSet::new();
+        Ok(ranked
+            .into_iter()
+            .filter(|row| seen.insert(row.1))
+            .take(limit)
+            .map(|row| row.2)
+            .collect())
     }
 
+    /// Prefer the origin/main copy of a byte-identical excerpt. The indexed embedding
+    /// prefix narrows lookup, while full text and title equality prove equivalence.
+    fn canonical(&self, id: i64) -> Result<(i64, Vec<String>)> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT d.id,d.repo,d.rev FROM chunks c CROSS JOIN chunks d
+             WHERE c.id=? AND d.input_digest=c.input_digest AND d.repo=c.repo AND d.path=c.path
+                AND d.title=c.title AND d.body=c.body AND d.source=c.source AND d.role=c.role
+             ORDER BY d.id",
+        )?;
+        let rows = stmt
+            .query_map([id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut revisions = BTreeSet::new();
+        if rows.iter().any(|(_, _, rev)| !revisions.insert(rev)) {
+            return Ok((id, Vec::new()));
+        }
+        let Some(main) = rows
+            .iter()
+            .find(|(_, repo, rev)| self.labels.is_primary(repo, rev))
+            .or_else(|| rows.first())
+        else {
+            return Ok((id, Vec::new()));
+        };
+        let mut also_in = BTreeSet::new();
+        for (_, repo, rev) in &rows {
+            if rev != &main.2 && !self.labels.is_primary(repo, rev) {
+                also_in.insert(self.labels.worktree(repo, rev));
+            }
+        }
+        Ok((main.0, also_in.into_iter().collect()))
+    }
+
+    /// Share a symbol's seed slot among its declaration, doc comments, and evidence spans.
+    fn details(&self, id: i64) -> Result<SeedDetails> {
+        let mut role=self.conn.prepare_cached(
+            "SELECT c.role,n.kind,n.symbol_key,p.ref,
+              (SELECT min(chunk_id) FROM chunk_nodes r WHERE r.node_id=CASE WHEN n.kind IN ('commit','agent report') THEN n.id ELSE p.id END)
+             FROM chunks c LEFT JOIN chunk_nodes j ON c.id=j.chunk_id LEFT JOIN nodes n ON j.node_id=n.id
+             LEFT JOIN edges e ON e.src=n.id AND ((n.kind='doc comment' AND e.type='documents') OR e.type='part_of')
+             LEFT JOIN nodes p ON p.id=e.dst AND p.kind='symbol'
+             WHERE c.id=? ORDER BY p.id IS NULL LIMIT 1")?;
+        let value = role
+            .query_row([id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .optional()?;
+        value.ok_or_else(|| anyhow::anyhow!("ranked chunk is missing"))
+    }
+
+    /// Render results after retrieval has used the exact internal refs.
+    pub fn labels(&self) -> &Labels {
+        &self.labels
+    }
     /// Trace preserved ranked seeds without reranking them or calling the embedding provider.
     pub fn chains(&self, text: &str, seeds: &[RankedHit]) -> Result<Vec<crate::graph::Chain>> {
         let refs: Vec<_> = seeds
             .iter()
-            .map(|seed| seed.hit.reference.as_str())
+            .map(|seed| seed.parent.as_deref().unwrap_or(&seed.hit.reference))
             .collect();
-        crate::graph::trace(self.conn, &refs, &self.redactor.text(text), 3)
+        crate::graph::trace(self.conn, &refs, &self.redactor.text(text), 4)
     }
 
     /// Expand preserved seeds without requesting a second query embedding.
@@ -222,11 +371,7 @@ impl<'a> Search<'a> {
         crate::graph::related(self.conn, seeds, query, limit, |id| {
             let vector = vector?;
             let idx = self.vectors.ids.binary_search(&id).ok()?;
-            let dim = self.vectors.dimensions;
-            let stored = &self.vectors.matrix[idx * dim..(idx + 1) * dim];
-            Some(f64::from(
-                stored.iter().zip(vector).map(|(a, b)| a * b).sum::<f32>(),
-            ))
+            Some(f64::from(self.vectors.score(idx, vector)))
         })
     }
 
@@ -247,7 +392,7 @@ impl<'a> Search<'a> {
             response.vectors.len() == 1,
             "query embedding returned an unexpected number of vectors"
         );
-        let mut vector = response
+        let vector = response
             .vectors
             .pop()
             .ok_or_else(|| anyhow::anyhow!("empty query embedding response"))?;
@@ -255,7 +400,7 @@ impl<'a> Search<'a> {
             vector.len() == self.vectors.dimensions,
             "query embedding dimensions do not match index"
         );
-        normalize(&mut vector)?;
+        let vector = QueryVector::new(vector)?;
         let ranks = self.vectors.cosine(&vector, limit);
         if self.cache.len() == CACHE_SIZE {
             self.cache.pop_front();
@@ -282,26 +427,19 @@ fn verified_vectors(conn: &Connection, client: &dyn Embedder) -> Result<Vectors>
         stored.provider == identity,
         "stored embedding metadata is inconsistent"
     );
-    let (observed, _) = Fingerprint::sample(client)?;
-    ensure!(
-        stored.matches(&observed),
-        "embedding probe fingerprint does not match the index (cosine below 0.999)"
-    );
-    Vectors::load(conn, &stored)
-}
-
-/// L2 normalize once so cosine ranking needs only dot products.
-fn normalize(vector: &mut [f32]) -> Result<()> {
-    let norm = vector
-        .iter()
-        .map(|value| f64::from(*value).powi(2))
-        .sum::<f64>()
-        .sqrt();
-    ensure!(norm.is_finite() && norm > 0.0, "invalid embedding norm");
-    for value in vector {
-        *value = (f64::from(*value) / norm) as f32;
-    }
-    Ok(())
+    // Disk scan and model verification are independent. Never return the matrix if the probe fails.
+    std::thread::scope(|scope| {
+        let probe = scope.spawn(|| Fingerprint::sample(client));
+        let vectors = Vectors::load(conn, &stored);
+        let (observed, _) = probe
+            .join()
+            .map_err(|_| anyhow::anyhow!("embedding probe panicked"))??;
+        ensure!(
+            stored.matches(&observed),
+            "embedding probe fingerprint does not match the index (cosine below 0.999)"
+        );
+        vectors
+    })
 }
 
 /// Recognize implementation questions without demoting tests in explicit test searches.
@@ -310,7 +448,17 @@ fn code_query(question: &str) -> bool {
     if q.contains("test ") || q.contains("tests ") || q.contains("fixture") {
         return false;
     }
-    q.contains("::")
+    [
+        "where does ",
+        "where do ",
+        "how does ",
+        "how do ",
+        "which code ",
+        "where is ",
+    ]
+    .iter()
+    .any(|stem| q.starts_with(stem))
+        || q.contains("::")
         || [".rs", ".tsx", ".py", ".ts"]
             .iter()
             .any(|token| q.contains(token))
@@ -330,6 +478,34 @@ fn code_query(question: &str) -> bool {
         ]
         .iter()
         .any(|word| q.contains(word))
+}
+
+/// Distinguish an input or value-flow lookup from a visual styling lookup.
+fn data_flow_query(question: &str) -> bool {
+    let words: BTreeSet<_> = question
+        .split(|ch: char| !ch.is_alphanumeric())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    [
+        "get",
+        "read",
+        "load",
+        "fetch",
+        "derive",
+        "calculate",
+        "receive",
+        "decode",
+        "normalize",
+        "populate",
+        "select",
+    ]
+    .iter()
+    .any(|term| words.contains(*term))
+        && ![
+            "css", "style", "styles", "layout", "color", "selector", "font",
+        ]
+        .iter()
+        .any(|term| words.contains(*term))
 }
 
 /// Construct quoted, deduplicated OR terms from natural language and identifiers.

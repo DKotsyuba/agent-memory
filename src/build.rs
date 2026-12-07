@@ -38,6 +38,8 @@ pub(crate) struct BuildReport {
     pub chunks: usize,
     pub sources: BTreeMap<String, usize>,
     pub revisions: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub worktrees: BTreeMap<String, BTreeMap<String, String>>,
     pub reports: usize,
     pub unavailable_reports: usize,
     pub archived_reports: usize,
@@ -117,6 +119,7 @@ pub(crate) fn build(
         snapshot.changes.extend(batch.changes);
         snapshot.commits.extend(batch.commits);
         snapshot.revisions.extend(batch.revisions);
+        snapshot.worktrees.extend(batch.worktrees);
         snapshot.reports += batch.reports;
         snapshot.unavailable_reports += batch.unavailable_reports;
         if let Some((source, records)) = batch.records {
@@ -284,6 +287,7 @@ pub(crate) fn build(
         chunks: snapshot.chunks.len(),
         sources,
         revisions: snapshot.revisions,
+        worktrees: snapshot.worktrees,
         reports: snapshot.reports,
         unavailable_reports: snapshot.unavailable_reports,
         archived_reports: archive.len(),
@@ -324,7 +328,7 @@ fn stamp(
     excluded: &BTreeSet<String>,
 ) -> Result<Option<String>> {
     let mut digest = Sha256::new();
-    digest.update(b"agent-memory graph protocol coverage refresh v3");
+    digest.update(b"agent-memory search snapshot labels refresh v4");
     digest.update(env!("CARGO_PKG_VERSION").as_bytes());
     digest.update(fs::read(workspace.db.with_file_name("config.toml"))?);
     digest.update(serde_json::to_vec(&(
