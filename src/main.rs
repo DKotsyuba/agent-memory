@@ -4,6 +4,7 @@ mod build;
 mod config;
 mod presentation;
 mod registry;
+mod resident;
 
 use std::{
     fs,
@@ -123,10 +124,37 @@ enum Operation {
         /// Existing prototype flat SQLite index, opened read-only.
         database: PathBuf,
     },
-    /// Permanently remove an archived Run report and suppress future imports of it.
+    /// Permanently remove an archived Run or Pool record.
     Forget {
-        /// External Run execution or logical agent ID.
+        /// External Run ID or displayed Pool record ID.
         id: String,
+        /// Interpret the ID as an Agent Pool ID.
+        #[arg(long)]
+        pool: bool,
+    },
+    /// Serve configured workspaces over the local Unix socket.
+    Serve {
+        /// Override the configured socket path.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Additional workspace roots to serve.
+        #[arg(long)]
+        workspace_root: Vec<PathBuf>,
+        /// Seconds between source checks.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        refresh_seconds: Option<u64>,
+    },
+    /// Expose read tools over MCP stdio.
+    Mcp {
+        /// Override the configured socket path.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Queue a refresh in the resident service.
+    Refresh {
+        /// Override the configured socket path.
+        #[arg(long)]
+        socket: Option<PathBuf>,
     },
     /// Show workspace coverage, snapshot revisions and on-disk index size.
     Status,
@@ -145,7 +173,16 @@ struct QueryResult {
 
 /// Dispatch the CLI and handle errors at the terminal boundary.
 fn main() -> ExitCode {
-    match run(Cli::parse(), &mut io::stdout().lock()) {
+    let cli = Cli::parse();
+    let result = if matches!(
+        cli.command,
+        Operation::Serve { .. } | Operation::Mcp { .. } | Operation::Refresh { .. }
+    ) {
+        resident::run(cli)
+    } else {
+        run(cli, &mut io::stdout().lock())
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error)
             if error
@@ -188,14 +225,19 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
         writeln!(out)?;
         return Ok(());
     }
-    if let Operation::Forget { id } = &cli.command {
+    if let Operation::Forget { id, pool } = &cli.command {
         let mut conn = store::writable(&workspace.db)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         archive::preserve_legacy(&tx)?;
-        let removed = archive::forget(&tx, RecordSource::Report, id)?;
+        let source = if *pool {
+            RecordSource::Pool
+        } else {
+            RecordSource::from_reference(id)
+        };
+        let removed = archive::forget(&tx, source, id)?;
         store::remove_meta(&tx, "refresh_stamp")?;
         tx.commit()?;
-        writeln!(out, "Forgot {removed} archived reports for {id}")?;
+        writeln!(out, "Forgot {removed} archived records for {id}")?;
         return Ok(());
     }
     let state_dir = workspace
@@ -226,6 +268,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 &embedding.provider,
                 client.as_deref(),
                 &registry::sources(&workspace)?,
+                false,
             )?;
             write_report(
                 out,
@@ -264,7 +307,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                     limit as usize,
                     !no_graph,
                 )?;
-                out.write_all(presentation::search(&result)?.as_bytes())?;
+                out.write_all(presentation::search(&result, false)?.as_bytes())?;
             }
         }
         Operation::ImportPrototype { database } => {
@@ -277,22 +320,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             query,
         } => {
             let conn = store::readable(&workspace.db)?;
-            let labels = Labels::from_snapshot(&conn)?;
-            let pinned = labels.pin(&reference);
-            let paths = graph::trace(&conn, &[&pinned], &redactor.text(&query), depth as usize)?;
-            if paths.is_empty() {
-                let source = evidence_source(&workspace, &conn, &redactor, &reference)?;
-                let result = graph::Chain {
-                    root: labels.display(&source.reference),
-                    hops: Vec::new(),
-                    unresolved: Some("no indexed graph evidence for this ref".into()),
-                };
-                writeln!(out, "{}", result.render("trace:"))?;
-            }
-            for mut path in paths {
-                display_chain(&labels, &mut path);
-                writeln!(out, "{}", path.render("trace:"))?;
-            }
+            render_trace(out, &workspace, &conn, &redactor, &reference, &query, depth)?;
         }
         Operation::Pack {
             refs,
@@ -303,10 +331,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             let refs = graph::pack_refs(&refs);
             ensure!(!refs.is_empty(), "no usable evidence references");
             let conn = store::readable(&workspace.db)?;
-            let sources = refs
-                .iter()
-                .map(|reference| evidence_source(&workspace, &conn, &redactor, reference))
-                .collect::<Result<Vec<_>>>()?;
+            let sources = evidence_sources(&workspace, &conn, &redactor, &refs)?;
             let page = graph::evidence_pack(
                 &conn,
                 &sources,
@@ -325,81 +350,142 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             full,
             range,
         } => {
-            ensure!(reference.len() <= 8192, "reference exceeds size limit");
             let range = range.as_deref().map(str::parse::<Lines>).transpose()?;
             let index = store::readable(&workspace.db).ok();
-            let labels = index
-                .as_ref()
-                .map(Labels::from_snapshot)
-                .transpose()?
-                .unwrap_or_default();
-            let reference = labels.pin(&reference);
-            let mut location = None;
-            if !reference.contains(':') {
-                let conn = index.as_ref().context("index unavailable")?;
-                let archived = archive::get(conn, RecordSource::Report, &reference)?;
-                if let Some(record) =
-                    archived.filter(|_| full || !reference.contains('#') || query.is_some())
-                {
-                    writeln!(out, "{}  [{}]", record.title, record.state.as_str())?;
-                    writeln!(out, "Digest {} ({})", record.digest, record.digest_kind)?;
-                    if let Some(completed) = record.completed_at {
-                        writeln!(out, "Completion Unix seconds {completed}")?;
-                    }
-                    write_source(out, &record.body, query.as_deref(), range, full)?;
-                } else {
-                    let hit =
-                        store::by_ref(conn, &reference)?.context("reference is not indexed")?;
-                    writeln!(out, "{}", hit.title)?;
-                    write_source(out, &hit.body, query.as_deref(), range, false)?;
-                }
-            } else {
-                let parsed = FileRef::parse(&reference)?;
-                let body = registry::show(&workspace, &reference, &redactor)?;
-                let bounds = if full { None } else { range.or(parsed.lines) };
-                write_source(out, &body, query.as_deref(), bounds, full)?;
-                if let Some(conn) = &index {
-                    let rev: Option<String> = if parsed.rev == "origin/main" {
-                        conn.query_row("SELECT rev FROM nodes WHERE repo=? AND path=? AND kind='file' ORDER BY id LIMIT 1",
-                            [parsed.repo,parsed.path],|row|row.get(0)).ok()
-                    } else {
-                        Some(parsed.rev.into())
-                    };
-                    location = rev.map(|rev| (parsed.repo, rev, parsed.path));
-                }
-            }
-            if let Some(conn) = &index {
-                let mut links = graph::show_links(
-                    conn,
-                    &reference,
-                    location
-                        .as_ref()
-                        .map(|(repo, rev, path)| (*repo, rev.as_str(), *path)),
-                )?;
-                if let Some(parent) = links.parent {
-                    writeln!(out, "\nParent {}", labels.display(&parent))?;
-                }
-                for link in &mut links.links {
-                    display_link(&labels, link);
-                }
-                if !links.links.is_empty() {
-                    writeln!(out, "\nLinks")?;
-                    if query.is_some() {
-                        write_query_links(out, &links.links)?;
-                    } else {
-                        for link in &links.links {
-                            write_link(out, link)?;
-                        }
-                    }
-                }
-                for (kind, target, reason) in links.unresolved {
-                    writeln!(out, "  unresolved {kind} {target} ({reason})")?;
-                }
-            }
+            render_show(
+                out,
+                &workspace,
+                index.as_ref(),
+                &redactor,
+                &reference,
+                query.as_deref(),
+                full,
+                range,
+            )?;
         }
-        Operation::Init | Operation::Status | Operation::GraphStats | Operation::Forget { .. } => {
+        Operation::Init
+        | Operation::Status
+        | Operation::GraphStats
+        | Operation::Forget { .. }
+        | Operation::Serve { .. }
+        | Operation::Mcp { .. }
+        | Operation::Refresh { .. } => {
             unreachable!()
         }
+    }
+    Ok(())
+}
+
+/// Render one exact source or archive reference for both CLI and MCP.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "The CLI and MCP share this rendering boundary"
+)]
+fn render_show(
+    out: &mut impl Write,
+    workspace: &config::Workspace,
+    index: Option<&rusqlite::Connection>,
+    redactor: &Redactor,
+    reference: &str,
+    query: Option<&str>,
+    full: bool,
+    range: Option<Lines>,
+) -> Result<()> {
+    ensure!(reference.len() <= 8192, "reference exceeds size limit");
+    let labels = index
+        .map(Labels::from_snapshot)
+        .transpose()?
+        .unwrap_or_default();
+    let reference = labels.pin(reference);
+    let mut location = None;
+    if !reference.contains(':') {
+        let conn = index.context("index unavailable")?;
+        let archived = archive::get(conn, RecordSource::from_reference(&reference), &reference)?;
+        if let Some(record) =
+            archived.filter(|_| full || !reference.contains('#') || query.is_some())
+        {
+            writeln!(out, "{}  [{}]", record.title, record.state.as_str())?;
+            writeln!(out, "Digest {} ({})", record.digest, record.digest_kind)?;
+            if let Some(completed) = record.completed_at {
+                writeln!(out, "Completion Unix seconds {completed}")?;
+            }
+            write_source(out, &record.body, query, range, full)?;
+        } else {
+            let hit = store::by_ref(conn, &reference)?.context("reference is not indexed")?;
+            writeln!(out, "{}", hit.title)?;
+            write_source(out, &hit.body, query, range, false)?;
+        }
+    } else {
+        let parsed = FileRef::parse(&reference)?;
+        let body = registry::show(workspace, &reference, redactor)?;
+        let bounds = if full { None } else { range.or(parsed.lines) };
+        write_source(out, &body, query, bounds, full)?;
+        if let Some(conn) = index {
+            let rev: Option<String> = if parsed.rev == "origin/main" {
+                conn.query_row("SELECT rev FROM nodes WHERE repo=? AND path=? AND kind='file' ORDER BY id LIMIT 1",
+                            [parsed.repo,parsed.path],|row|row.get(0)).ok()
+            } else {
+                Some(parsed.rev.into())
+            };
+            location = rev.map(|rev| (parsed.repo, rev, parsed.path));
+        }
+    }
+    if let Some(conn) = index {
+        let mut links = graph::show_links(
+            conn,
+            &reference,
+            location
+                .as_ref()
+                .map(|(repo, rev, path)| (*repo, rev.as_str(), *path)),
+        )?;
+        if let Some(parent) = links.parent {
+            writeln!(out, "\nParent {}", labels.display(&parent))?;
+        }
+        for link in &mut links.links {
+            display_link(&labels, link);
+        }
+        if !links.links.is_empty() {
+            writeln!(out, "\nLinks")?;
+            if query.is_some() {
+                write_query_links(out, &links.links)?;
+            } else {
+                for link in &links.links {
+                    write_link(out, link)?;
+                }
+            }
+        }
+        for (kind, target, reason) in links.unresolved {
+            writeln!(out, "  unresolved {kind} {target} ({reason})")?;
+        }
+    }
+    Ok(())
+}
+
+/// Render typed paths using the same displayed ref syntax as search.
+fn render_trace(
+    out: &mut impl Write,
+    workspace: &config::Workspace,
+    conn: &rusqlite::Connection,
+    redactor: &Redactor,
+    reference: &str,
+    query: &str,
+    depth: u32,
+) -> Result<()> {
+    let labels = Labels::from_snapshot(conn)?;
+    let pinned = labels.pin(reference);
+    let paths = graph::trace(conn, &[&pinned], &redactor.text(query), depth as usize)?;
+    if paths.is_empty() {
+        let source = evidence_source(workspace, conn, redactor, reference)?;
+        let result = graph::Chain {
+            root: labels.display(&source.reference),
+            hops: Vec::new(),
+            unresolved: Some("no indexed graph evidence for this ref".into()),
+        };
+        writeln!(out, "{}", result.render("trace:"))?;
+    }
+    for mut path in paths {
+        display_chain(&labels, &mut path);
+        writeln!(out, "{}", path.render("trace:"))?;
     }
     Ok(())
 }
@@ -466,6 +552,22 @@ fn display_chain(labels: &Labels, chain: &mut graph::Chain) {
 }
 
 /// Load committed or archived text for a pack ref without reading a worktree file.
+fn evidence_sources(
+    workspace: &config::Workspace,
+    conn: &rusqlite::Connection,
+    redactor: &Redactor,
+    references: &[String],
+) -> Result<Vec<graph::EvidenceSource>> {
+    let labels = Labels::from_snapshot(conn)?;
+    let mut blobs = std::collections::BTreeMap::new();
+    references
+        .iter()
+        .map(|reference| {
+            evidence_with_labels(workspace, conn, redactor, reference, &labels, &mut blobs)
+        })
+        .collect()
+}
+
 fn evidence_source(
     workspace: &config::Workspace,
     conn: &rusqlite::Connection,
@@ -473,10 +575,44 @@ fn evidence_source(
     reference: &str,
 ) -> Result<graph::EvidenceSource> {
     let labels = Labels::from_snapshot(conn)?;
+    evidence_with_labels(
+        workspace,
+        conn,
+        redactor,
+        reference,
+        &labels,
+        &mut std::collections::BTreeMap::new(),
+    )
+}
+
+/// Read each immutable source blob once per pack even when several hops share a file.
+fn evidence_with_labels(
+    workspace: &config::Workspace,
+    conn: &rusqlite::Connection,
+    redactor: &Redactor,
+    reference: &str,
+    labels: &Labels,
+    blobs: &mut std::collections::BTreeMap<String, String>,
+) -> Result<graph::EvidenceSource> {
     let pinned = labels.pin(reference);
     let (body, range) = if let Ok(parsed) = FileRef::parse(&pinned) {
-        (registry::show(workspace, &pinned, redactor)?, parsed.lines)
-    } else if let Some(record) = archive::get(conn, RecordSource::Report, reference)? {
+        let key = FileRef {
+            lines: None,
+            part: None,
+            ..parsed
+        }
+        .to_string();
+        let body = match blobs.entry(key) {
+            std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let body = registry::show(workspace, entry.key(), redactor)?;
+                entry.insert(body).clone()
+            }
+        };
+        (body, parsed.lines)
+    } else if let Some(record) =
+        archive::get(conn, RecordSource::from_reference(reference), reference)?
+    {
         (record.body.to_string(), None)
     } else {
         (

@@ -633,7 +633,7 @@ impl<'a> Index<'a> {
         let mut records = HashMap::new();
         for row in rows
             .iter()
-            .filter(|row| matches!(row.source, Source::Commit | Source::Report))
+            .filter(|row| matches!(row.source, Source::Commit | Source::Report | Source::Pool))
         {
             let base = row
                 .reference
@@ -642,10 +642,10 @@ impl<'a> Index<'a> {
             let node = if let Some(&id) = records.get(base) {
                 id
             } else {
-                let kind = if row.source == Source::Commit {
-                    "commit"
-                } else {
-                    "agent report"
+                let kind = match row.source {
+                    Source::Commit => "commit",
+                    Source::Pool => "pool record",
+                    _ => "agent report",
                 };
                 let n = writer.node(Node {
                     reference: base,
@@ -776,10 +776,12 @@ impl<'a> Index<'a> {
             .iter()
             .map(|(r, n)| (r.as_str(), *n))
             .collect();
-        for row in rows
-            .iter()
-            .filter(|row| matches!(row.source, Source::Doc | Source::Report | Source::Commit))
-        {
+        for row in rows.iter().filter(|row| {
+            matches!(
+                row.source,
+                Source::Doc | Source::Report | Source::Commit | Source::Pool
+            )
+        }) {
             let Some(source) = nodes.remove(row.reference.as_str()) else {
                 continue;
             };

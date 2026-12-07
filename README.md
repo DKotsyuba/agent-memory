@@ -1,6 +1,6 @@
 # agent-memory
 
-Local project memory for code, docs, commits, and verified Agent Run reports. The Graph Core milestone combines hybrid FTS5 and vector search with typed links grounded in committed source and verified reports.
+Local project memory for code, docs, commits, and verified Run and Pool records. Hybrid FTS5 and vector search connects evidence across the repositories in a project. Search locally or use the resident service through MCP.
 
 ## Initialize and use
 
@@ -59,7 +59,7 @@ Use `show REF --query QUESTION` for line-numbered evidence windows, `show REF FI
 
 ### Durable reports
 
-Agent Run reports are scoped to the workspace root, member checkouts, listed worktrees, and additional `run.workdirs`. The source verifies the exact finished execution and archives the complete redacted task and final answer, original answer digest, and completion time inside SQLite. A rebuild preserves reports missing from Run and marks them `retired`. Exclusion IDs remove matching reports. `agent-memory forget ID` removes the payload and its graph and search representations and records a tombstone to suppress recollection. The archive model supports the same retention contract for future Pool records. Bridge messages are outside the source set.
+Agent Run reports are scoped to the workspace root, member checkouts, listed worktrees, and additional `run.workdirs`. The source verifies the exact finished execution and archives the complete redacted task and final answer, original answer digest, and completion time inside SQLite. A rebuild preserves reports missing from Run and marks them `retired`. Exclusion IDs remove matching reports. `agent-memory forget ID` removes the payload and its graph and search representations and records a tombstone to suppress recollection. Pool records use the same retention contract. Bridge messages are outside the source set.
 
 Run this once to import previously indexed reports. The exclusion list also applies here.
 
@@ -90,9 +90,10 @@ A build records the provider URL and host, model, dimensions, and the vector for
 ## Crates
 
 - `agent-memory-core` owns the SQLite schema, data model, retrieval, evidence coordinates, and source, embedding, and language contracts.
-- `agent-memory-source-git` reads Git objects and commit history. `agent-memory-source-run` collects verified Run reports.
+- `agent-memory-source-git` reads Git objects and commit history. `agent-memory-source-run` collects verified Run reports. `agent-memory-source-pool` reads authorized Pool observer projections.
+- `agent-memory-mcp` defines the resident socket protocol and hosts the MCP stdio tools.
 - `agent-memory-embed-openai` implements the OpenAI-compatible provider.
-- The `agent-memory` binary owns workspace discovery, CLI commands, and the explicit plug-in registry. Its Git, Run, and OpenAI plug-ins are default-on Cargo features.
+- The `agent-memory` binary owns workspace discovery, CLI commands, and the explicit plug-in registry. Its Git, Run, Pool, and OpenAI plug-ins are default-on Cargo features.
 
 The Rust, TypeScript (TS/TSX/JS), Python, CSS/SCSS, HTML and Go language crates own their pinned Tree-sitter grammars and embedded queries. They extract declarations and doc comments, resolve language-specific imports and calls, detect tests, and identify evidence spans. The frontend graph carries stylesheet imports, JSX and HTML selector use, DOM lookups, custom property references and literal translation entries. Other tracked languages retain line-window search. Future protocol crates (`agent-memory-proto-*`), the Pool source, and the `agent-memory-mcp` front end follow these boundaries.
 
@@ -121,3 +122,89 @@ Search consolidates identical excerpts across indexed snapshots and labels match
 Run build once on an older index to migrate its stored search vectors to normalized int8. The provider fingerprint probe remains f32 and is checked against a fresh f32 embedding. Migration keeps the original chunk and model identities and compacts the SQLite file when there are enough free pages to reclaim. An unmigrated read-only index continues to use its original f32 vectors.
 
 Chain expansion follows indexed calls, references, and contracts. A file-only endpoint fallback is limited to an isolated seed with a small endpoint neighborhood, and its evidence is labeled. Endpoint keys and handler evidence rank paths against the query. A weak first contract cannot be promoted just because it crosses a repository boundary.
+
+## Resident service and MCP
+
+Register the project roots in the service TOML. Each project keeps its own
+config, SQLite index, and archive in its private `.agent-memory/` directory.
+The resident keeps vector data warm for concurrent reads and serializes
+refreshes within each workspace.
+
+```toml
+[service]
+workspaces = ["/home/pluto/projects/agent-mcp"]
+refresh_seconds = 30
+# socket = "/run/agent-memory/memory.sock"
+```
+
+```sh
+agent-memory --service-config /path/to/service.toml serve
+agent-memory --service-config /path/to/service.toml mcp
+agent-memory --service-config /path/to/service.toml --workspace agent-mcp refresh
+```
+
+Configure `agent-memory mcp` as a stdio MCP server. The five read tools are
+`memory_search`, `memory_show`, `memory_pack`, `memory_trace`, and
+`memory_status`. Each accepts an optional `workspace`, `cwd`, or continuation
+`cursor`. Workspace selection uses an explicit name first, then an unambiguous
+MCP root or the caller's working directory. Supply the returned cursor with the
+same arguments to continue. A changed result can invalidate a cursor.
+`memory_show` defaults to focused evidence and grouped links. Supply `query`
+to select relevant lines, or `full: true` to page through the full source.
+Default search prints the best chain first and keeps ordinary five-hit responses
+within 3 KiB. Every MCP text response is capped at 8 KiB.
+
+The socket defaults to `$XDG_RUNTIME_DIR/agent-memory/memory.sock`. With no
+runtime directory it uses the user's state directory. Both peers verify the
+service UID, and the socket directory is private. The version-one API uses a
+single newline-delimited JSON request and reply per connection. For example,
+`{"version":1,"selection":{"workspace":"agent-mcp"},"method":"status"}`
+returns a result page or a safe error code. MCP opens the local index read-only
+when no resident is listening. Requests rejected by a running resident return
+the service error.
+
+Periodic refresh reads local `origin/main` and configured worktree HEADs. It
+reads already-fetched refs and relies on the operator or stack to update them. The
+`refresh` command queues an immediate check, and `memory_status` reports its
+latest result. A failed refresh preserves the earlier committed index. An
+existing hybrid index requires the configured embedding credential to refresh.
+
+### Run and Pool archives
+
+For a Run operator socket, set `broker_socket` under `[run]`. The source polls
+finished answers through the authenticated listing and verifies exact executions
+through the answer API. The service account needs read access to Run's local
+metadata and to verified artifacts larger than the answer API's inline limit.
+
+Agent Pool ingestion is opt-in. The service account must have an existing
+read grant on Pool's observer socket. Set `peer_uid` when the observer has a
+different UID, and list only the Pool IDs assigned to this workspace.
+
+```toml
+[pool]
+socket = "/run/agent-pool/observer.sock"
+ids = ["replace-with-a-pool-id"]
+excluded_ids = []
+# peer_uid = 1000
+```
+
+The source archives accepted decisions, digest-verified completion text, and
+chat summaries of Pool's purpose and lifecycle metadata. Bridge messages remain
+outside the source set. Pool supplies the completion digest but has no
+historical timestamp in this observer projection. If a record disappears after
+a successful collection, its archived text and digest remain accessible with
+`show` and the state becomes `retired`. Use `forget RECORD_ID` for one record
+or `forget --pool POOL_ID` for all records from a pool. `excluded_ids` accepts
+either kind of ID.
+
+### Release bundle
+
+`cargo xtask package --out NEW_DIRECTORY` builds version 0.1.0 and verifies the
+family bundle under `NEW_DIRECTORY/release/`. The outer directory contains the
+user and system unit templates, service configuration, README, and changelog.
+A package from a modified worktree carries a `LOCAL-BUILD.txt` marker. Its
+manifest identifies the base commit. The user unit runs from `~/.local/bin`
+with `~/.config/agent-memory/config.toml`. Omit `service.socket` in the user
+configuration to use the user runtime directory. The system template uses
+`/usr/local/bin`, `/etc/agent-memory/config.toml`, and the dobi service account
+`agent-mcp`. The embedding key stays in an external private file.

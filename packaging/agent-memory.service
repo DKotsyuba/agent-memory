@@ -1,0 +1,22 @@
+[Unit]
+Description=Agent Memory resident workspace index
+After=network-online.target
+
+[Service]
+Type=exec
+User=agent-mcp
+Group=agent-mcp
+UMask=0077
+RuntimeDirectory=agent-memory
+RuntimeDirectoryMode=0700
+StateDirectory=agent-memory
+StateDirectoryMode=0700
+Environment=TMPDIR=/var/lib/agent-memory/tmp
+ExecStartPre=/usr/bin/mkdir -p -m 0700 /var/lib/agent-memory/tmp
+ExecStart=/usr/local/bin/agent-memory --service-config /etc/agent-memory/config.toml serve --socket /run/agent-memory/memory.sock
+Restart=on-failure
+TimeoutStopSec=5min
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

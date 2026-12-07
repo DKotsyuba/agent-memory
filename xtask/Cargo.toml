@@ -8,6 +8,9 @@ publish.workspace = true
 
 [dependencies]
 tempfile.workspace = true
+anyhow.workspace = true
+agent-mcp-delivery.workspace = true
+agent-memory-core = { path = "../crates/agent-memory-core" }
 
 [lints]
 workspace = true

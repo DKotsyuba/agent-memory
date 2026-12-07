@@ -1,0 +1,19 @@
+[Unit]
+Description=Agent Memory resident workspace index
+
+[Service]
+Type=exec
+UMask=0077
+RuntimeDirectory=agent-memory
+RuntimeDirectoryMode=0700
+StateDirectory=agent-memory
+StateDirectoryMode=0700
+Environment=TMPDIR=%S/agent-memory/tmp
+ExecStartPre=/usr/bin/mkdir -p -m 0700 %S/agent-memory/tmp
+ExecStart=%h/.local/bin/agent-memory --service-config %h/.config/agent-memory/config.toml serve
+Restart=on-failure
+TimeoutStopSec=5min
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

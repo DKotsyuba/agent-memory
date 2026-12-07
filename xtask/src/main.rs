@@ -1,5 +1,7 @@
 //! Non-mutating local development gate for agent-memory.
 
+mod package;
+
 use std::{
     error::Error,
     process::{Command, ExitCode},
@@ -18,12 +20,16 @@ fn main() -> ExitCode {
 
 /// Run the workspace checks offline with isolated test temporaries under the inherited TMPDIR.
 fn run() -> Result<(), Box<dyn Error>> {
-    if !std::env::args().skip(1).eq(["check"]) {
-        return Err("usage: cargo xtask check".into());
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [operation] if operation == "package" => return Ok(package::build(None)?),
+        [operation, flag, path] if operation == "package" && flag == "--out" => {
+            return Ok(package::build(Some(path.as_ref()))?);
+        }
+        [operation] if operation == "check" => {}
+        _ => return Err("usage: cargo xtask check | cargo xtask package [--out DIR]".into()),
     }
-    let temp = tempfile::Builder::new()
-        .prefix("agent-memory-tests-")
-        .tempdir()?;
+    let temp = tempfile::Builder::new().prefix("am-").tempdir()?;
     for args in [
         &["fmt", "--all", "--", "--check"][..],
         &[

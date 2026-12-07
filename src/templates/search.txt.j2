@@ -1,18 +1,13 @@
+{% if chain %}{{ chain }}{{ "\n" }}{% endif %}
 {% for item in hits -%}
-{{ loop.index }}. [{{ item.role }}] {{ item.reference }}{% if item.also_in %} (also in {{ item.also_in }}){% endif %}{{ "\n" }}   {{ item.title }}
-   {{ item.preview }}
-{% if item.parent %}   {{ item.parent_kind }} {{ item.parent }}
-{% endif %}
+{{ loop.index }}. [{{ item.role }}] {{ item.reference }}{% if item.also_in %} (also in {{ item.also_in }}){% endif %}{% if item.parent %} (part_of {{ item.parent }}){% endif %}{{ "\n" -}}
+{% if item.preview %}   {{ item.preview }}{{ "\n" }}{% endif %}
 {% endfor %}
 {% if related %}
 Related
 {% for item in related -%}
-  {{ item.from }}  {{ item.edge }}  {{ item.reference }} ({{ item.confidence }})
-    {{ item.evidence }}
+  {{ item[0] }} {{ item[1] }}
 {% endfor %}
 {% endif %}
-{% for chain in chains -%}
-{{ chain }}
-{% endfor %}
-{% if hits %}Next: show ⟨{{ hits[0].reference }}⟩ --query QUESTION
+{% if hits %}{% if mcp %}Next: memory_show ⟨{{ hits[0].reference }}⟩ with query{% else %}Next: show ⟨{{ hits[0].reference }}⟩ --query QUESTION{% endif %}
 {% endif %}

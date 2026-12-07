@@ -18,7 +18,8 @@ use serde::Serialize;
 use crate::chunk::Chunk;
 
 const APPLICATION_ID: i32 = 0x414D454D; // AMEM
-const SCHEMA_VERSION: i32 = 6;
+/// Highest SQLite state schema written by this release.
+pub const SCHEMA_VERSION: i32 = 6;
 
 /// Open or create a private writable index and run the migration hook.
 pub fn writable(path: &Path) -> Result<Connection> {

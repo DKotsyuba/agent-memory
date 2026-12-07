@@ -45,9 +45,10 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = ["source-git", "source-run", "embed-openai", "lang-rust", "lang-typescript", "lang-python", "lang-css", "lang-html", "lang-go", "proto-http", "proto-rpc", "proto-mcp", "proto-sql", "proto-config"]
+default = ["source-git", "source-run", "source-pool", "embed-openai", "lang-rust", "lang-typescript", "lang-python", "lang-css", "lang-html", "lang-go", "proto-http", "proto-rpc", "proto-mcp", "proto-sql", "proto-config"]
 source-git = ["dep:agent-memory-source-git"]
 source-run = ["dep:agent-memory-source-run"]
+source-pool = ["dep:agent-memory-source-pool"]
 embed-openai = ["dep:agent-memory-embed-openai"]
 
 lang-rust = ["dep:agent-memory-lang-rust"]
@@ -64,6 +65,11 @@ proto-sql = ["dep:agent-memory-proto-sql"]
 proto-config = ["dep:agent-memory-proto-config"]
 
 [dependencies]
+agent-memory-mcp = { path = "crates/agent-memory-mcp" }
+agent-memory-source-pool = { path = "crates/agent-memory-source-pool", optional = true }
+tokio = { workspace = true, features = ["net", "io-util", "sync", "signal"] }
+fs2 = "0.4"
+rustix = { version = "1", features = ["process", "fs"] }
 agent-memory-proto-http = { path = "crates/agent-memory-proto-http", optional = true }
 agent-memory-proto-rpc = { path = "crates/agent-memory-proto-rpc", optional = true }
 agent-memory-proto-mcp = { path = "crates/agent-memory-proto-mcp", optional = true }

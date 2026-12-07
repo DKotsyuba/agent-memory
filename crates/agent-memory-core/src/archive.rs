@@ -44,11 +44,20 @@ pub struct Record {
 pub enum RecordSource {
     /// Finished Agent Run answer.
     Report,
-    /// Future Agent Pool record.
+    /// Agent Pool decision, completion, or chat summary.
     Pool,
 }
 
 impl RecordSource {
+    /// Identify the archive namespace of an agent-facing record reference.
+    pub fn from_reference(reference: &str) -> Self {
+        if reference.starts_with("pool-") {
+            Self::Pool
+        } else {
+            Self::Report
+        }
+    }
+
     /// SQLite namespace string.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -166,7 +175,7 @@ fn remove(tx: &Transaction<'_>, source: RecordSource, id: &str) -> Result<usize>
             params![source.as_str(), format!("{}#%", ref_id.replace('_', "\\_"))],
         )?;
         tx.execute(
-            "DELETE FROM nodes WHERE ref=? AND kind='agent report'",
+            "DELETE FROM nodes WHERE ref=? AND kind IN ('agent report','pool record')",
             [ref_id],
         )?;
     }
@@ -271,6 +280,8 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRecord> {
     };
     let digest_kind = match row.get_ref(8)?.as_str()? {
         "answer-sha256" => "answer-sha256",
+        "pool-record-sha256" => "pool-record-sha256",
+        "pool-projection-sha256" => "pool-projection-sha256",
         _ => "reconstructed-sha256",
     };
     Ok(StoredRecord {
@@ -295,18 +306,14 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRecord> {
 pub fn report_chunks(tx: &Transaction<'_>, records: &[StoredRecord]) -> Result<Vec<Chunk>> {
     let mut format = tx.prepare_cached("SELECT date(?,'unixepoch')")?;
     let mut result = Vec::new();
-    for row in records
-        .iter()
-        .filter(|row| row.record.source == RecordSource::Report)
-    {
+    for row in records {
         let record = &row.record;
         let date = format.query_row([record.completed_at], |r| r.get::<_, Option<String>>(0))?;
-        let mut rows = chunks(
-            Origin::Report { id: &record.id },
-            date.as_deref(),
-            &record.title,
-            &record.body,
-        );
+        let origin = match record.source {
+            RecordSource::Report => Origin::Report { id: &record.id },
+            RecordSource::Pool => Origin::Pool { id: &record.id },
+        };
+        let mut rows = chunks(origin, date.as_deref(), &record.title, &record.body);
         for chunk in &mut rows {
             chunk.repo = record.repo.clone();
             chunk.record_id = Some(row.row_id);

@@ -45,6 +45,10 @@ pub(crate) struct BuildReport {
     pub archived_reports: usize,
     pub retired_reports: usize,
     pub imported_reports: usize,
+    #[serde(default)]
+    pub pool_records: usize,
+    #[serde(default)]
+    pub retired_pool_records: usize,
     pub embedding_provider: Provider,
     pub embedded_chunks: usize,
     pub embedding_tokens: u64,
@@ -58,6 +62,7 @@ pub(crate) fn build(
     provider: &Provider,
     client: Option<&dyn Embedder>,
     plugins: &[Box<dyn SourcePlugin + '_>],
+    preserve_vectors: bool,
 ) -> Result<BuildReport> {
     let start = Instant::now();
     let mut store = store::writable(&workspace.db)?;
@@ -101,6 +106,10 @@ pub(crate) fn build(
         );
         return Ok(report);
     }
+    ensure!(
+        !(preserve_vectors && client.is_some() && prior.is_some() && sampled.is_none()),
+        "embedding probe failed; previous hybrid index retained"
+    );
     let previous: bool = store.query_row(
         "SELECT EXISTS(SELECT 1 FROM chunks WHERE input_digest IS NOT NULL)",
         [],
@@ -112,6 +121,7 @@ pub(crate) fn build(
     let mut snapshot = SourceBatch::default();
     let excluded = workspace.excluded_runs()?;
     archive::exclude(&tx, RecordSource::Report, &excluded)?;
+    archive::exclude(&tx, RecordSource::Pool, &workspace.pool.excluded_ids)?;
     for plugin in plugins {
         let batch = plugin.collect(redactor)?;
         snapshot.chunks.extend(batch.chunks);
@@ -123,7 +133,11 @@ pub(crate) fn build(
         snapshot.reports += batch.reports;
         snapshot.unavailable_reports += batch.unavailable_reports;
         if let Some((source, records)) = batch.records {
-            archive::refresh(&tx, source, &records, &excluded)?;
+            let exclusions = match source {
+                RecordSource::Report => &excluded,
+                RecordSource::Pool => &workspace.pool.excluded_ids,
+            };
+            archive::refresh(&tx, source, &records, exclusions)?;
         }
     }
     let archive = archive::all(&tx)?;
@@ -290,14 +304,30 @@ pub(crate) fn build(
         worktrees: snapshot.worktrees,
         reports: snapshot.reports,
         unavailable_reports: snapshot.unavailable_reports,
-        archived_reports: archive.len(),
+        archived_reports: archive
+            .iter()
+            .filter(|row| row.record.source == RecordSource::Report)
+            .count(),
         retired_reports: archive
             .iter()
-            .filter(|row| row.record.state == RecordState::Retired)
+            .filter(|row| {
+                row.record.source == RecordSource::Report
+                    && row.record.state == RecordState::Retired
+            })
             .count(),
         imported_reports: archive
             .iter()
             .filter(|row| row.record.state == RecordState::ImportedPrototype)
+            .count(),
+        pool_records: archive
+            .iter()
+            .filter(|row| row.record.source == RecordSource::Pool)
+            .count(),
+        retired_pool_records: archive
+            .iter()
+            .filter(|row| {
+                row.record.source == RecordSource::Pool && row.record.state == RecordState::Retired
+            })
             .count(),
         embedding_provider: provider.clone(),
         embedded_chunks: embedded,
@@ -320,6 +350,24 @@ pub(crate) fn build(
 }
 
 /// Bind the fast refresh to source revisions, accepted exclusions, config, and model policy.
+/// Compare committed source stamps without sampling the embedding service.
+pub(crate) fn needs_refresh(
+    conn: &rusqlite::Connection,
+    workspace: &Workspace,
+    provider: &Provider,
+    embedded: bool,
+    plugins: &[Box<dyn SourcePlugin + '_>],
+) -> Result<bool> {
+    let current = stamp(
+        workspace,
+        provider,
+        embedded,
+        plugins,
+        &workspace.excluded_runs()?,
+    )?;
+    Ok(current.is_none() || current != store::meta(conn, "refresh_stamp")?)
+}
+
 fn stamp(
     workspace: &Workspace,
     provider: &Provider,

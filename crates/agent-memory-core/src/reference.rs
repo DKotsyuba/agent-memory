@@ -203,7 +203,7 @@ impl Labels {
             }
         }
         if let Some((id, part)) = reference.split_once('#')
-            && id.starts_with("ag-")
+            && (id.starts_with("ag-") || id.starts_with("pool-"))
             && !part.is_empty()
             && part.bytes().all(|b| b.is_ascii_digit())
         {

@@ -27,6 +27,8 @@ pub struct RunSource<'a> {
     pub home: &'a Path,
     /// Agent Run executable with support for execution-pinned answers.
     pub binary: &'a Path,
+    /// Optional owner-authorized operator endpoint for completion polling and verification.
+    pub broker_socket: Option<&'a Path>,
     /// Additional workdir prefixes for current or historical agents.
     pub workdirs: &'a [PathBuf],
     /// Configured repository and worktree checkouts.
@@ -44,11 +46,31 @@ impl SourcePlugin for RunSource<'_> {
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .context("open Agent Run refresh metadata")?;
-        let rows:String=conn.query_row(
-            "SELECT json_group_array(json_array(id,finished_at,answer_sha256,answer_bytes,workdir))
-             FROM (SELECT * FROM agents WHERE finished_at IS NOT NULL AND answer_path IS NOT NULL ORDER BY id)",
-            [],|row|row.get(0))?;
-        Ok(Some(format!("{:x}", Sha256::digest(rows.as_bytes()))))
+        let allowed = report_dirs(self)?;
+        let mut query = conn.prepare(
+            "SELECT id,workdir,finished_at,answer_sha256,answer_bytes
+             FROM agents WHERE finished_at IS NOT NULL AND answer_path IS NOT NULL ORDER BY id",
+        )?;
+        let mut rows = query.query([])?;
+        let mut digest = Sha256::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let dir: String = row.get(1)?;
+            if self.excluded.contains(&id) || !in_report_dirs(Path::new(&dir), &allowed) {
+                continue;
+            }
+            digest.update(serde_json::to_vec(&(
+                id,
+                dir,
+                row.get::<_, f64>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+            ))?);
+        }
+        if self.broker_socket.is_some() {
+            digest.update(completions(self, &allowed)?);
+        }
+        Ok(Some(format!("{:x}", digest.finalize())))
     }
 
     /// Filter report provenance before asking Agent Run to verify an answer.
@@ -83,10 +105,7 @@ impl SourcePlugin for RunSource<'_> {
                 || !id_pattern.is_match(&id)
                 || marker.is_match(name.trim())
                 || marker.is_match(&task)
-                || dir
-                    .components()
-                    .any(|part| matches!(part, Component::ParentDir))
-                || !allowed.iter().any(|root| dir.starts_with(root))
+                || !in_report_dirs(dir, &allowed)
             {
                 continue;
             }
@@ -138,6 +157,69 @@ impl SourcePlugin for RunSource<'_> {
         snapshot.records = Some((RecordSource::Report, records));
         Ok(snapshot)
     }
+}
+
+/// Poll bounded operator listing pages and hash finished rows in this workspace.
+fn completions(config: &RunSource<'_>, allowed: &BTreeSet<PathBuf>) -> Result<Vec<u8>> {
+    let mut offset = 0;
+    let mut candidates = std::collections::BTreeMap::new();
+    for _ in 0..128 {
+        let mut cli = Command::new(config.binary);
+        cli.arg("agents")
+            .arg("--home")
+            .arg(config.home)
+            .arg("--limit")
+            .arg("100")
+            .arg("--offset")
+            .arg(offset.to_string());
+        if let Some(socket) = config.broker_socket {
+            cli.arg("--broker-socket").arg(socket);
+        }
+        let bytes = capture(&mut cli, 2 * MAX_FILE, "poll Agent Run completed reports")?;
+        let page: CompletionPage = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid Agent Run listing projection"))?;
+        ensure!(page.offset == offset, "Agent Run listing cursor mismatch");
+        for item in page.items {
+            if let (Some(dir), Some(time), Some(digest)) =
+                (item.workdir, item.finished_at, item.answer_sha256)
+                && item.answer_available
+                && valid_id(&item.agent_id)
+                && !config.excluded.contains(&item.agent_id)
+                && in_report_dirs(&dir, allowed)
+            {
+                candidates.insert(item.agent_id, (time, digest, item.answer_bytes));
+            }
+        }
+        match page.next_offset {
+            Some(next) if next > offset && !page.complete => offset = next,
+            None if page.complete => return Ok(serde_json::to_vec(&candidates)?),
+            _ => anyhow::bail!("invalid Agent Run listing continuation"),
+        }
+    }
+    anyhow::bail!("Agent Run completion listing exceeded its page limit")
+}
+
+#[derive(Deserialize)]
+struct CompletionPage {
+    offset: u64,
+    next_offset: Option<u64>,
+    complete: bool,
+    items: Vec<CompletionRow>,
+}
+#[derive(Deserialize)]
+struct CompletionRow {
+    agent_id: String,
+    workdir: Option<PathBuf>,
+    finished_at: Option<f64>,
+    answer_available: bool,
+    answer_sha256: Option<String>,
+    answer_bytes: Option<u64>,
+}
+
+fn in_report_dirs(dir: &Path, allowed: &BTreeSet<PathBuf>) -> bool {
+    !dir.components()
+        .any(|part| matches!(part, Component::ParentDir))
+        && allowed.iter().any(|root| dir.starts_with(root))
 }
 
 /// Assign a report to the deepest declared checkout, then to a named historical worktree.
@@ -214,16 +296,16 @@ fn answer(
     excluded: &BTreeSet<String>,
 ) -> Result<Option<VerifiedAnswer>> {
     let mut cli = Command::new(config.binary);
-    let json = capture(
-        cli.arg("answer")
-            .arg("--home")
-            .arg(config.home)
-            .arg("--run-id")
-            .arg(id)
-            .arg(id),
-        2 * MAX_FILE,
-        "read verified Agent Run answer",
-    )?;
+    cli.arg("answer")
+        .arg("--home")
+        .arg(config.home)
+        .arg("--run-id")
+        .arg(id)
+        .arg(id);
+    if let Some(socket) = config.broker_socket {
+        cli.arg("--broker-socket").arg(socket);
+    }
+    let json = capture(&mut cli, 2 * MAX_FILE, "read verified Agent Run answer")?;
     let result: Answer = serde_json::from_slice(&json)
         .map_err(|_| anyhow::anyhow!("invalid Agent Run answer projection"))?;
     if !result.available || excluded.contains(&result.agent_id) || !valid_id(&result.agent_id) {

@@ -42,6 +42,8 @@ pub(crate) struct RunConfig {
     pub binary: PathBuf,
     pub enabled: bool,
     pub workdirs: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub broker_socket: Option<PathBuf>,
 }
 
 impl Default for RunConfig {
@@ -51,7 +53,34 @@ impl Default for RunConfig {
             binary: "/home/agent-mcp/.local/bin/agent-run".into(),
             enabled: false,
             workdirs: Vec::new(),
+            broker_socket: None,
         }
+    }
+}
+
+/// Workspace selection and trust settings for the Agent Pool observer.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct PoolConfig {
+    socket: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_uid: Option<u32>,
+    pub ids: BTreeSet<String>,
+    pub excluded_ids: BTreeSet<String>,
+}
+
+impl PoolConfig {
+    fn is_empty(&self) -> bool {
+        self.socket.is_none()
+            && self.ids.is_empty()
+            && self.excluded_ids.is_empty()
+            && self.peer_uid.is_none()
+    }
+    #[cfg(feature = "source-pool")]
+    pub(crate) fn endpoint(&self) -> &Path {
+        self.socket
+            .as_deref()
+            .unwrap_or_else(|| Path::new("/run/agent-pool/observer.sock"))
     }
 }
 
@@ -68,6 +97,8 @@ struct Settings {
     files: FileRules,
     #[serde(default)]
     run: RunConfig,
+    #[serde(default, skip_serializing_if = "PoolConfig::is_empty")]
+    pool: PoolConfig,
     #[serde(default = "commit_days")]
     commit_days: u32,
     #[serde(default)]
@@ -78,15 +109,13 @@ struct Settings {
     embedding: EmbeddingSettings,
 }
 
-/// The isolated sources and SQLite location for one workspace. A future service
-/// can open multiple instances, each with a separate store and graph.
+/// The isolated sources and SQLite location for one project. The resident can
+/// open multiple projects, each with a separate database and graph.
 #[derive(Debug)]
 pub(crate) struct Workspace {
     pub name: String,
-    #[cfg(feature = "source-run")]
     pub root: PathBuf,
     pub db: PathBuf,
-    #[cfg(any(feature = "source-git", feature = "source-run"))]
     pub repos: Vec<Repo>,
     #[cfg(feature = "source-git")]
     pub docs_roots: Vec<PathBuf>,
@@ -94,6 +123,7 @@ pub(crate) struct Workspace {
     pub classifier: Classifier,
     #[cfg(feature = "source-run")]
     pub run: RunConfig,
+    pub pool: PoolConfig,
     #[cfg(feature = "source-git")]
     pub commit_days: u32,
     excluded_run_ids: Vec<String>,
@@ -215,6 +245,21 @@ fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
     for path in &mut settings.run.workdirs {
         *path = root.join(&path);
     }
+    if let Some(socket) = &mut settings.run.broker_socket {
+        *socket = root.join(&socket);
+    }
+    if let Some(socket) = &mut settings.pool.socket {
+        *socket = root.join(&socket);
+    }
+    ensure!(
+        settings
+            .pool
+            .ids
+            .iter()
+            .chain(&settings.pool.excluded_ids)
+            .all(|id| agent_memory_core::archive::valid_id(id)),
+        "invalid Pool archive ID"
+    );
     if let Some(file) = &settings.excluded_runs_file {
         ensure!(
             file.components().count() == 1 && inside_root(file),
@@ -223,10 +268,8 @@ fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
     }
     Ok(Workspace {
         name: settings.name,
-        #[cfg(feature = "source-run")]
         root: root.to_owned(),
         db: data.join("index.sqlite"),
-        #[cfg(any(feature = "source-git", feature = "source-run"))]
         repos: settings.repos,
         #[cfg(feature = "source-git")]
         docs_roots: settings.docs_roots,
@@ -234,6 +277,7 @@ fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
         classifier: Classifier::new(&settings.files)?,
         #[cfg(feature = "source-run")]
         run: settings.run,
+        pool: settings.pool,
         #[cfg(feature = "source-git")]
         commit_days: settings.commit_days,
         excluded_run_ids: settings.excluded_run_ids,
@@ -243,6 +287,20 @@ fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
 }
 
 impl Workspace {
+    /// Match project ancestry and explicitly configured external worktrees.
+    pub(crate) fn selection_depth(&self, cwd: &Path) -> Option<usize> {
+        std::iter::once(&self.root)
+            .chain(
+                self.repos
+                    .iter()
+                    .flat_map(|repo| std::iter::once(&repo.path).chain(&repo.worktrees)),
+            )
+            .filter_map(|path| path.canonicalize().ok())
+            .filter(|root| cwd.starts_with(root))
+            .map(|path| path.components().count())
+            .max()
+    }
+
     /// Combine the permanent provenance exclusions with this workspace's list.
     pub(crate) fn excluded_runs(&self) -> Result<BTreeSet<String>> {
         let mut ids = BTreeSet::new();
@@ -311,6 +369,7 @@ fn defaults(root: &Path, name: Option<&str>) -> Result<Settings> {
     };
     let run = RunConfig {
         enabled: family,
+        broker_socket: family.then(|| "/run/agent-mcp/api.sock".into()),
         workdirs: if family {
             FAMILY_REPOS
                 .iter()
@@ -327,6 +386,7 @@ fn defaults(root: &Path, name: Option<&str>) -> Result<Settings> {
         docs_roots: Vec::new(),
         files: FileRules::default(),
         run,
+        pool: PoolConfig::default(),
         commit_days: commit_days(),
         excluded_run_ids: Vec::new(),
         excluded_runs_file: None,
@@ -441,26 +501,66 @@ enum Credential {
 #[serde(default, deny_unknown_fields)]
 struct ServiceConfig {
     embedding: EmbeddingSettings,
+    service: ResidentSettings,
+}
+
+/// Installed and scratch resident settings.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ResidentSettings {
+    pub socket: Option<PathBuf>,
+    pub workspaces: Vec<PathBuf>,
+    pub refresh_seconds: u64,
+    pub bm25: bool,
+}
+
+impl Default for ResidentSettings {
+    fn default() -> Self {
+        Self {
+            socket: None,
+            workspaces: Vec::new(),
+            refresh_seconds: 30,
+            bm25: false,
+        }
+    }
+}
+
+fn service_settings(path: Option<&Path>) -> Result<(ServiceConfig, PathBuf)> {
+    let explicit = path
+        .map(Path::to_owned)
+        .or_else(|| env::var_os("AGENT_MEMORY_CONFIG").map(PathBuf::from));
+    let file = explicit
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("/etc/agent-memory/config.toml"));
+    let service = match read_toml(&file) {
+        Ok(service) => service,
+        Err(error)
+            if explicit.is_none()
+                && error
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            ServiceConfig::default()
+        }
+        Err(error) => return Err(error),
+    };
+    Ok((service, file))
+}
+
+/// Resolve socket configuration identically for the server and both clients.
+pub(crate) fn resident_settings(path: Option<&Path>) -> Result<ResidentSettings> {
+    let (service, _) = service_settings(path)?;
+    ensure!(
+        service.service.refresh_seconds > 0,
+        "refresh_seconds must be positive"
+    );
+    Ok(service.service)
 }
 
 impl EmbeddingConfig {
     /// Merge builtin defaults, the selected service file, and project overrides.
     pub(crate) fn resolve(workspace: &Workspace, service_config: Option<&Path>) -> Result<Self> {
-        let env_path = env::var_os("AGENT_MEMORY_CONFIG").map(PathBuf::from);
-        let explicit = service_config.or(env_path.as_deref());
-        let file = explicit.unwrap_or_else(|| Path::new("/etc/agent-memory/config.toml"));
-        let mut service: ServiceConfig = match read_toml(file) {
-            Ok(service) => service,
-            Err(error)
-                if explicit.is_none()
-                    && error
-                        .downcast_ref::<io::Error>()
-                        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-            {
-                ServiceConfig::default()
-            }
-            Err(error) => return Err(error),
-        };
+        let (mut service, file) = service_settings(service_config)?;
         let global = &mut service.embedding;
         global.resolve_credential(file.parent().unwrap_or_else(|| Path::new(".")))?;
         let local = &workspace.embedding;

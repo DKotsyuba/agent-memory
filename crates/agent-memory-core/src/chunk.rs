@@ -14,6 +14,8 @@ pub enum Source {
     Commit,
     /// A verified agent report.
     Report,
+    /// A durable Agent Pool record.
+    Pool,
     /// Tracked source, configuration, migration, or schema text.
     Code,
 }
@@ -25,6 +27,7 @@ impl Source {
             Self::Doc => "doc",
             Self::Commit => "commit",
             Self::Report => "report",
+            Self::Pool => "pool",
             Self::Code => "code",
         }
     }
@@ -44,6 +47,7 @@ impl Source {
                 "test"
             }
             Self::Code => "production",
+            Self::Pool => "report",
             _ => self.as_str(),
         }
     }
@@ -75,6 +79,11 @@ pub enum Origin<'a> {
         /// External execution ID.
         id: &'a str,
     },
+    /// An archived Agent Pool decision, completion, or chat overview.
+    Pool {
+        /// Stable archive ID.
+        id: &'a str,
+    },
 }
 
 impl Origin<'_> {
@@ -88,6 +97,7 @@ impl Origin<'_> {
             Self::GitFile { .. } => Source::Code,
             Self::Commit { .. } => Source::Commit,
             Self::Report { .. } => Source::Report,
+            Self::Pool { .. } => Source::Pool,
         }
     }
 
@@ -105,7 +115,7 @@ impl Origin<'_> {
             }
             .to_string(),
             Self::Commit { repo, rev } => format!("{repo}@{rev}#{index}"),
-            Self::Report { id } => format!("{id}#{index}"),
+            Self::Report { id } | Self::Pool { id } => format!("{id}#{index}"),
         }
     }
 
@@ -116,7 +126,7 @@ impl Origin<'_> {
                 repo, rev, path, ..
             } => (Some(repo), Some(rev), Some(path)),
             Self::Commit { repo, rev } => (Some(repo), Some(rev), None),
-            Self::Report { .. } => (None, None, None),
+            Self::Report { .. } | Self::Pool { .. } => (None, None, None),
         }
     }
 }
@@ -159,7 +169,10 @@ struct Section<'a> {
 /// Split redacted content into bounded chunks with one-based source lines.
 pub fn chunks(origin: Origin<'_>, date: Option<&str>, title: &str, body: &str) -> Vec<Chunk> {
     let source = origin.source();
-    let sections = sections(body, matches!(source, Source::Doc | Source::Report));
+    let sections = sections(
+        body,
+        matches!(source, Source::Doc | Source::Report | Source::Pool),
+    );
     let (repo, rev, path) = origin.coordinates();
     let file_kind = match origin {
         Origin::GitFile { kind, .. } => Some(kind),

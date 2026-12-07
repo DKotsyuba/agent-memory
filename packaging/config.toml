@@ -1,0 +1,14 @@
+# Copy to /etc/agent-memory/config.toml or select with AGENT_MEMORY_CONFIG.
+[service]
+workspaces = ["/home/pluto/projects/agent-mcp"]
+socket = "/run/agent-memory/memory.sock"
+refresh_seconds = 30
+# Set to true for a lexical-only deployment.
+bm25 = false
+
+[embedding]
+base_url = "https://api.openai.com/v1"
+model = "text-embedding-3-small"
+dimensions = 1536
+# An external private file readable by the service account.
+api_key_file = "/etc/agent-memory/openai.key"

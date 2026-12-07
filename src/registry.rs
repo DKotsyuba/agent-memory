@@ -47,6 +47,15 @@ pub(crate) fn sources(_workspace: &Workspace) -> Result<Vec<Box<dyn SourcePlugin
         Some(Box::new(git(_workspace))),
         #[cfg(feature = "source-run")]
         run(_workspace)?,
+        #[cfg(feature = "source-pool")]
+        (!_workspace.pool.ids.is_empty()).then(|| {
+            Box::new(agent_memory_source_pool::PoolSource {
+                socket: _workspace.pool.endpoint(),
+                peer_uid: _workspace.pool.peer_uid,
+                pool_ids: &_workspace.pool.ids,
+                excluded_ids: &_workspace.pool.excluded_ids,
+            }) as Box<dyn SourcePlugin>
+        }),
     ];
     Ok(entries.into_iter().flatten().collect())
 }
@@ -70,6 +79,7 @@ fn run(workspace: &Workspace) -> Result<Option<Box<dyn SourcePlugin + '_>>> {
         Some(Box::new(agent_memory_source_run::RunSource {
             home: &workspace.run.home,
             binary: &workspace.run.binary,
+            broker_socket: workspace.run.broker_socket.as_deref(),
             workdirs: &workspace.run.workdirs,
             checkout_dirs: std::iter::once(workspace.root.clone())
                 .chain(workspace.repos.iter().flat_map(|repo| {
