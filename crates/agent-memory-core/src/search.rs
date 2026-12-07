@@ -24,6 +24,14 @@ pub struct RankedHit {
     #[serde(flatten)]
     /// The corresponding stored text and reference.
     pub hit: Hit,
+    /// Indexed role used for production-first queries.
+    pub role: String,
+    /// Graph node kind when this chunk has a mapped node.
+    pub kind: Option<String>,
+    /// Evidence classification on a source span.
+    pub tag: Option<String>,
+    /// Parent reference for an embedded source span or attached documentation.
+    pub parent: Option<String>,
 }
 
 /// Vector rows pinned to the same SQLite read snapshot used for lexical queries.
@@ -138,16 +146,79 @@ impl<'a> Search<'a> {
                 Vec::new()
             }
         };
-        rrf(&lexical, &semantic)
+        let mut role = self.conn.prepare_cached(
+            "SELECT c.role,n.kind,e.dst,n.id,n.symbol_key,p.ref FROM chunks c
+             LEFT JOIN chunk_nodes j ON c.id=j.chunk_id LEFT JOIN nodes n ON j.node_id=n.id
+             LEFT JOIN edges e ON e.src=n.id AND ((n.kind='doc comment' AND e.type='documents') OR e.type='part_of')
+             LEFT JOIN nodes p ON p.id=e.dst WHERE c.id=? LIMIT 1",
+        )?;
+        let prefer_code = code_query(text);
+        let mut candidates = Vec::new();
+        for (id, score) in rrf(&lexical, &semantic) {
+            let (role, kind, target, node, tag, parent) = role.query_row([id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                ))
+            })?;
+            let priority = match (prefer_code, role.as_str()) {
+                (true, "production") => 0,
+                (true, "test") => 2,
+                _ => 1,
+            };
+            let alias = match kind.as_deref() {
+                Some("doc comment") => target,
+                Some("symbol") => node,
+                _ => None,
+            };
+            candidates.push((priority, id, score, alias, role, kind, tag, parent));
+        }
+        candidates.sort_by_key(|row| row.0);
+        let mut seen = BTreeSet::new();
+        candidates
             .into_iter()
+            .filter(|row| row.3.is_none_or(|alias| seen.insert(alias)))
             .take(limit)
-            .map(|(id, score)| {
+            .map(|(_, id, score, _, role, kind, tag, parent)| {
                 Ok(RankedHit {
                     score,
                     hit: store::by_id(self.conn, id)?,
+                    role,
+                    kind,
+                    tag,
+                    parent,
                 })
             })
             .collect()
+    }
+
+    /// Expand preserved seeds without requesting a second query embedding.
+    pub fn related(
+        &self,
+        text: &str,
+        seeds: &[RankedHit],
+        limit: usize,
+    ) -> Result<Vec<crate::graph::Related>> {
+        let redacted = self.redactor.text(text);
+        let query = prefix(redacted.trim(), 4096);
+        let vector = self
+            .cache
+            .iter()
+            .find(|(text, _)| text == query)
+            .map(|(_, vector)| vector);
+        crate::graph::related(self.conn, seeds, query, limit, |id| {
+            let vector = vector?;
+            let idx = self.vectors.ids.binary_search(&id).ok()?;
+            let dim = self.vectors.dimensions;
+            let stored = &self.vectors.matrix[idx * dim..(idx + 1) * dim];
+            Some(f64::from(
+                stored.iter().zip(vector).map(|(a, b)| a * b).sum::<f32>(),
+            ))
+        })
     }
 
     /// Reuse a cached normalized query vector or encode it once.
@@ -222,6 +293,34 @@ fn normalize(vector: &mut [f32]) -> Result<()> {
         *value = (f64::from(*value) / norm) as f32;
     }
     Ok(())
+}
+
+/// Recognize implementation questions without demoting tests in explicit test searches.
+fn code_query(question: &str) -> bool {
+    let q = question.to_lowercase();
+    if q.contains("test ") || q.contains("tests ") || q.contains("fixture") {
+        return false;
+    }
+    q.contains("::")
+        || [".rs", ".tsx", ".py", ".ts"]
+            .iter()
+            .any(|token| q.contains(token))
+        || [
+            "function",
+            "method",
+            "handler",
+            "calls",
+            "imports",
+            "dispatch",
+            "resolv",
+            "validat",
+            "pars",
+            "verif",
+            "returns",
+            "implementation",
+        ]
+        .iter()
+        .any(|word| q.contains(word))
 }
 
 /// Construct quoted, deduplicated OR terms from natural language and identifiers.

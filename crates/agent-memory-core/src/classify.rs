@@ -54,9 +54,9 @@ impl Default for FileRules {
     fn default() -> Self {
         Self {
             docs: vec!["**/*.md".into()],
-            code: vec!["**/*.{rs,ts,tsx,js,mjs,cjs,jsx,py,go,c,h,cpp,hpp,sh,bash,sql,html,css,svelte,vue,ps1}".into(),
+            code: vec!["**/*.{rs,ts,tsx,js,mjs,cjs,jsx,py,go,c,h,cpp,hpp,sh,bash,sql,html,htm,jinja,jinja2,hbs,css,scss,svelte,vue,ps1}".into(),
                 "**/{Makefile,Dockerfile}".into()],
-            config: vec!["**/*.{toml,json,yml,yaml,service,conf,ini}".into()],
+            config: vec!["**/*.{toml,json,yml,yaml,service,conf,ini}".into(), "**/go.mod".into()],
             migrations: vec!["**/migrations/**/*.sql".into(), "**/migration/**/*.sql".into()],
             schemas: vec!["**/schemas/**/*.{json,yml,yaml,sql}".into(), "**/*.schema.json".into()],
             skip: vec![

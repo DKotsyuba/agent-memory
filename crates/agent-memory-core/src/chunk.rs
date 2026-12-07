@@ -130,6 +130,8 @@ pub struct Chunk {
     pub source: Source,
     /// Configured classification for tracked files.
     pub file_kind: Option<FileKind>,
+    /// Durable source record row when this chunk belongs to an archived payload.
+    pub record_id: Option<i64>,
     /// Repository name when there is Git provenance.
     pub repo: Option<String>,
     /// Immutable Git revision when present.
@@ -174,6 +176,7 @@ pub fn chunks(origin: Origin<'_>, date: Option<&str>, title: &str, body: &str) -
                 reference: origin.reference(section.lines, index + 1, repeated),
                 source,
                 file_kind,
+                record_id: None,
                 repo: repo.map(str::to_owned),
                 rev: rev.map(str::to_owned),
                 path: path.map(str::to_owned),

@@ -25,6 +25,12 @@ pub struct Repo {
 pub struct SourceBatch {
     /// Redacted chunks ready for storage and embedding.
     pub chunks: Vec<Chunk>,
+    /// Committed files available for language indexing.
+    pub files: Vec<SnapshotFile>,
+    /// Verified file and hunk observations from committed history.
+    pub changes: Vec<Change>,
+    /// Verified, full-text records from a successfully collected durable source.
+    pub records: Option<(crate::archive::RecordSource, Vec<crate::archive::Record>)>,
     /// Immutable snapshot revisions by workspace-local repository name.
     pub revisions: BTreeMap<String, Vec<String>>,
     /// Number of verified report records indexed.
@@ -37,4 +43,34 @@ pub struct SourceBatch {
 pub trait SourcePlugin {
     /// Read and redact a source's snapshot, or return an error for a required source failure.
     fn collect(&self, redactor: &Redactor) -> Result<SourceBatch>;
+}
+
+/// Tracked source file at an immutable snapshot, before language indexing.
+pub struct SnapshotFile {
+    /// Workspace member display name.
+    pub repo: String,
+    /// Selected revision.
+    pub rev: String,
+    /// Repository-relative path.
+    pub path: String,
+    /// Configured file category.
+    pub kind: crate::classify::FileKind,
+    /// Redacted snapshot contents.
+    pub body: String,
+}
+
+/// First-parent diff evidence with the exact source whose lines the hunk describes.
+pub struct Change {
+    /// Workspace member name.
+    pub repo: String,
+    /// Commit introducing the change.
+    pub commit: String,
+    /// Revision containing the changed lines (parent for deletion-only hunks).
+    pub rev: String,
+    /// Repository-relative path.
+    pub path: String,
+    /// Real changed coordinates; empty when only the path can be verified.
+    pub ranges: Vec<crate::reference::Lines>,
+    /// Redacted historical blob, when locally available.
+    pub body: Option<std::sync::Arc<str>>,
 }

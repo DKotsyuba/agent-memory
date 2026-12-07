@@ -18,7 +18,7 @@ use serde::Serialize;
 use crate::chunk::Chunk;
 
 const APPLICATION_ID: i32 = 0x414D454D; // AMEM
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 3;
 
 /// Open or create a private writable index and run the migration hook.
 pub fn writable(path: &Path) -> Result<Connection> {
@@ -56,7 +56,7 @@ pub fn readable(path: &Path) -> Result<Connection> {
     let identity: i32 = conn.pragma_query_value(None, "application_id", |row| row.get(0))?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
     ensure!(
-        identity == APPLICATION_ID && version == SCHEMA_VERSION,
+        identity == APPLICATION_ID && (1..=SCHEMA_VERSION).contains(&version),
         "index schema is unsupported (version {version})"
     );
     Ok(conn)
@@ -74,6 +74,17 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             ensure!(objects == 0, "database belongs to another application");
             tx.execute_batch(include_str!("schema.sql"))?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+            tx.execute_batch(include_str!("graph/v2.sql"))?;
+            tx.execute_batch(include_str!("graph/v3.sql"))?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        (APPLICATION_ID, 1) => {
+            tx.execute_batch(include_str!("graph/v2.sql"))?;
+            tx.execute_batch(include_str!("graph/v3.sql"))?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        }
+        (APPLICATION_ID, 2) => {
+            tx.execute_batch(include_str!("graph/v3.sql"))?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         (APPLICATION_ID, SCHEMA_VERSION) => {}
@@ -86,7 +97,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
 /// Start replacing chunk data under an exclusive writer lease. Existing readers see their old snapshot.
 pub fn rebuild(conn: &mut Connection) -> Result<Transaction<'_>> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    crate::archive::preserve_legacy(&tx)?;
     tx.execute("DELETE FROM chunks", [])?;
+    tx.execute("DELETE FROM nodes", [])?;
     Ok(tx)
 }
 
@@ -103,8 +116,8 @@ pub fn insert(
         );
     }
     let mut chunk = tx.prepare_cached(
-        "INSERT INTO chunks(ref,source,file_kind,role,repo,rev,path,first_line,last_line,date,title,body)
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO chunks(ref,source,file_kind,record_id,role,repo,rev,path,first_line,last_line,date,title,body)
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
     )?;
     let mut embed = tx.prepare_cached(
         "INSERT INTO embeddings(chunk_id,model_id,dimensions,vector) VALUES (?,?,?,?)",
@@ -114,6 +127,7 @@ pub fn insert(
             row.reference,
             row.source.as_str(),
             row.file_kind.map(crate::classify::FileKind::as_str),
+            row.record_id,
             row.role,
             row.repo,
             row.rev,
@@ -263,6 +277,34 @@ mod tests {
                 .get::<_, i64>(0))?,
             0
         );
+        Ok(())
+    }
+
+    /// Rebuild a Skeleton database whose retained report exists only in old FTS chunks.
+    #[test]
+    fn migrate_skeleton_reports() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = tempfile::NamedTempFile::new_in(dir.path())?;
+        let path = file.path();
+        {
+            let conn = Connection::open(path)?;
+            conn.execute_batch(include_str!("schema.sql"))?;
+            conn.pragma_update(None, "application_id", APPLICATION_ID)?;
+            conn.pragma_update(None, "user_version", 1)?;
+            conn.execute(
+                "INSERT INTO chunks(ref,source,role,first_line,last_line,date,title,body) VALUES(?,?,?,?,?,?,?,?)",
+                params!["ag-legacy#1","report","report",1,2,"2026-12-01",
+                    "Legacy report — Final answer","durablelegacytext"],
+            )?;
+        }
+        let mut conn = writable(path)?;
+        let tx = rebuild(&mut conn)?;
+        let archived = crate::archive::get(&tx, crate::archive::RecordSource::Report, "ag-legacy")?
+            .context("legacy report was lost during migration")?;
+        assert_eq!(archived.state, crate::archive::RecordState::Retired);
+        assert!(archived.body.contains("durablelegacytext"));
+        assert_eq!(archived.digest_kind, "reconstructed-sha256");
+        tx.commit()?;
         Ok(())
     }
 

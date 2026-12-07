@@ -12,8 +12,10 @@ use serde::Serialize;
 
 use crate::config::Workspace;
 use agent_memory_core::{
+    archive::{self, RecordSource, RecordState},
     chunk::Chunk,
     embedding::{Embedder, Fingerprint, Provider},
+    graph,
     redact::Redactor,
     source::{SourceBatch, SourcePlugin},
     store,
@@ -32,6 +34,9 @@ pub(crate) struct BuildReport {
     pub revisions: BTreeMap<String, Vec<String>>,
     pub reports: usize,
     pub unavailable_reports: usize,
+    pub archived_reports: usize,
+    pub retired_reports: usize,
+    pub imported_reports: usize,
     pub embedding_provider: Provider,
     pub embedded_chunks: usize,
     pub embedding_tokens: u64,
@@ -50,13 +55,29 @@ pub(crate) fn build(
     let mut store = store::writable(&workspace.db)?;
     let tx = store::rebuild(&mut store)?;
     let mut snapshot = SourceBatch::default();
+    let excluded = workspace.excluded_runs()?;
+    archive::exclude(&tx, RecordSource::Report, &excluded)?;
     for plugin in plugins {
         let batch = plugin.collect(redactor)?;
         snapshot.chunks.extend(batch.chunks);
+        snapshot.files.extend(batch.files);
+        snapshot.changes.extend(batch.changes);
         snapshot.revisions.extend(batch.revisions);
         snapshot.reports += batch.reports;
         snapshot.unavailable_reports += batch.unavailable_reports;
+        if let Some((source, records)) = batch.records {
+            archive::refresh(&tx, source, &records, &excluded)?;
+        }
     }
+    let archive = archive::all(&tx)?;
+    snapshot
+        .chunks
+        .extend(archive::report_chunks(&tx, &archive)?);
+    let bindings = graph::index(&tx, &mut snapshot, crate::registry::LANGUAGES, redactor)?;
+    // Source bodies and historical blobs are only needed while compiling the graph.
+    snapshot.files.clear();
+    snapshot.changes.clear();
+
     store::set_meta(&tx, "embedding_provider", &serde_json::to_string(provider)?)?;
     store::remove_meta(&tx, "embedding_fingerprint")?;
     let probe = client.and_then(|client| match Fingerprint::sample(client) {
@@ -82,6 +103,7 @@ pub(crate) fn build(
             (0, 0)
         }
     };
+    bindings.attach(&tx)?;
     let mut sources = BTreeMap::new();
     for row in &snapshot.chunks {
         *sources.entry(row.source.as_str().to_owned()).or_default() += 1;
@@ -95,6 +117,15 @@ pub(crate) fn build(
         revisions: snapshot.revisions,
         reports: snapshot.reports,
         unavailable_reports: snapshot.unavailable_reports,
+        archived_reports: archive.len(),
+        retired_reports: archive
+            .iter()
+            .filter(|row| row.record.state == RecordState::Retired)
+            .count(),
+        imported_reports: archive
+            .iter()
+            .filter(|row| row.record.state == RecordState::ImportedPrototype)
+            .count(),
         embedding_provider: provider.clone(),
         embedded_chunks: embedded,
         embedding_tokens: tokens,

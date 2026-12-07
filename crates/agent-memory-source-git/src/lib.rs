@@ -1,6 +1,7 @@
 //! Git-object source for documents, code, configuration, and commit history.
 
 #[cfg(unix)]
+mod history;
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,7 +17,7 @@ use agent_memory_core::{
     language::LanguagePlugin,
     redact::{Redactor, eligible, safe_identifier},
     reference::{FileRef, valid_oid},
-    source::{Repo, SourceBatch, SourcePlugin},
+    source::{Repo, SnapshotFile, SourceBatch, SourcePlugin},
 };
 use anyhow::{Context, Result, bail, ensure};
 
@@ -137,30 +138,13 @@ impl GitSource<'_> {
     ) -> Result<()> {
         for (path, blob) in files {
             if let Some(content) = text_file(objects.blob(&blob.oid)?) {
-                let mut rows = chunks(
-                    Origin::GitFile {
-                        repo: &repo.name,
-                        rev,
-                        path,
-                        kind: blob.kind,
-                    },
-                    None,
-                    &format!("{} {path}", repo.name),
-                    &redactor.text(&content),
-                );
-                let source_path = Path::new(path);
-                if blob.kind == FileKind::Code
-                    && self
-                        .languages
-                        .iter()
-                        .find(|lang| lang.matches(source_path))
-                        .is_some_and(|lang| lang.is_test(source_path, &content))
-                {
-                    for row in &mut rows {
-                        row.role = "test";
-                    }
-                }
-                snapshot.chunks.extend(rows);
+                snapshot.files.push(SnapshotFile {
+                    repo: repo.name.clone(),
+                    rev: rev.into(),
+                    path: path.clone(),
+                    kind: blob.kind,
+                    body: redactor.text(&content),
+                });
             }
         }
         Ok(())
@@ -180,7 +164,7 @@ impl GitSource<'_> {
                 .args([
                     "log",
                     "-z",
-                    "--format=%H%x00%cs%x00%B",
+                    "--format=%H%x00%P%x00%cs%x00%B",
                     &format!("--since-as-filter={days}.days"),
                     "--no-notes",
                     "--no-show-signature",
@@ -191,9 +175,13 @@ impl GitSource<'_> {
             "read commit history",
         )?;
         let mut fields = git_fields(&data);
+        let mut objects = Objects::open(&repo.path)?;
+        let mut variants = BTreeMap::new();
         while let Some(oid) = fields.next() {
             let oid = std::str::from_utf8(oid)?;
             ensure!(valid_oid(oid, 40), "invalid Git log object ID");
+            let parents = fields.next().context("missing Git log parent")?;
+            let parent = std::str::from_utf8(parents)?.split_whitespace().next();
             let date = std::str::from_utf8(fields.next().context("missing Git log date")?)?;
             let body = String::from_utf8_lossy(fields.next().context("missing Git log message")?);
             let body = redactor.text(&body);
@@ -207,6 +195,14 @@ impl GitSource<'_> {
                 &format!("{} {subject}", repo.name),
                 &body,
             ));
+            self.history(
+                repo,
+                (oid, parent),
+                redactor,
+                &mut objects,
+                &mut variants,
+                &mut snapshot.changes,
+            )?;
         }
         Ok(())
     }
@@ -395,7 +391,15 @@ impl Objects {
             .next()
             .context("missing Git batch blob size")?
             .parse()?;
-        ensure!(size <= MAX_FILE, "Git blob exceeds size limit");
+        if size > MAX_FILE {
+            // Keep the batch stream aligned for remaining historical blobs.
+            let drained = io::copy(
+                &mut self.out.by_ref().take(size as u64 + 1),
+                &mut io::sink(),
+            )?;
+            ensure!(drained == size as u64 + 1, "truncated oversized Git blob");
+            bail!("Git blob exceeds size limit");
+        }
         let mut data = vec![0; size];
         self.out.read_exact(&mut data)?;
         let mut separator = [0];

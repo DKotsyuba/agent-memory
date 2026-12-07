@@ -83,6 +83,8 @@ struct Settings {
 #[derive(Debug)]
 pub(crate) struct Workspace {
     pub name: String,
+    #[cfg(feature = "source-run")]
+    pub root: PathBuf,
     pub db: PathBuf,
     #[cfg(any(feature = "source-git", feature = "source-run"))]
     pub repos: Vec<Repo>,
@@ -94,9 +96,7 @@ pub(crate) struct Workspace {
     pub run: RunConfig,
     #[cfg(feature = "source-git")]
     pub commit_days: u32,
-    #[cfg(feature = "source-run")]
     excluded_run_ids: Vec<String>,
-    #[cfg(feature = "source-run")]
     excluded_runs_file: Option<PathBuf>,
     embedding: EmbeddingSettings,
 }
@@ -223,6 +223,8 @@ fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
     }
     Ok(Workspace {
         name: settings.name,
+        #[cfg(feature = "source-run")]
+        root: root.to_owned(),
         db: data.join("index.sqlite"),
         #[cfg(any(feature = "source-git", feature = "source-run"))]
         repos: settings.repos,
@@ -234,15 +236,12 @@ fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
         run: settings.run,
         #[cfg(feature = "source-git")]
         commit_days: settings.commit_days,
-        #[cfg(feature = "source-run")]
         excluded_run_ids: settings.excluded_run_ids,
-        #[cfg(feature = "source-run")]
         excluded_runs_file: settings.excluded_runs_file.map(|file| data.join(file)),
         embedding: settings.embedding,
     })
 }
 
-#[cfg(feature = "source-run")]
 impl Workspace {
     /// Combine the permanent provenance exclusions with this workspace's list.
     pub(crate) fn excluded_runs(&self) -> Result<BTreeSet<String>> {
@@ -341,7 +340,6 @@ fn commit_days() -> u32 {
 }
 
 /// Read one trimmed ID per nonblank, noncomment line.
-#[cfg(feature = "source-run")]
 fn add_ids(ids: &mut BTreeSet<String>, list: &str) {
     ids.extend(
         list.lines()

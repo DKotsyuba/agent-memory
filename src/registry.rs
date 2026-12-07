@@ -1,6 +1,5 @@
 //! Explicit registrations for this binary's workspace plug-ins.
 
-#[cfg(feature = "source-git")]
 use agent_memory_core::language::LanguagePlugin;
 use agent_memory_core::{
     embedding::{Embedder, Provider},
@@ -11,8 +10,21 @@ use anyhow::Result;
 
 use crate::config::Workspace;
 
-#[cfg(feature = "source-git")]
-static LANGUAGES: &[&dyn LanguagePlugin] = &[];
+/// Explicit language plug-ins enabled in this build.
+pub(crate) static LANGUAGES: &[&dyn LanguagePlugin] = &[
+    #[cfg(feature = "lang-rust")]
+    &agent_memory_lang_rust::Rust,
+    #[cfg(feature = "lang-typescript")]
+    &agent_memory_lang_typescript::Typescript,
+    #[cfg(feature = "lang-python")]
+    &agent_memory_lang_python::Python,
+    #[cfg(feature = "lang-css")]
+    &agent_memory_lang_css::Stylesheet,
+    #[cfg(feature = "lang-html")]
+    &agent_memory_lang_html::Html,
+    #[cfg(feature = "lang-go")]
+    &agent_memory_lang_go::Go,
+];
 
 /// Register the source implementations compiled into this binary.
 pub(crate) fn sources(_workspace: &Workspace) -> Result<Vec<Box<dyn SourcePlugin + '_>>> {
@@ -45,13 +57,12 @@ fn run(workspace: &Workspace) -> Result<Option<Box<dyn SourcePlugin + '_>>> {
             home: &workspace.run.home,
             binary: &workspace.run.binary,
             workdirs: &workspace.run.workdirs,
-            checkout_dirs: workspace
-                .repos
-                .iter()
-                .flat_map(|repo| {
+            checkout_dirs: std::iter::once(workspace.root.clone())
+                .chain(workspace.repos.iter().flat_map(|repo| {
                     std::iter::once(repo.path.clone()).chain(repo.worktrees.iter().cloned())
-                })
+                }))
                 .collect(),
+            member_repos: &workspace.repos,
             excluded: workspace.excluded_runs()?,
         }))
     } else {
@@ -95,4 +106,54 @@ pub(crate) fn embedder<'a>(
     }
     #[cfg(not(feature = "embed-openai"))]
     None
+}
+
+/// Import verified historical payloads without changing existing snapshot files or embeddings.
+pub(crate) fn import_prototype(
+    _workspace: &Workspace,
+    _path: &std::path::Path,
+    _redactor: &Redactor,
+) -> Result<usize> {
+    #[cfg(feature = "source-run")]
+    {
+        use agent_memory_core::{
+            archive::{self, RecordSource, RecordState},
+            graph,
+            source::SourceBatch,
+            store,
+        };
+        use rusqlite::OptionalExtension;
+        let excluded = _workspace.excluded_runs()?;
+        let records = agent_memory_source_run::prototype_records(_path, _redactor, &excluded)?;
+        let mut conn = store::writable(&_workspace.db)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        archive::preserve_legacy(&tx)?;
+        archive::exclude(&tx, RecordSource::Report, &excluded)?;
+        let count = archive::import(&tx, &records, &excluded)?;
+        let mut available = Vec::new();
+        let mut existing = tx.prepare_cached("SELECT id FROM chunks WHERE ref=?")?;
+        for row in archive::all(&tx)?
+            .into_iter()
+            .filter(|row| row.record.state == RecordState::ImportedPrototype)
+        {
+            let found = existing
+                .query_row([format!("{}#1", row.record.id)], |row| row.get::<_, i64>(0))
+                .optional()?;
+            if found.is_none() {
+                available.push(row);
+            }
+        }
+        drop(existing);
+        let mut snapshot = SourceBatch {
+            chunks: archive::report_chunks(&tx, &available)?,
+            ..SourceBatch::default()
+        };
+        let bindings = graph::index(&tx, &mut snapshot, LANGUAGES, _redactor)?;
+        store::insert(&tx, &snapshot.chunks, None)?;
+        bindings.attach(&tx)?;
+        tx.commit()?;
+        Ok(count)
+    }
+    #[cfg(not(feature = "source-run"))]
+    anyhow::bail!("this binary was built without the Agent Run source plug-in");
 }

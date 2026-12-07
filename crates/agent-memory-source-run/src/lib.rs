@@ -9,7 +9,7 @@ use std::{
 };
 
 use agent_memory_core::{
-    chunk::{Origin, chunks},
+    archive::{Reconstruction, Record, RecordSource, RecordState, valid_id},
     redact::Redactor,
     source::{SourceBatch, SourcePlugin},
 };
@@ -19,7 +19,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-const MAX_FILE: usize = 1_000_000;
+const MAX_FILE: usize = 16 * 1024 * 1024;
 
 /// Agent Run report source with a workspace-local provenance filter.
 pub struct RunSource<'a> {
@@ -31,6 +31,8 @@ pub struct RunSource<'a> {
     pub workdirs: &'a [PathBuf],
     /// Configured repository and worktree checkouts.
     pub checkout_dirs: Vec<PathBuf>,
+    /// Configured repository identities for assigning report provenance.
+    pub member_repos: &'a [agent_memory_core::source::Repo],
     /// Benchmark and project-specific run IDs that must never be indexed.
     pub excluded: BTreeSet<String>,
 }
@@ -53,7 +55,7 @@ impl SourcePlugin for RunSource<'_> {
         // The CLI answer view verifies completion and integrity. The metadata DB supplies the
         // full task because Run's listing view projects only a short task summary.
         let mut query = conn.prepare(
-            "SELECT id, coalesce(display_name,id), task, workdir, date(finished_at,'unixepoch'), answer_sha256
+            "SELECT id, coalesce(display_name,id), task, workdir, finished_at, answer_sha256
              FROM agents WHERE finished_at IS NOT NULL AND answer_path IS NOT NULL ORDER BY id",
         )?;
         let mut rows = query.query([])?;
@@ -79,28 +81,38 @@ impl SourcePlugin for RunSource<'_> {
                 id,
                 name,
                 task,
-                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<f64>>(4)?,
                 row.get::<_, Option<String>>(5)?,
+                report_repo(dir, self.member_repos),
             ));
         }
         drop(rows);
         drop(query);
         drop(conn);
-        for (id, name, task, date, digest) in candidates {
+        let mut records = Vec::new();
+        for (id, name, task, completed_at, digest, repo) in candidates {
             match answer(self, &id, digest.as_deref(), excluded) {
-                Ok(Some(body)) => {
-                    // Reports can contain copied benchmark material even when the task was generic.
-                    if marker.is_match(&body) {
+                Ok(Some(answer)) => {
+                    if marker.is_match(&answer.body) {
                         continue;
                     }
-                    let content =
-                        redactor.text(&format!("## Task\n{task}\n\n## Final answer\n{body}"));
-                    snapshot.chunks.extend(chunks(
-                        Origin::Report { id: &id },
-                        date.as_deref(),
-                        &redactor.text(&name),
-                        &content,
+                    let body = redactor.text(&format!(
+                        "## Task\n{task}\n\n## Final answer\n{}",
+                        answer.body
                     ));
+                    records.push(Record {
+                        source: RecordSource::Report,
+                        id,
+                        agent_id: Some(answer.agent_id),
+                        kind: "run-answer".into(),
+                        digest: answer.digest,
+                        digest_kind: "answer-sha256",
+                        completed_at,
+                        title: redactor.text(&name),
+                        body: std::sync::Arc::from(body),
+                        repo,
+                        state: RecordState::Live,
+                    });
                     snapshot.reports += 1;
                 }
                 Ok(None) => snapshot.unavailable_reports += 1,
@@ -110,8 +122,32 @@ impl SourcePlugin for RunSource<'_> {
                 }
             }
         }
+        snapshot.records = Some((RecordSource::Report, records));
         Ok(snapshot)
     }
+}
+
+/// Assign a report to the deepest declared checkout, then to a named historical worktree.
+fn report_repo(dir: &Path, repos: &[agent_memory_core::source::Repo]) -> Option<String> {
+    repos
+        .iter()
+        .flat_map(|repo| {
+            std::iter::once(&repo.path)
+                .chain(repo.worktrees.iter())
+                .filter(|path| dir.starts_with(path))
+                .map(|path| (path.components().count(), &repo.name))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, name)| name.clone())
+        .or_else(|| {
+            let names = dir.components().map(|part| part.as_os_str());
+            names.filter_map(|part| part.to_str()).find_map(|part| {
+                repos
+                    .iter()
+                    .find(|repo| repo.name == part)
+                    .map(|repo| repo.name.clone())
+            })
+        })
 }
 
 /// Family checkout directories and historical managed worktrees for report provenance.
@@ -150,13 +186,20 @@ struct Answer {
     sha256: Option<String>,
 }
 
+/// Complete verified payload and original execution evidence.
+struct VerifiedAnswer {
+    agent_id: String,
+    digest: String,
+    body: String,
+}
+
 /// Load an answer only after Run's verification, hashing any large on-disk artifact.
 fn answer(
     config: &RunSource<'_>,
     id: &str,
     digest: Option<&str>,
     excluded: &BTreeSet<String>,
-) -> Result<Option<String>> {
+) -> Result<Option<VerifiedAnswer>> {
     let mut cli = Command::new(config.binary);
     let json = capture(
         cli.arg("answer")
@@ -170,7 +213,7 @@ fn answer(
     )?;
     let result: Answer = serde_json::from_slice(&json)
         .map_err(|_| anyhow::anyhow!("invalid Agent Run answer projection"))?;
-    if !result.available || excluded.contains(&result.agent_id) {
+    if !result.available || excluded.contains(&result.agent_id) || !valid_id(&result.agent_id) {
         return Ok(None);
     }
     if let Some(digest) = digest {
@@ -209,7 +252,11 @@ fn answer(
         result.sha256.as_deref() == Some(&digest),
         "report failed integrity check"
     );
-    Ok(text_file(bytes))
+    Ok(text_file(bytes).map(|body| VerifiedAnswer {
+        agent_id: result.agent_id,
+        digest,
+        body,
+    }))
 }
 /// Fetch a bounded command result without exposing subprocess diagnostics or source bytes.
 fn capture(command: &mut Command, limit: usize, operation: &str) -> Result<Vec<u8>> {
@@ -254,4 +301,39 @@ fn text_file(bytes: Vec<u8>) -> Option<String> {
         return None;
     }
     String::from_utf8(bytes).ok()
+}
+
+/// Reconstruct the archived Run reports from a prototype flat index opened read-only.
+pub fn prototype_records(
+    path: &Path,
+    redactor: &Redactor,
+    excluded: &BTreeSet<String>,
+) -> Result<Vec<Record>> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .context("open prototype report index read-only")?;
+    let mut statement = conn.prepare(
+        "SELECT ref,title,body,unixepoch(date) FROM chunks WHERE source='run' ORDER BY id",
+    )?;
+    let mut cursor = statement.query([])?;
+    let mut records = std::collections::BTreeMap::<String, Reconstruction>::new();
+    let id_pattern = Regex::new(r"^ag-[0-9]{8}-[0-9]{6}-[a-f0-9]{10}$")?;
+    while let Some(row) = cursor.next()? {
+        let reference: String = row.get(0)?;
+        let Some((id, _)) = reference.split_once('#') else {
+            continue;
+        };
+        if excluded.contains(id) || !id_pattern.is_match(id) {
+            continue;
+        }
+        let title = redactor.text(&row.get::<_, String>(1)?);
+        let body = redactor.text(&row.get::<_, String>(2)?);
+        records
+            .entry(id.into())
+            .or_default()
+            .append(&title, &body, row.get(3)?, None);
+    }
+    Ok(records
+        .into_iter()
+        .map(|(id, record)| record.into_record(id, RecordState::ImportedPrototype))
+        .collect())
 }

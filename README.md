@@ -1,6 +1,6 @@
 # agent-memory
 
-Local project memory for code, docs, commits, and verified Agent Run reports. The Skeleton milestone provides a CLI, FTS5 and vector search, and a SQLite schema for the future typed graph.
+Local project memory for code, docs, commits, and verified Agent Run reports. The Graph Core milestone combines hybrid FTS5 and vector search with typed links grounded in committed source and verified reports.
 
 ## Initialize and use
 
@@ -11,11 +11,12 @@ agent-memory init --root /home/pluto/projects/agent-mcp
 agent-memory build --root /home/pluto/projects/agent-mcp
 cd /home/pluto/projects/agent-mcp/agent-run
 agent-memory search "How does Agent Run verify a final answer?"
-agent-memory show 'agent-run@origin/main:README.md'
+agent-memory show 'agent-run@origin/main:README.md' --full
+agent-memory graph-stats
 agent-memory status
 ```
 
-Discovery starts at the current directory or `--root` and uses the nearest ancestor with `.agent-memory/config.toml`. Use `--root` to select a workspace from a linked worktree outside that tree. `--workspace NAME` verifies the discovered name. With `init` it sets the new workspace's name. Each workspace owns its config, SQLite index, snapshot metadata, and future graph. A future resident process can open several workspaces independently. Graph links stay within one workspace and its database.
+Discovery starts at the current directory or `--root` and uses the nearest ancestor with `.agent-memory/config.toml`. Use `--root` to select a workspace from a linked worktree outside that tree. `--workspace NAME` verifies the discovered name. With `init` it sets the new workspace's name. Each workspace owns its config, SQLite index, snapshot metadata, and graph. A future resident process can open several workspaces independently. Graph links stay within one workspace and its database.
 
 `init` creates the state directory and config with Unix modes 0700 and 0600. It adds `/.agent-memory/` to the root and member repositories' Git `info/exclude` files when they are checkouts. Run `init` again after adding members to apply the local exclusion to them. To try the CLI against an existing project without writing to that project or its Git metadata, supply both `--root PROJECT` and `--index-dir NEW_DIRECTORY` to `init` and subsequent commands. This puts the config and index in the specified directory while paths still resolve against the logical project root.
 
@@ -50,9 +51,24 @@ Member paths and optional `docs_roots` are relative to the project root. `build`
 
 The `[files]` glob lists independently select `docs`, `code`, `config`, `migrations`, `schemas`, and `skip`. They match case-insensitive repository-relative paths. A skip match wins, followed by schemas, migrations, docs, config, and code. Defaults include JavaScript and Go, SQL migrations, and TOML, JSON, and YAML. They skip generated trees, fixtures, vendor directories, and lockfiles. Credential paths and held-out material are filtered before classification.
 
-Agent Run reports are scoped to member checkouts, listed worktrees, and additional `run.workdirs`. The indexer verifies the answer for each exact finished execution. The prototype's exclusion IDs and trial markers apply alongside the workspace list. An optional private exclusion file in `.agent-memory/` accepts one ID per line and `#` comments. The schema reserves per-record provenance for future Run and Pool additions. Bridge messages are outside the source set.
+### Graph search and source evidence
 
-Search and show use stable `repo@sha:path:FIRST-LAST` source refs. `show` resolves the complete redacted Git file at the referenced commit. It also accepts `repo@origin/main:path` for current main, and displays indexed chunks for commit messages and Run reports. `search --stdin` keeps a single index snapshot, vectors, and a bounded query embedding cache in memory and emits one timed JSON result per input line.
+`search` keeps hybrid seeds in their flat ranking and adds a bounded **Related** block with edge direction, confidence, and source evidence. `--graph` explicitly enables expansion and `--no-graph` returns the same seeds alone. Implementation queries favor production declarations and deduplicate paired code and doc-comment hits. Syntax spans retain their parent reference.
+
+Use `show REF --query QUESTION` for line-numbered evidence windows, `show REF FIRST-LAST` for an explicit range, and `show REF --full` for full committed source or an archived report. Code refs use `repo@sha:path:FIRST-LAST`. Full file refs also accept `repo@origin/main:path`. Show includes incoming and outgoing links and unresolved observations. `graph-stats` reports node, edge and role counts and cross-repository coverage. `search --stdin` keeps a pinned snapshot and emits one timed JSON result per line.
+
+### Durable reports
+
+Agent Run reports are scoped to the workspace root, member checkouts, listed worktrees, and additional `run.workdirs`. The source verifies the exact finished execution and archives the complete redacted task and final answer, original answer digest, and completion time inside SQLite. A rebuild preserves reports missing from Run and marks them `retired`. Exclusion IDs remove matching reports. `agent-memory forget ID` removes the payload and its graph and search representations and records a tombstone to suppress recollection. The archive model supports the same retention contract for future Pool records. Bridge messages are outside the source set.
+
+Run this once to import previously indexed reports. The exclusion list also applies here.
+
+```sh
+agent-memory import-prototype /path/to/memory-text-embedding-3-small.sqlite
+agent-memory show ag-YYYYMMDD-HHMMSS-ID --full
+```
+
+Prototype records have state `imported-prototype` and use the surviving redacted chunks. The old index only stores a date and chunk text, so these rows retain date precision and use a reconstruction digest. A later successful live verification supplies the exact finish time and original digest. Imported text is searchable immediately with BM25. Run `build` to embed it and link it alongside the full workspace graph. An optional private exclusion file in `.agent-memory/` accepts one ID per line and `#` comments.
 
 ## Embedding configuration
 
@@ -78,7 +94,7 @@ A build records the provider URL and host, model, dimensions, and the vector for
 - `agent-memory-embed-openai` implements the OpenAI-compatible provider.
 - The `agent-memory` binary owns workspace discovery, CLI commands, and the explicit plug-in registry. Its Git, Run, and OpenAI plug-ins are default-on Cargo features.
 
-Language crates (`agent-memory-lang-*`) will own their Tree-sitter grammars and embedded queries, extraction, name and import resolution, span selection, and test detection. The M1 registry is empty and uses line chunks. Future protocol crates (`agent-memory-proto-*`), the Pool source, and the `agent-memory-mcp` front end follow these boundaries.
+The Rust, TypeScript (TS/TSX/JS), Python, CSS/SCSS, HTML and Go language crates own their pinned Tree-sitter grammars and embedded queries. They extract declarations and doc comments, resolve language-specific imports and calls, detect tests, and identify evidence spans. The frontend graph carries stylesheet imports, JSX and HTML selector use, DOM lookups, custom property references and literal translation entries. Other tracked languages retain line-window search. Future protocol crates (`agent-memory-proto-*`), the Pool source, and the `agent-memory-mcp` front end follow these boundaries.
 
 ## Development
 

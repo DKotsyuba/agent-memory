@@ -8,6 +8,8 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+tree-sitter.workspace = true
+rayon = "1"
 globset = "0.4"
 regex.workspace = true
 rusqlite.workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "agent-memory-lang-typescript"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+agent-memory-core = { path = "../agent-memory-core" }
+anyhow.workspace = true
+regex.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tree-sitter.workspace = true
+tree-sitter-typescript.workspace = true
+tree-sitter-javascript.workspace = true
+
+[lints]
+workspace = true
