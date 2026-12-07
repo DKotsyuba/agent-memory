@@ -415,6 +415,9 @@ impl<'a> Search<'a> {
         if !explicit {
             promote_supported_file(&mut ranked, prefer_code);
         }
+        if prefer_code && !explicit {
+            refine_file_slots(&mut ranked, &redacted, limit);
+        }
         Ok(ranked.into_iter().take(limit).map(|row| row.2).collect())
     }
 
@@ -485,10 +488,32 @@ impl<'a> Search<'a> {
     }
     /// Trace preserved ranked seeds without reranking them or calling the embedding provider.
     pub fn chains(&self, text: &str, seeds: &[RankedHit]) -> Result<Vec<crate::graph::Chain>> {
-        let refs: Vec<_> = seeds
+        self.chains_with_related(text, seeds, &[])
+    }
+
+    /// Consider additional reachable evidence as starting points without changing search seeds.
+    pub fn chains_with_related(
+        &self,
+        text: &str,
+        seeds: &[RankedHit],
+        related: &[crate::graph::Related],
+    ) -> Result<Vec<crate::graph::Chain>> {
+        let mut refs: Vec<_> = seeds
             .iter()
             .map(|seed| seed.parent.as_deref().unwrap_or(&seed.hit.reference))
             .collect();
+        refs.extend(
+            related
+                .iter()
+                .filter(|row| {
+                    matches!(
+                        row.edge.trim_start_matches('←').split(' ').next(),
+                        Some("serves" | "calls" | "translates" | "implements")
+                    )
+                })
+                .take(5)
+                .map(|row| row.reference.as_str()),
+        );
         let redacted = self.redactor.text(text);
         let query = prefix(redacted.trim(), 4096);
         let vector = self
@@ -598,6 +623,82 @@ fn verified_vectors(conn: &Connection, client: &dyn Embedder) -> Result<Vectors>
         );
         vectors
     })
+}
+
+/// Promote a concentrated source window only within existing slots for the
+/// same file and role. Repository and file discovery order stays intact.
+fn refine_file_slots(ranked: &mut [(usize, i64, RankedHit)], question: &str, limit: usize) {
+    let topics: BTreeSet<_> = question
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| word.len() >= 4)
+        .map(str::to_ascii_lowercase)
+        .filter(|word| {
+            !matches!(
+                word.as_str(),
+                "where"
+                    | "which"
+                    | "what"
+                    | "does"
+                    | "when"
+                    | "from"
+                    | "with"
+                    | "then"
+                    | "would"
+                    | "this"
+                    | "that"
+                    | "into"
+                    | "have"
+                    | "call"
+            )
+        })
+        .collect();
+    if topics.len() < 2 {
+        return;
+    }
+    let focus = |hit: &RankedHit| {
+        let lines: Vec<_> = hit
+            .hit
+            .body
+            .lines()
+            .take(96)
+            .map(str::to_ascii_lowercase)
+            .collect();
+        lines
+            .chunks(4)
+            .map(|block| {
+                topics
+                    .iter()
+                    .filter(|term| block.iter().any(|line| line.contains(term.as_str())))
+                    .count()
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let cap = ranked.len().min(limit.max(10)).min(24);
+    for leader in 1..cap {
+        let row = &ranked[leader];
+        let Ok(file) = crate::reference::FileRef::parse(&row.2.hit.reference) else {
+            continue;
+        };
+        let base = focus(&row.2);
+        let mut best = (leader, base);
+        for (at, candidate) in ranked.iter().enumerate().take(cap).skip(leader + 1) {
+            if candidate.0 != row.0 || candidate.2.score < row.2.score * 0.72 {
+                continue;
+            }
+            let Ok(other) = crate::reference::FileRef::parse(&candidate.2.hit.reference) else {
+                continue;
+            };
+            if (other.repo, other.rev, other.path) != (file.repo, file.rev, file.path) {
+                continue;
+            }
+            let score = focus(&candidate.2);
+            if score >= base + 2 && score > best.1 {
+                best = (at, score);
+            }
+        }
+        ranked.swap(leader, best.0);
+    }
 }
 
 /// Choose a corroborated lead while keeping the remaining fused evidence in order.

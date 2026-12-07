@@ -1,5 +1,7 @@
 //! JSON-RPC method and tagged socket request observations.
 
+mod receiver;
+
 use agent_memory_core::{
     language::{literal, text, walk},
     protocol::{Definitions, Direction, Endpoint, Input, ProtocolPlugin},
@@ -33,6 +35,10 @@ pub struct Rpc;
 
 impl ProtocolPlugin for Rpc {
     fn extract(&self, input: Input<'_>, out: &mut Vec<Endpoint>) {
+        if input.file.path.ends_with(".ts") {
+            typescript_frames(input, out);
+            return;
+        }
         if !input.file.path.ends_with(".rs") {
             return;
         }
@@ -74,6 +80,7 @@ impl ProtocolPlugin for Rpc {
                 ))
             })
             .collect();
+        receiver::bind(files, definitions, &providers, out);
         let variants: std::collections::BTreeSet<_> = providers
             .keys()
             .filter_map(|(_, _, binding)| binding.rsplit_once("::").map(|(_, variant)| variant))
@@ -172,6 +179,139 @@ impl ProtocolPlugin for Rpc {
     }
 }
 
+re!(
+    SOCKET_PATH,
+    r#"/run/(agent-[a-z][a-z0-9-]*)/[a-zA-Z0-9_./-]+\.sock"#
+);
+
+/// Follow literal version-one frames into an explicit socket adapter with a
+/// service-bound path. A bare method name cannot assign a destination.
+fn typescript_frames(input: Input<'_>, out: &mut Vec<Endpoint>) {
+    let source = &input.file.body;
+    if !source.contains(".sock") || !source.contains("version") {
+        return;
+    }
+    let mut parser = Parser::new();
+    if parser
+        .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+        .is_err()
+    {
+        return;
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return;
+    };
+    walk(tree.root_node(), |frame| {
+        if frame.kind() != "object" {
+            return;
+        }
+        let mut version = false;
+        let mut operation = None;
+        let mut cursor = frame.walk();
+        for pair in frame
+            .named_children(&mut cursor)
+            .filter(|child| child.kind() == "pair")
+        {
+            let (Some(key), Some(value)) = (
+                pair.child_by_field_name("key"),
+                pair.child_by_field_name("value"),
+            ) else {
+                continue;
+            };
+            let key = text(key, source).trim_matches(['\'', '"']);
+            if key == "version" && text(value, source) == "1" {
+                version = true;
+            }
+            if matches!(key, "op" | "method")
+                && let Some(literal) = literal(text(value, source))
+                && literal
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            {
+                operation = Some((key, literal));
+            }
+        }
+        let Some((tag, op)) = operation.filter(|_| version) else {
+            return;
+        };
+        let Some(function) = ancestor(frame, "function_declaration") else {
+            return;
+        };
+        // Only a checked default socket parameter can establish authority.
+        let Some(parameters) = function.child_by_field_name("parameters") else {
+            return;
+        };
+        let namespaces: std::collections::BTreeSet<_> = SOCKET_PATH
+            .captures_iter(text(parameters, source))
+            .filter_map(|m| m.get(1))
+            .map(|m| m.as_str())
+            .collect();
+        if namespaces.len() != 1 {
+            return;
+        }
+        let Some(namespace) = namespaces.first() else {
+            return;
+        };
+        let mut value = frame;
+        while value.parent().is_some_and(|parent| {
+            matches!(
+                parent.kind(),
+                "ternary_expression" | "parenthesized_expression"
+            )
+        }) {
+            let Some(parent) = value.parent() else {
+                return;
+            };
+            value = parent;
+        }
+        let binding = value
+            .parent()
+            .filter(|parent| parent.kind() == "variable_declarator")
+            .and_then(|decl| decl.child_by_field_name("name"))
+            .filter(|name| name.kind() == "identifier")
+            .map(|name| text(name, source));
+        let mut sent = false;
+        if let Some(body) = function.child_by_field_name("body") {
+            walk(body, |call| {
+                if call.kind() != "call_expression"
+                    || ancestor(call, "function_declaration") != Some(function)
+                {
+                    return;
+                }
+                let Some(callee) = call.child_by_field_name("function") else {
+                    return;
+                };
+                if !matches!(
+                    text(callee, source),
+                    "exchange" | "socketRequest" | "sendFrame" | "socketExchange"
+                ) {
+                    return;
+                }
+                let Some(args) = call.child_by_field_name("arguments") else {
+                    return;
+                };
+                let mut cursor = args.walk();
+                sent |= args.named_children(&mut cursor).any(|arg| {
+                    arg == value || arg.kind() == "identifier" && binding == Some(text(arg, source))
+                });
+            });
+        }
+        if sent {
+            let mut observed = Endpoint::new(
+                input.index,
+                "socket-op",
+                Direction::Consumer,
+                frame.start_position().row + 1,
+                Some(format!("{tag}:{op}")),
+                "version-one frame passed to socket adapter",
+            )
+            .scoped(*namespace);
+            observed.anchor = true;
+            out.push(observed);
+        }
+    });
+}
+
 /// A typed request binds to this enum declaration, not just another service with the same wire key.
 fn type_namespace(file: Input<'_>, line: usize) -> String {
     format!(
@@ -244,17 +384,17 @@ fn dispatch(input: Input<'_>, arm: Node<'_>, out: &mut Vec<Endpoint>) {
             e.anchor = true;
             out.push(e);
         }
-        out.push(
-            Endpoint::new(
-                input.index,
-                "socket-op",
-                Direction::Provider,
-                line,
-                Some(format!("{tag}:{}", key.as_str())),
-                "socket dispatcher",
-            )
-            .scoped(repo),
-        );
+        let mut endpoint = Endpoint::new(
+            input.index,
+            "socket-op",
+            Direction::Provider,
+            line,
+            Some(format!("{tag}:{}", key.as_str())),
+            "socket dispatcher",
+        )
+        .scoped(repo);
+        endpoint.anchor = true;
+        out.push(endpoint);
     }
 }
 
@@ -562,4 +702,46 @@ fn lower_first(raw: &str) -> String {
         .flat_map(char::to_lowercase)
         .chain(chars)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agent_memory_core::{classify::FileKind, source::SnapshotFile};
+
+    /// A frame must reach the adapter with an explicit service path.
+    #[test]
+    fn typescript_socket_frame_requires_transport_and_authority() {
+        let file = SnapshotFile {
+            repo: "consumer".into(),
+            rev: "a".repeat(40),
+            path: "server/src/read.ts".into(),
+            kind: FileKind::Code,
+            body: concat!(
+                "export async function read(path = '/run/agent-stats/read.sock') {\n",
+                " const example = { version: 1, op: 'unused' };\n",
+                " const request = { version: 1, op: 'model_stats' };\n",
+                " return await exchange(path, request);\n",
+                "}\n",
+                "function unknown(path: string) { return exchange(path, {version: 1, op: 'unknown'}); }\n",
+            ).into(),
+        };
+        let starts: Vec<_> = std::iter::once(0)
+            .chain(file.body.match_indices('\n').map(|(i, _)| i + 1))
+            .collect();
+        let mut endpoints = Vec::new();
+        Rpc.extract(
+            Input {
+                file: &file,
+                index: 0,
+                primary: true,
+                line_starts: &starts,
+            },
+            &mut endpoints,
+        );
+        assert_eq!(endpoints.len(), 1);
+        assert_eq!(endpoints[0].key.as_deref(), Some("op:model_stats"));
+        assert_eq!(endpoints[0].namespace.as_deref(), Some("agent-stats"));
+        assert_eq!(endpoints[0].line, 3);
+    }
 }

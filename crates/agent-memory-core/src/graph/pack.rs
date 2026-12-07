@@ -9,7 +9,7 @@ use std::{
 };
 
 use super::{chains::locate, view::words};
-use crate::reference::{FileRef, Lines};
+use crate::reference::{FileRef, Labels, Lines};
 
 /// Committed or archived source and the selected ref's coordinates.
 pub struct EvidenceSource {
@@ -68,7 +68,7 @@ pub fn evidence_pack(
 ) -> Result<EvidencePage> {
     let terms = words(query);
     let mut signature = Sha256::new();
-    signature.update(b"agent-memory/pack/v2\0");
+    signature.update(b"agent-memory/pack/v4\0");
     signature.update(query.as_bytes());
     for source in sources {
         signature.update([0]);
@@ -91,15 +91,19 @@ pub fn evidence_pack(
         0
     };
     ensure!(budget >= 128, "evidence budget must be at least 128 bytes");
+    let labels = Labels::from_snapshot(conn)?;
     let mut windows = Vec::new();
     for (i, source) in sources.iter().enumerate() {
         let rows: Vec<_> = source.body.lines().collect();
-        let lo = source.range.map_or(1, |r| r.first).max(1);
-        let hi = source.range.map_or(rows.len(), |r| r.last).min(rows.len());
+        let pinned = labels.pin(&source.reference);
+        let scope = evidence_scope(conn, &pinned, source.range)?;
+        let lo = scope.map_or(1, |r| r.first).max(1);
+        let hi = scope.map_or(rows.len(), |r| r.last).min(rows.len());
         if lo > hi {
             continue;
         }
-        let guards = guard_ranges(conn, &source.reference)?;
+        let guards = guard_ranges(conn, &pinned)?;
+        let whole = scope.is_some() && hi - lo < 25;
         let mut candidates = Vec::new();
         for line in lo..=hi {
             let text = rows[line - 1].to_lowercase();
@@ -118,16 +122,25 @@ pub fn evidence_pack(
             let complete = guards
                 .iter()
                 .copied()
-                .filter(|g| g.first <= line && line <= g.last)
+                .filter(|g| g.first <= line && line <= g.last && g.last - g.first <= 48)
                 .min_by_key(|g| g.last - g.first);
             let default = Lines {
                 first: line.saturating_sub(3).max(lo),
                 last: line.saturating_add(3).min(hi),
             };
-            let lines = complete.map_or(default, |guard| Lines {
-                first: guard.first.min(default.first),
-                last: guard.last.max(default.last),
-            });
+            let lines = if let Some(guard) = complete {
+                Lines {
+                    first: guard.first.min(default.first),
+                    last: guard.last.max(default.last),
+                }
+            } else if whole {
+                Lines {
+                    first: lo,
+                    last: hi,
+                }
+            } else {
+                default
+            };
             let score = overlap as f64
                 + if important { 0.25 } else { 0.0 }
                 + if complete.is_some() { 0.3 } else { 0.0 };
@@ -142,7 +155,7 @@ pub fn evidence_pack(
                 source: i,
                 lines: Lines {
                     first: lo,
-                    last: (lo + 6).min(hi),
+                    last: if whole { hi } else { (lo + 6).min(hi) },
                 },
                 score: 0.0,
             });
@@ -243,6 +256,45 @@ pub fn evidence_pack(
     })
 }
 
+/// Expand a narrow excerpt to a short enclosing executable declaration.
+pub fn evidence_scope(
+    conn: &Connection,
+    reference: &str,
+    selected: Option<Lines>,
+) -> Result<Option<Lines>> {
+    let (Some(lines), Ok(_)) = (selected, FileRef::parse(reference)) else {
+        return Ok(selected);
+    };
+    if lines.last - lines.first >= 25 {
+        return Ok(selected);
+    }
+    let Some(node) = locate(conn, reference)? else {
+        return Ok(selected);
+    };
+    let scope = conn
+        .prepare_cached(
+            "SELECT s.first_line,s.last_line FROM nodes origin
+         JOIN nodes n ON n.repo=origin.repo AND n.rev=origin.rev AND n.path=origin.path
+         JOIN spans s ON n.id=s.node_id
+         WHERE origin.id=?1
+           AND ((n.kind='symbol' AND (n.title LIKE '%(function)' OR n.title LIKE '%(method)'))
+                OR (n.kind='source span' AND n.symbol_key IN ('guard','match-arm')))
+           AND s.first_line<=?2 AND s.last_line>=?3 AND s.last_line-s.first_line<25
+         ORDER BY s.last_line-s.first_line,n.ref LIMIT 1",
+        )?
+        .query_row(
+            params![node, lines.first as i64, lines.last as i64],
+            |row| {
+                Ok(Lines {
+                    first: row.get::<_, i64>(0)? as usize,
+                    last: row.get::<_, i64>(1)? as usize,
+                })
+            },
+        )
+        .optional()?;
+    Ok(scope.or(selected))
+}
+
 /// Find whole indexed syntax guards in a file, even when the input ref is a symbol.
 fn guard_ranges(conn: &Connection, reference: &str) -> Result<Vec<Lines>> {
     let Some(node) = locate(conn, reference)? else {
@@ -266,4 +318,54 @@ fn guard_ranges(conn: &Connection, reference: &str) -> Result<Vec<Lines>> {
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Resolve scope from the same commit as the supplied origin/main body.
+    #[test]
+    fn guard_scope_uses_primary_snapshot() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let conn = crate::store::writable(&directory.path().join("evidence.sqlite"))?;
+        let worktree = "a".repeat(40);
+        let primary = "b".repeat(40);
+        for (rev, first, last) in [(&worktree, 4_i64, 4_i64), (&primary, 2, 5)] {
+            conn.execute(
+                "INSERT INTO nodes(ref,kind,repo,rev,path,title)
+                 VALUES(?,'file','demo',?,'src/check.rs','check')",
+                params![format!("demo@{rev}:src/check.rs"), rev],
+            )?;
+            conn.execute(
+                "INSERT INTO nodes(ref,kind,repo,rev,path,symbol_key,title)
+                 VALUES(?,'source span','demo',?,'src/check.rs','guard','guard')",
+                params![format!("demo@{rev}:src/check.rs:{first}-{last}#1"), rev],
+            )?;
+            conn.execute(
+                "INSERT INTO spans(node_id,kind,first_line,last_line)
+                 VALUES(last_insert_rowid(),'source span',?,?)",
+                params![first, last],
+            )?;
+        }
+        let tx = conn.unchecked_transaction()?;
+        crate::store::set_meta(
+            &tx,
+            "last_build",
+            &serde_json::json!({
+                "revisions":{"demo":[primary,worktree]}
+            })
+            .to_string(),
+        )?;
+        tx.commit()?;
+        let source = EvidenceSource {
+            reference: "demo@origin/main:src/check.rs:4-4".into(),
+            body: "fn check() {\n  if allowed {\n    audit();\n    return false;\n  }\n}".into(),
+            range: Some(Lines { first: 4, last: 4 }),
+        };
+        let page = evidence_pack(&conn, &[source], "false", 1024, None)?;
+        assert!(page.text.contains("if allowed"));
+        assert!(page.text.contains("return false;"));
+        Ok(())
+    }
 }

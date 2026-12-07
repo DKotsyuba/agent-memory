@@ -51,7 +51,13 @@ pub(crate) fn search(result: &QueryResult, mcp: bool) -> Result<String> {
             edges.push(&row.edge);
         }
     }
-    let chain = result.chains.first().map(compact_chain);
+    let chain = (!result.chains.is_empty()).then(|| {
+        result.chains[..chain_count(&result.chains)]
+            .iter()
+            .map(compact_chain)
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
     let render = |hits: &[Hit<'_>], related: &[Related<'_>], chain: Option<&str>| {
         let links: Vec<_> = related
             .iter()
@@ -103,9 +109,23 @@ fn preview(body: &str) -> String {
         .join("\n   ")
 }
 
+/// Keep the alternate route when both compact paths fit the chain allowance.
+pub(crate) fn chain_count(paths: &[Chain]) -> usize {
+    if paths.len() < 2 {
+        return paths.len();
+    }
+    let bytes = paths[..2]
+        .iter()
+        .map(|chain| compact_chain(chain).len())
+        .sum::<usize>();
+    if bytes <= 1500 { 2 } else { 1 }
+}
+
 /// Retain typed hops and endpoint keys without repeating the source ref in edge evidence.
-fn compact_chain(chain: &Chain) -> String {
+pub(crate) fn compact_chain(chain: &Chain) -> String {
     let mut out = format!("chain: ⟨{}⟩", chain.root);
+    let mut origin = chain.root.as_str();
+    let mut sites = Vec::new();
     for hop in &chain.hops {
         let key = hop
             .evidence
@@ -116,9 +136,32 @@ fn compact_chain(chain: &Chain) -> String {
             let _ = write!(out, " [{}]", prefix(key, 76));
         }
         let _ = write!(out, " ⟨{}⟩", hop.target);
+        if sites.len() < 2
+            && matches!(
+                hop.kind.split(' ').next(),
+                Some("calls" | "serves" | "translates")
+            )
+        {
+            for site in agent_memory_core::graph::proof_sites(&hop.evidence) {
+                if site == origin || site == hop.target || sites.contains(&site) {
+                    continue;
+                }
+                sites.push(site);
+                if sites.len() == 2 {
+                    break;
+                }
+            }
+        }
+        origin = &hop.target;
     }
     if let Some(reason) = &chain.unresolved {
         let _ = write!(out, " → unresolved [{}]", prefix(reason, 120));
+    }
+    if !sites.is_empty() {
+        out.push_str(" | sites");
+        for site in sites {
+            let _ = write!(out, " ⟨{site}⟩");
+        }
     }
     out
 }

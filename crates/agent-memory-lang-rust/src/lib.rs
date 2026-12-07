@@ -24,7 +24,7 @@ static GRAMMAR: LazyLock<Grammar> = LazyLock::new(|| {
     )
 });
 static TYPE_HINT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:let\s+(?:mut\s+)?)?([A-Za-z_]\w*)\s*(?::\s*(?:&\s*(?:mut\s+)?)?|=\s*)([A-Z]\w*(?:::\w+)*)")
+    Regex::new(r"\b(?:let\s+(?:mut\s+)?)?([A-Za-z_]\w*)\s*(?::\s*(?:&\s*(?:mut\s+)?)?(?:(?:dyn|impl)\s+)?|=\s*)([A-Z]\w*(?:::\w+)*)")
     .unwrap_or_else(|e| panic!("checked Rust type hint: {e}"))
 });
 static TEST_ATTR: LazyLock<Regex> = LazyLock::new(|| {
@@ -68,6 +68,9 @@ impl LanguagePlugin for Rust {
                     break;
                 }
                 here = parent.parent();
+            }
+            if matches!(symbol.kind.as_str(), "struct" | "enum" | "type") {
+                symbol.keys.push(Key("rust-wire-type", symbol.name.clone()));
             }
             if symbol.kind == "struct" {
                 symbol
@@ -173,6 +176,9 @@ impl LanguagePlugin for Rust {
             }
             "call_expression" => {
                 if let Some(function) = node.child_by_field_name("function") {
+                    if let Some(link) = serialization_call(node, function, source) {
+                        facts.links.push(link);
+                    }
                     let function = function.child_by_field_name("function").unwrap_or(function);
                     let mut target = compact(text(function, source));
                     if function.kind() == "field_expression" {
@@ -236,6 +242,15 @@ impl LanguagePlugin for Rust {
             }
             "macro_invocation" => {
                 if let Some(name) = node.child_by_field_name("macro") {
+                    if matches!(
+                        text(name, source),
+                        "tokio::select!" | "tokio::select" | "tokio::join" | "tokio::try_join"
+                    ) && let Some(tokens) = node
+                        .named_child(1)
+                        .filter(|child| child.kind() == "token_tree")
+                    {
+                        scoped_macro_calls(tokens, source, &mut facts.links);
+                    }
                     let path = compact(text(name, source));
                     if path_syntax(&path) {
                         facts.links.push(Link::new(
@@ -326,6 +341,7 @@ impl LanguagePlugin for Rust {
 
     fn resolve(&self, cx: &Resolve<'_>, link: &Link) -> Vec<Target> {
         match link.namespace {
+            "rust-wire-type" => resolve_wire_type(cx, &link.target),
             "rust-field" => resolve_field(cx, &link.target),
             "rust-macro" => resolve_macro(cx, &link.target),
             "cargo-package" => package(cx, cx.file, &link.target, link.hint.as_deref())
@@ -412,6 +428,112 @@ fn uses(node: Node<'_>, prefix: &str, source: &str, out: &mut Vec<Link>) {
             }
         }
     }
+}
+
+/// Recover qualified calls from an executable control-flow macro's token body.
+fn scoped_macro_calls(tokens: Node<'_>, source: &str, links: &mut Vec<Link>) {
+    let raw = text(tokens, source);
+    let Some(body) = raw.get(1..raw.len().saturating_sub(1)) else {
+        return;
+    };
+    if !body.contains("::") {
+        return;
+    }
+    let Ok((tree, _)) = GRAMMAR.parse(body) else {
+        return;
+    };
+    walk(tree.root_node(), |node| {
+        if node.kind() != "call_expression" {
+            return;
+        }
+        let Some(callee) = node.child_by_field_name("function") else {
+            return;
+        };
+        let target = compact(text(callee, body));
+        if !target.contains("::") || !path_syntax(&target) {
+            return;
+        }
+        let mut site = Site::from_node(node);
+        site.start += tokens.start_byte() + 1;
+        site.end += tokens.start_byte() + 1;
+        site.lines.first += tokens.start_position().row;
+        site.lines.last += tokens.start_position().row;
+        links.push(Link::new("calls", "rust-symbol", target, site, 0.93));
+    });
+}
+
+/// Attach Serde JSON producers and consumers to a concrete, statically named wire type.
+fn serialization_call(call: Node<'_>, function: Node<'_>, source: &str) -> Option<Link> {
+    let path = function.child_by_field_name("function").unwrap_or(function);
+    let name = text(path, source).strip_prefix("serde_json::")?;
+    let (kind, typ) = match name {
+        "from_slice" | "from_str" | "from_value" | "from_reader" => {
+            let annotated = || {
+                let mut expression = call;
+                while expression.parent().is_some_and(|parent| {
+                    matches!(
+                        parent.kind(),
+                        "try_expression" | "await_expression" | "parenthesized_expression"
+                    )
+                }) {
+                    expression = expression.parent()?;
+                }
+                let binding = expression.parent()?;
+                if binding.kind() == "let_declaration"
+                    && binding.child_by_field_name("value") == Some(expression)
+                {
+                    binding.child_by_field_name("type")
+                } else {
+                    None
+                }
+            };
+            let typ = function
+                .child_by_field_name("type_arguments")
+                .filter(|args| args.named_child_count() == 1)
+                .and_then(|args| args.named_child(0))
+                .or_else(annotated)?;
+            ("deserializes", text(typ, source))
+        }
+        "to_value" | "to_vec" | "to_string" | "to_string_pretty" => {
+            let mut value = call.child_by_field_name("arguments")?.named_child(0)?;
+            if value.kind() == "reference_expression" {
+                value = value.child_by_field_name("value")?;
+            }
+            if value.kind() != "struct_expression" {
+                return None;
+            }
+            (
+                "serializes",
+                text(value.child_by_field_name("name")?, source),
+            )
+        }
+        _ => return None,
+    };
+    let target = compact(typ);
+    path_syntax(&target)
+        .then(|| Link::new(kind, "rust-wire-type", target, Site::from_node(call), 0.97))
+}
+
+/// Keep only actual type declarations after normal Rust import and alias resolution.
+fn resolve_wire_type(cx: &Resolve<'_>, name: &str) -> Vec<Target> {
+    resolve_symbol(cx, name)
+        .into_iter()
+        .filter(|target| {
+            let Some(file) = cx.catalog.target_file(*target) else {
+                return false;
+            };
+            cx.catalog
+                .facts(file)
+                .symbols
+                .iter()
+                .filter(|symbol| matches!(symbol.kind.as_str(), "struct" | "enum" | "type"))
+                .any(|symbol| {
+                    cx.catalog
+                        .keyed(&Key("rust-wire-type", symbol.name.clone()))
+                        .contains(target)
+                })
+        })
+        .collect()
 }
 
 /// Keep literal, direction-independent Serde names attached to their declaration.
@@ -944,6 +1066,49 @@ fn exported(
 
 #[cfg(test)]
 mod tests {
+    /// Keep statically typed wire shapes and trait dispatch visible as graph evidence.
+    #[test]
+    fn wire_shapes_and_trait_receiver_are_explicit() -> anyhow::Result<()> {
+        let source = r#"
+struct Packet { status: u8 }
+trait Sink { fn deliver(&self); }
+fn run(bytes: &[u8], sink: &dyn Sink) {
+    let _: Packet = serde_json::from_slice(bytes)?;
+    let _ = serde_json::from_str::<Packet>("{}");
+    let _ = serde_json::to_value(&Packet { status: 1 });
+    sink.deliver();
+}
+"#;
+        let facts = super::Rust.analyze(std::path::Path::new("example.rs"), source)?;
+        let links = facts
+            .links
+            .iter()
+            .map(|link| (link.kind, link.target.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            links
+                .iter()
+                .filter(|&&v| v == ("deserializes", "Packet"))
+                .count(),
+            2
+        );
+        assert!(links.contains(&("serializes", "Packet")));
+        assert!(links.contains(&("calls", "Sink::deliver")));
+        Ok(())
+    }
+
+    /// Scoped calls inside known executable control macros retain their source line.
+    #[test]
+    fn tokio_select_preserves_scoped_calls() -> anyhow::Result<()> {
+        let source =
+            "async fn run() {\n tokio::select! {\n   outcome = client::call() => outcome,\n }\n}";
+        let facts = super::Rust.analyze(std::path::Path::new("example.rs"), source)?;
+        assert!(facts.links.iter().any(|link| link.kind == "calls"
+            && link.target == "client::call"
+            && link.site.lines.first == 3));
+        Ok(())
+    }
+
     /// Capture concrete Rust edge evidence without assigning unknown receivers a type.
     #[test]
     fn typed_fields_traits_and_macro_sites() -> anyhow::Result<()> {

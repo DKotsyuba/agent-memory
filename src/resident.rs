@@ -959,11 +959,12 @@ fn render<'a>(
         }
         Method::Pack(args) => {
             ensure!(args.refs.len() <= 24, "too many evidence references");
-            let refs = graph::pack_refs(&args.refs);
+            let refs = crate::pack_reference_order(&args.refs);
             ensure!(
                 !refs.is_empty() && refs.len() <= 24,
                 "invalid evidence references"
             );
+            let refs = crate::pack_sources(conn, refs, &redactor.text(&args.query))?;
             let sources =
                 crate::evidence_sources_cached(workspace, conn, redactor, &refs, backend.blobs)?;
             let budget = args.budget.unwrap_or(MAX_TEXT as u32) as usize;

@@ -345,9 +345,10 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             budget,
             cursor,
         } => {
-            let refs = graph::pack_refs(&refs);
+            let refs = pack_reference_order(&refs);
             ensure!(!refs.is_empty(), "no usable evidence references");
             let conn = store::readable(&workspace.db)?;
+            let refs = pack_sources(&conn, refs, &redactor.text(&query))?;
             let sources = evidence_sources(&workspace, &conn, &redactor, &refs)?;
             let page = graph::evidence_pack(
                 &conn,
@@ -446,7 +447,22 @@ fn render_show(
                 })
             })
         };
-        write_source(out, &body, query, bounds, full)?;
+        let bounds = if range.is_none() && query.is_some() && !full {
+            index
+                .map(|conn| graph::evidence_scope(conn, &reference, parsed.lines))
+                .transpose()?
+                .flatten()
+                .or(bounds)
+        } else {
+            bounds
+        };
+        let focused_query =
+            if range.is_none() && bounds.is_some_and(|lines| lines.last - lines.first < 25) {
+                None
+            } else {
+                query
+            };
+        write_source(out, &body, focused_query, bounds, full)?;
         if let Some(conn) = index {
             let rev: Option<String> = if parsed.rev == "origin/main" {
                 conn.query_row("SELECT rev FROM nodes WHERE repo=? AND path=? AND kind='file' ORDER BY id LIMIT 1",
@@ -499,8 +515,17 @@ fn render_trace(
     depth: u32,
 ) -> Result<()> {
     let labels = Labels::from_snapshot(conn)?;
-    let pinned = labels.pin(reference);
-    let paths = graph::trace(conn, &[&pinned], &redactor.text(query), depth as usize)?;
+    let explicit = if FileRef::parse(reference).is_ok() {
+        vec![reference.to_owned()]
+    } else {
+        graph::pack_refs(&[reference.to_owned()])
+    };
+    let pinned: Vec<_> = explicit
+        .iter()
+        .map(|reference| labels.pin(reference))
+        .collect();
+    let roots: Vec<_> = pinned.iter().map(String::as_str).collect();
+    let paths = graph::trace(conn, &roots, &redactor.text(query), depth as usize)?;
     if paths.is_empty() {
         let source = evidence_source(workspace, conn, redactor, reference)?;
         let result = graph::Chain {
@@ -532,7 +557,7 @@ fn run_query(
         Vec::new()
     };
     let mut chains = if expand {
-        search.chains(query, &hits)?
+        search.chains_with_related(query, &hits, &related)?
     } else {
         Vec::new()
     };
@@ -577,6 +602,43 @@ fn display_chain(labels: &Labels, chain: &mut graph::Chain) {
         .unresolved
         .as_deref()
         .map(|reason| labels.evidence(reason));
+}
+
+/// Keep explicitly supplied refs ahead of candidates extracted from a copied chain.
+fn pack_reference_order(values: &[String]) -> Vec<String> {
+    let ordered: Vec<_> = values
+        .iter()
+        .filter(|value| !value.contains('⟨'))
+        .chain(values.iter().filter(|value| value.contains('⟨')))
+        .cloned()
+        .collect();
+    graph::pack_refs(&ordered)
+}
+
+/// Add high-confidence dependencies while retaining caller refs and the pack limit.
+fn pack_sources(
+    conn: &rusqlite::Connection,
+    refs: Vec<String>,
+    query: &str,
+) -> Result<Vec<String>> {
+    if refs.len() >= 8 {
+        return Ok(refs);
+    }
+    let labels = Labels::from_snapshot(conn)?;
+    let pinned: Vec<_> = refs.iter().map(|reference| labels.pin(reference)).collect();
+    let borrowed: Vec<_> = pinned.iter().map(String::as_str).collect();
+    let dependencies = graph::evidence_dependencies(conn, &borrowed, query)?;
+    let mut result = refs;
+    for reference in dependencies {
+        let shown = labels.display(&reference);
+        if !result.contains(&shown) && !pinned.contains(&reference) {
+            result.push(shown);
+            if result.len() == 20 {
+                break;
+            }
+        }
+    }
+    Ok(result)
 }
 
 /// Load committed or archived text for a pack ref without reading a worktree file.

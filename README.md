@@ -218,7 +218,7 @@ either kind of ID.
 
 ### Release bundle
 
-`cargo xtask package --out NEW_DIRECTORY` builds version 0.2.1 and verifies the
+`cargo xtask package --out NEW_DIRECTORY` builds version 0.3.0 and verifies the
 family bundle under `NEW_DIRECTORY/release/`. The outer directory contains the
 user and system unit templates, service configuration, README, and changelog.
 A package from a modified worktree carries a `LOCAL-BUILD.txt` marker. Its
@@ -265,9 +265,11 @@ An optional `hops` list names `from` and `to` as zero-based positions in
 typed hops, the report uses adjacent gold spans in dataset order as a proxy.
 
 The JSON report includes file and span hit rates and MRR up to ten seeds.
-Chain measures the best returned search path. Show uses the first seed, pack
-uses that chain and the first five seeds, and trace starts from the first
-seed. Recall counts distinct gold evidence covered and precision counts the
+Chain measures the compact paths available in search output. Show uses the first seed, pack
+uses the visible chains and the first five seeds, and trace starts from the first
+seed. A direct trace call can take comma-separated refs or a copied chain.
+Packs give explicitly supplied refs precedence over copied chains and can add
+a directly referenced constant or a topical contract's other endpoint. Recall counts distinct gold evidence covered and precision counts the
 matching lines or hops among all lines or hops shown. Latencies exclude
 process startup and socket transport. Diagnostics identify unindexed gold,
 ranked-out evidence, absent graph hops, and missed windows.

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.3.0
+
+- Expand typed walks from reachable evidence and support multiple trace starts.
+- Link service-scoped socket frames to typed receivers and retain explicit Serde types, trait receivers, and calls inside Rust control-flow macros.
+- Keep short declarations and bounded guard blocks intact in source evidence, with contract sites and referenced constants.
+- Diagnose missing DEV hops by reachability and report evidence bytes.
+
 ## 0.2.1
 
 - Reconcile candidate graph snapshots by stable reference, preserving unchanged live graph rows and chunk associations.

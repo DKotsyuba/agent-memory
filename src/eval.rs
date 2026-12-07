@@ -231,6 +231,8 @@ struct Case {
     show: Coverage,
     pack: Coverage,
     seed_refs: Vec<String>,
+    show_bytes: usize,
+    pack_bytes: usize,
     failures: Vec<Failure>,
 }
 
@@ -374,8 +376,8 @@ impl Evaluation<'_> {
         let started = Instant::now();
         let hits = search.query_with_graph(&row.question, 10, true)?;
         let default_hits = &hits[..hits.len().min(5)];
-        let _related = search.related(&row.question, default_hits, 5)?;
-        let chains = search.chains(&row.question, default_hits)?;
+        let related = search.related(&row.question, default_hits, 5)?;
+        let chains = search.chains_with_related(&row.question, default_hits, &related)?;
         self.record("search", started);
         let refs: Vec<_> = hits
             .iter()
@@ -398,6 +400,8 @@ impl Evaluation<'_> {
             span_rank: rank(true, false),
             primary_span_rank: rank(true, true),
             seed_refs: refs,
+            show_bytes: 0,
+            pack_bytes: 0,
             chain: Coverage::default(),
             chain_files: Coverage::default(),
             trace: Coverage::default(),
@@ -449,7 +453,7 @@ impl Evaluation<'_> {
         for chain in &mut chains {
             crate::display_chain(self.labels, chain);
         }
-        let best_chain = &chains[..chains.len().min(1)];
+        let best_chain = &chains[..crate::presentation::chain_count(&chains)];
         case.chain = hop_coverage(best_chain, row, gold_hops, true);
         case.chain_files = hop_coverage(best_chain, row, gold_hops, false);
         case.trace = hop_coverage(&[], row, gold_hops, true);
@@ -482,14 +486,17 @@ impl Evaluation<'_> {
             )?;
             let shown = crate::resident::paginate(String::from_utf8(text)?, None)?.text;
             self.record("show", started);
+            case.show_bytes = shown.len();
             case.show = line_coverage(&shown, Some(seed), row);
 
             let started = Instant::now();
-            let mut pack_refs = chains
-                .first()
-                .map_or_else(Vec::new, |path| graph::pack_refs(&[path.render("chain:")]));
-            pack_refs.extend(case.seed_refs.iter().take(5).cloned());
-            let pack_refs = graph::pack_refs(&pack_refs);
+            let mut inputs: Vec<_> = case.seed_refs.iter().take(5).cloned().collect();
+            inputs.extend(best_chain.iter().map(crate::presentation::compact_chain));
+            let pack_refs = crate::pack_sources(
+                self.conn,
+                crate::pack_reference_order(&inputs),
+                &self.redactor.text(&row.question),
+            )?;
             let sources = crate::evidence_sources_cached(
                 self.workspace,
                 self.conn,
@@ -505,6 +512,7 @@ impl Evaluation<'_> {
                 None,
             )?;
             self.record("pack", started);
+            case.pack_bytes = packed.text.len();
             case.pack = line_coverage(&packed.text, None, row);
             for (tool, metric, candidates) in [
                 ("show", case.show, std::slice::from_ref(seed)),
@@ -545,16 +553,53 @@ impl Evaluation<'_> {
                 });
             }
         }
-        for (tool, paths) in [
-            ("chain", &chains[..chains.len().min(1)]),
-            ("trace", traced.as_slice()),
-        ] {
+        let mut candidate_roots: Vec<_> = default_hits
+            .iter()
+            .map(|seed| seed.parent.as_deref().unwrap_or(&seed.hit.reference))
+            .collect();
+        candidate_roots.extend(
+            related
+                .iter()
+                .filter(|row| {
+                    matches!(
+                        row.edge.trim_start_matches('←').split(' ').next(),
+                        Some("serves" | "calls" | "translates" | "implements")
+                    )
+                })
+                .take(5)
+                .map(|row| row.reference.as_str()),
+        );
+        let mut reach = BTreeMap::new();
+        if !gold_hops.is_empty() {
+            reach.insert("chain", self.reachable(&candidate_roots)?);
+            let trace_root = case.seed_refs.first().map(|seed| self.labels.pin(seed));
+            reach.insert(
+                "trace",
+                self.reachable(&trace_root.as_deref().into_iter().collect::<Vec<_>>())?,
+            );
+        }
+        for (tool, paths) in [("chain", best_chain), ("trace", traced.as_slice())] {
             for hop in gold_hops {
                 if !walks(paths, row, hop, true) {
-                    let cause = if self.has_hop(row, hop)? {
-                        "ranked_out"
+                    let sources = self.hop_sources(row, hop)?;
+                    let cause = if hop
+                        .kind
+                        .as_deref()
+                        .is_some_and(|kind| !graph::supported_hop(kind))
+                    {
+                        "hop_kind_unsupported"
+                    } else if sources.is_empty() {
+                        "edge_missing"
+                    } else if let Some((reachable, complete)) = reach.get(tool) {
+                        if sources.iter().any(|id| reachable.contains(id)) {
+                            "beam_or_ranking_pruned"
+                        } else if *complete {
+                            "wrong_start_seed"
+                        } else {
+                            "reachability_budget"
+                        }
                     } else {
-                        "missing_edge_kind"
+                        "wrong_start_seed"
                     };
                     case.failures.push(Failure {
                         tool,
@@ -571,7 +616,7 @@ impl Evaluation<'_> {
         Ok(case)
     }
 
-    fn has_hop(&self, row: &Question, hop: &GoldHop) -> Result<bool> {
+    fn hop_sources(&self, row: &Question, hop: &GoldHop) -> Result<Vec<i64>> {
         let from = row.gold[hop.from].nodes(self.conn, self.labels)?;
         let to: HashSet<_> = row.gold[hop.to]
             .nodes(self.conn, self.labels)?
@@ -586,17 +631,64 @@ impl Evaluation<'_> {
              UNION ALL SELECT src,'serves '||protocol FROM contract_hops WHERE dst=?1"
         };
         let mut stmt = self.conn.prepare_cached(sql)?;
+        let mut sources = Vec::new();
         for id in from {
             let mut edges = stmt.query([id])?;
             while let Some(edge) = edges.next()? {
                 if to.contains(&edge.get::<_, i64>(0)?)
                     && kind_matches(hop.kind.as_deref(), edge.get_ref(1)?.as_str()?)
                 {
-                    return Ok(true);
+                    sources.push(id);
+                    break;
                 }
             }
         }
-        Ok(false)
+        Ok(sources)
+    }
+
+    /// Check typed, unscored reachability before attributing a miss to the beam.
+    fn reachable(&self, refs: &[&str]) -> Result<(HashSet<i64>, bool)> {
+        let mut queue = std::collections::VecDeque::new();
+        let mut visited = HashSet::new();
+        for id in graph::trace_roots(self.conn, refs)? {
+            if visited.insert(id) {
+                queue.push_back((id, 0));
+            }
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT n.id,x.kind FROM (
+                 SELECT dst AS node,type AS kind FROM edges WHERE src=?1
+                 UNION ALL SELECT src,type FROM edges WHERE dst=?1
+                 UNION ALL SELECT dst,'serves '||protocol FROM contract_hops WHERE src=?1
+                 UNION ALL SELECT src,'serves '||protocol FROM contract_hops WHERE dst=?1
+             ) x JOIN nodes n ON n.id=x.node
+             WHERE n.kind NOT IN ('repo','external package/module','commit','package','contract endpoint')
+             AND NOT EXISTS(SELECT 1 FROM node_roles r WHERE r.node_id=n.id AND r.role='test')
+             ORDER BY n.ref,x.kind"
+        )?;
+        let mut complete = true;
+        while let Some((id, depth)) = queue.pop_front() {
+            if depth >= 3 {
+                continue;
+            }
+            let mut edges = stmt.query([id])?;
+            while let Some(edge) = edges.next()? {
+                if !graph::supported_hop(edge.get_ref(1)?.as_str()?) {
+                    continue;
+                }
+                let target = edge.get::<_, i64>(0)?;
+                if visited.contains(&target) {
+                    continue;
+                }
+                if visited.len() >= 16384 {
+                    complete = false;
+                    break;
+                }
+                visited.insert(target);
+                queue.push_back((target, depth + 1));
+            }
+        }
+        Ok((visited, complete))
     }
 }
 

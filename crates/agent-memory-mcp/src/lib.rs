@@ -71,7 +71,7 @@ pub struct PackArgs {
 /// Typed graph walk rooted in one reference.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct TraceArgs {
-    /// Root evidence reference.
+    /// Root evidence ref, comma-separated refs, or a copied chain.
     pub reference: String,
     /// Maximum graph depth, 1 through 6.
     pub depth: Option<u32>,

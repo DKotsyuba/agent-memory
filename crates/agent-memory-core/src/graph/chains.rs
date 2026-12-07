@@ -119,8 +119,55 @@ struct Walk {
     focus: Option<Lines>,
 }
 
-const BEAM: usize = 4;
+const BEAM: usize = 6;
 const FILE_VISITS: usize = 4;
+
+/// Attach directly referenced constants and a topical contract's other endpoint to an evidence pack.
+pub fn evidence_dependencies(conn: &Connection, refs: &[&str], query: &str) -> Result<Vec<String>> {
+    let intent = Intent::new(query);
+    if intent.topics.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut known = HashSet::new();
+    let mut output = Vec::new();
+    for reference in refs.iter().take(6) {
+        let Some(node) = locate(conn, reference)? else {
+            continue;
+        };
+        let candidate = neighbors(None, conn, node, reference, 18)?
+            .into_iter()
+            .filter_map(|row| {
+                let item = &row.item;
+                let fit = if let Some(key) = &row.contract_key {
+                    intent.contract_fit(key, &item.evidence)
+                } else if item.edge == "references" && item.title.ends_with("(constant)") {
+                    1.0 + intent.overlap(&item.title) as f64
+                } else {
+                    return None;
+                };
+                (fit >= 0.75 && !row.test && FileRef::parse(&item.reference).is_ok())
+                    .then_some((fit * item.confidence, item.reference.clone()))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        if let Some((_, reference)) = candidate
+            && known.insert(reference.clone())
+        {
+            output.push(reference);
+            if output.len() == 4 {
+                break;
+            }
+        }
+    }
+    Ok(output)
+}
+
+/// Resolve caller-selected graph roots for evidence diagnostics.
+pub fn trace_roots(conn: &Connection, refs: &[&str]) -> Result<Vec<i64>> {
+    refs.iter()
+        .map(|reference| locate(conn, reference))
+        .collect::<Result<Vec<_>>>()
+        .map(|roots| roots.into_iter().flatten().collect())
+}
 
 /// Traverse at most two directional paths with a bounded typed beam.
 pub fn trace(conn: &Connection, refs: &[&str], query: &str, depth: usize) -> Result<Vec<Chain>> {
@@ -139,10 +186,11 @@ pub(crate) fn trace_ranked(
     let intent = Intent::new(query);
     let mut roots = roots(conn, refs, &intent, &cosine)?;
     rank(&mut roots);
-    roots.truncate(3);
+    roots.truncate(5);
     let mut frontier = roots.clone();
     let mut complete = Vec::new();
     let mut cache = HashMap::<i64, Vec<Candidate>>::new();
+    let mut relevance_cache = HashMap::new();
     for level in 0..depth.min(6) {
         let mut onward = Vec::new();
         for current in &frontier {
@@ -169,7 +217,9 @@ pub(crate) fn trace_ranked(
             };
             let mut candidates: Vec<_> = neighbors
                 .iter()
-                .filter_map(|node| step(current, node, &intent, level, &cosine))
+                .filter_map(|node| {
+                    step(current, node, &intent, level, &cosine, &mut relevance_cache)
+                })
                 .collect();
             rank(&mut candidates);
             // Give at most one alternative per destination file to a single beam expansion.
@@ -178,20 +228,30 @@ pub(crate) fn trace_ranked(
                 candidates
                     .into_iter()
                     .filter(|choice| {
-                        choice
-                            .files
-                            .last()
-                            .is_some_and(|file| destinations.insert(file.clone()))
+                        choice.files.last().is_some_and(|file| {
+                            let kind = choice
+                                .hops
+                                .last()
+                                .map(|hop| edge_kind(&hop.kind))
+                                .unwrap_or_default();
+                            destinations.insert((file.clone(), kind.to_owned()))
+                        })
                     })
-                    .take(3),
+                    .take(4),
             );
         }
         rank(&mut onward);
         let mut file_counts = HashMap::new();
+        let mut root_counts = HashMap::new();
         onward.retain(|choice| {
-            let count = file_counts.entry(choice.files.last().cloned()).or_insert(0);
-            *count += 1;
-            *count <= 2
+            let file = file_counts.entry(choice.files.last().cloned()).or_insert(0);
+            let root = root_counts.entry(choice.root.clone()).or_insert(0);
+            if *file >= 2 || *root >= 3 {
+                return false;
+            }
+            *file += 1;
+            *root += 1;
+            true
         });
         onward.truncate(BEAM);
         if onward.is_empty() {
@@ -363,6 +423,26 @@ fn roots(
     Ok(roots)
 }
 
+/// Edge kinds admitted by the evidence walker.
+pub fn supported_hop(kind: &str) -> bool {
+    hop_weight(edge_kind(kind)).is_some()
+}
+
+fn hop_weight(kind: &str) -> Option<f64> {
+    Some(match kind {
+        "serves" => 5.5,
+        "translates" => 5.2,
+        "calls" => 3.4,
+        "implements" | "expands" => 2.8,
+        "reads" | "writes" => 3.0,
+        "part_of" | "references" | "configures" | "declared_in" | "serializes" | "deserializes"
+        | "projects" => 1.9,
+        "imports" | "documents" => 1.1,
+        "defines" => 0.6,
+        _ => return None,
+    })
+}
+
 /// Keep only real neighbors and contextually justified contract transitions.
 fn step(
     current: &Walk,
@@ -370,25 +450,24 @@ fn step(
     intent: &Intent,
     level: usize,
     cosine: &impl Fn(i64) -> Option<f64>,
+    relevance_cache: &mut HashMap<i64, usize>,
 ) -> Option<Walk> {
     if current.visited.contains(&node.node) || node.test || !walk_target(node) {
         return None;
     }
     let edge = node.item.edge.trim_start_matches('←');
     let typ = edge_kind(edge);
-    let mut weight = match typ {
-        "serves" => 5.5,
-        "translates" => 5.2,
-        "calls" => 3.4,
-        "implements" | "expands" => 2.8,
-        "reads" | "writes" => 3.0,
-        "part_of" | "references" | "configures" | "declared_in" => 1.9,
-        "imports" | "documents" => 1.1,
-        "defines" => 0.6,
-        _ => return None,
-    };
+    let mut weight = hop_weight(typ)?;
+    if node.item.kind == "file"
+        && matches!(typ, "defines" | "imports" | "references")
+        && !intent.imports
+    {
+        return None;
+    }
     let title = semantic_title(&node.item.reference, &node.item.title);
-    let relevance = intent.overlap(title) * 2 + intent.overlap(&node.body);
+    let relevance = *relevance_cache
+        .entry(node.node)
+        .or_insert_with(|| intent.overlap(title) * 2 + intent.overlap(&node.body));
     let isolated = node
         .item
         .evidence
@@ -541,6 +620,20 @@ fn evidence_site(evidence: &str, file: &str) -> Option<Lines> {
     range[..end].parse().ok()
 }
 
+/// Extract the coordinates already recorded by the edge, so a copied chain
+/// can pack the dispatch line as well as the enclosing declarations.
+pub fn proof_sites(evidence: &str) -> impl Iterator<Item = &str> {
+    static SITE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"[A-Za-z0-9_.-]+@(?:origin/main|[0-9a-f]{7,64}):[^\s:<>⟨⟩\[\]|]+:[0-9]+(?:-[0-9]+)?",
+        )
+        .unwrap_or_else(|error| panic!("checked evidence-site pattern: {error}"))
+    });
+    SITE.find_iter(evidence)
+        .map(|site| site.as_str())
+        .filter(|value| FileRef::parse(value).is_ok())
+}
+
 fn file_of(reference: &str) -> String {
     FileRef::parse(reference).map_or_else(
         |_| reference.into(),
@@ -568,6 +661,7 @@ struct Intent {
     topics: BTreeSet<String>,
     surface: BTreeSet<String>,
     incoming: bool,
+    imports: bool,
 }
 
 impl Intent {
@@ -589,10 +683,16 @@ impl Intent {
         ]
         .iter()
         .any(|pattern| lower.contains(pattern));
+        let provenance = lower.starts_with("where ")
+            && ["come from", "comes from", "originate", "defined"]
+                .iter()
+                .any(|term| lower.contains(term));
+        let imports = lower.contains("import") || lower.contains("module");
         Self {
             topics,
             surface,
-            incoming,
+            incoming: incoming || provenance,
+            imports,
         }
     }
 

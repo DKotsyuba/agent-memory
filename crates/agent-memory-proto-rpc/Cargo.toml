@@ -11,6 +11,7 @@ agent-memory-core = { path = "../agent-memory-core" }
 regex.workspace = true
 tree-sitter.workspace = true
 tree-sitter-rust.workspace = true
+tree-sitter-typescript.workspace = true
 
 [lints]
 workspace = true
