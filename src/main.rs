@@ -79,6 +79,12 @@ enum Operation {
         /// Return flat seeds without a related block.
         #[arg(long)]
         no_graph: bool,
+        /// Distinct subquery retrieved in the same call and reserved one seed (up to 3).
+        #[arg(long = "facet", conflicts_with = "stdin")]
+        facets: Vec<String>,
+        /// Print the answer-ready evidence page that MCP search returns.
+        #[arg(long, conflicts_with = "stdin")]
+        evidence: bool,
     },
     /// Show full committed source or the indexed prose for a search reference.
     Show {
@@ -181,6 +187,9 @@ struct QueryResult {
     related: Vec<graph::Related>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     chains: Vec<graph::Chain>,
+    /// Index into `hits` of each requested facet's reserved seed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    facets: Vec<Option<usize>>,
 }
 
 /// Dispatch the CLI and handle errors at the terminal boundary.
@@ -296,7 +305,14 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             bm25,
             graph: _,
             no_graph,
+            facets,
+            evidence,
         } => {
+            ensure!(
+                facets.len() <= agent_memory_mcp::MAX_FACETS,
+                "use at most {} facets",
+                agent_memory_mcp::MAX_FACETS
+            );
             let client = registry::embedder(&embedding.provider, &redactor, bm25);
             let mut conn = store::readable(&workspace.db)?;
             let db_snapshot = conn.transaction()?;
@@ -314,13 +330,44 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                     out.flush()?;
                 }
             } else {
-                let result = run_query(
-                    &mut search,
-                    query.as_deref().context("missing search query")?,
-                    limit as usize,
-                    !no_graph,
-                )?;
-                out.write_all(presentation::search(&result, false)?.as_bytes())?;
+                let query = query.as_deref().context("missing search query")?;
+                let facets: Vec<_> = facets
+                    .into_iter()
+                    .map(|query| search::Facet {
+                        query,
+                        ..search::Facet::default()
+                    })
+                    .collect();
+                let result =
+                    run_faceted_query(&mut search, query, &facets, limit as usize, !no_graph)?;
+                if evidence {
+                    let redacted: Vec<_> = facets
+                        .iter()
+                        .map(|facet| redactor.text(&facet.query))
+                        .collect();
+                    let views: Vec<_> = redacted
+                        .iter()
+                        .map(|query| presentation::FacetView {
+                            query,
+                            repo: None,
+                            symbol: None,
+                        })
+                        .collect();
+                    let mut blobs = SourceCache::default();
+                    let page = presentation::evidence_search(
+                        &db_snapshot,
+                        &result,
+                        &views,
+                        &redactor.text(query),
+                        search.labels(),
+                        &mut |refs| {
+                            load_sources(&workspace, &db_snapshot, &redactor, refs, &mut blobs)
+                        },
+                    )?;
+                    out.write_all(page.as_bytes())?;
+                } else {
+                    out.write_all(presentation::search(&result, false)?.as_bytes())?;
+                }
             }
         }
         Operation::Eval { dataset, bm25 } => {
@@ -380,6 +427,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                     full,
                     range,
                     compact: false,
+                    links: LinkMode::Verbose,
                 },
             )?;
         }
@@ -403,6 +451,18 @@ struct ShowOptions<'a> {
     full: bool,
     range: Option<Lines>,
     compact: bool,
+    links: LinkMode,
+}
+
+/// Graph navigation printed after shown source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkMode {
+    /// Every link with its proof, the CLI default.
+    Verbose,
+    /// At most three navigable links, the MCP default in every mode.
+    Compact,
+    /// One line per link grouped by edge, requested with MCP `links`.
+    Listed,
 }
 
 fn render_show(
@@ -417,7 +477,10 @@ fn render_show(
         full,
         range,
         compact,
+        links: mode,
     } = options;
+    // MCP numbers full file reads so every line stays citable across pages.
+    let numbered = mode != LinkMode::Verbose;
     let copied = agent_memory_core::reference::normalize_copy(reference);
     let reference = copied.as_ref();
     ensure!(reference.len() <= 8192, "reference exceeds size limit");
@@ -479,10 +542,16 @@ fn render_show(
             } else {
                 query
             };
-        if compact {
+        if compact || numbered {
             writeln!(out, "{}", labels.canonical(&reference))?;
         }
-        write_show_source(out, &body, focused_query, bounds, full, compact)?;
+        if numbered && !compact && full && bounds.is_none() && focused_query.is_none() {
+            for (i, line) in body.lines().enumerate() {
+                writeln!(out, "{:>5}  {line}", i + 1)?;
+            }
+        } else {
+            write_show_source(out, &body, focused_query, bounds, full, compact)?;
+        }
         if let Some(conn) = index {
             let rev: Option<String> = if parsed.rev == "origin/main" {
                 conn.query_row("SELECT rev FROM nodes WHERE repo=? AND path=? AND kind='file' ORDER BY id LIMIT 1",
@@ -501,18 +570,18 @@ fn render_show(
                 .as_ref()
                 .map(|(repo, rev, path)| (*repo, rev.as_str(), *path)),
         )?;
-        if let Some(parent) = links.parent.filter(|_| !compact) {
-            writeln!(out, "\nParent {}", labels.display(&parent))?;
-        }
-        if compact {
+        if mode == LinkMode::Compact || (compact && mode == LinkMode::Verbose) {
             return presentation::show_navigation(out, &labels, links.links, links.unresolved);
+        }
+        if let Some(parent) = links.parent {
+            writeln!(out, "\nParent {}", labels.display(&parent))?;
         }
         for link in &mut links.links {
             display_link(&labels, link);
         }
         if !links.links.is_empty() {
             writeln!(out, "\nLinks")?;
-            if query.is_some() {
+            if query.is_some() || mode == LinkMode::Listed {
                 write_query_links(out, &links.links)?;
             } else {
                 for link in &links.links {
@@ -573,8 +642,20 @@ fn run_query(
     limit: usize,
     expand: bool,
 ) -> Result<QueryResult> {
+    run_faceted_query(search, query, &[], limit, expand)
+}
+
+/// Time faceted seeds and optional graph expansion over all of them as one operation.
+fn run_faceted_query(
+    search: &mut search::Search<'_>,
+    query: &str,
+    facets: &[search::Facet],
+    limit: usize,
+    expand: bool,
+) -> Result<QueryResult> {
     let started = Instant::now();
-    let mut hits = search.query_with_graph(query, limit, expand)?;
+    let search::FacetedHits { mut hits, facets } =
+        search.query_faceted(query, facets, limit, expand)?;
     let mut related = if expand {
         search.related(query, &hits, limit.min(10))?
     } else {
@@ -605,6 +686,7 @@ fn run_query(
         hits,
         related,
         chains,
+        facets,
     })
 }
 
@@ -664,6 +746,34 @@ fn pack_sources(
         }
     }
     Ok(result)
+}
+
+/// Load answer-page sources in one batch, falling back to one read per ref so a single
+/// unreadable ref cannot fail the whole page.
+fn load_sources(
+    workspace: &config::Workspace,
+    conn: &rusqlite::Connection,
+    redactor: &Redactor,
+    references: &[String],
+    blobs: &mut SourceCache,
+) -> Result<Vec<Option<graph::EvidenceSource>>> {
+    if let Ok(sources) = evidence_sources_cached(workspace, conn, redactor, references, blobs) {
+        return Ok(sources.into_iter().map(Some).collect());
+    }
+    Ok(references
+        .iter()
+        .map(|reference| {
+            evidence_sources_cached(
+                workspace,
+                conn,
+                redactor,
+                std::slice::from_ref(reference),
+                blobs,
+            )
+            .ok()
+            .and_then(|mut sources| sources.pop())
+        })
+        .collect())
 }
 
 /// Load committed or archived text for a pack ref without reading a worktree file.

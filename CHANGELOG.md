@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.6.0
+
+- Retrieve up to three search facets in the same call and reserve a seed for each. Collapse overlapping spans and older revisions of one declaration into the current copy.
+- Make the first search answer-ready: numbered lines for the best distinct refs and facets, the constants and guard callees they use, a bridging path with its call site, and a footer naming shown and missing evidence with the smallest follow-up.
+- Keep show links compact in every mode, with full ranges as numbered pages and all links on request. Packs skip already-seen spans, separate substantive from lexical-only coverage, prefer declarations, guards and constants to comments, and start single-ref pages at 3 KiB.
+- Evaluate the answer page's line coverage, size and fresh latency.
+
 ## 0.5.0
 
 - Lead MCP search with numbered evidence and suggest one copyable multi-ref pack.

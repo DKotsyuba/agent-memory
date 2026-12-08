@@ -175,6 +175,90 @@ pub fn evidence_dependencies(
     Ok(output)
 }
 
+/// A constant or callee declaration referenced from an evidence source.
+#[derive(Debug, Clone)]
+pub struct Definition {
+    /// Index of the referring ref in the supplied list.
+    pub from: usize,
+    /// Exact declaration ref.
+    pub reference: String,
+    /// Declared identifier without its path or kind suffix.
+    pub name: String,
+    /// `references` for a constant or `calls` for a callee.
+    pub edge: String,
+    /// Referring line recorded by the graph edge, when the edge carries coordinates.
+    pub site: Option<Lines>,
+}
+
+/// List the non-test constants and functions that each ref verifiably references or calls,
+/// with the referring site, so a caller can attach the definitions its evidence relies on.
+pub fn evidence_definitions(conn: &Connection, refs: &[&str]) -> Result<Vec<Definition>> {
+    let mut output = Vec::new();
+    for (from, reference) in refs.iter().enumerate().take(8) {
+        let Some(node) = locate(conn, reference)? else {
+            continue;
+        };
+        let file = file_of(reference);
+        for row in neighbors(None, conn, node, reference, 96)? {
+            let item = &row.item;
+            let title = semantic_title(&item.reference, &item.title);
+            let constant = item.edge == "references" && title.ends_with("(constant)");
+            let callee = item.edge == "calls"
+                && (title.ends_with("(function)") || title.ends_with("(method)"));
+            if !(constant || callee) || row.test || FileRef::parse(&item.reference).is_err() {
+                continue;
+            }
+            let declared = title.rsplit_once(" (").map_or(title, |(name, _)| name);
+            let name = declared
+                .rsplit(['.', ':', ' '])
+                .next()
+                .unwrap_or(declared)
+                .trim();
+            if name.is_empty() {
+                continue;
+            }
+            output.push(Definition {
+                from,
+                reference: item.reference.clone(),
+                name: name.to_owned(),
+                edge: item.edge.clone(),
+                site: evidence_site(&item.evidence, &file),
+            });
+        }
+    }
+    Ok(output)
+}
+
+/// Resolve an identifier used in a source ref to the constant declared under that name in
+/// the same file, or to the only such constant in the same repository snapshot.
+pub fn constant_declaration(
+    conn: &Connection,
+    reference: &str,
+    name: &str,
+) -> Result<Option<String>> {
+    let Ok(file) = FileRef::parse(reference) else {
+        return Ok(None);
+    };
+    let rows = conn
+        .prepare_cached(
+            // The unary plus keeps the planner on the selective symbol-name index.
+            "SELECT ref,path FROM nodes WHERE symbol_key=?1 AND +kind='symbol' AND repo=?2 AND rev=?3
+             AND title LIKE '%(constant)' ORDER BY ref LIMIT 8",
+        )?
+        .query_map(params![name, file.repo, file.rev], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if let Some((found, _)) = rows.iter().find(|(_, path)| path == file.path) {
+        return Ok(Some(found.clone()));
+    }
+    Ok(if rows.len() == 1 {
+        rows.into_iter().next().map(|(found, _)| found)
+    } else {
+        None
+    })
+}
+
 /// Resolve caller-selected graph roots for evidence diagnostics.
 pub fn trace_roots(conn: &Connection, refs: &[&str]) -> Result<Vec<i64>> {
     refs.iter()

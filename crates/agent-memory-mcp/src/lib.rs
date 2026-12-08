@@ -31,6 +31,8 @@ pub const MAX_TEXT: usize = agent_mcp_presentation::MAX_TEXT_BYTES;
 
 /// Default budget for a focused multi-source evidence page.
 pub const DEFAULT_PACK_BYTES: usize = 6 * 1024;
+/// Default first-page budget when a pack names a single ref.
+pub const SINGLE_PACK_BYTES: usize = 3 * 1024;
 
 /// Index selection by configured workspace name or caller directory.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -39,6 +41,58 @@ pub struct Selection {
     pub workspace: Option<String>,
     /// Absolute caller working directory, if known.
     pub cwd: Option<PathBuf>,
+}
+
+/// Maximum facets accepted by one search.
+pub const MAX_FACETS: usize = 3;
+
+/// One distinct aspect of a search question, retrieved in the same call.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(from = "FacetInput")]
+pub struct Facet {
+    /// Short subquery naming a component, producer, consumer or behavior.
+    pub query: String,
+    /// Repository expected to hold the evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Exact identifier expected in the evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+}
+
+/// Accept a bare subquery string or an object with optional hints.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FacetInput {
+    Text(String),
+    Spec {
+        query: String,
+        #[serde(default)]
+        repo: Option<String>,
+        #[serde(default)]
+        symbol: Option<String>,
+    },
+}
+
+impl From<FacetInput> for Facet {
+    fn from(input: FacetInput) -> Self {
+        match input {
+            FacetInput::Text(query) => Self {
+                query,
+                repo: None,
+                symbol: None,
+            },
+            FacetInput::Spec {
+                query,
+                repo,
+                symbol,
+            } => Self {
+                query,
+                repo,
+                symbol,
+            },
+        }
+    }
 }
 
 /// Search options shared by MCP and the socket API.
@@ -50,6 +104,9 @@ pub struct SearchArgs {
     pub k: Option<u32>,
     /// Omit to include related results and chains.
     pub graph: Option<bool>,
+    /// Up to three distinct subqueries, each reserved one seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facets: Option<Vec<Facet>>,
 }
 /// Exact evidence lookup.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -58,8 +115,11 @@ pub struct ShowArgs {
     pub reference: String,
     /// Select query-focused evidence.
     pub query: Option<String>,
-    /// Use the full file as the scope when a query is present, or show it page by page.
+    /// Show the complete requested range page by page, or search it fully with a query.
     pub full: Option<bool>,
+    /// List all graph links instead of at most three navigable ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<bool>,
 }
 /// Query-focused evidence across several references.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -70,6 +130,9 @@ pub struct PackArgs {
     pub query: String,
     /// Text byte budget. Larger requests are capped to the MCP limit and continued.
     pub budget: Option<u64>,
+    /// Refs with line ranges already displayed. Matching lines are skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<Vec<String>>,
 }
 /// Typed graph walk rooted in one reference.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -192,6 +255,8 @@ pub enum ResidentError {
     References,
     /// Invalid query. Provide text of at most 4096 UTF-8 bytes and use a nonempty query for search or pack.
     Query,
+    /// Invalid facets. Provide at most 3 short subqueries with optional repo and symbol hints.
+    Facets,
     /// Invalid k. Choose an integer from 1 through 20.
     Limit,
     /// Invalid depth. Choose an integer from 1 through 6.
@@ -224,6 +289,7 @@ impl ResidentError {
             Self::Reference,
             Self::References,
             Self::Query,
+            Self::Facets,
             Self::Limit,
             Self::Depth,
             Self::Budget,
@@ -270,6 +336,10 @@ impl ResidentError {
             Self::Query => (
                 "invalid_query",
                 "Invalid query. Provide text of at most 4096 UTF-8 bytes and use a nonempty query for search or pack.",
+            ),
+            Self::Facets => (
+                "invalid_facets",
+                "Invalid facets. Provide at most 3 short subqueries (1–256 bytes each) as strings or {query, repo, symbol} objects.",
             ),
             Self::Limit => (
                 "invalid_k",
@@ -473,6 +543,24 @@ impl Memory {
     }
 }
 
+/// Check one facet's wire shape: a string or an object with a string query and optional
+/// string hints.
+fn valid_facet(item: &serde_json::Value) -> bool {
+    match item {
+        serde_json::Value::String(_) => true,
+        serde_json::Value::Object(fields) => {
+            fields
+                .get("query")
+                .is_some_and(serde_json::Value::is_string)
+                && fields.iter().all(|(name, value)| {
+                    matches!(name.as_str(), "query" | "repo" | "symbol")
+                        && (value.is_string() || (name != "query" && value.is_null()))
+                })
+        }
+        _ => false,
+    }
+}
+
 /// Construct the common selection schema and method-specific properties.
 fn definition(
     name: &'static str,
@@ -505,26 +593,28 @@ impl ServerHandler for Memory {
         Ok(ListToolsResult::with_all_items(vec![
             definition(
                 "memory_search",
-                "Find evidence (5 hits by default). Read inline lines first, then pack multiple refs in one call.",
+                "Start with the whole question and add up to 3 facets naming its distinct parts (component, producer/consumer, exact symbol; optional repo/symbol hints). One call returns numbered source lines for the best refs plus referenced constant and callee definitions: answer from them. Search again only for a facet reported missing.",
                 &["query"],
                 json!({
-                    "query":{"type":"string"}, "k":{"type":"integer","minimum":1,"maximum":20,"default":5}, "graph":{"type":"boolean","default":true}
+                    "query":{"type":"string"}, "k":{"type":"integer","minimum":1,"maximum":20,"default":5}, "graph":{"type":"boolean","default":true},
+                    "facets":{"type":"array","maxItems":MAX_FACETS,"items":{"anyOf":[{"type":"string"},{"type":"object","properties":{"query":{"type":"string"},"repo":{"type":"string"},"symbol":{"type":"string"}},"required":["query"]}]}}
                 }),
             ),
             definition(
                 "memory_show",
-                "Read one ref or exact line range. Omit full for focused evidence. Full with query searches the full requested range.",
+                "Read one ref. Default: focused evidence. full: the complete requested range (paged), or with query all matches in it. links: list graph links.",
                 &["reference"],
                 json!({
-                    "reference":{"type":"string"}, "query":{"type":"string"}, "full":{"type":"boolean","default":false}
+                    "reference":{"type":"string"}, "query":{"type":"string"}, "full":{"type":"boolean","default":false}, "links":{"type":"boolean","default":false}
                 }),
             ),
             definition(
                 "memory_pack",
-                "Read several refs at once. Budget is in bytes, defaults to 6144, and is capped at 8192. Repeat next_arguments as returned.",
+                "Batch all outstanding refs in one call. seen: ranges already shown, skipped. Budget bytes default 6144 (3072 for one ref), capped at 8192; repeat next_arguments to continue.",
                 &["refs", "query"],
                 json!({
-                    "refs":{"type":"array","items":{"type":"string"}}, "query":{"type":"string"}, "budget":{"type":"integer","minimum":128,"default":DEFAULT_PACK_BYTES}
+                    "refs":{"type":"array","items":{"type":"string"}}, "query":{"type":"string"}, "budget":{"type":"integer","minimum":128,"default":DEFAULT_PACK_BYTES},
+                    "seen":{"type":"array","items":{"type":"string"}}
                 }),
             ),
             definition(
@@ -559,7 +649,13 @@ impl ServerHandler for Memory {
             ("reference", "string"),
             ("full", "boolean"),
             ("graph", "boolean"),
+            ("links", "boolean"),
             ("refs", "array of strings"),
+            ("seen", "array of strings"),
+            (
+                "facets",
+                "list of at most 3 strings or {query, repo, symbol} objects",
+            ),
             ("k", "nonnegative integer"),
             ("budget", "nonnegative integer"),
             ("depth", "nonnegative integer"),
@@ -573,6 +669,9 @@ impl ServerHandler for Memory {
                 "array of strings" => value
                     .as_array()
                     .is_some_and(|values| values.iter().all(serde_json::Value::is_string)),
+                _ if field == "facets" => value.as_array().is_some_and(|items| {
+                    items.len() <= MAX_FACETS && items.iter().all(valid_facet)
+                }),
                 _ if field == "budget" => value.as_u64().is_some(),
                 _ => value.as_u64().is_some_and(|n| u32::try_from(n).is_ok()),
             };
@@ -628,7 +727,7 @@ impl ServerHandler for Memory {
 
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Read-only agent-memory. Select a workspace explicitly when you have multiple roots.",
+            "Read-only agent-memory. Select a workspace explicitly when you have multiple roots. Search once with the whole question and its distinct facets, answer from the shown lines, batch outstanding refs in one pack, and search again only for a missing facet.",
         )
     }
 }
@@ -640,4 +739,33 @@ pub async fn serve(backend: Backend, cwd: PathBuf) -> Result<()> {
         .await?;
     server.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Facets accept a bare string or an object with hints, and reject other shapes.
+    #[test]
+    fn facet_wire_shapes() -> Result<()> {
+        let args: SearchArgs = serde_json::from_value(serde_json::json!({
+            "query": "Why does the pool stall?",
+            "facets": ["stall threshold", {"query": "outbox tick", "repo": "agent-pool"}]
+        }))?;
+        let facets = args.facets.unwrap_or_default();
+        assert_eq!(facets[0].query, "stall threshold");
+        assert_eq!(facets[1].repo.as_deref(), Some("agent-pool"));
+        assert!(valid_facet(
+            &serde_json::json!({"query": "x", "symbol": "LIMIT"})
+        ));
+        assert!(!valid_facet(&serde_json::json!({"repo": "agent-pool"})));
+        assert!(!valid_facet(&serde_json::json!({"query": "x", "extra": 1})));
+        assert!(!valid_facet(&serde_json::json!(3)));
+        let round_trip = serde_json::to_value(&facets[1])?;
+        assert_eq!(
+            round_trip,
+            serde_json::json!({"query": "outbox tick", "repo": "agent-pool"})
+        );
+        Ok(())
+    }
 }

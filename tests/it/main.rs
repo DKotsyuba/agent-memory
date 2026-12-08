@@ -128,6 +128,62 @@ fn cli_uses_committed_workspace_sources() -> Result<()> {
     Ok(())
 }
 
+/// The answer page shows numbered evidence, the constant its guard uses, a reserved facet
+/// seed and the shown-evidence summary within the page budget.
+#[cfg(feature = "lang-rust")]
+#[test]
+fn answer_page_attaches_definitions_and_facets() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("watch");
+    let service = temp.path().join("service.toml");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(&service, "")?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='watch'\nversion='0.1.0'\n",
+    )?;
+    fs::write(root.join("src/lib.rs"), "pub mod notice;\npub mod stall;\n")?;
+    fs::write(
+        root.join("src/stall.rs"),
+        "/// Idle seconds before a chat counts as stalled.\nconst STALL_LIMIT: u64 = 1200;\n\n/// Reports whether an idle chat has stalled.\npub fn chat_stalled(idle: u64) -> bool {\n    if idle > STALL_LIMIT {\n        return true;\n    }\n    false\n}\n",
+    )?;
+    fs::write(
+        root.join("src/notice.rs"),
+        "/// Formats the automatic notice posted for a stalled chat.\npub fn notice_body(pool: &str, idle: u64) -> String {\n    format!(\"Automatic notice. {pool} idle for {idle} seconds.\")\n}\n",
+    )?;
+    git(&root, &["init", "-b", "main"])?;
+    git(&root, &["add", "."])?;
+    git(&root, &["commit", "-m", "Add stall fixture"])?;
+    git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    let memory = || {
+        let mut command = Command::new(BIN);
+        command
+            .current_dir(&root)
+            .arg("--service-config")
+            .arg(&service);
+        command
+    };
+    execute(memory().arg("init"))?;
+    execute(memory().args(["build", "--bm25"]))?;
+    let page = String::from_utf8(
+        execute(memory().args([
+            "search",
+            "--bm25",
+            "--evidence",
+            "when does a chat count as stalled",
+            "--facet",
+            "automatic notice body",
+        ]))?
+        .stdout,
+    )?;
+    assert!(page.contains("if idle > STALL_LIMIT"), "{page}");
+    assert!(page.contains("const STALL_LIMIT: u64 = 1200;"), "{page}");
+    assert!(page.contains("[facet 1]"), "{page}");
+    assert!(page.contains("Already shown:"), "{page}");
+    assert!(page.len() <= 4608, "{page}");
+    Ok(())
+}
+
 /// Resolve cross-repo Cargo and Go bindings, frontend edges, and keep graph expansion separate.
 #[cfg(all(
     feature = "lang-rust",
@@ -734,6 +790,19 @@ fn mcp_evidence_honors_budgets_ranges_and_typed_errors() -> Result<()> {
     assert!(ranged.contains("155  explicit end"));
     assert!(!ranged.contains("149  intro 149"));
     assert!(!ranged.contains("156  pagination"));
+    assert!(!ranged.contains("\nLinks"));
+    let whole = read(tool("memory_show", json!({"reference":file,"full":true}))?)?;
+    assert!(whole.contains("    1  intro 1\n"));
+    let faceted = read(tool(
+        "memory_search",
+        json!({"query":"relevant marker","facets":["explicit start",{"query":"trailing evidence","symbol":"trailing"}]}),
+    )?)?;
+    assert!(faceted.contains("[facet"), "{faceted}");
+    let skipped = read(tool(
+        "memory_pack",
+        json!({"refs":[file],"query":"explicit start","seen":[format!("{file}:150-155")]}),
+    )?)?;
+    assert!(!skipped.contains("150  explicit start"), "{skipped}");
 
     let mut args = json!({"refs":[file],"query":"pagination","budget":12000});
     let mut previous = String::new();
@@ -783,6 +852,11 @@ fn mcp_evidence_honors_budgets_ranges_and_typed_errors() -> Result<()> {
             "memory_status",
             json!({"workspace":"does-not-exist"}),
             "Unknown workspace",
+        ),
+        (
+            "memory_search",
+            json!({"query":"marker","facets":[" "]}),
+            "Invalid facets",
         ),
     ] {
         let failure = tool(name, args)?;

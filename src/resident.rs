@@ -915,6 +915,26 @@ fn render<'a>(
             let k = args.k.unwrap_or(5);
             ensure!((1..=20).contains(&k), ResidentError::Limit);
             validate_query(&args.query, true)?;
+            let requested = args.facets.unwrap_or_default();
+            validate_facets(&requested)?;
+            let facets: Vec<_> = requested
+                .iter()
+                .map(|facet| agent_memory_core::search::Facet {
+                    query: facet.query.trim().to_owned(),
+                    repo: facet
+                        .repo
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|repo| !repo.is_empty())
+                        .map(str::to_owned),
+                    symbol: facet
+                        .symbol
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|symbol| !symbol.is_empty())
+                        .map(str::to_owned),
+                })
+                .collect();
             if search.is_none() {
                 *search = Some(Search::with_query_cache(
                     conn,
@@ -924,19 +944,46 @@ fn render<'a>(
                 )?);
             }
             let search = search.as_mut().context("search session unavailable")?;
-            let result =
-                crate::run_query(search, &args.query, k as usize, args.graph.unwrap_or(true))?;
+            let result = crate::run_faceted_query(
+                search,
+                &args.query,
+                &facets,
+                k as usize,
+                args.graph.unwrap_or(true),
+            )?;
             if search.degraded() {
                 writeln!(
                     text,
                     "Lexical fallback. The query embedding was unavailable."
                 )?;
             }
+            let redacted: Vec<_> = facets
+                .iter()
+                .map(|facet| {
+                    (
+                        redactor.text(&facet.query),
+                        facet.repo.as_deref().map(|repo| redactor.text(repo)),
+                        facet.symbol.as_deref().map(|symbol| redactor.text(symbol)),
+                    )
+                })
+                .collect();
+            let views: Vec<_> = redacted
+                .iter()
+                .map(|(query, repo, symbol)| crate::presentation::FacetView {
+                    query,
+                    repo: repo.as_deref(),
+                    symbol: symbol.as_deref(),
+                })
+                .collect();
+            let blobs = backend.blobs;
             text.extend_from_slice(
                 crate::presentation::evidence_search(
+                    conn,
                     &result,
+                    &views,
                     &redactor.text(&args.query),
                     search.labels(),
+                    &mut |refs| crate::load_sources(workspace, conn, redactor, refs, blobs),
                 )?
                 .as_bytes(),
             );
@@ -969,6 +1016,11 @@ fn render<'a>(
                     full,
                     range,
                     compact: !full,
+                    links: if args.links.unwrap_or(false) {
+                        crate::LinkMode::Listed
+                    } else {
+                        crate::LinkMode::Compact
+                    },
                 },
             )
             .context(ResidentError::Reference)?;
@@ -997,13 +1049,21 @@ fn render<'a>(
                 ResidentError::References
             );
             validate_query(&args.query, true)?;
-            let ceiling = MAX_TEXT as u64;
-            let budget = args
-                .budget
-                .unwrap_or(agent_memory_mcp::DEFAULT_PACK_BYTES as u64)
-                .min(ceiling) as usize;
-            ensure!(budget >= 128, ResidentError::Budget);
+            let seen = args.seen.unwrap_or_default();
+            ensure!(
+                seen.len() <= 48 && seen.iter().all(|span| span.len() <= 8192),
+                ResidentError::References
+            );
             let refs = crate::pack_reference_order(&args.refs);
+            // A single-ref read starts smaller and continues on request.
+            let default = if refs.len() == 1 {
+                agent_memory_mcp::SINGLE_PACK_BYTES
+            } else {
+                agent_memory_mcp::DEFAULT_PACK_BYTES
+            };
+            let ceiling = MAX_TEXT as u64;
+            let budget = args.budget.unwrap_or(default as u64).min(ceiling) as usize;
+            ensure!(budget >= 128, ResidentError::Budget);
             ensure!(!refs.is_empty(), ResidentError::References);
             let refs: Vec<_> = refs
                 .into_iter()
@@ -1016,13 +1076,16 @@ fn render<'a>(
             let sources =
                 crate::evidence_sources_cached(workspace, conn, redactor, &refs, backend.blobs)
                     .context(ResidentError::References)?;
-            let page = graph::evidence_pack_prioritized(
+            let page = graph::evidence_pack_with(
                 conn,
                 &sources,
                 &query,
-                budget,
-                explicit,
-                request.cursor.as_deref(),
+                graph::PackOptions {
+                    budget,
+                    explicit,
+                    cursor: request.cursor.as_deref(),
+                    seen: &seen,
+                },
             )
             .map_err(|error| {
                 if error.is::<graph::PackCursorError>() {
@@ -1054,6 +1117,25 @@ fn validate_reference(reference: &str) -> Result<()> {
     ensure!(
         !reference.trim().is_empty() && reference.len() <= 8192,
         ResidentError::Reference
+    );
+    Ok(())
+}
+
+/// Accept at most three short facets with bounded hints.
+fn validate_facets(facets: &[agent_memory_mcp::Facet]) -> Result<()> {
+    ensure!(
+        facets.len() <= agent_memory_mcp::MAX_FACETS
+            && facets.iter().all(|facet| {
+                let query = facet.query.trim();
+                !query.is_empty()
+                    && query.len() <= 256
+                    && facet.repo.as_deref().is_none_or(|repo| repo.len() <= 128)
+                    && facet
+                        .symbol
+                        .as_deref()
+                        .is_none_or(|symbol| symbol.len() <= 128)
+            }),
+        ResidentError::Facets
     );
     Ok(())
 }

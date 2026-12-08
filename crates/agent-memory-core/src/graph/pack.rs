@@ -1,15 +1,111 @@
 //! Shared-budget evidence windows with deterministic continuation.
 
 use anyhow::{Result, ensure};
+use regex::Regex;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fmt::Write as _,
+    sync::LazyLock,
 };
 
 use super::{chains::locate, view::words};
 use crate::reference::{FileRef, Labels, Lines};
+
+/// Leading modifiers and keywords of a declaration line across the indexed languages.
+static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*(?:(?:pub(?:\([^)]*\))?|export|default|async|unsafe|extern|readonly|private|protected|public|abstract|override)\s+)*(?:const|static|let|var|fn|function|def|class|struct|enum|type|interface|trait|impl|func)\b",
+    )
+    .unwrap_or_else(|error| panic!("checked declaration pattern: {error}"))
+});
+
+/// A named constant whose value is usually decisive evidence.
+static CONSTANT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s*(?:(?:pub(?:\([^)]*\))?|export)\s+)?(?:const|static)\s+(?:mut\s+)?[A-Z][A-Z0-9_]+\b|^[A-Z][A-Z0-9_]{2,}\s*(?::[^=]*)?=",
+    )
+    .unwrap_or_else(|error| panic!("checked constant pattern: {error}"))
+});
+
+/// Module imports name a symbol without showing its behavior.
+static IMPORT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?:pub\s+)?(?:use\s|import\s|from\s+\S+\s+import\s|#include\b)|require\(")
+        .unwrap_or_else(|error| panic!("checked import pattern: {error}"))
+});
+
+/// Recognize source paths whose comment syntax and declarations can be classified.
+pub(crate) fn code_path(path: &str) -> bool {
+    let extension = path
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        extension.as_str(),
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "py"
+            | "go"
+            | "css"
+            | "scss"
+            | "html"
+            | "sql"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "sh"
+            | "c"
+            | "h"
+    )
+}
+
+/// A code line that only carries commentary, where a query term is weaker evidence than code.
+pub(crate) fn comment_line(line: &str) -> bool {
+    let text = line.trim_start();
+    text.starts_with("//")
+        || text.starts_with("/*")
+        || text.starts_with("*/")
+        || text.starts_with("* ")
+        || text == "*"
+        || text.starts_with("# ")
+        || text == "#"
+        || text.starts_with("##")
+        || text.starts_with("-- ")
+        || text.starts_with("<!--")
+        || text.starts_with("\"\"\"")
+        || text.starts_with("'''")
+}
+
+/// Evidence class of one matched source line.
+#[derive(Clone, Copy, Default)]
+struct LineClass {
+    comment: bool,
+    import: bool,
+    declaration: bool,
+    constant: bool,
+}
+
+impl LineClass {
+    /// Classify code lines; prose and archived records keep a neutral class.
+    fn of(line: &str, code: bool) -> Self {
+        if !code {
+            return Self::default();
+        }
+        let comment = comment_line(line);
+        let declaration = !comment && DECLARATION.is_match(line);
+        Self {
+            comment,
+            import: !comment && IMPORT.is_match(line),
+            declaration,
+            constant: !comment && CONSTANT.is_match(line),
+        }
+    }
+}
 
 /// Committed or archived source and the selected ref's coordinates.
 pub struct EvidenceSource {
@@ -62,6 +158,44 @@ struct Window {
     lines: Lines,
     center: usize,
     score: f64,
+    /// Holds a code, data, guard or declaration match rather than only a comment or import.
+    substantive: bool,
+}
+
+/// Inputs that shape one evidence pack page.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PackOptions<'a> {
+    /// Text byte budget for the page, including the coverage summary.
+    pub budget: usize,
+    /// Number of leading sources the caller requested explicitly.
+    pub explicit: usize,
+    /// Continuation from an earlier page with identical inputs.
+    pub cursor: Option<&'a str>,
+    /// Refs with line ranges the caller already displayed. Their lines are skipped.
+    pub seen: &'a [String],
+}
+
+/// A ranked source window selected for a compact answer page.
+#[derive(Clone, Copy, Debug)]
+pub struct Excerpt {
+    /// Index of the source in the supplied slice.
+    pub source: usize,
+    /// One-based selected lines.
+    pub lines: Lines,
+    /// Highest-scoring line inside the window.
+    pub center: usize,
+    /// Query relevance of the best line, or zero for an unmatched fallback window.
+    pub score: f64,
+    /// The window holds code or data evidence rather than only a comment or import match.
+    pub substantive: bool,
+    /// Lines considered for this source after expanding narrow refs.
+    pub scope: Lines,
+}
+
+/// Candidate windows of one source and the scope they were drawn from.
+struct SourceWindows {
+    windows: Vec<Window>,
+    scope: Option<Lines>,
 }
 
 /// The continuation does not match the evidence inputs or a valid position.
@@ -84,7 +218,16 @@ pub fn evidence_pack(
     budget: usize,
     cursor: Option<&str>,
 ) -> Result<EvidencePage> {
-    evidence_pack_prioritized(conn, sources, query, budget, 0, cursor)
+    evidence_pack_with(
+        conn,
+        sources,
+        query,
+        PackOptions {
+            budget,
+            cursor,
+            ..PackOptions::default()
+        },
+    )
 }
 
 /// Allocate the first evidence page across explicit refs before spending on other windows.
@@ -96,10 +239,37 @@ pub fn evidence_pack_prioritized(
     explicit: usize,
     cursor: Option<&str>,
 ) -> Result<EvidencePage> {
+    evidence_pack_with(
+        conn,
+        sources,
+        query,
+        PackOptions {
+            budget,
+            explicit,
+            cursor,
+            seen: &[],
+        },
+    )
+}
+
+/// Pack ranked windows, give explicit refs first-page slots, skip lines the caller already
+/// saw, and summarize which requested refs carry substantive evidence on this page.
+pub fn evidence_pack_with(
+    conn: &Connection,
+    sources: &[EvidenceSource],
+    query: &str,
+    options: PackOptions<'_>,
+) -> Result<EvidencePage> {
+    let PackOptions {
+        budget,
+        explicit,
+        cursor,
+        seen,
+    } = options;
     let explicit = explicit.min(sources.len());
     let terms = words(query);
     let mut signature = Sha256::new();
-    signature.update(b"agent-memory/pack/v5\0");
+    signature.update(b"agent-memory/pack/v6\0");
     signature.update(budget.to_le_bytes());
     signature.update(explicit.to_le_bytes());
     signature.update(query.as_bytes());
@@ -107,6 +277,10 @@ pub fn evidence_pack_prioritized(
         signature.update([0]);
         signature.update(source.reference.as_bytes());
         signature.update(Sha256::digest(source.body.as_bytes()));
+    }
+    for span in seen {
+        signature.update([1]);
+        signature.update(span.as_bytes());
     }
     let signature = format!("{:x}", signature.finalize());
     let (offset, start) = if let Some(cursor) = cursor {
@@ -125,93 +299,8 @@ pub fn evidence_pack_prioritized(
     ensure!(budget >= 128, "evidence budget must be at least 128 bytes");
     let labels = Labels::from_snapshot(conn)?;
     let mut windows = Vec::new();
-    for (i, source) in sources.iter().enumerate() {
-        let rows: Vec<_> = source.body.lines().collect();
-        let pinned = labels.pin(&source.reference);
-        let scope = evidence_scope(conn, &pinned, source.range)?;
-        let lo = scope.map_or(1, |r| r.first).max(1);
-        let hi = scope.map_or(rows.len(), |r| r.last).min(rows.len());
-        if lo > hi {
-            continue;
-        }
-        let guards = guard_ranges(conn, &pinned)?;
-        let whole = scope.is_some() && hi - lo < 25;
-        let mut candidates = Vec::new();
-        for line in lo..=hi {
-            let text = rows[line - 1].to_lowercase();
-            let overlap = terms
-                .iter()
-                .filter(|term| text.contains(term.as_str()))
-                .count();
-            if overlap == 0 {
-                continue;
-            }
-            let important = [
-                "return", "guard", "error", "limit", "reject", "match", "throw",
-            ]
-            .iter()
-            .any(|token| text.contains(token));
-            let complete = guards
-                .iter()
-                .copied()
-                .filter(|g| g.first <= line && line <= g.last && g.last - g.first <= 48)
-                .min_by_key(|g| g.last - g.first);
-            let default = Lines {
-                first: line.saturating_sub(3).max(lo),
-                last: line.saturating_add(3).min(hi),
-            };
-            let lines = if let Some(guard) = complete {
-                Lines {
-                    first: guard.first.min(default.first),
-                    last: guard.last.max(default.last),
-                }
-            } else if whole {
-                Lines {
-                    first: lo,
-                    last: hi,
-                }
-            } else {
-                default
-            };
-            let score = overlap as f64
-                + if important { 0.25 } else { 0.0 }
-                + if complete.is_some() { 0.3 } else { 0.0 };
-            candidates.push(Window {
-                source: i,
-                lines,
-                center: line,
-                score,
-            });
-        }
-        if candidates.is_empty() {
-            candidates.push(Window {
-                source: i,
-                lines: Lines {
-                    first: lo,
-                    last: if whole { hi } else { (lo + 6).min(hi) },
-                },
-                center: lo,
-                score: 0.0,
-            });
-        }
-        candidates.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.lines.cmp(&b.lines)));
-        let mut kept: Vec<Window> = Vec::new();
-        for choice in candidates {
-            if let Some(window) = kept.iter_mut().find(|win| {
-                win.lines.first <= choice.lines.last && choice.lines.first <= win.lines.last
-            }) {
-                let combined = Lines {
-                    first: window.lines.first.min(choice.lines.first),
-                    last: window.lines.last.max(choice.lines.last),
-                };
-                if combined.last - combined.first < 120 {
-                    window.lines = combined;
-                }
-            } else if kept.len() < 4 {
-                kept.push(choice);
-            }
-        }
-        windows.extend(kept);
+    for index in 0..sources.len() {
+        windows.extend(source_windows(conn, &labels, sources, index, &terms)?.windows);
     }
     windows.sort_by(|a, b| {
         b.score
@@ -223,17 +312,7 @@ pub fn evidence_pack_prioritized(
     // Keep distinct long guards whole and let the existing shared budget decide what fits.
     let keys: Vec<_> = sources
         .iter()
-        .map(|source| {
-            let canonical = if explicit > 0 {
-                labels.canonical(&source.reference)
-            } else {
-                source.reference.clone()
-            };
-            FileRef::parse(&canonical).map_or_else(
-                |_| source.reference.clone(),
-                |r| format!("{}@{}:{}", r.repo, r.rev, r.path),
-            )
-        })
+        .map(|source| file_key(&labels, &source.reference, explicit > 0))
         .collect();
     let mut merged: Vec<Window> = Vec::new();
     let mut by_file = HashMap::<&str, Vec<usize>>::new();
@@ -254,17 +333,41 @@ pub fn evidence_pack_prioritized(
             let other = &mut merged[at];
             other.lines.first = other.lines.first.min(window.lines.first);
             other.lines.last = other.lines.last.max(window.lines.last);
+            other.substantive |= window.substantive;
         } else {
             known.push(merged.len());
             merged.push(window);
         }
     }
+    // Drop lines the caller already displayed, such as the windows of a previous search page.
+    let spans = seen_spans(&labels, seen, explicit > 0);
+    let mut skipped = 0;
+    let mut shown_before = vec![false; explicit];
+    if !spans.is_empty() {
+        let mut unseen = Vec::with_capacity(merged.len());
+        for window in merged {
+            let file: Vec<Lines> = spans
+                .iter()
+                .filter(|(key, _)| *key == keys[window.source])
+                .map(|(_, lines)| *lines)
+                .collect();
+            let parts = unseen_parts(window, &file);
+            if parts.is_empty() {
+                skipped += 1;
+                for (i, flag) in shown_before.iter_mut().enumerate() {
+                    *flag |= covers(sources, &keys, &window, i);
+                }
+            }
+            unseen.extend(parts);
+        }
+        merged = unseen;
+    }
     let mut text = String::new();
     let mut stop = None;
-    // Keep room for the continuation and the shorter first-page coverage line.
+    // Keep room for the continuation and the shorter first-page coverage summary.
     let limit = budget
         - if explicit > 0 && budget >= 512 {
-            220
+            300
         } else {
             100
         };
@@ -286,6 +389,7 @@ pub fn evidence_pack_prioritized(
         PackCursorError
     );
     let mut covered = vec![false; explicit];
+    let mut substantive = vec![false; explicit];
     for (index, (window, block)) in prepared.into_iter().enumerate().skip(offset) {
         let byte = if index == offset { start } else { 0 };
         let block = block.get(byte..).ok_or(PackCursorError)?;
@@ -307,36 +411,475 @@ pub fn evidence_pack_prioritized(
         }
         text.push_str(block);
         if window.score > 0.0 && byte == 0 {
-            for (i, present) in covered.iter_mut().enumerate() {
-                *present |= covers(sources, &keys, &window, i);
+            for i in 0..explicit {
+                if covers(sources, &keys, &window, i) {
+                    covered[i] = true;
+                    substantive[i] |= window.substantive;
+                }
             }
         }
     }
     if explicit > 0 && budget >= 512 {
-        let count = covered.iter().filter(|present| **present).count();
-        let missing: Vec<_> = covered
-            .iter()
-            .enumerate()
-            .filter(|(_, present)| !**present)
-            .map(|(i, _)| (i + 1).to_string())
-            .collect();
-        let _ = write!(
-            text,
-            "Coverage {count}/{explicit} requested refs on this page"
-        );
-        if !missing.is_empty() {
-            let _ = write!(
-                text,
-                "; missing query evidence for refs {}",
-                missing.join(",")
-            );
+        let mut summary = coverage_summary(&covered, &substantive, &shown_before, skipped);
+        if stop.is_none() {
+            summary.push_str(&follow_up(sources, &labels, &covered, &shown_before));
         }
-        text.push_str(".\n");
+        // The summary never pushes the page past its budget or the continuation line.
+        let room = budget.saturating_sub(text.len() + if stop.is_some() { 96 } else { 0 });
+        if summary.len() > room {
+            let cut = crate::chunk::prefix(&summary, room);
+            summary = cut[..cut.rfind('\n').map_or(0, |at| at + 1)].to_owned();
+        }
+        text.push_str(&summary);
     }
     Ok(EvidencePage {
         text,
         next: stop.map(|(index, byte)| format!("{index}.{byte}:{signature}")),
     })
+}
+
+/// Identify one immutable file for window merging and already-seen spans.
+fn file_key(labels: &Labels, reference: &str, canonical: bool) -> String {
+    let shown = if canonical {
+        labels.canonical(reference)
+    } else {
+        reference.to_owned()
+    };
+    FileRef::parse(&shown).map_or_else(
+        |_| reference.to_owned(),
+        |r| format!("{}@{}:{}", r.repo, r.rev, r.path),
+    )
+}
+
+/// Parse copied refs with line ranges into the pack's file keys.
+fn seen_spans(labels: &Labels, seen: &[String], canonical: bool) -> Vec<(String, Lines)> {
+    seen.iter()
+        .filter_map(|value| {
+            let copied = crate::reference::normalize_copy(value);
+            let shown = if canonical {
+                labels.canonical(&copied)
+            } else {
+                labels.display(&labels.pin(&copied))
+            };
+            let lines = FileRef::parse(&shown).ok()?.lines?;
+            Some((file_key(labels, &shown, false), lines))
+        })
+        .collect()
+}
+
+/// Remove already-seen lines from a window, keeping remainders that still hold its best
+/// line or at least two lines of context.
+fn unseen_parts(window: Window, seen: &[Lines]) -> Vec<Window> {
+    let mut parts = vec![window.lines];
+    for span in seen {
+        parts = parts
+            .into_iter()
+            .flat_map(|part| {
+                if span.last < part.first || span.first > part.last {
+                    return vec![part];
+                }
+                let mut rest = Vec::new();
+                if span.first > part.first {
+                    rest.push(Lines {
+                        first: part.first,
+                        last: span.first - 1,
+                    });
+                }
+                if span.last < part.last {
+                    rest.push(Lines {
+                        first: span.last + 1,
+                        last: part.last,
+                    });
+                }
+                rest
+            })
+            .collect();
+    }
+    parts
+        .into_iter()
+        .filter(|part| {
+            part.last > part.first || (part.first <= window.center && window.center <= part.last)
+        })
+        .map(|lines| Window {
+            lines,
+            center: window.center.clamp(lines.first, lines.last),
+            ..window
+        })
+        .collect()
+}
+
+/// Report requested refs as substantive, lexical-only, already shown or missing.
+fn coverage_summary(
+    covered: &[bool],
+    substantive: &[bool],
+    shown_before: &[bool],
+    skipped: usize,
+) -> String {
+    let list = |test: &dyn Fn(usize) -> bool| {
+        (0..covered.len())
+            .filter(|&i| test(i))
+            .map(|i| (i + 1).to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let count = covered.iter().filter(|present| **present).count();
+    let mut text = format!(
+        "Coverage {count}/{} requested refs on this page",
+        covered.len()
+    );
+    for (label, refs) in [
+        (
+            "lexical match only for refs",
+            list(&|i| covered[i] && !substantive[i]),
+        ),
+        (
+            "already shown: refs",
+            list(&|i| !covered[i] && shown_before[i]),
+        ),
+        (
+            "missing query evidence for refs",
+            list(&|i| !covered[i] && !shown_before[i]),
+        ),
+    ] {
+        if !refs.is_empty() {
+            let _ = write!(text, "; {label} {refs}");
+        }
+    }
+    text.push_str(".\n");
+    if skipped > 0 {
+        let _ = writeln!(text, "Skipped {skipped} windows already shown.");
+    }
+    text
+}
+
+/// Suggest the smallest exact read for a short requested ref that showed no query evidence.
+fn follow_up(
+    sources: &[EvidenceSource],
+    labels: &Labels,
+    covered: &[bool],
+    shown_before: &[bool],
+) -> String {
+    let missing = (0..covered.len()).find_map(|i| {
+        let range = sources[i].range?;
+        (!covered[i] && !shown_before[i] && range.last - range.first < 80).then_some(i)
+    });
+    let Some(i) = missing else {
+        return String::new();
+    };
+    let reference = labels.canonical(&sources[i].reference);
+    if reference.len() > 240 {
+        return String::new();
+    }
+    let args = serde_json::json!({"reference": reference, "full": true});
+    format!("Next memory_show {args}\n")
+}
+
+/// Score candidate windows inside one source's scope. Declarations, guards and constants
+/// outrank comments and imports that merely repeat a query term.
+fn source_windows(
+    conn: &Connection,
+    labels: &Labels,
+    sources: &[EvidenceSource],
+    index: usize,
+    terms: &BTreeSet<String>,
+) -> Result<SourceWindows> {
+    let source = &sources[index];
+    let rows: Vec<_> = source.body.lines().collect();
+    let pinned = labels.pin(&source.reference);
+    let code = FileRef::parse(&source.reference).is_ok_and(|file| code_path(file.path));
+    // A one-line comment seed stands for the code it describes.
+    let tiny_comment = code
+        && source.range.is_some_and(|range| {
+            range.last - range.first < 3
+                && range.first <= rows.len()
+                && (range.first..=range.last.min(rows.len())).all(|line| {
+                    let text = rows[line - 1];
+                    text.trim().is_empty() || comment_line(text)
+                })
+        });
+    let scope = if tiny_comment {
+        let range = source.range;
+        enclosing_scope(conn, &pinned, range, 160)?
+            .filter(|scope| Some(*scope) != range)
+            .or_else(|| {
+                range.map(|r| Lines {
+                    first: r.first,
+                    last: r.last.saturating_add(12),
+                })
+            })
+    } else {
+        evidence_scope(conn, &pinned, source.range)?
+    };
+    let lo = scope.map_or(1, |r| r.first).max(1);
+    let hi = scope.map_or(rows.len(), |r| r.last).min(rows.len());
+    if lo > hi {
+        return Ok(SourceWindows {
+            windows: Vec::new(),
+            scope: None,
+        });
+    }
+    let guards = guard_ranges(conn, &pinned)?;
+    let whole = scope.is_some() && hi - lo < 25;
+    let mut candidates = Vec::new();
+    for line in lo..=hi {
+        let raw = rows[line - 1];
+        let text = raw.to_lowercase();
+        let overlap = terms
+            .iter()
+            .filter(|term| text.contains(term.as_str()))
+            .count();
+        if overlap == 0 {
+            continue;
+        }
+        let class = LineClass::of(raw, code);
+        let incidental = class.comment || class.import;
+        let important = !incidental
+            && [
+                "return", "guard", "error", "limit", "reject", "match", "throw",
+            ]
+            .iter()
+            .any(|token| text.contains(token));
+        let complete = guards
+            .iter()
+            .copied()
+            .filter(|g| g.first <= line && line <= g.last && g.last - g.first <= 48)
+            .min_by_key(|g| g.last - g.first);
+        let default = Lines {
+            first: line.saturating_sub(3).max(lo),
+            last: line.saturating_add(3).min(hi),
+        };
+        let lines = if let Some(guard) = complete {
+            Lines {
+                first: guard.first.min(default.first),
+                last: guard.last.max(default.last),
+            }
+        } else if whole {
+            Lines {
+                first: lo,
+                last: hi,
+            }
+        } else {
+            default
+        };
+        let mut score = overlap as f64
+            + if important { 0.25 } else { 0.0 }
+            + if complete.is_some() { 0.3 } else { 0.0 };
+        // Commentary stays useful context, so it only loses ties to code. Declarations and
+        // constants carry the decisive names and values.
+        if incidental {
+            score *= 0.9;
+        }
+        if class.constant {
+            score += 0.35;
+        } else if class.declaration {
+            score += 0.15;
+        }
+        candidates.push(Window {
+            source: index,
+            lines,
+            center: line,
+            score,
+            substantive: !incidental
+                && (overlap >= 2
+                    || important
+                    || class.declaration
+                    || class.constant
+                    || complete.is_some()),
+        });
+    }
+    if candidates.is_empty() {
+        candidates.push(Window {
+            source: index,
+            lines: Lines {
+                first: lo,
+                last: if whole { hi } else { (lo + 6).min(hi) },
+            },
+            center: lo,
+            score: 0.0,
+            substantive: false,
+        });
+    }
+    candidates.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.lines.cmp(&b.lines)));
+    let mut kept: Vec<Window> = Vec::new();
+    for choice in candidates {
+        if let Some(window) = kept.iter_mut().find(|win| {
+            win.lines.first <= choice.lines.last && choice.lines.first <= win.lines.last
+        }) {
+            let combined = Lines {
+                first: window.lines.first.min(choice.lines.first),
+                last: window.lines.last.max(choice.lines.last),
+            };
+            if combined.last - combined.first < 120 {
+                window.lines = combined;
+                window.substantive |= choice.substantive;
+            }
+        } else if kept.len() < 4 {
+            kept.push(choice);
+        }
+    }
+    Ok(SourceWindows {
+        windows: kept,
+        scope: Some(Lines {
+            first: lo,
+            last: hi,
+        }),
+    })
+}
+
+/// Rank up to `per_source` decisive windows for each source, scored with that source's
+/// query, using the same selector as evidence packs.
+pub fn excerpt_candidates(
+    conn: &Connection,
+    sources: &[EvidenceSource],
+    queries: &[&str],
+    per_source: usize,
+) -> Result<Vec<Vec<Excerpt>>> {
+    let labels = Labels::from_snapshot(conn)?;
+    (0..sources.len())
+        .map(|index| {
+            let terms = words(queries.get(index).copied().unwrap_or_default());
+            let found = source_windows(conn, &labels, sources, index, &terms)?;
+            let Some(scope) = found.scope else {
+                return Ok(Vec::new());
+            };
+            Ok(found
+                .windows
+                .into_iter()
+                .take(per_source)
+                .map(|window| Excerpt {
+                    source: index,
+                    lines: window.lines,
+                    center: window.center,
+                    score: window.score,
+                    substantive: window.substantive,
+                    scope,
+                })
+                .collect())
+        })
+        .collect()
+}
+
+/// Render an excerpt as numbered lines within `limit` bytes. An oversized window narrows to
+/// the most context around its best line that fits, preferring the code that follows it,
+/// before a single overlong line is clipped. Returns the lines actually shown.
+pub fn render_excerpt(
+    source: &EvidenceSource,
+    excerpt: &Excerpt,
+    query: &str,
+    limit: usize,
+) -> (Lines, String) {
+    let terms = words(query);
+    let whole = numbered_lines(&source.body, excerpt.lines, &terms, 150);
+    if whole.len() <= limit {
+        return (excerpt.lines, whole);
+    }
+    let rows: Vec<&str> = source.body.lines().collect();
+    let cost = |line: usize| {
+        rows.get(line.wrapping_sub(1)).map_or(0, |text| {
+            clip_line(text.trim_start(), &terms, 150).len() + 11
+        })
+    };
+    let center = excerpt.center;
+    let mut lines = Lines {
+        first: center,
+        last: center,
+    };
+    let mut used = cost(center);
+    loop {
+        let mut grew = false;
+        if lines.last < excerpt.lines.last && used + cost(lines.last + 1) <= limit {
+            lines.last += 1;
+            used += cost(lines.last);
+            grew = true;
+        }
+        if lines.first > excerpt.lines.first && used + cost(lines.first - 1) <= limit {
+            lines.first -= 1;
+            used += cost(lines.first);
+            grew = true;
+        }
+        if !grew {
+            break;
+        }
+    }
+    let blank = |line: usize| {
+        rows.get(line.wrapping_sub(1))
+            .is_none_or(|text| text.trim().is_empty())
+    };
+    while lines.first < lines.last && blank(lines.first) {
+        lines.first += 1;
+    }
+    while lines.last > lines.first && blank(lines.last) {
+        lines.last -= 1;
+    }
+    let mut text = numbered_lines(&source.body, lines, &terms, 150);
+    // Common indentation can differ from the estimate. Shrink the farther side to fit.
+    while text.len() > limit && lines.first < lines.last {
+        if lines.last.saturating_sub(center) >= center.saturating_sub(lines.first) {
+            lines.last -= 1;
+        } else {
+            lines.first += 1;
+        }
+        text = numbered_lines(&source.body, lines, &terms, 150);
+    }
+    if text.len() <= limit {
+        return (lines, text);
+    }
+    let single = Lines {
+        first: center,
+        last: center,
+    };
+    let width = limit.saturating_sub(16).clamp(40, 150);
+    (single, numbered_lines(&source.body, single, &terms, width))
+}
+
+/// Numbered source lines without their common indentation, with long lines clipped near a
+/// query term.
+fn numbered_lines(body: &str, lines: Lines, terms: &BTreeSet<String>, width: usize) -> String {
+    let rows: Vec<_> = body
+        .lines()
+        .enumerate()
+        .skip(lines.first.saturating_sub(1))
+        .take((lines.last + 1).saturating_sub(lines.first))
+        .collect();
+    let indent = rows
+        .iter()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(_, line)| line.bytes().take_while(|&ch| ch == b' ').count())
+        .min()
+        .unwrap_or(0);
+    let mut out = String::new();
+    for (i, line) in rows {
+        let line = line.get(indent..).unwrap_or(line);
+        let _ = writeln!(out, "   {:>5}  {}", i + 1, clip_line(line, terms, width));
+    }
+    out
+}
+
+/// Keep a long line readable by showing the part around its first query term.
+fn clip_line(line: &str, terms: &BTreeSet<String>, width: usize) -> String {
+    if line.len() <= width + 8 {
+        return line.to_owned();
+    }
+    let lower = line.to_ascii_lowercase();
+    let at = terms
+        .iter()
+        .filter_map(|term| lower.find(term.as_str()))
+        .min()
+        .unwrap_or(0);
+    let mut start = at.saturating_sub(36);
+    while !line.is_char_boundary(start) {
+        start += 1;
+    }
+    let relevant = crate::chunk::prefix(&line[start..], width);
+    let mut out = String::new();
+    if start > 0 {
+        out.push_str("… ");
+    }
+    out.push_str(relevant);
+    if start + relevant.len() < line.len() {
+        out.push_str(" …");
+    }
+    out
 }
 
 /// Keep complete short windows and leave any oversized remainders for continuation.
@@ -476,25 +1019,8 @@ fn render_window(
         } else {
             let _ = write!(block, "{:>5}  ", i + 1);
         }
-        if let Some(terms) = excerpts.filter(|_| line.len() > 244) {
-            let lower = line.to_ascii_lowercase();
-            let at = terms
-                .iter()
-                .filter_map(|term| lower.find(term.as_str()))
-                .min()
-                .unwrap_or(0);
-            let mut start = at.saturating_sub(36);
-            while !line.is_char_boundary(start) {
-                start += 1;
-            }
-            let relevant = crate::chunk::prefix(&line[start..], 236);
-            if start > 0 {
-                block.push_str("… ");
-            }
-            block.push_str(relevant);
-            if start + relevant.len() < line.len() {
-                block.push_str(" …");
-            }
+        if let Some(terms) = excerpts {
+            block.push_str(&clip_line(line, terms, 236));
         } else {
             block.push_str(line);
         }
@@ -510,10 +1036,21 @@ pub fn evidence_scope(
     reference: &str,
     selected: Option<Lines>,
 ) -> Result<Option<Lines>> {
+    enclosing_scope(conn, reference, selected, 25)
+}
+
+/// Expand a selection to the smallest enclosing function, method, guard or match arm that
+/// spans fewer than `max` lines.
+fn enclosing_scope(
+    conn: &Connection,
+    reference: &str,
+    selected: Option<Lines>,
+    max: usize,
+) -> Result<Option<Lines>> {
     let (Some(lines), Ok(_)) = (selected, FileRef::parse(reference)) else {
         return Ok(selected);
     };
-    if lines.last - lines.first >= 25 {
+    if lines.last - lines.first >= max {
         return Ok(selected);
     }
     let Some(node) = locate(conn, reference)? else {
@@ -527,11 +1064,11 @@ pub fn evidence_scope(
          WHERE origin.id=?1
            AND ((n.kind='symbol' AND (n.title LIKE '%(function)' OR n.title LIKE '%(method)'))
                 OR (n.kind='source span' AND n.symbol_key IN ('guard','match-arm')))
-           AND s.first_line<=?2 AND s.last_line>=?3 AND s.last_line-s.first_line<25
+           AND s.first_line<=?2 AND s.last_line>=?3 AND s.last_line-s.first_line<?4
          ORDER BY s.last_line-s.first_line,n.ref LIMIT 1",
         )?
         .query_row(
-            params![node, lines.first as i64, lines.last as i64],
+            params![node, lines.first as i64, lines.last as i64, max as i64],
             |row| {
                 Ok(Lines {
                     first: row.get::<_, i64>(0)? as usize,
@@ -597,6 +1134,94 @@ mod tests {
         assert!(page.text.contains("⟨demo@abcdef123456:first.rs:1-1⟩"));
         assert!(page.next.is_some());
         Ok(())
+    }
+
+    /// Skip windows the caller already saw and report the ref as already shown.
+    #[test]
+    fn seen_spans_skip_displayed_lines() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let conn = crate::store::writable(&dir.path().join("evidence.sqlite"))?;
+        let source = EvidenceSource {
+            reference: "demo@abcdef123456:src/limit.rs".into(),
+            body: "fn admit(load: u32) -> bool {\n    if load > LIMIT {\n        return false;\n    }\n    true\n}\n".into(),
+            range: None,
+        };
+        let seen = ["demo@abcdef123456:src/limit.rs:1-6".to_owned()];
+        let options = PackOptions {
+            budget: 2048,
+            explicit: 1,
+            cursor: None,
+            seen: &seen,
+        };
+        let page = evidence_pack_with(&conn, std::slice::from_ref(&source), "load limit", options)?;
+        assert!(!page.text.contains("if load > LIMIT"));
+        assert!(page.text.contains("already shown: refs 1"));
+        assert!(page.text.contains("Skipped 1 windows already shown."));
+        let fresh = evidence_pack_prioritized(&conn, &[source], "load limit", 2048, 1, None)?;
+        assert!(fresh.text.contains("if load > LIMIT"));
+        assert!(
+            fresh
+                .text
+                .contains("Coverage 1/1 requested refs on this page.")
+        );
+        Ok(())
+    }
+
+    /// A ref whose only match is a comment is a lexical match, not substantive evidence.
+    #[test]
+    fn comment_only_match_is_lexical() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let conn = crate::store::writable(&dir.path().join("evidence.sqlite"))?;
+        let sources = [
+            EvidenceSource {
+                reference: "demo@abcdef123456:src/note.rs".into(),
+                body: "// retention window is configured elsewhere\nfn unrelated() {}\n".into(),
+                range: None,
+            },
+            EvidenceSource {
+                reference: "demo@abcdef123456:src/window.rs".into(),
+                body: "const RETENTION_WINDOW: u64 = 7;\n".into(),
+                range: None,
+            },
+        ];
+        let page = evidence_pack_prioritized(&conn, &sources, "retention window", 2048, 2, None)?;
+        assert!(page.text.contains("Coverage 2/2"));
+        assert!(page.text.contains("lexical match only for refs 1"));
+        let excerpts = excerpt_candidates(&conn, &sources, &["retention window"; 2], 1)?;
+        assert!(!excerpts[0][0].substantive);
+        assert!(excerpts[1][0].substantive);
+        Ok(())
+    }
+
+    /// An oversized window narrows around its best line and stays within the limit.
+    #[test]
+    fn excerpt_narrows_to_fit() {
+        let body: String = (1..=60)
+            .map(|i| {
+                if i == 30 {
+                    "    if quota.exhausted() { return Err(Quota); }\n".to_owned()
+                } else {
+                    format!("    let filler_{i} = compute_value({i});\n")
+                }
+            })
+            .collect();
+        let source = EvidenceSource {
+            reference: "demo@abcdef123456:src/quota.rs".into(),
+            body: body.into(),
+            range: None,
+        };
+        let excerpt = Excerpt {
+            source: 0,
+            lines: Lines { first: 1, last: 60 },
+            center: 30,
+            score: 2.0,
+            substantive: true,
+            scope: Lines { first: 1, last: 60 },
+        };
+        let (lines, text) = render_excerpt(&source, &excerpt, "quota exhausted", 400);
+        assert!(text.len() <= 400);
+        assert!(lines.first <= 30 && 30 <= lines.last && lines.last > lines.first);
+        assert!(text.contains("   30  if quota.exhausted()"));
     }
 
     /// Resolve scope from the same commit as the supplied origin/main body.
