@@ -30,6 +30,7 @@
 - `serve` logs its socket, version, workspace counts, refresh interval and registration roots at startup.
 - `AGENT_MEMORY_HERMETIC=1` (always on in unit tests, set by the integration tests) ignores `/etc/agent-memory/config.toml` and the default socket so tests and demos cannot reach an installed service. Tests that previously ran `init` without a service config now pass one.
 - `chrono` (already built through `rmcp`) is a direct dependency for local timestamps; `rustix` gains its `termios` feature for the terminal width.
+
 ## 0.7.2
 
 - The resident periodically runs `git fetch` for each workspace member whose base is a remote-tracking branch, so memory no longer lags behind the remote. `service.fetch_seconds` sets the interval (default 300, `0` disables) and a workspace's `.agent-memory/config.toml` can override it with `fetch_seconds`. Only the base branch, and the remote's default branch when it differs, is fetched into its `refs/remotes/` ref; working trees, the index and local branches are never touched.

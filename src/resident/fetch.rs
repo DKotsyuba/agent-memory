@@ -60,6 +60,15 @@ impl FetchBoard {
         }
     }
 
+    /// A board without members, for workspaces or tests that track no fetches.
+    #[cfg(test)]
+    pub(super) fn empty() -> Self {
+        Self {
+            seconds: 0,
+            members: BTreeMap::new(),
+        }
+    }
+
     pub(super) fn record(&mut self, name: &str, outcome: Outcome) -> Option<Outcome> {
         let entry = self.members.get_mut(name)?;
         entry

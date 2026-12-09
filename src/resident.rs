@@ -951,12 +951,17 @@ struct WorkspaceState {
 
 impl WorkspaceState {
     fn new(target: &Target) -> Self {
+        Self::with_board(fetch::FetchBoard::new(target))
+    }
+
+    /// A state with the given fetch board.
+    fn with_board(board: fetch::FetchBoard) -> Self {
         Self {
             last: Mutex::new("awaiting source check".into()),
             build: build::Progress::default(),
             settled: AtomicU64::new(0),
             failed: AtomicBool::new(false),
-            fetches: Mutex::new(fetch::FetchBoard::new(target)),
+            fetches: Mutex::new(board),
             wake: tokio::sync::Notify::new(),
         }
     }
@@ -968,7 +973,7 @@ impl WorkspaceState {
 
     /// The service line with the per-member fetch lines that follow it.
     fn report(&self) -> String {
-        let mut text = self.describe();
+        let mut text = self.describe_with_progress();
         if let Ok(board) = self.fetches.lock() {
             for line in board.describe() {
                 text.push('\n');
@@ -1289,7 +1294,6 @@ fn read_worker(
         let mut job = Some((request, reply));
         while let Some((request, reply)) = job.take() {
             if !reply.is_closed() {
-                let state = refresh.describe_with_progress();
                 let state = refresh.report();
                 let page = (|| {
                     let tx = conn.unchecked_transaction()?;
@@ -1362,7 +1366,6 @@ fn unbuilt_status(target: &Target, state: &WorkspaceState) -> Result<Page> {
         format!(
             "Workspace {}\nService {}\nNo completed build yet.\n",
             target.workspace.name,
-            state.describe_with_progress()
             state.report()
         ),
         None,
@@ -2486,7 +2489,7 @@ mod tests {
     /// records the latest outcome.
     #[test]
     fn status_text_adds_a_progress_line() {
-        let state = WorkspaceState::new();
+        let state = WorkspaceState::with_board(super::fetch::FetchBoard::empty());
         let idle = state.describe_with_progress();
         assert!(
             idle.starts_with("awaiting source check\nProgress {"),
