@@ -82,6 +82,9 @@ pub struct SourceBatch {
     pub reports: usize,
     /// Number of unavailable or unverifiable report records skipped.
     pub unavailable_reports: usize,
+    /// Inputs skipped by this source, each naming the repository or path, the revision and the
+    /// cause. A build with warnings still publishes.
+    pub warnings: Vec<String>,
 }
 
 /// Collect immutable or verified source data for one local workspace.

@@ -67,6 +67,10 @@ pub(crate) struct BuildReport {
     pub retired_pool_records: usize,
     #[serde(default)]
     pub work_history: work::Coverage,
+    /// Inputs this build skipped, such as a vanished worktree, each naming the path, revision
+    /// and cause. Absent in reports written before 0.7.4.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub embedding_provider: Provider,
     pub embedded_chunks: usize,
     pub embedding_tokens: u64,
@@ -324,6 +328,7 @@ pub(crate) fn build(
         snapshot.reports += batch.reports;
         snapshot.unavailable_reports += batch.unavailable_reports;
         snapshot.work_gaps += batch.work_gaps;
+        snapshot.warnings.extend(batch.warnings);
         known.pool_bindings.extend(batch.work_pool_bindings);
         if !batch.work_excluded.is_empty() {
             archive::exclude(&tx, RecordSource::Report, &batch.work_excluded)?;
@@ -634,6 +639,7 @@ pub(crate) fn build(
             })
             .count(),
         work_history,
+        warnings: bounded_warnings(snapshot.warnings),
         embedding_provider: provider.clone(),
         embedded_chunks: embedded,
         embedding_tokens: tokens,
@@ -659,6 +665,23 @@ pub(crate) fn build(
     store::mark_generation(&tx)?;
     tx.commit()?;
     Ok(report)
+}
+
+/// Keep a sorted, de-duplicated and bounded list of warnings for the report.
+fn bounded_warnings(warnings: Vec<String>) -> Vec<String> {
+    const LIMIT: usize = 20;
+    let mut warnings: Vec<_> = warnings
+        .into_iter()
+        .map(|text| agent_memory_core::chunk::prefix(&text, 400).to_owned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if warnings.len() > LIMIT {
+        let more = warnings.len() - LIMIT;
+        warnings.truncate(LIMIT);
+        warnings.push(format!("{more} more warnings omitted"));
+    }
+    warnings
 }
 
 /// Bind the fast refresh to source revisions, accepted exclusions, config, and model policy.

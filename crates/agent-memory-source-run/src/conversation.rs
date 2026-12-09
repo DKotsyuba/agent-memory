@@ -52,7 +52,7 @@ pub(super) fn collect(
         source.home.join("state.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?;
-    let allowed = report_dirs(source)?;
+    let allowed = report_dirs(source);
     let old: BTreeMap<_, _> = previous.iter().map(|w| (w.execution.as_str(), w)).collect();
     let marker = Regex::new(
         r"(?i)TRIAL-RULES|measurement\s+trial|memtrial|blind\s+grader|failure\s+analysis|hard\s+cross-project\s+questions|^memory proto",

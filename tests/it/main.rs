@@ -210,6 +210,90 @@ fn cli_uses_committed_workspace_sources() -> Result<()> {
     Ok(())
 }
 
+/// Removing a configured linked worktree (with or without pruning) must not fail the
+/// refresh: the build skips it with a warning naming the path, retires its content and
+/// reports the warning in `status`.
+#[test]
+fn build_skips_removed_worktrees_and_reports_a_warning() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("family");
+    let linked = temp.path().join("linked");
+    let service = temp.path().join("service.toml");
+    fs::create_dir_all(&root)?;
+    fs::write(&service, "")?;
+    fs::write(root.join("README.md"), "# Base\nbasecontent")?;
+    git(&root, &["init", "-b", "main"])?;
+    git(&root, &["add", "."])?;
+    git(&root, &["commit", "-m", "Establish base"])?;
+    git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    let linked_text = linked
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 test path"))?;
+    git(&root, &["worktree", "add", "-b", "task", linked_text])?;
+    fs::write(linked.join("extra.md"), "# Extra\nvanishingmarker")?;
+    git(&linked, &["add", "extra.md"])?;
+    git(&linked, &["commit", "-m", "Worktree only change"])?;
+    execute(
+        memory_bin()
+            .current_dir(&root)
+            .arg("--service-config")
+            .arg(&service)
+            .arg("init"),
+    )?;
+    let file = root.join(".agent-memory/config.toml");
+    let config = fs::read_to_string(&file)?
+        .replace("path = \".\"", "path = \".\"\nworktrees = [\"../linked\"]");
+    fs::write(&file, config)?;
+    let memory = || {
+        let mut command = memory_bin();
+        command
+            .current_dir(&root)
+            .args(["--workspace", "family", "--service-config"])
+            .arg(&service);
+        command
+    };
+    let found = |term: &str| -> Result<bool> {
+        Ok(!execute(memory().args(["search", "--bm25", term]))?
+            .stdout
+            .is_empty())
+    };
+    let report: serde_json::Value =
+        serde_json::from_slice(&execute(memory().args(["--json", "build", "--bm25"]))?.stdout)?;
+    assert!(report.get("warnings").is_none(), "{report}");
+    assert!(found("vanishingmarker")?);
+
+    fs::remove_dir_all(&linked)?;
+    git(&root, &["worktree", "prune"])?;
+    let report: serde_json::Value =
+        serde_json::from_slice(&execute(memory().args(["--json", "build", "--bm25"]))?.stdout)?;
+    assert_ne!(
+        report["mode"], "unchanged",
+        "the vanished worktree must be noticed"
+    );
+    assert_eq!(
+        report["revisions"]["family"].as_array().map(Vec::len),
+        Some(1)
+    );
+    let warnings = report["warnings"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("warnings not recorded: {report}"))?;
+    assert_eq!(warnings.len(), 1, "{report}");
+    let warning = warnings[0].as_str().unwrap_or_default();
+    assert!(warning.contains("family"), "{warning}");
+    assert!(warning.contains("../linked"), "{warning}");
+    assert!(!found("vanishingmarker")?, "retired content stays indexed");
+    assert!(found("basecontent")?);
+    let status = String::from_utf8(execute(memory().arg("status"))?.stdout)?;
+    assert!(status.contains("Warnings"), "{status}");
+    assert!(status.contains("../linked"), "{status}");
+    // The next refresh finds nothing changed and keeps reporting the warning.
+    let again: serde_json::Value =
+        serde_json::from_slice(&execute(memory().args(["--json", "build", "--bm25"]))?.stdout)?;
+    assert_eq!(again["mode"], "unchanged");
+    assert_eq!(again["warnings"], report["warnings"]);
+    Ok(())
+}
+
 /// The answer page shows numbered evidence, the constant its guard uses, a reserved facet
 /// seed and the shown-evidence summary within the page budget.
 #[cfg(feature = "lang-rust")]

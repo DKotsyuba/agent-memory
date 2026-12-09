@@ -259,6 +259,13 @@ fn report_rows(block: &mut Block, report: &Value, size: u64) {
     if !members.is_empty() {
         block.row("Members", members);
     }
+    let warnings: Vec<&str> = report["warnings"]
+        .as_array()
+        .map(|list| list.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if !warnings.is_empty() {
+        block.row("Warnings", warnings.join("\n"));
+    }
 }
 
 /// The three slowest build phases, for `build`.
@@ -722,6 +729,32 @@ Last refresh  full refresh, 97324 chunks
             &zone(),
         );
         assert_eq!(text, "Workspace  new\nState      no completed build yet\n");
+    }
+
+    /// Skipped inputs appear as an aligned Warnings row, one line each.
+    #[test]
+    fn status_lists_build_warnings() {
+        let mut report = report();
+        report["warnings"] = serde_json::json!([
+            "api: skipped worktree /w/a: resolve HEAD in /w/a: exit status: 128",
+            "web: skipped worktree /w/b: resolve HEAD in /w/b: exit status: 128"
+        ]);
+        let text = status(
+            "analytix",
+            Some((&report, 0)),
+            &Service {
+                line: None,
+                progress: None,
+            },
+            1_796_848_800,
+            &zone(),
+        );
+        assert!(
+            text.contains(
+                "Warnings      api: skipped worktree /w/a: resolve HEAD in /w/a: exit status: 128\n              web: skipped worktree /w/b"
+            ),
+            "{text}"
+        );
     }
 
     /// A resident status page, with and without a report, renders without JSON.

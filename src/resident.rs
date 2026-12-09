@@ -1403,12 +1403,25 @@ impl Drop for Running<'_> {
     }
 }
 
+/// Read the workspace's config again from its state directory.
+fn reloaded(workspace: &config::Workspace) -> Result<config::Workspace> {
+    let data = workspace
+        .db
+        .parent()
+        .context("workspace index has no state directory")?;
+    config::discover(Some(&workspace.root), Some(data), Some(&workspace.name))
+        .with_context(|| format!("reload config of workspace {}", workspace.name))
+}
+
 /// Compare fetch-free source stamps before any paid embedding probe. A lexical workspace
 /// never needs the embedding credential.
 fn refresh(target: &Target, forced: bool, progress: &build::Progress) -> Result<Option<String>> {
     let (embedding, redactor) = target.context(!target.bm25)?;
     let client = registry::embedder(&embedding.provider, &redactor, target.bm25);
-    let sources = registry::sources(&target.workspace)?;
+    // Members, worktrees and Run directories come from the config as it is now, so removing
+    // a worktree from `worktrees = [...]` takes effect without restarting the service.
+    let workspace = reloaded(&target.workspace)?;
+    let sources = registry::sources(&workspace)?;
     if let Ok(conn) = store::readable(&target.workspace.db) {
         if !target.bm25
             && client.is_none()
@@ -1419,7 +1432,7 @@ fn refresh(target: &Target, forced: bool, progress: &build::Progress) -> Result<
         if !forced
             && !build::needs_refresh(
                 &conn,
-                &target.workspace,
+                &workspace,
                 &embedding.provider,
                 client.is_some(),
                 &sources,
@@ -1431,7 +1444,7 @@ fn refresh(target: &Target, forced: bool, progress: &build::Progress) -> Result<
     progress.start(client.is_some());
     let _running = Running(progress);
     let report = build::build(
-        &target.workspace,
+        &workspace,
         &redactor,
         &embedding.provider,
         client.as_deref(),
@@ -2574,6 +2587,97 @@ mod tests {
         let stale = std::os::unix::net::UnixListener::bind(&socket)?;
         drop(stale);
         let (_listener, _guard) = Socket::bind(&socket, &config::ResidentSettings::default())?;
+        Ok(())
+    }
+
+    /// A refresh reads the config as it is now and survives a worktree that vanished: removing
+    /// the entry applies without a restart, and a still-listed one is skipped with a warning.
+    #[cfg(feature = "source-git")]
+    #[test]
+    fn refresh_follows_config_and_survives_removed_worktrees() -> Result<()> {
+        use std::process::Command;
+        let git = |path: &std::path::Path, args: &[&str]| -> Result<()> {
+            let status = Command::new("git")
+                .current_dir(path)
+                .args([
+                    "-c",
+                    "user.name=Memory Test",
+                    "-c",
+                    "user.email=m@example.test",
+                ])
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()?;
+            ensure!(status.success(), "git {args:?} failed");
+            Ok(())
+        };
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        let linked = temp.path().join("linked");
+        fs::create_dir_all(&root)?;
+        git(&root, &["init", "-q", "-b", "main"])?;
+        fs::write(root.join("README.md"), "# Base\nbasecontent")?;
+        git(&root, &["add", "."])?;
+        git(&root, &["commit", "-q", "-m", "base"])?;
+        git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+        let linked_text = linked.to_str().context("path")?;
+        git(&root, &["worktree", "add", "-q", "-b", "task", linked_text])?;
+        fs::write(linked.join("extra.md"), "# Extra\nextracontent")?;
+        git(&linked, &["add", "."])?;
+        git(&linked, &["commit", "-q", "-m", "extra"])?;
+        let options = config::InitOptions {
+            name: Some("refreshing"),
+            embeddings: Some(false),
+            exclude: false,
+        };
+        let initial = config::init(Some(&root), None, options)?;
+        let file = initial.config;
+        let plain = fs::read_to_string(&file)?;
+        let listed = plain.replace("path = \".\"", "path = \".\"\nworktrees = [\"../linked\"]");
+        ensure!(listed != plain, "config did not list the worktree");
+        fs::write(&file, &listed)?;
+        let settings = config::ResidentSettings::default();
+        let target = Target::new(config::discover(Some(&root), None, None)?, &settings, None);
+        let progress = build::Progress::default();
+        let report = |target: &Target| -> Result<serde_json::Value> {
+            let conn = store::readable(&target.workspace.db)?;
+            let json = store::meta(&conn, "last_build")?.context("no build")?;
+            Ok(serde_json::from_str(&json)?)
+        };
+        refresh(&target, true, &progress)?;
+        let first = report(&target)?;
+        assert_eq!(
+            first["revisions"]["refreshing"].as_array().map(Vec::len),
+            Some(2),
+            "{first}"
+        );
+
+        // The service still holds the old member list while the config no longer names the
+        // worktree, which is now gone.
+        fs::remove_dir_all(&linked)?;
+        git(&root, &["worktree", "prune"])?;
+        fs::write(&file, &plain)?;
+        assert!(refresh(&target, false, &progress)?.is_some());
+        let current = report(&target)?;
+        assert_eq!(
+            current["revisions"]["refreshing"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert!(current.get("warnings").is_none(), "{current}");
+
+        // A config that still lists it is skipped with a warning naming the path.
+        fs::write(&file, &listed)?;
+        assert!(refresh(&target, false, &progress)?.is_some());
+        let current = report(&target)?;
+        let warnings = current["warnings"].as_array().context("warnings")?;
+        assert_eq!(warnings.len(), 1, "{current}");
+        let warning = warnings[0].as_str().unwrap_or_default();
+        assert!(
+            warning.contains("refreshing") && warning.contains("../linked"),
+            "{warning}"
+        );
         Ok(())
     }
 }

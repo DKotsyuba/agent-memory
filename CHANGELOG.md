@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.7.4
+
+- A refresh no longer fails because a configured linked worktree was removed or pruned, or because its `HEAD` or blobs no longer resolve (`resolve Git revision: exit status: 128` left the previous index in place for days). The build skips each such worktree, retires its unmerged files and commits from the snapshot, and records a warning that names the repository, the path and the failing revision. Warnings are in the build report (`warnings`) and show as a `Warnings` row in `status`. A worktree that belongs to another repository is still a configuration error.
+- A vanished worktree changes the source stamp, so the next refresh rebuilds and retires its content. Run directories (`run.workdirs` and configured checkouts) that do not exist or cannot be normalized no longer abort the Run source; reports under a removed worktree still match by path prefix and an unusable entry becomes a warning.
+- The resident reads the workspace config again at every source check, so removing a worktree from `worktrees = [...]` takes effect without restarting the service. A config that cannot be read fails the refresh with `reload config of workspace NAME` and keeps the previous index.
+- Git errors name the repository path and revision, for example `resolve HEAD in /path: git rev-parse: exit status: 128`.
+
 ## 0.7.1
 
 - `agent-memory init` follows the first background build: one redrawn progress line on a terminal (`[#########......] 63%  embed  2 711/4 214 files  61 202/97 324 inputs  2m10s  ETA 1m15s`), plain lines at phase changes and every 15 s otherwise, then a summary with chunks, files, duration, embedding tokens and approximate cost, or the failure cause with exit status 1. Ctrl-C stops following only and prints how to resume. `init --no-follow` returns right after registration. New `agent-memory status --follow` (`-f`) follows a running build and `status --socket` overrides the socket.

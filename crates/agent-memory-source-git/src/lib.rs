@@ -3,6 +3,8 @@
 mod detect;
 #[cfg(unix)]
 mod history;
+#[cfg(test)]
+mod vanished;
 mod work;
 pub use detect::{Checkout, checkout_kind, detect_base};
 use std::os::unix::fs::OpenOptionsExt;
@@ -55,7 +57,15 @@ impl SourcePlugin for GitSource<'_> {
                     .with_context(|| format!("{}: resolve base {}", repo.name, repo.base()))?;
                 let mut out = format!("{}:{base}\n", repo.name);
                 for checkout in &repo.worktrees {
-                    out.push_str(&revision(checkout, "HEAD")?);
+                    // A vanished or unreadable worktree is skipped by the build, so it only
+                    // changes the stamp, which makes the next refresh retire its content.
+                    match revision(checkout, "HEAD") {
+                        Ok(head) => out.push_str(&head),
+                        Err(_) => {
+                            out.push_str("unavailable ");
+                            out.push_str(&checkout.display().to_string());
+                        }
+                    }
                     out.push('\n');
                 }
                 Ok::<_, anyhow::Error>(out)
@@ -127,6 +137,7 @@ impl SourcePlugin for GitSource<'_> {
             snapshot.commits.extend(batch.commits);
             snapshot.revisions.extend(batch.revisions);
             snapshot.worktrees.extend(batch.worktrees);
+            snapshot.warnings.extend(batch.warnings);
         }
         Ok(snapshot)
     }
@@ -171,53 +182,100 @@ impl GitSource<'_> {
         self.files(snapshot, repo, &base, primary.iter(), &mut input, redactor)?;
         let common = common_dir(&repo.path)?;
         for worktree in &repo.worktrees {
+            // A worktree that was removed or pruned, or whose HEAD no longer resolves, is
+            // skipped with a warning; it must never fail the member's snapshot.
+            let linked = match common_dir(worktree) {
+                Ok(dir) => dir,
+                Err(error) => {
+                    warn(snapshot, repo, worktree, &error, redactor);
+                    continue;
+                }
+            };
             ensure!(
-                common_dir(worktree)? == common,
-                "configured worktree belongs to another repository"
+                linked == common,
+                "{}: configured worktree {} belongs to another repository",
+                repo.name,
+                worktree.display()
             );
-            let head = revision(worktree, "HEAD")?;
-            if revisions.contains(&head) {
-                continue;
-            }
-            let status = git(worktree)
-                .args(["merge-base", "--is-ancestor", &head, &base])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()?;
-            match status.code() {
-                Some(0) => continue,
-                Some(1) => {}
-                _ => bail!("cannot determine worktree ancestry"),
-            }
-            let files = tree(worktree, &head, redactor, None, |path| {
-                self.file_kind(repo, path)
-            })?;
-            self.files(
-                snapshot,
-                repo,
-                &head,
-                files
-                    .iter()
-                    .filter(|(path, oid)| primary.get(*path) != Some(*oid)),
+            let mut staged = SourceBatch::default();
+            match self.linked(
+                &mut staged,
+                (repo, worktree),
+                (&base, &primary, &revisions),
                 &mut input,
                 redactor,
-            )?;
-            if let Some(name) = worktree
-                .file_name()
-                .and_then(|part| part.to_str())
-                .filter(|name| safe_identifier(redactor, name))
-            {
-                snapshot
-                    .worktrees
-                    .entry(repo.name.clone())
-                    .or_default()
-                    .insert(head.clone(), name.into());
+            ) {
+                Ok(Some(head)) => {
+                    snapshot.files.append(&mut staged.files);
+                    for (name, heads) in staged.worktrees {
+                        snapshot.worktrees.entry(name).or_default().extend(heads);
+                    }
+                    revisions.push(head);
+                }
+                Ok(None) => {}
+                Err(error) => warn(snapshot, repo, worktree, &error, redactor),
             }
-            revisions.push(head);
         }
         self.commits(snapshot, repo, &revisions, self.commit_days, redactor)?;
         snapshot.revisions.insert(repo.name.clone(), revisions);
         Ok(())
+    }
+
+    /// Stage the files and name of one configured worktree whose HEAD is not merged into the
+    /// base. Returns the head to pin, or `None` when it adds nothing. Nothing reaches the
+    /// snapshot on failure, so the caller can skip the worktree whole.
+    fn linked(
+        &self,
+        staged: &mut SourceBatch,
+        (repo, worktree): (&Repo, &Path),
+        (base, primary, revisions): (&str, &BTreeMap<String, Blob>, &[String]),
+        input: &mut FileInput,
+        redactor: &Redactor,
+    ) -> Result<Option<String>> {
+        let head = revision(worktree, "HEAD")?;
+        if revisions.contains(&head) {
+            return Ok(None);
+        }
+        let status = git(worktree)
+            .args(["merge-base", "--is-ancestor", &head, base])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        match status.code() {
+            Some(0) => return Ok(None),
+            Some(1) => {}
+            _ => bail!(
+                "cannot determine whether {head} is merged into {base} ({status}) in {}",
+                worktree.display()
+            ),
+        }
+        let files = tree(worktree, &head, redactor, None, |path| {
+            self.file_kind(repo, path)
+        })
+        .with_context(|| format!("read tree of {head}"))?;
+        self.files(
+            staged,
+            repo,
+            &head,
+            files
+                .iter()
+                .filter(|(path, oid)| primary.get(*path) != Some(*oid)),
+            input,
+            redactor,
+        )
+        .with_context(|| format!("read files of {head}"))?;
+        if let Some(name) = worktree
+            .file_name()
+            .and_then(|part| part.to_str())
+            .filter(|name| safe_identifier(redactor, name))
+        {
+            staged
+                .worktrees
+                .entry(repo.name.clone())
+                .or_default()
+                .insert(head.clone(), name.into());
+        }
+        Ok(Some(head))
     }
 
     /// Read tracked text blobs by object ID through one Git process per repository.
@@ -371,6 +429,21 @@ pub(crate) fn git(path: &Path) -> Command {
     command
 }
 
+/// Record a skipped worktree in the build report instead of failing the refresh.
+fn warn(
+    snapshot: &mut SourceBatch,
+    repo: &Repo,
+    worktree: &Path,
+    error: &anyhow::Error,
+    redactor: &Redactor,
+) {
+    snapshot.warnings.push(redactor.text(&format!(
+        "{}: skipped worktree {}: {error:#}",
+        repo.name,
+        worktree.display()
+    )));
+}
+
 /// Peel a controlled revision to a full commit object ID.
 fn revision(repo: &Path, rev: &str) -> Result<String> {
     let bytes = capture(
@@ -381,8 +454,9 @@ fn revision(repo: &Path, rev: &str) -> Result<String> {
             &format!("{rev}^{{commit}}"),
         ]),
         256,
-        "resolve Git revision",
-    )?;
+        "git rev-parse",
+    )
+    .with_context(|| format!("resolve {rev} in {}", repo.display()))?;
     let value = std::str::from_utf8(&bytes)?.trim();
     ensure!(valid_oid(value, 40), "unexpected Git commit ID");
     Ok(value.to_owned())
@@ -393,8 +467,9 @@ fn common_dir(path: &Path) -> Result<std::path::PathBuf> {
     let bytes = capture(
         git(path).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
         8192,
-        "resolve Git common directory",
-    )?;
+        "git rev-parse --git-common-dir",
+    )
+    .with_context(|| format!("resolve Git common directory of {}", path.display()))?;
     Ok(Path::new(std::str::from_utf8(&bytes)?.trim_end_matches('\n')).canonicalize()?)
 }
 
