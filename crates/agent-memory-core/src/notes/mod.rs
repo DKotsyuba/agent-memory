@@ -8,8 +8,11 @@
 mod db;
 pub mod project;
 pub mod read;
+pub mod stale;
 pub mod write;
 
+#[cfg(test)]
+mod stale_tests;
 #[cfg(test)]
 mod tests;
 
@@ -354,7 +357,7 @@ pub struct Limits {
     pub max_live: u32,
     /// Size of the unverified queue (used by vacuum, phase 3).
     pub max_unverified: u32,
-    /// Age after which a howto counts as unverified (phase 2).
+    /// Age in days after which a howto is flagged `stale: unverified-age`.
     pub howto_reverify_days: u32,
     /// Journal retention (pruned by vacuum, phase 3).
     pub journal_retention_days: u32,

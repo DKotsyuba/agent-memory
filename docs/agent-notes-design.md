@@ -795,3 +795,47 @@ Phase 1 shipped in 0.8.0. These points refine or deviate from the text above:
   writes return `notes_unavailable`.
 - **Not yet verified**: `memory_pack` and `memory_trace` starting from `note-N`; they resolve
   through the projected chunk and node but have no dedicated tests.
+
+## 20. Phase 2 implementation notes
+
+Phase 2 shipped in 0.8.1 (`crates/agent-memory-core/src/notes/stale.rs`). These points refine
+or deviate from §7:
+
+- **Where it runs**: inside the full refresh, after the graph is staged and before the note
+  nodes are staged, reading the new `source_files` and the staged graph. The result is carried
+  into the staged note projections, so search shows the new label in the same generation. An
+  unchanged refresh (same source stamp) skips the check; the howto age flag waits for the next
+  rebuild. A failed check is logged and leaves the previous statuses.
+- **Rule 1** compares the fingerprint of the anchored lines at the same position in the new file
+  (the old blob is no longer stored). Whole-file anchors compare the whole text, so any change
+  flags them `lines-changed`.
+- **Rules 2–3**: a text search for the normalized window runs only when the same position does
+  not match. More than one occurrence is resolved by the enclosing declaration's span when the
+  anchor has a `symbol_key`; otherwise it is stale. For a `symbol:` link the declaration may
+  move to another file. A code link whose text changed inside a still-present declaration is
+  `symbol-changed`. Declarations are looked up among `kind='symbol'` nodes only.
+- **Rule 6**: worktree anchors are followed by checkout name, read from the previous snapshot's
+  worktree labels; base promotion is tried first.
+- **Rule 7**: a commit present in the staged graph is reachable; otherwise `git merge-base
+  --is-ancestor` runs against each indexed revision of the member. An unknown answer (missing
+  object) keeps the previous status.
+- **Per-link reasons** are not stored; they are recomputed on every refresh. The note keeps the
+  first reason in link order (`stale_reason`) and the time it was first flagged
+  (`stale_since`). `checked_gen` is unused.
+- **Write-back**: one `IMMEDIATE` transaction after the index commit. Notes edited since the
+  check are skipped. A bare revision advance updates the link rows without a journal entry or a
+  sequence bump. Flag changes (`stale`, `unstale`) and re-pointed or promoted anchors
+  (`reanchor`) bump the sequence and are journaled in one batch of kind `refresh`, actor
+  `refresh`. When the staged projection already shows the result, the note stays projected.
+- **Projection text**: code and file links render as `repo:path` in the chunk body, so advancing
+  or re-pointing anchors does not change the embedding input. The fast path embeds only chunks
+  whose input digest changed.
+- **Re-anchor via update**: an `add_links` code, file or symbol link replaces a non-fresh link
+  of the same kind on the same file (or the same symbol for `symbol:` links), or a link with the
+  identical target. After any update the flag is recomputed from the link statuses (and the
+  howto age); clearing it is part of the `update` journal entry, not a separate `unstale`.
+- **Undo** compares snapshots without the refresh-maintained fields (link status, revision,
+  path, lines, base flag, code/file target text and the stale flag), so later refreshes do not
+  block undoing an author's change. The restored anchors are checked again by the next refresh.
+- **`unregister --delete-index`** removes everything in `.agent-memory/` except `notes.sqlite`
+  and its WAL files; `--include-notes` removes the directory.

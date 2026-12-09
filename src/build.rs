@@ -237,17 +237,31 @@ impl Progress {
     }
 }
 
+/// How one build runs, beyond its sources and embedding provider.
+pub(crate) struct Options<'a> {
+    /// Keep the previous hybrid index instead of building a lexical one when the embedding
+    /// probe fails.
+    pub preserve_vectors: bool,
+    /// Receives phase and chunk counts while the build runs.
+    pub progress: Option<&'a Progress>,
+    /// Agent-notes settings used by the anchor staleness check.
+    pub notes: &'a agent_memory_core::notes::Limits,
+}
+
 /// Publish a coherent replacement snapshot. Source failures roll back the index update.
-/// `progress` receives phase and chunk counts while the build runs.
 pub(crate) fn build(
     workspace: &Workspace,
     redactor: &Redactor,
     provider: &Provider,
     client: Option<&dyn Embedder>,
     plugins: &[Box<dyn SourcePlugin + '_>],
-    preserve_vectors: bool,
-    progress: Option<&Progress>,
+    options: Options<'_>,
 ) -> Result<BuildReport> {
+    let Options {
+        preserve_vectors,
+        progress,
+        notes: notes_limits,
+    } = options;
     let start = Instant::now();
     let phase_name = |phase| {
         if let Some(progress) = progress {
@@ -414,7 +428,7 @@ pub(crate) fn build(
     // Live agent notes are projected like any other source; their marks are recorded once
     // the index commits.
     let notes_path = agent_memory_core::notes::path_for(&workspace.db);
-    let notes_plan = match agent_memory_core::notes::open_readable(&notes_path)? {
+    let mut notes_plan = match agent_memory_core::notes::open_readable(&notes_path)? {
         Some(notes) => agent_memory_core::notes::project::plan(&notes, false)?,
         None => agent_memory_core::notes::project::Plan::default(),
     };
@@ -595,6 +609,7 @@ pub(crate) fn build(
         Ok((bindings, generated, reused, tokens + probe_tokens))
     })?;
     let work_history = work::link(&tx, &work_commits, &archive, snapshot.work_gaps)?;
+    let checked_notes = check_notes(&tx, workspace, &snapshot, &mut notes_plan, notes_limits)?;
     bindings.extend(agent_memory_core::notes::project::stage_graph(
         &tx,
         &notes_plan.live,
@@ -687,11 +702,122 @@ pub(crate) fn build(
     store::set_meta(&tx, "last_build", &serde_json::to_string(&report)?)?;
     store::mark_generation(&tx)?;
     tx.commit()?;
-    if !notes_plan.marks.is_empty() {
-        let notes = agent_memory_core::notes::open_writable(&notes_path)?;
+    if !notes_plan.marks.is_empty() || !checked_notes.is_empty() {
+        let mut notes = agent_memory_core::notes::open_writable(&notes_path)?;
         agent_memory_core::notes::project::mark(&notes, &notes_plan.marks)?;
+        // Link statuses follow the committed index; a lost write is recomputed next time.
+        if !checked_notes.is_empty() {
+            match agent_memory_core::notes::stale::write_back(
+                &mut notes,
+                &checked_notes,
+                &notes_plan.live,
+                agent_memory_core::notes::now_ms(),
+            ) {
+                Ok(summary) if summary.journaled() > 0 => eprintln!(
+                    "workspace {} notes: {} flagged stale, {} cleared, {} re-anchored",
+                    workspace.name, summary.flagged, summary.cleared, summary.reanchored
+                ),
+                Ok(_) => {}
+                Err(error) => eprintln!(
+                    "workspace {} note staleness was not recorded: {error:#}",
+                    workspace.name
+                ),
+            }
+        }
     }
     Ok(report)
+}
+
+/// Check every anchor of the live notes against the staged snapshot (design §7) and carry
+/// the result into the note projections staged next. A failed check leaves the previous
+/// statuses in place and does not fail the refresh.
+fn check_notes(
+    tx: &rusqlite::Transaction<'_>,
+    workspace: &Workspace,
+    snapshot: &SourceBatch,
+    plan: &mut agent_memory_core::notes::project::Plan,
+    limits: &agent_memory_core::notes::Limits,
+) -> Result<Vec<agent_memory_core::notes::stale::Checked>> {
+    use agent_memory_core::notes::stale;
+    if plan.live.is_empty() {
+        return Ok(Vec::new());
+    }
+    let revisions = stale::Revisions::new(
+        &snapshot.revisions,
+        &snapshot.worktrees,
+        agent_memory_core::reference::Labels::from_snapshot(tx)?,
+    );
+    let reachable =
+        |repo: &str, sha: &str| commit_reachable(workspace, &snapshot.revisions, repo, sha);
+    let sources = stale::IndexSources {
+        conn: tx,
+        reachable: &reachable,
+    };
+    let now = agent_memory_core::notes::now_ms();
+    match stale::check(&plan.live, &revisions, &sources, limits, now) {
+        Ok(checked) => {
+            for (note, result) in plan.live.iter_mut().zip(&checked) {
+                stale::apply_to(note, result);
+            }
+            Ok(checked)
+        }
+        Err(error) => {
+            eprintln!(
+                "workspace {} note staleness check skipped: {error:#}",
+                workspace.name
+            );
+            Ok(Vec::new())
+        }
+    }
+}
+
+/// Whether a commit is an ancestor of any indexed revision of its member; `None` when Git
+/// cannot tell (for example a missing object).
+fn commit_reachable(
+    workspace: &Workspace,
+    revisions: &BTreeMap<String, Vec<String>>,
+    repo: &str,
+    sha: &str,
+) -> Option<bool> {
+    if !agent_memory_core::reference::valid_oid(sha, 7) {
+        return None;
+    }
+    let member = workspace.repos.iter().find(|member| member.name == repo)?;
+    let mut safe = std::ffi::OsString::from("safe.directory=");
+    safe.push(
+        member
+            .path
+            .canonicalize()
+            .as_deref()
+            .unwrap_or(&member.path),
+    );
+    for tip in revisions.get(repo)? {
+        let status = std::process::Command::new("git")
+            .args(["--no-replace-objects", "--no-pager", "-c"])
+            .arg(&safe)
+            .arg("-C")
+            .arg(&member.path)
+            .args(["merge-base", "--is-ancestor", sha, tip])
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .ok()?;
+        match status.code() {
+            Some(0) => return Some(true),
+            Some(1) => {}
+            _ => return None,
+        }
+    }
+    Some(false)
 }
 
 /// Keep a sorted, de-duplicated and bounded list of warnings for the report.

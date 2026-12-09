@@ -84,7 +84,9 @@ pub struct Change {
     pub add_labels: Vec<String>,
     /// Replace all links.
     pub links: Option<Vec<LinkInput>>,
-    /// Add links.
+    /// Add links. A new code, file or symbol anchor replaces a `stale`, `gone` or `moved`
+    /// link of the same kind on the same file or symbol (re-anchoring), and an identical
+    /// target is fingerprinted again.
     pub add_links: Vec<LinkInput>,
     /// Remove links by target ref (any kind).
     pub remove_links: Vec<String>,
@@ -554,7 +556,7 @@ fn clean_fields(
 }
 
 /// Collapse whitespace per line before fingerprinting anchored text.
-fn anchor_digest(lines: &[&str]) -> String {
+pub(crate) fn anchor_digest(lines: &[&str]) -> String {
     let text = lines
         .iter()
         .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
@@ -790,6 +792,30 @@ fn resolve_link(
     Ok(row)
 }
 
+/// Whether a newly resolved link takes the place of a stored one: the same target, or a
+/// broken or moved anchor of the same kind on the same file or symbol.
+fn reanchors(known: &LinkRow, link: &LinkRow) -> bool {
+    if known.kind != link.kind {
+        return false;
+    }
+    if known.target == link.target {
+        return true;
+    }
+    let anchors = |row: &LinkRow| {
+        matches!(
+            row.target_type,
+            TargetType::Code | TargetType::File | TargetType::Symbol
+        )
+    };
+    anchors(known)
+        && anchors(link)
+        && known.status != "fresh"
+        && match (&known.symbol_key, &link.symbol_key) {
+            (Some(a), Some(b)) if known.target_type == TargetType::Symbol => a == b,
+            _ => known.repo == link.repo && known.path == link.path,
+        }
+}
+
 fn resolve_links(
     ctx: &Context<'_>,
     tx: &Connection,
@@ -900,7 +926,7 @@ fn begin_batch(tx: &Connection, author: &Author, kind: &str, now: i64) -> Result
     Ok(id)
 }
 
-fn journal(
+pub(crate) fn journal(
     tx: &Connection,
     (batch, now): (&str, i64),
     op: &str,
@@ -1077,7 +1103,7 @@ fn hex_bytes(text: &str) -> Option<Vec<u8>> {
 }
 
 /// Write extension, labels, links, scopes and FTS rows for a snapshot.
-fn write_parts(tx: &Connection, snap: &Snapshot) -> Result<()> {
+pub(crate) fn write_parts(tx: &Connection, snap: &Snapshot) -> Result<()> {
     let id = snap.id;
     for spec in super::CATEGORIES {
         tx.execute(
@@ -1206,7 +1232,7 @@ fn insert(tx: &Connection, snap: &mut Snapshot) -> Result<i64> {
 }
 
 /// Replace the stored state of an existing note with a snapshot.
-fn store(tx: &Connection, snap: &Snapshot) -> Result<()> {
+pub(crate) fn store(tx: &Connection, snap: &Snapshot) -> Result<()> {
     let seq = next_seq(tx)?;
     tx.execute(
         "UPDATE notes SET category=?,state=?,title=?,body=?,repo=?,revision=?,superseded_by=?,text_digest=?,
@@ -1637,11 +1663,9 @@ pub fn update(
         .collect();
     links.retain(|link| !removed.contains(&link.target));
     for link in resolve_links(ctx, tx, category, &change.add_links)? {
-        if !links
-            .iter()
-            .any(|known| known.kind == link.kind && known.target == link.target)
-        {
-            links.push(link);
+        match links.iter().position(|known| reanchors(known, &link)) {
+            Some(at) => links[at] = link,
+            None => links.push(link),
         }
     }
     if moved {
@@ -1669,6 +1693,7 @@ pub fn update(
         .into());
     }
     after.links = links;
+    super::stale::after_edit(&before, &mut after, ctx.limits, ctx.now);
     let state = parse_state(change.state.as_deref(), before.state())?;
     after.state = state.as_str().to_owned();
     if state == State::Unverified && before.state() != State::Unverified {
@@ -1876,7 +1901,14 @@ pub fn undo(
     for (entry, note, _op, before, after) in entries {
         let current = snapshot(tx, note)?;
         let expected: Option<Snapshot> = after.as_deref().map(serde_json::from_str).transpose()?;
-        if current.is_none() || current != expected {
+        // Anchor positions and the stale flag belong to refreshes, not to the entry.
+        let unchanged = match (&current, &expected) {
+            (Some(current), Some(expected)) => {
+                super::stale::untracked(current) == super::stale::untracked(expected)
+            }
+            _ => false,
+        };
+        if !unchanged {
             let later: Option<(String, i64)> = tx
                 .query_row(
                     "SELECT op,at FROM note_journal WHERE note_id=? AND id>? ORDER BY id DESC LIMIT 1",

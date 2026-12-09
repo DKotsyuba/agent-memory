@@ -27,7 +27,7 @@ When the root lies under a `register_roots` prefix of the service config, `init`
 
 The first build sends redacted code, documentation and commit text to the configured embedding provider, and `init` says so. `init --embeddings off` records `embeddings = false` in the workspace config, which keeps the project local with BM25 and graph search only. Without the flag the workspace follows the service config, and a lexical-only service (`bm25 = true`) always wins.
 
-Run `init` again after adding repositories. It adds the new members and never removes existing ones. `agent-memory unregister` stops serving the project and keeps its index for a later `init`. `agent-memory unregister --delete-index` also deletes `.agent-memory/` once its workers stop. If `.agent-memory/` already exists and belongs to another user, the service refuses to use it and asks you to remove it. It never changes the permissions of another user's files.
+Run `init` again after adding repositories. It adds the new members and never removes existing ones. `agent-memory unregister` stops serving the project and keeps its index for a later `init`. `agent-memory unregister --delete-index` also deletes `.agent-memory/` once its workers stop, except the agent notes in `notes.sqlite`; add `--include-notes` to delete them too. If `.agent-memory/` already exists and belongs to another user, the service refuses to use it and asks you to remove it. It never changes the permissions of another user's files.
 
 Outside a register root, or with `init --local`, `init` creates caller-owned local state as before. Run `agent-memory build` and then the read commands. On dobi the curated `agent-mcp` root gets the nine family repositories:
 
@@ -331,7 +331,33 @@ full note, and `memory_status` reports note counts.
 # max_unverified = 300
 # body_max_bytes = 4000
 # max_note_seeds = 2        # note seeds per search page
+# howto_reverify_days = 90  # older howto verifications are flagged
 ```
+
+Links to code, files and symbols are anchored to the indexed revision with a
+fingerprint of the linked lines. Every refresh that rebuilds the index checks them
+against the new snapshot:
+
+| Change | Result |
+| --- | --- |
+| same text at the same lines | fresh; the anchor advances to the new revision |
+| same text elsewhere in the file (once), or the same declaration elsewhere | `moved`; lines (and path) are re-pointed |
+| the anchored declaration changed | stale, `symbol-changed` |
+| the text is gone or appears more than once | stale, `lines-changed` |
+| the file is gone from the base | gone, `path-removed` |
+| a worktree anchor whose text reached the base | promoted to the base |
+| a worktree anchor whose worktree left the config | gone, `branch-gone` |
+| a linked commit no longer reachable from an indexed revision | gone, `commit-unreachable` |
+| a path glob that matches no file | stale, `scope-empty` |
+| a `todo` whose touched code changed | stale, `code-changed-maybe-done` |
+| a `howto` verified longer ago than `howto_reverify_days` | `unverified-age` (lists only) |
+
+A stale note keeps its state. Search ranks it lower and labels it `STALE <reason>`;
+`memory_note_list` marks it and `state: "stale"` lists only stale notes;
+`memory_show note-N` names the reason and the status of each link. Flag changes and
+re-pointed anchors are journaled in a `refresh` batch. To re-anchor, pass the current
+ref in `memory_note_update` `add_links`: it replaces the broken link of the same kind
+on that file or symbol and clears the flag when no link is broken.
 
 Every mutation is journaled. The service owner can review and revert changes on the
 store directly:

@@ -136,9 +136,13 @@ enum Operation {
     },
     /// Stop the resident service from serving a registered project.
     Unregister {
-        /// Also delete the project's .agent-memory index once its workers stop.
+        /// Also delete the project's .agent-memory index once its workers stop. Agent notes
+        /// (notes.sqlite) are kept unless --include-notes is given.
         #[arg(long)]
         delete_index: bool,
+        /// With --delete-index, delete the agent notes too.
+        #[arg(long, requires = "delete_index")]
+        include_notes: bool,
         /// Override the configured socket path.
         #[arg(long)]
         socket: Option<PathBuf>,
@@ -468,8 +472,11 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 &embedding.provider,
                 client.as_deref(),
                 &registry::sources(&workspace)?,
-                false,
-                None,
+                build::Options {
+                    preserve_vectors: false,
+                    progress: None,
+                    notes: &config::notes_limits(&workspace, cli.service_config.as_deref())?,
+                },
             )?;
             let size = fs::metadata(&workspace.db)?.len();
             if cli.json {

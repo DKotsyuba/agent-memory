@@ -378,6 +378,9 @@ pub struct UnregisterArgs {
     /// Also delete the project's `.agent-memory` state once its workers stop.
     #[serde(default)]
     pub delete_index: bool,
+    /// With `delete_index`, also delete `notes.sqlite`; otherwise the notes are kept.
+    #[serde(default)]
+    pub include_notes: bool,
 }
 
 /// The closed resident method set. MCP only exposes the read variants.
@@ -1085,7 +1088,7 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_note_update",
-                "Refine the same claim of a note (wording, fields, labels, links, task status) as a new revision. Use memory_note_supersede when the claim itself changed; accepted decisions must be superseded.",
+                "Refine the same claim of a note (wording, fields, labels, links, task status) as a new revision. Re-anchor a STALE note by passing the current code ref in add_links: it replaces the broken link of the same kind on that file or symbol. Use memory_note_supersede when the claim itself changed; accepted decisions must be superseded.",
                 &["id"],
                 {
                     let mut properties = note_properties(&self.categories, false);

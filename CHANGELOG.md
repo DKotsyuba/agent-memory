@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.8.1
+
+- Agent notes phase 2: staleness. Every refresh that rebuilds the index checks each code, file and symbol anchor of a live note against the new snapshot. Unchanged text advances the anchor to the new revision. Text that moved (once) or a declaration that moved is re-pointed (`moved`). A changed declaration is `stale: symbol-changed`, missing or duplicated text `stale: lines-changed` and a removed file `gone: path-removed`. Worktree anchors follow their checkout by name, are promoted once their text is in the base and become `gone: branch-gone` when the worktree leaves the config. Commits no longer reachable from an indexed revision are `gone: commit-unreachable`, path globs that match nothing `stale: scope-empty`, a `todo` whose touched code changed `stale: code-changed-maybe-done`, and a `howto` verified longer ago than `howto_reverify_days` (default 90) gets the soft flag `unverified-age`.
+- Statuses are written to `notes.sqlite` after the index commits and recomputed on every rebuild. Flag changes and re-pointed anchors are journaled in a `refresh` batch; plain revision advances are not. Staleness never changes a note's state or `updated_at`.
+- Stale notes are labelled `STALE <reason>` and ranked lower in search (not for `unverified-age`), marked in `memory_note_list` (with a `stale` field in the structured result) and explained in `memory_show note-N` with the date and the status of each link.
+- Re-anchoring: `memory_note_update` `add_links` with the current ref replaces a `stale`, `gone` or `moved` link of the same kind on the same file or symbol, and an update clears the flag once no link is broken. Undo ignores anchor positions and flags maintained by refreshes, so an author's change stays undoable after the base moves.
+- `agent-memory unregister --delete-index` keeps `.agent-memory/notes.sqlite`; `--include-notes` deletes the notes too.
+- Code and file links appear in the searchable note text as `repo:path`, without revision and lines, so re-anchoring does not change the embedded text. The notes fast path embeds only notes whose text changed.
+
 ## 0.8.0
 
 - Agent notes (phase 1 of `docs/agent-notes-design.md`). Agents record durable findings in seven categories (`fact`, `decision`, `convention`, `gotcha`, `howto`, `todo`, `task`) with five new MCP tools: `memory_note_add`, `memory_note_update`, `memory_note_supersede`, `memory_note_list` and `memory_note_forget`. Notes live in a private `.agent-memory/notes.sqlite` (WAL, mode 0600) next to the index and are never exported to Git. The category set is one registry (`agent_memory_core::notes::CATEGORIES`); adding a category is one entry plus its `note_<name>` extension table.

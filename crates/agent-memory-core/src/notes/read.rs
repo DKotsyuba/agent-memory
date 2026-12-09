@@ -78,6 +78,9 @@ pub struct ListItem {
     /// Status field, when the category has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// Stale reason, when a refresh flagged the note.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale: Option<String>,
 }
 
 /// One list page.
@@ -288,6 +291,7 @@ pub fn list(
                 updated: super::date(snap.updated_at),
                 author: snap.author.display(),
                 labels: snap.labels.clone(),
+                stale: snap.stale_reason.clone(),
             });
         }
     }
@@ -318,6 +322,9 @@ pub fn list(
         }
         if state == "all" && item.state != "active" {
             line.push_str(&format!(" · {}", item.state.to_ascii_uppercase()));
+        }
+        if let Some(reason) = &item.stale {
+            line.push_str(&format!(" · STALE {reason}"));
         }
         let _ = writeln!(text, "{line}");
     }
@@ -374,7 +381,14 @@ pub fn show(
         let _ = writeln!(out, "unverified: {reason}");
     }
     if let Some(reason) = &snap.stale_reason {
-        let _ = writeln!(out, "STALE {reason}");
+        let since = snap
+            .stale_since
+            .map(|at| format!(" since {}", super::date(at)))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "STALE {reason}{since}; re-anchor with memory_note_update add_links or forget the note"
+        );
     }
     for (name, value) in &snap.fields {
         let text = match value {

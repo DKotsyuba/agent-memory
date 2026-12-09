@@ -81,9 +81,11 @@ pub(super) fn run(cli: Cli) -> Result<()> {
                     init(&cli, &settings, &socket, embeddings, *local, !*no_follow).await
                 }
                 Operation::Status { .. } => follow_status(&cli, &settings, &socket).await,
-                Operation::Unregister { delete_index, .. } => {
-                    unregister(&cli, &settings, &socket, *delete_index).await
-                }
+                Operation::Unregister {
+                    delete_index,
+                    include_notes,
+                    ..
+                } => unregister(&cli, &settings, &socket, *delete_index, *include_notes).await,
                 Operation::Serve {
                     workspace_root,
                     refresh_seconds,
@@ -379,6 +381,7 @@ async fn unregister(
     settings: &config::ResidentSettings,
     socket: &Path,
     delete_index: bool,
+    include_notes: bool,
 ) -> Result<()> {
     let root = cli.cwd()?;
     let request = Request {
@@ -388,6 +391,7 @@ async fn unregister(
         method: Method::Unregister(UnregisterArgs {
             root: root.clone(),
             delete_index,
+            include_notes,
         }),
     };
     let page = call(settings, socket, &request)
@@ -1606,8 +1610,19 @@ fn refresh(target: &Target, forced: bool, progress: &build::Progress) -> Result<
         &embedding.provider,
         client.as_deref(),
         &sources,
-        true,
-        Some(progress),
+        build::Options {
+            preserve_vectors: true,
+            progress: Some(progress),
+            // Bad note settings must not stop indexing; writes report them.
+            notes: &config::notes_limits(&workspace, target.service_config.as_deref())
+                .unwrap_or_else(|error| {
+                    eprintln!(
+                        "workspace {} uses default note settings: {error:#}",
+                        workspace.name
+                    );
+                    agent_memory_core::notes::Limits::default()
+                }),
+        },
     )?;
     Ok(Some(format!(
         "{} refresh, {} chunks",
@@ -2042,13 +2057,14 @@ impl Registrar {
         if args.delete_index {
             let owner = self.owner;
             let target = root.clone();
+            let include_notes = args.include_notes;
             tokio::spawn(async move {
                 if let Some(stopped) = stopped {
                     let _ = stopped.await;
                 }
                 let removed = tokio::task::spawn_blocking(move || -> Result<()> {
                     if registration::service_state(&target, owner)? {
-                        fs::remove_dir_all(target.join(config::DIR))?;
+                        remove_state(&target.join(config::DIR), include_notes)?;
                     }
                     Ok(())
                 })
@@ -2057,11 +2073,21 @@ impl Registrar {
                     eprintln!("delete unregistered index: {error:#}");
                 }
             });
-            text.push_str(&format!(
-                "Deleting {}/{} once its workers stop.\n",
-                root.display(),
-                config::DIR
-            ));
+            let notes = root.join(config::DIR).join("notes.sqlite");
+            if include_notes || !notes.exists() {
+                text.push_str(&format!(
+                    "Deleting {}/{} once its workers stop.\n",
+                    root.display(),
+                    config::DIR
+                ));
+            } else {
+                text.push_str(&format!(
+                    "Deleting {}/{} once its workers stop, except the agent notes in \
+                     notes.sqlite; use `--include-notes` to delete them too.\n",
+                    root.display(),
+                    config::DIR
+                ));
+            }
         } else {
             text.push_str(&format!(
                 "The index in {}/{} is kept for a later `agent-memory init`; use \
@@ -2076,6 +2102,34 @@ impl Registrar {
             data: None,
         })
     }
+}
+
+/// Delete a workspace state directory. Agent notes (`notes.sqlite` and its WAL files) are
+/// kept unless `include_notes`; the directory itself goes once nothing is left.
+fn remove_state(dir: &Path, include_notes: bool) -> Result<()> {
+    const NOTES: [&str; 3] = ["notes.sqlite", "notes.sqlite-wal", "notes.sqlite-shm"];
+    if include_notes {
+        fs::remove_dir_all(dir)?;
+        return Ok(());
+    }
+    let mut kept = false;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if NOTES.iter().any(|name| entry.file_name() == *name) {
+            kept = true;
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    if !kept {
+        fs::remove_dir(dir)?;
+    }
+    Ok(())
 }
 
 /// Summarize members, skipped directories and the embedding mode of a registration.
@@ -2699,6 +2753,41 @@ pub(super) fn paginate(text: String, cursor: Option<&str>) -> Result<Page> {
 #[cfg(test)]
 mod tests {
     use super::WorkspaceState;
+
+    /// `unregister --delete-index` keeps the agent notes unless `--include-notes`.
+    #[test]
+    fn deleting_state_keeps_notes_unless_included() -> anyhow::Result<()> {
+        use std::fs;
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join(".agent-memory");
+        let fill = || -> anyhow::Result<()> {
+            fs::create_dir_all(dir.join("spool"))?;
+            for name in [
+                "index.sqlite",
+                "config.toml",
+                "notes.sqlite",
+                "notes.sqlite-wal",
+            ] {
+                fs::write(dir.join(name), name)?;
+            }
+            fs::write(dir.join("spool/part"), "x")?;
+            Ok(())
+        };
+        fill()?;
+        super::remove_state(&dir, false)?;
+        let mut left: Vec<_> = fs::read_dir(&dir)?
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        left.sort();
+        assert_eq!(left, ["notes.sqlite", "notes.sqlite-wal"]);
+        super::remove_state(&dir, true)?;
+        assert!(!dir.exists());
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("index.sqlite"), "")?;
+        super::remove_state(&dir, false)?;
+        assert!(!dir.exists(), "without notes the directory goes");
+        Ok(())
+    }
 
     /// Status text keeps the 0.7.0 `Service` line and adds one parseable progress line that
     /// records the latest outcome.

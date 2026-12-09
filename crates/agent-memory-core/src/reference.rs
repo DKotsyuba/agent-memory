@@ -339,6 +339,14 @@ impl Labels {
         self.primary.get(repo).is_some_and(|sha| sha == rev)
     }
 
+    /// The configured checkout name recorded for a worktree revision, if any.
+    pub fn worktree_name(&self, repo: &str, rev: &str) -> Option<&str> {
+        self.worktrees
+            .get(repo)
+            .and_then(|refs| refs.get(rev))
+            .map(String::as_str)
+    }
+
     /// Display a configured checkout name or its short commit SHA.
     pub fn worktree(&self, repo: &str, rev: &str) -> String {
         self.worktrees

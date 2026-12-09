@@ -46,7 +46,7 @@ pub struct NoteMeta {
     /// Last change date.
     #[serde(default)]
     pub date: String,
-    /// Stale reason (phase 2).
+    /// Stale reason shown in search (the soft howto age flag is left out).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stale: Option<String>,
 }
@@ -86,6 +86,8 @@ pub struct Projection {
     pub body: String,
     /// Member repository.
     pub repo: Option<String>,
+    /// Howto `verified_at`, for the re-verify age check.
+    pub verified_at: Option<String>,
 }
 
 impl Projection {
@@ -138,7 +140,15 @@ pub fn render(snap: &Snapshot, seq: i64) -> Projection {
         body.push_str(&format!("labels: {}\n", snap.labels.join(", ")));
     }
     for link in &snap.links {
-        body.push_str(&format!("{} {}\n", link.kind, link.target));
+        // Code and file anchors name the file without revision and lines, so advancing or
+        // re-pointing an anchor does not change the embedded text.
+        let target = match (link.target_type, &link.repo, &link.path) {
+            (TargetType::Code | TargetType::File, Some(repo), Some(path)) => {
+                format!("{repo}:{path}")
+            }
+            _ => link.target.clone(),
+        };
+        body.push_str(&format!("{} {target}\n", link.kind));
     }
     let field = |name: &str| {
         snap.fields
@@ -163,12 +173,13 @@ pub fn render(snap: &Snapshot, seq: i64) -> Projection {
             seq,
             author: snap.author.display(),
             date: super::date(snap.updated_at),
-            stale: snap.stale_reason.clone(),
+            stale: super::stale::visible(snap.stale_reason.as_deref()),
         },
         links: snap.links.clone(),
         title: snap.title.clone(),
         body,
         repo: snap.repo.clone(),
+        verified_at: field("verified_at"),
     }
 }
 
@@ -354,13 +365,33 @@ pub fn fast_path(
         return Ok(FastPath::default());
     }
     let chunks: Vec<Chunk> = plan.live.iter().map(Projection::chunk).collect();
+    // Only chunks whose embedding input changed need a vector; a flag or status change
+    // keeps the text.
+    let mut previous = Vec::with_capacity(chunks.len());
+    for chunk in &chunks {
+        let digest: Option<Option<Vec<u8>>> = index
+            .prepare_cached("SELECT input_digest FROM chunks WHERE ref=?")?
+            .query_row([&chunk.reference], |r| r.get(0))
+            .optional()?;
+        let current = crate::refresh::input_digest(chunk);
+        let has_vector: bool = index
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM chunks c JOIN embeddings e ON e.chunk_id=c.id WHERE c.ref=?)",
+            )?
+            .query_row([&chunk.reference], |r| r.get(0))?;
+        previous.push(has_vector && digest.flatten().as_deref() == Some(current.as_slice()));
+    }
+    let pending: Vec<usize> = (0..chunks.len()).filter(|i| !previous[*i]).collect();
     let model = crate::store::meta(index, "embedding_fingerprint")?
         .and_then(|json| serde_json::from_str::<Fingerprint>(&json).ok());
     let vectors = match (embedder, model) {
         (Some(client), Some(model))
-            if &model.provider == client.provider() && !chunks.is_empty() =>
+            if &model.provider == client.provider() && !pending.is_empty() =>
         {
-            let inputs: Vec<String> = chunks.iter().map(crate::refresh::embedding_input).collect();
+            let inputs: Vec<String> = pending
+                .iter()
+                .map(|i| crate::refresh::embedding_input(&chunks[*i]))
+                .collect();
             match client.embed(&inputs) {
                 Ok(response)
                     if response.vectors.len() == inputs.len()
@@ -434,7 +465,7 @@ pub fn fast_path(
         ids.push(id);
     }
     if let Some((model_id, vectors)) = &vectors {
-        crate::refresh::write_vectors(&tx, model_id, ids.iter().copied(), vectors)?;
+        crate::refresh::write_vectors(&tx, model_id, pending.iter().map(|i| ids[*i]), vectors)?;
         report.embedded = vectors.len();
     }
     let bindings = stage_graph(&tx, &plan.live)?;

@@ -441,3 +441,149 @@ fn notes_are_written_found_listed_superseded_forgotten_and_undone() -> Result<()
     ensure!(mine["total"] == 1, "{mine}");
     Ok(())
 }
+
+/// Poll a tool until its text satisfies `done`.
+fn wait_for(
+    client: &mut Client,
+    name: &str,
+    arguments: &Value,
+    what: &str,
+    done: impl Fn(&str, &Value) -> bool,
+) -> Result<String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (text, data) = client.call(name, arguments.clone())?;
+        if done(&text, &data) {
+            return Ok(text);
+        }
+        ensure!(Instant::now() < deadline, "{what}: {text}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn an_edit_to_an_anchored_function_flags_its_note_within_one_refresh() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("atlas");
+    fs::create_dir_all(root.join("src"))?;
+    let socket_dir = temp.path().join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    let service = temp.path().join("config.toml");
+    fs::write(&service, "")?;
+    let source = "//! Upload helpers.\n\n/// Retry budget for flaky uploads.\npub fn upload_retry_budget(attempts: u32) -> u32 {\n    attempts.saturating_mul(3).min(12)\n}\n";
+    fs::write(root.join("src/lib.rs"), source)?;
+    let commit = |message: &str| -> Result<()> {
+        git(&root, &["add", "."])?;
+        git(&root, &["commit", "-q", "-m", message])?;
+        git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+        Ok(())
+    };
+    git(&root, &["init", "-q", "-b", "main"])?;
+    commit("Add upload helpers")?;
+    let memory = || {
+        let mut command = memory_bin();
+        command
+            .current_dir(&root)
+            .arg("--service-config")
+            .arg(&service);
+        for name in IDENTITY {
+            command.env_remove(name);
+        }
+        command
+    };
+    execute(memory().arg("init"))?;
+    execute(memory().args(["build", "--bm25"]))?;
+    let mut server = Process(
+        memory()
+            .args(["serve", "--refresh-seconds", "1", "--socket"])
+            .arg(&socket)
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !socket.exists() {
+        ensure!(
+            Instant::now() < deadline && server.0.try_wait()?.is_none(),
+            "notes resident did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut owner = Client::start(memory().args(["mcp", "--socket"]).arg(&socket))?;
+    let (_, gotcha) = owner.call(
+        "memory_note_add",
+        json!({
+            "category":"gotcha",
+            "title":"Upload retry budget caps at twelve attempts",
+            "body":"upload_retry_budget clamps to 12.",
+            "links":[{"kind":"triggered_by","target":"atlas@origin/main:src/lib.rs:4-6"}]
+        }),
+    )?;
+    let id = note_ref(&gotcha)?;
+    let show = json!({"reference":id});
+
+    // Lines inserted above the function: the anchor moves with it and the note stays fresh.
+    fs::write(root.join("src/lib.rs"), format!("// header\n\n{source}"))?;
+    commit("Add a header")?;
+    let shown = wait_for(
+        &mut owner,
+        "memory_show",
+        &show,
+        "anchor not re-pointed",
+        |text, _| text.contains("src/lib.rs:6-8") && text.contains("(moved)"),
+    )?;
+    ensure!(!shown.contains("STALE"), "{shown}");
+
+    // A real edit of the function body flags the note in one refresh.
+    fs::write(
+        root.join("src/lib.rs"),
+        format!("// header\n\n{}", source.replace("min(12)", "min(16)")),
+    )?;
+    commit("Raise the cap")?;
+    let stale = json!({"state":"stale"});
+    wait_for(
+        &mut owner,
+        "memory_note_list",
+        &stale,
+        "note not flagged",
+        |_, data| data["total"] == 1,
+    )?;
+    let (listed, data) = owner.call("memory_note_list", stale.clone())?;
+    ensure!(data["items"][0]["id"] == id.as_str(), "{data}");
+    ensure!(listed.contains("STALE "), "{listed}");
+    let (shown, _) = owner.call("memory_show", show.clone())?;
+    ensure!(
+        shown.contains("STALE symbol-changed") && shown.contains("(stale)"),
+        "{shown}"
+    );
+    let (page, _) = owner.call(
+        "memory_search",
+        json!({"query":"upload retry budget caps twelve attempts"}),
+    )?;
+    ensure!(
+        page.contains(&id) && page.contains("STALE"),
+        "search shows the stale label: {page}"
+    );
+    let journal = execute(memory().args(["notes", "journal", "--note"]).arg(&id))?;
+    let journal = String::from_utf8_lossy(&journal.stdout).into_owned();
+    ensure!(journal.contains("stale"), "{journal}");
+
+    // Re-anchoring through update clears the flag.
+    let (_, updated) = owner.call(
+        "memory_note_update",
+        json!({
+            "id":id,
+            "add_links":[{"kind":"triggered_by","target":"atlas@origin/main:src/lib.rs:6-8"}]
+        }),
+    )?;
+    ensure!(updated["action"] == "updated", "{updated}");
+    let (_, data) = owner.call("memory_note_list", stale)?;
+    ensure!(data["total"] == 0, "{data}");
+    let (shown, _) = owner.call("memory_show", show)?;
+    ensure!(
+        !shown.contains("STALE") && shown.contains("(fresh)"),
+        "{shown}"
+    );
+    Ok(())
+}
