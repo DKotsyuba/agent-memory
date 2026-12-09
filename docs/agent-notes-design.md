@@ -13,7 +13,9 @@ written quickly and every change has to be reversible.
 
 | # | Requirement | Where addressed |
 |---|---|---|
-| R1 | Six categories (`fact`, `decision`, `convention`, `gotcha`, `howto`, `todo`), each its own list with its own extra indexing and link kinds | §3, §4 |
+| R1 | Seven categories (`fact`, `decision`, `convention`, `gotcha`, `howto`, `todo`, `task`), each its own list with its own extra indexing and link kinds. `task` was added by the owner on 2026-12-09 (§3.3) | §3, §4 |
+| R8 | Notes stay strictly private inside memory: no Git export, ever (owner, 2026-12-09) | §2, §15 |
+| R9 | The category set is defined in one place; adding a category is a one-line change plus its extension table (owner, 2026-12-09) | §3.3 |
 | R2 | Optional links to code (`repo@rev:path:A-B`, symbols, commits); free-form labels | §3.3, §3.4 |
 | R3 | Anyone with the memory MCP may write; no approval | §5, §9 |
 | R4 | Timestamp, author (Run agent id / session, model), workspace on every entry | §3.2 |
@@ -28,7 +30,8 @@ written quickly and every change has to be reversible.
    a refresh holds one `IMMEDIATE` write transaction on the main index for the whole build
    (`src/build.rs` `refresh::begin` … `tx.commit()`, embedding included), which can last minutes.
    A note write must take milliseconds and must not wait for that. Authored data also needs its own
-   backup, export and `--delete-index` story.
+   backup and `--delete-index` story. Notes never leave `.agent-memory/`: there is no Git export
+   and no sync (R8).
 2. **One `notes` table plus per-category extension tables and per-category views**, not six
    independent tables. Each category is still "a separate list": it has its own view, its own
    extension columns, partial indexes and allowed link kinds. Ids, revisions, the journal,
@@ -44,7 +47,11 @@ written quickly and every change has to be reversible.
 6. **Anyone can write, and guardrails do not depend on trust.** The guardrails are redaction,
    size limits, per-author quotas, exact-duplicate collapse and soft delete. Every destructive
    step can be undone. Hard purge is CLI-only, for the service owner.
-7. **Memory never talks to Bridge directly.** Bridge is outside memory's source set, and Run is the
+7. **One category registry.** `agent_memory_core::notes::CATEGORIES` lists each category's
+   name, fields (with choices and defaults), link vocabulary and rationale multiplier. Validation,
+   the tool schemas, the `link_kinds` table, the `v_<category>` views and ranking all derive from
+   it. Adding a category is one registry entry plus its `note_<name>` extension table (R9).
+8. **Memory never talks to Bridge directly.** Bridge is outside memory's source set, and Run is the
    sole Bridge sender for maintenance notices. Memory publishes a review digest. Run's maintenance
    path turns it into a Bridge inject (§12).
 
@@ -69,8 +76,7 @@ same as reads today.
 ```sql
 CREATE TABLE notes (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,      -- ref "note-<id>", never reused
-    category      TEXT NOT NULL CHECK (category IN
-                    ('fact','decision','convention','gotcha','howto','todo')),
+    category      TEXT NOT NULL,                          -- validated against the registry (§2.7)
     state         TEXT NOT NULL DEFAULT 'active' CHECK (state IN
                     ('active','unverified','superseded','forgotten')),
     title         TEXT NOT NULL,                          -- redacted, <= 120 chars
@@ -96,14 +102,15 @@ CREATE TABLE notes (
     stale_since   INTEGER,       -- NULL = fresh
     stale_reason  TEXT,          -- 'lines-changed' | 'symbol-changed' | 'path-removed' | 'branch-gone' | ...
     unverified_reason TEXT,      -- why it was moved to unverified (vacuum or author)
-    projected_rev INTEGER NOT NULL DEFAULT 0              -- last revision projected into index.sqlite
+    seq           INTEGER NOT NULL,                       -- global mutation sequence of the last change
+    projected_seq INTEGER NOT NULL DEFAULT 0              -- seq last projected into index.sqlite
 );
 CREATE INDEX note_category_state ON notes(category, state, updated_at DESC);
 CREATE INDEX note_state ON notes(state, updated_at DESC);
 CREATE INDEX note_stale ON notes(stale_since) WHERE stale_since IS NOT NULL;
 CREATE INDEX note_author ON notes(author_id, created_at);
 CREATE UNIQUE INDEX note_live_digest ON notes(text_digest) WHERE state IN ('active','unverified');
-CREATE INDEX note_dirty ON notes(id) WHERE projected_rev < revision;
+CREATE INDEX note_dirty ON notes(id) WHERE projected_seq < seq;
 
 CREATE TABLE note_revisions (          -- full history; update = new revision, same id
     note_id INTEGER NOT NULL REFERENCES notes(id),
@@ -139,7 +146,12 @@ indexes exist only where that category has a real query pattern.
 | `convention` | `strength` (`must`/`should`), `scope` rows in `note_scopes(note_id, repo, glob)` | `note_scopes(repo, glob)`: "which rules apply to this path" (§6.4) |
 | `gotcha` | `symptom`, `trigger`, `workaround`, `severity` (`low`/`med`/`high`) | symptom/trigger go to FTS `extra`; symbol link index (§3.4) |
 | `howto` | `command` (redacted), `verified_at`, `verified_by` (Run id), `prereqs` | `(verified_at)` for age-based re-verification |
-| `todo` | `status` (`open`/`doing`/`done`/`dropped`), `priority` (1–3), `assignee`, `due`, `closed_at` | partial `(priority, due) WHERE status IN ('open','doing')` |
+| `todo` | `status` (`open`/`done`, default `open`) | `(status)` |
+| `task` | `status` (`open`/`in_progress`/`blocked`/`done`/`cancelled`, default `open`), `priority` (`p0`–`p3`), `assignee` (Run agent id or free text), `parent` (task `note-N`) | partial `(status, priority) WHERE status IN ('open','in_progress','blocked')`; `(parent)` |
+
+`todo` is technical debt or a follow-up noticed while working: open or done, nothing more. `task`
+is an actionable work item with a lifecycle; `memory_note_list` filters tasks by `status`,
+`assignee` and `parent`. A task's `parent` must be an existing task and may not form a cycle.
 
 Category fields are passed as a `fields` object in the tools and validated per category. Changing
 the category of a note is allowed through `update`. The old extension row moves into the revision
@@ -182,7 +194,8 @@ vocabulary:
 | convention | `applies_to` (path_glob/file/symbol), `example` (code), `see` (note) |
 | gotcha | `triggered_by` (code/symbol), `fixed_by` (commit), `seen_in` (report), `see` (note) |
 | howto | `uses` (code/file), `verified_by` (report), `requires` (note) |
-| todo | `touches` (code/file/symbol), `from` (report/pool), `done_by` (commit), `blocked_by` (note) |
+| todo | `touches` (code/file/symbol), `from` (report/pool), `done_by` (commit), `see` (note) |
+| task | `touches` (code/file/symbol), `from` (report/pool), `done_by` (commit), `blocked_by` (note), `see` (note) |
 
 Targets must resolve when the note is written. A code ref has to exist in the served snapshot, a
 symbol has to match `nodes.symbol_key`, and a report has to exist in the archive. Unresolved refs
@@ -260,7 +273,7 @@ Projection runs in two places:
    commits. Typical latency is under 2 s with embeddings and under 100 ms lexical-only.
 2. **Full refresh.** At the start of its transaction the refresh reads a consistent `notes.sqlite`
    snapshot and projects all live notes together with the staleness check (§7). Notes written
-   during a long refresh stay dirty (`projected_rev < revision`). The fast path picks them up right
+   during a long refresh stay dirty (`projected_seq < seq`). The fast path picks them up right
    after the refresh commits.
 
 ### 4.2 Read-your-writes: the fresh lane
@@ -366,7 +379,7 @@ after fusion, next to the existing role multipliers in `search.rs`:
 | active + rationale query, `decision`/`convention` | ×1.65 (same as Pool decisions) | 1 |
 | active + rationale query, `gotcha`/`fact` | ×1.30 | 1 |
 | stale (any link `stale`/`gone`) | ×0.70, label `STALE <reason>` | unchanged |
-| `todo` with status `done`/`dropped` | excluded unless the query names todos | — |
+| `todo` with status `done`, `task` with status `done`/`cancelled` | excluded unless the query is about notes | — |
 | unverified | ×0.50, label `UNVERIFIED` | **4: below every code, test and doc seed** |
 | superseded / forgotten | never a seed (reachable via show/history) | — |
 
@@ -652,11 +665,10 @@ in the orchestrator and CLI. Undo buttons wait until Hub has an authenticated wr
 - **In-process fallback** (service UID with the resident down) is read-only: notes are readable
   through the projection and writes fail with `unavailable`.
 - **Index lifecycle**: `unregister --delete-index` would delete `.agent-memory/notes.sqlite`. It now
-  requires `--include-notes`, or else it keeps `notes.sqlite` and deletes the rest.
-  `agent-memory notes export [--format jsonl]` / `notes import` move notes between workspaces or
-  machines, with ids remapped and links re-resolved (unresolvable → `gone`).
-- **Backups**: `notes.sqlite` is small. `notes export` is the supported backup. The stack can run it
-  nightly into a private directory (Q4).
+  requires `--include-notes`, or else it keeps `notes.sqlite` and deletes the rest (phase 2).
+- **No export**: notes never leave memory (R8). There is no `notes export` and no Git sync.
+- **Backups**: `notes.sqlite` is small. A private SQLite backup by the service owner (for example
+  `sqlite3 notes.sqlite ".backup <private path>"`) is the supported backup.
 
 ## 16. Test plan
 
@@ -727,6 +739,11 @@ Total memory-side work is about 14 days, plus about 4–5 days in Run, Bridge an
 
 ## 18. Open questions for the owner
 
+Resolved on 2026-12-09 for phase 1: new notes default to `active` (Q6); notes are embedded like
+docs (Q7); the quota defaults stay and are configurable (Q8); notes stay private with no Git
+export (Q4, R8); orchestrator identity is `uid + clientInfo` plus a Bridge or Claude Code session
+id from the environment when present (Q3). Q1, Q2 and Q5 remain open for phase 3.
+
 1. **Vacuum launcher.** Should Agent Run gain a generic schedule feature (recommended: reusable,
    keeps launches inside Run's accounting), or is a systemd user timer calling `agent-run start`
    acceptable as the phase 3 mechanism?
@@ -748,3 +765,33 @@ Total memory-side work is about 14 days, plus about 4–5 days in Run, Bridge an
    keep notes lexical-only.
 8. **Quota defaults.** 20 adds per author per hour and 5,000 live notes per workspace are guesses.
    Adjust if pool runs with many members are expected to write heavily.
+
+## 19. Phase 1 implementation notes
+
+Phase 1 shipped in 0.8.0. These points refine or deviate from the text above:
+
+- **Dirty tracking** uses one global mutation counter: every change (including forget, supersede
+  and undo) sets `notes.seq`, and a note is dirty while `projected_seq < seq`. A per-note
+  `projected_rev` would miss state-only changes that keep the revision.
+- **Writer**: the resident keeps one notes connection per workspace behind a `std::sync::Mutex`
+  and runs writes on the blocking pool. Each write is one `IMMEDIATE` transaction (WAL,
+  `synchronous=FULL`); measured latency is 12–100 ms, dominated by the commit `fsync`.
+- **Projection**: the refresh worker projects dirty notes after each write signal, after every
+  build and at every source check, before the first build none (the build projects them). Note
+  nodes are updated in place so incoming `see` edges survive. No `node_roles` rows are written
+  for notes; ranking reads the note metadata from the node body.
+- **Near duplicates** are lexical at write time (FTS top 5 in the same category, term Dice ≥ 0.8,
+  recorded in `note_similar`). Embedding cosine at write time was left out to keep writes off the
+  provider; the vacuum (phase 3) can add it.
+- **Run verification** reads Run's `state.db` read-only (`attempt_launches.launch_id →
+  execution_id → agents`), requires the launch's UID to match the peer when bound, and records
+  the root agent as the lineage and the agent's model. The read-only operator API named in §5.1
+  has no launch lookup yet. Verification only runs when the workspace's `[run]` source is enabled.
+- **Quota exemption**: the service owner UID is exempt only without a Run launch or agent id, so
+  Run agents running under the owner UID are still limited. The CLI is always exempt.
+- **`enabled = false`** returns `note_disabled` from the write tools rather than hiding them; the
+  tool list is static per MCP session.
+- **Fallback**: without a running resident, `memory_note_list` and `show note-N` work in process;
+  writes return `notes_unavailable`.
+- **Not yet verified**: `memory_pack` and `memory_trace` starting from `note-N`; they resolve
+  through the projected chunk and node but have no dedicated tests.

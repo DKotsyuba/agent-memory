@@ -11,6 +11,8 @@ use std::{
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
 
+mod notes;
+
 const BIN: &str = env!("CARGO_BIN_EXE_agent-memory");
 
 /// The binary under test, isolated from the installed service: it reads no system config

@@ -1,0 +1,560 @@
+//! Projection of live notes into the main index: one chunk, one `note:<category>` node and
+//! one `note_<kind>` edge per resolved link. Runs inside full refreshes and as a short
+//! notes-only fast path after writes.
+
+use std::collections::BTreeSet;
+
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{
+    State, TargetType,
+    write::{LinkRow, Snapshot, snapshot},
+};
+use crate::{
+    chunk::{Chunk, Source},
+    embedding::{Embedder, Fingerprint},
+    reference::{FileRef, Lines},
+};
+
+/// Ranking and display metadata stored as JSON in the note node body.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct NoteMeta {
+    /// Category name.
+    pub category: String,
+    /// `active` or `unverified`.
+    pub state: String,
+    /// Owner-confirmed (ranked slightly higher).
+    #[serde(default)]
+    pub confirmed: bool,
+    /// Status field of decisions, todos and tasks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Convention strength.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength: Option<String>,
+    /// Convention path globs as `repo:glob`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub globs: Vec<String>,
+    /// Projected mutation sequence.
+    pub seq: i64,
+    /// Short author display.
+    #[serde(default)]
+    pub author: String,
+    /// Last change date.
+    #[serde(default)]
+    pub date: String,
+    /// Stale reason (phase 2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stale: Option<String>,
+}
+
+impl NoteMeta {
+    /// Decode the JSON node body of a note node.
+    pub fn parse(body: Option<&str>) -> Option<Self> {
+        serde_json::from_str(body?).ok()
+    }
+
+    /// Whether the note is in the unverified state.
+    pub fn unverified(&self) -> bool {
+        self.state == State::Unverified.as_str()
+    }
+
+    /// Whether this todo or task is closed and leaves search unless asked for.
+    pub fn closed(&self) -> bool {
+        matches!(
+            (self.category.as_str(), self.status.as_deref()),
+            ("todo", Some("done")) | ("task", Some("done" | "cancelled"))
+        )
+    }
+}
+
+/// One live note ready for the main index.
+#[derive(Debug, Clone)]
+pub struct Projection {
+    /// Note id.
+    pub id: i64,
+    /// Display and ranking metadata.
+    pub meta: NoteMeta,
+    /// Stored links.
+    pub links: Vec<LinkRow>,
+    /// Note title without the category prefix.
+    pub title: String,
+    /// Searchable chunk body: body, fields, labels and links.
+    pub body: String,
+    /// Member repository.
+    pub repo: Option<String>,
+}
+
+impl Projection {
+    /// `note-<id>`.
+    pub fn reference(&self) -> String {
+        format!("note-{}", self.id)
+    }
+
+    /// `[category] title`.
+    pub fn chunk_title(&self) -> String {
+        format!("[{}] {}", self.meta.category, self.title)
+    }
+
+    /// The single chunk of this note.
+    pub fn chunk(&self) -> Chunk {
+        let lines = self.body.lines().count().max(1);
+        Chunk {
+            reference: self.reference(),
+            source: Source::Note,
+            file_kind: None,
+            record_id: None,
+            repo: self.repo.clone(),
+            rev: None,
+            path: None,
+            lines: Lines {
+                first: 1,
+                last: lines,
+            },
+            role: "note",
+            date: Some(self.meta.date.clone()),
+            title: self.chunk_title(),
+            body: self.body.clone(),
+        }
+    }
+}
+
+/// Render a snapshot as its main-index projection.
+pub fn render(snap: &Snapshot, seq: i64) -> Projection {
+    let mut body = snap.body.trim_end().to_owned();
+    body.push('\n');
+    for (name, value) in &snap.fields {
+        let text = match value {
+            Value::String(text) => text.clone(),
+            Value::Number(n) if name == "parent" => format!("note-{n}"),
+            other => other.to_string(),
+        };
+        body.push_str(&format!("{name}: {text}\n"));
+    }
+    if !snap.labels.is_empty() {
+        body.push_str(&format!("labels: {}\n", snap.labels.join(", ")));
+    }
+    for link in &snap.links {
+        body.push_str(&format!("{} {}\n", link.kind, link.target));
+    }
+    let field = |name: &str| {
+        snap.fields
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    Projection {
+        id: snap.id,
+        meta: NoteMeta {
+            category: snap.category.clone(),
+            state: snap.state.clone(),
+            confirmed: snap.confirmed_at.is_some(),
+            status: field("status"),
+            strength: field("strength"),
+            globs: snap
+                .links
+                .iter()
+                .filter(|link| link.target_type == TargetType::PathGlob)
+                .map(|link| link.target.clone())
+                .collect(),
+            seq,
+            author: snap.author.display(),
+            date: super::date(snap.updated_at),
+            stale: snap.stale_reason.clone(),
+        },
+        links: snap.links.clone(),
+        title: snap.title.clone(),
+        body,
+        repo: snap.repo.clone(),
+    }
+}
+
+/// Live notes to project and the `(id, seq)` marks to record once the index commits.
+#[derive(Debug, Default)]
+pub struct Plan {
+    /// Live notes to (re)project.
+    pub live: Vec<Projection>,
+    /// Every dirty note, live or not, at the sequence read.
+    pub marks: Vec<(i64, i64)>,
+}
+
+/// Read a consistent plan: all live notes for a full refresh, or only dirty ones.
+pub fn plan(notes: &Connection, dirty_only: bool) -> Result<Plan> {
+    let tx = notes.unchecked_transaction()?;
+    let sql = if dirty_only {
+        "SELECT id,seq,state,projected_seq<seq FROM notes WHERE projected_seq<seq ORDER BY id"
+    } else {
+        "SELECT id,seq,state,projected_seq<seq FROM notes
+         WHERE projected_seq<seq OR state IN ('active','unverified') ORDER BY id"
+    };
+    let rows: Vec<(i64, i64, String, bool)> = tx
+        .prepare(sql)?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut plan = Plan::default();
+    for (id, seq, state, dirty) in rows {
+        if dirty {
+            plan.marks.push((id, seq));
+        }
+        if State::parse(&state).is_some_and(State::live)
+            && let Some(snap) = snapshot(&tx, id)?
+        {
+            plan.live.push(render(&snap, seq));
+        }
+    }
+    tx.finish()?;
+    Ok(plan)
+}
+
+/// Record projected sequences; a note changed meanwhile stays dirty.
+pub fn mark(notes: &Connection, marks: &[(i64, i64)]) -> Result<()> {
+    if marks.is_empty() {
+        return Ok(());
+    }
+    let tx = notes.unchecked_transaction()?;
+    {
+        let mut update = tx.prepare_cached(
+            "UPDATE notes SET projected_seq=?2 WHERE id=?1 AND seq=?2 AND projected_seq<?2",
+        )?;
+        for (id, seq) in marks {
+            update.execute(params![id, seq])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn upsert_node(tx: &Connection, staged: bool, note: &Projection) -> Result<i64> {
+    let sql = if staged {
+        "INSERT INTO nodes(id,ref,kind,repo,title,body)
+         VALUES((SELECT id FROM main.nodes WHERE ref=?1),?1,?2,?3,?4,?5)
+         ON CONFLICT(ref) DO UPDATE SET kind=excluded.kind,repo=excluded.repo,
+           title=excluded.title,body=excluded.body RETURNING id"
+    } else {
+        "INSERT INTO nodes(ref,kind,repo,title,body) VALUES(?1,?2,?3,?4,?5)
+         ON CONFLICT(ref) DO UPDATE SET kind=excluded.kind,repo=excluded.repo,
+           title=excluded.title,body=excluded.body RETURNING id"
+    };
+    Ok(tx.prepare_cached(sql)?.query_row(
+        params![
+            note.reference(),
+            format!("note:{}", note.meta.category),
+            note.repo,
+            note.title,
+            serde_json::to_string(&note.meta)?
+        ],
+        |r| r.get(0),
+    )?)
+}
+
+/// Find the graph node a link points to, preferring the anchored revision.
+fn target_node(tx: &Connection, link: &LinkRow) -> Result<Option<i64>> {
+    let by_ref = |reference: &str| -> Result<Option<i64>> {
+        Ok(tx
+            .prepare_cached("SELECT id FROM nodes WHERE ref=?")?
+            .query_row([reference], |r| r.get(0))
+            .optional()?)
+    };
+    let file = || -> Result<Option<i64>> {
+        Ok(tx
+            .prepare_cached(
+                "SELECT id FROM nodes WHERE repo=? AND path=? AND kind='file' ORDER BY rev IS NOT ?, id LIMIT 1",
+            )?
+            .query_row(params![link.repo, link.path, link.rev], |r| r.get(0))
+            .optional()?)
+    };
+    Ok(match link.target_type {
+        TargetType::Note | TargetType::Commit | TargetType::Report | TargetType::Pool => {
+            by_ref(&link.target)?
+        }
+        TargetType::Symbol => tx
+            .prepare_cached(
+                "SELECT id FROM nodes WHERE symbol_key=? ORDER BY rev IS NOT ?, id LIMIT 1",
+            )?
+            .query_row(params![link.symbol_key, link.rev], |r| r.get(0))
+            .optional()?,
+        TargetType::Code => {
+            let symbol = match &link.symbol_key {
+                Some(key) => tx
+                    .prepare_cached(
+                        "SELECT id FROM nodes WHERE symbol_key=? AND repo=? AND path=?
+                         ORDER BY rev IS NOT ?, id LIMIT 1",
+                    )?
+                    .query_row(params![key, link.repo, link.path, link.rev], |r| r.get(0))
+                    .optional()?,
+                None => None,
+            };
+            match symbol {
+                Some(id) => Some(id),
+                None => file()?,
+            }
+        }
+        TargetType::File => file()?,
+        TargetType::PathGlob => None,
+    })
+}
+
+/// Write note nodes and link edges into the (staged or live) graph and return the
+/// chunk-to-node bindings.
+pub fn stage_graph(tx: &Transaction<'_>, notes: &[Projection]) -> Result<Vec<(String, i64)>> {
+    let staged: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name='graph_sequence')",
+        [],
+        |r| r.get(0),
+    )?;
+    let mut bindings = Vec::with_capacity(notes.len());
+    for note in notes {
+        let id = upsert_node(tx, staged, note)?;
+        tx.prepare_cached("DELETE FROM edges WHERE src=? AND type LIKE 'note\\_%' ESCAPE '\\'")?
+            .execute([id])?;
+        bindings.push((note.reference(), id));
+    }
+    for (note, (_, src)) in notes.iter().zip(&bindings) {
+        for (n, link) in note.links.iter().enumerate() {
+            if let Some(dst) = target_node(tx, link)?.filter(|dst| dst != src) {
+                tx.prepare_cached(
+                    "INSERT OR IGNORE INTO edges(src,dst,type,confidence,evidence) VALUES(?,?,?,1.0,?)",
+                )?
+                .execute(params![
+                    src,
+                    dst,
+                    format!("note_{}", link.kind),
+                    format!("{} link {}", note.reference(), n + 1)
+                ])?;
+            }
+        }
+    }
+    Ok(bindings)
+}
+
+/// Outcome of one fast-path projection.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct FastPath {
+    /// Live notes (re)projected.
+    pub projected: usize,
+    /// Notes removed from the index.
+    pub removed: usize,
+    /// Vectors written.
+    pub embedded: usize,
+}
+
+/// Project dirty notes in one short `IMMEDIATE` transaction on the main index. Embedding
+/// runs before the transaction. Nothing is written and the generation is unchanged when no
+/// note is dirty.
+pub fn fast_path(
+    index: &mut Connection,
+    notes: &Connection,
+    embedder: Option<&dyn Embedder>,
+) -> Result<FastPath> {
+    let plan = plan(notes, true)?;
+    if plan.marks.is_empty() {
+        return Ok(FastPath::default());
+    }
+    let chunks: Vec<Chunk> = plan.live.iter().map(Projection::chunk).collect();
+    let model = crate::store::meta(index, "embedding_fingerprint")?
+        .and_then(|json| serde_json::from_str::<Fingerprint>(&json).ok());
+    let vectors = match (embedder, model) {
+        (Some(client), Some(model))
+            if &model.provider == client.provider() && !chunks.is_empty() =>
+        {
+            let inputs: Vec<String> = chunks.iter().map(crate::refresh::embedding_input).collect();
+            match client.embed(&inputs) {
+                Ok(response)
+                    if response.vectors.len() == inputs.len()
+                        && response
+                            .vectors
+                            .iter()
+                            .all(|v| v.len() == model.provider.dimensions) =>
+                {
+                    Some((model.model_id()?, response.vectors))
+                }
+                Ok(_) => {
+                    eprintln!(
+                        "note embedding returned an unexpected shape; notes stay lexical until the next refresh"
+                    );
+                    None
+                }
+                Err(error) => {
+                    eprintln!(
+                        "note embedding failed; notes stay lexical until the next refresh: {error:#}"
+                    );
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    let tx = index.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let live: BTreeSet<i64> = plan.live.iter().map(|note| note.id).collect();
+    let mut report = FastPath::default();
+    for (id, _) in &plan.marks {
+        if !live.contains(id) {
+            let reference = format!("note-{id}");
+            let removed = tx.execute("DELETE FROM chunks WHERE ref=?", [&reference])?;
+            tx.execute("DELETE FROM nodes WHERE ref=?", [&reference])?;
+            report.removed += removed;
+        }
+    }
+    let mut ids = Vec::with_capacity(chunks.len());
+    for chunk in &chunks {
+        let digest = crate::refresh::input_digest(chunk);
+        let previous: Option<Option<Vec<u8>>> = tx
+            .prepare_cached("SELECT input_digest FROM chunks WHERE ref=?")?
+            .query_row([&chunk.reference], |r| r.get(0))
+            .optional()?;
+        let id: i64 = tx
+            .prepare_cached(
+                "INSERT INTO chunks(ref,source,role,repo,first_line,last_line,date,title,body,input_digest)
+                 VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(ref) DO UPDATE SET source=excluded.source,
+                 role=excluded.role,repo=excluded.repo,first_line=excluded.first_line,last_line=excluded.last_line,
+                 date=excluded.date,title=excluded.title,body=excluded.body,input_digest=excluded.input_digest
+                 RETURNING id",
+            )?
+            .query_row(
+                params![
+                    chunk.reference,
+                    chunk.source.as_str(),
+                    chunk.role,
+                    chunk.repo,
+                    chunk.lines.first as i64,
+                    chunk.lines.last as i64,
+                    chunk.date,
+                    chunk.title,
+                    chunk.body,
+                    digest.as_slice()
+                ],
+                |r| r.get(0),
+            )?;
+        if previous.flatten().as_deref() != Some(digest.as_slice()) {
+            tx.execute("DELETE FROM embeddings WHERE chunk_id=?", [id])?;
+        }
+        ids.push(id);
+    }
+    if let Some((model_id, vectors)) = &vectors {
+        crate::refresh::write_vectors(&tx, model_id, ids.iter().copied(), vectors)?;
+        report.embedded = vectors.len();
+    }
+    let bindings = stage_graph(&tx, &plan.live)?;
+    for ((_, node), chunk) in bindings.iter().zip(&ids) {
+        tx.execute("DELETE FROM chunk_nodes WHERE chunk_id=?", [chunk])?;
+        tx.execute(
+            "INSERT OR IGNORE INTO chunk_nodes(chunk_id,node_id) VALUES(?,?)",
+            params![chunk, node],
+        )?;
+    }
+    report.projected = plan.live.len();
+    crate::store::mark_generation(&tx)?;
+    tx.commit()?;
+    mark(notes, &plan.marks)?;
+    Ok(report)
+}
+
+/// The "Notes on shown code" footer: at most two notes linked to the shown refs (gotchas,
+/// conventions, accepted decisions), within 300 bytes.
+pub fn attached(
+    index: &Connection,
+    shown: &[String],
+    exclude: &BTreeSet<String>,
+) -> Result<Option<String>> {
+    let mut found: Vec<(String, String, NoteMeta)> = Vec::new();
+    let mut add = |reference: String, title: String, meta: NoteMeta| {
+        if !exclude.contains(&reference)
+            && !meta.unverified()
+            && !found.iter().any(|(known, _, _)| *known == reference)
+        {
+            found.push((reference, title, meta));
+        }
+    };
+    let mut stmt = index.prepare_cached(
+        "SELECT DISTINCT n.ref,n.title,n.body,e.type FROM nodes t
+         JOIN edges e ON e.dst=t.id AND e.type LIKE 'note\\_%' ESCAPE '\\'
+         JOIN nodes n ON n.id=e.src
+         LEFT JOIN spans s ON s.node_id=t.id
+         WHERE t.repo=? AND t.path=? AND n.kind IN ('note:gotcha','note:convention','note:decision')
+           AND (t.kind='file' OR ?3 IS NULL OR (s.first_line<=?4 AND s.last_line>=?3))
+         ORDER BY n.id DESC LIMIT 8",
+    )?;
+    let mut paths = Vec::new();
+    for reference in shown {
+        let Ok(file) = FileRef::parse(reference) else {
+            continue;
+        };
+        paths.push(format!("{}:{}", file.repo, file.path));
+        let (first, last) = file.lines.map_or((None, None), |l| {
+            (Some(l.first as i64), Some(l.last as i64))
+        });
+        let rows: Vec<(String, String, Option<String>, String)> = stmt
+            .query_map(params![file.repo, file.path, first, last], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        for (reference, title, body, kind) in rows {
+            let Some(meta) = NoteMeta::parse(body.as_deref()) else {
+                continue;
+            };
+            let relevant = match meta.category.as_str() {
+                "decision" => kind == "note_affects" && meta.status.as_deref() == Some("accepted"),
+                _ => true,
+            };
+            if relevant {
+                add(reference, title, meta);
+            }
+        }
+    }
+    if !paths.is_empty() {
+        let conventions: Vec<(String, String, Option<String>)> = index
+            .prepare_cached(
+                "SELECT ref,title,body FROM nodes WHERE kind='note:convention' ORDER BY id DESC LIMIT 200",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (reference, title, body) in conventions {
+            let Some(meta) = NoteMeta::parse(body.as_deref()) else {
+                continue;
+            };
+            let matches = meta.globs.iter().any(|scope| {
+                let Some((repo, glob)) = scope.split_once(':') else {
+                    return false;
+                };
+                globset::Glob::new(glob).is_ok_and(|glob| {
+                    let glob = glob.compile_matcher();
+                    paths.iter().any(|path| {
+                        path.split_once(':')
+                            .is_some_and(|(r, p)| r == repo && glob.is_match(p))
+                    })
+                })
+            });
+            if matches {
+                add(reference, title, meta);
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(None);
+    }
+    let mut parts = Vec::new();
+    let mut used = "Notes on shown code: ".len();
+    for (reference, title, meta) in found.into_iter().take(2) {
+        let kind = match (&meta.category[..], &meta.strength) {
+            ("convention", Some(strength)) => format!("convention ({strength})"),
+            (category, _) => category.to_owned(),
+        };
+        let head = format!("{reference} {kind} \"");
+        let room = 145usize.saturating_sub(head.len() + 1);
+        let mut short = crate::chunk::prefix(&title, room).to_owned();
+        if short.len() < title.len() {
+            short.push('…');
+        }
+        let title = short;
+        let part = format!("{head}{title}\"");
+        if used + part.len() + 3 > 300 {
+            break;
+        }
+        used += part.len() + 3;
+        parts.push(part);
+    }
+    Ok((!parts.is_empty()).then(|| format!("Notes on shown code: {}\n", parts.join(" · "))))
+}

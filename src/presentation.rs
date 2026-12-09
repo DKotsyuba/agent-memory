@@ -514,6 +514,30 @@ fn evidence_order(
 
 /// The seed's list line with its role, current marker, facet and collapsed revisions.
 fn header((at, seed): (usize, &Seed<'_>)) -> String {
+    // A note seed names its category and claim; unverified and stale notes say so.
+    if seed.row.role == "note" {
+        let title = seed.row.hit.title.as_str();
+        let (category, claim) = match title
+            .strip_prefix('[')
+            .and_then(|rest| rest.split_once("] "))
+        {
+            Some((category, claim)) => (category, claim),
+            None => ("note", title),
+        };
+        let marker = seed
+            .row
+            .tag
+            .as_deref()
+            .filter(|tag| tag.starts_with("UNVERIFIED") || tag.starts_with("STALE"))
+            .map(|tag| format!(" {tag}"))
+            .unwrap_or_default();
+        return format!(
+            "{}. [note:{category}] {} {}{marker}\n",
+            at + 1,
+            seed.reference,
+            prefix(claim, 160)
+        );
+    }
     // Displayed refs name the pinned base snapshot by its alias rather than a hash.
     let current = if seed.row.role == "production"
         && agent_memory_core::reference::FileRef::parse(&seed.row.hit.reference)

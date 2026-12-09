@@ -19,7 +19,7 @@ use crate::chunk::Chunk;
 
 const APPLICATION_ID: i32 = 0x414D454D; // AMEM
 /// Highest SQLite state schema written by this release.
-pub const SCHEMA_VERSION: i32 = 9;
+pub const SCHEMA_VERSION: i32 = 10;
 
 /// Open or create a private writable index and run the migration hook.
 pub fn writable(path: &Path) -> Result<Connection> {
@@ -40,8 +40,11 @@ pub fn writable(path: &Path) -> Result<Connection> {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     conn.busy_timeout(Duration::from_secs(5))?;
+    // The v10 copy-and-swap drops the old chunks table; cascades must not fire meanwhile.
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
+    let migrated = migrate(&mut conn);
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    let migrated = migrate(&mut conn)?;
+    let migrated = migrated?;
     if migrated {
         // Reclaim overflow pages from the one-time vector migration.
         let free: i64 = conn.pragma_query_value(None, "freelist_count", |row| row.get(0))?;
@@ -111,7 +114,7 @@ fn migrate(conn: &mut Connection) -> Result<bool> {
         (APPLICATION_ID, 4) => {
             tx.execute_batch(include_str!("graph/v5.sql"))?;
         }
-        (APPLICATION_ID, 5..=8) => {}
+        (APPLICATION_ID, 5..=9) => {}
         (APPLICATION_ID, SCHEMA_VERSION) => {}
         _ => bail!("database is not an agent-memory index with a supported version ({version})"),
     }
@@ -125,8 +128,13 @@ fn migrate(conn: &mut Connection) -> Result<bool> {
     if version < 8 {
         tx.execute_batch(include_str!("graph/v8.sql"))?;
     }
-    if updated {
+    if version < 9 {
         tx.execute_batch(include_str!("graph/v9.sql"))?;
+    }
+    if version < 10 {
+        tx.execute_batch(include_str!("graph/v10.sql"))?;
+    }
+    if updated {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     }
     tx.commit()?;

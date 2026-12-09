@@ -1,0 +1,443 @@
+//! Agent notes end to end: a private resident, an MCP client and the `notes` CLI.
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    process::{Child, Stdio},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Result, ensure};
+use rusqlite::Connection;
+use serde_json::{Value, json};
+
+use super::{execute, git, memory_bin};
+
+struct Process(Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Identity variables of the agent running the tests must not leak into the fixture.
+const IDENTITY: &[&str] = &[
+    "AGENT_RUN_LAUNCH_ID",
+    "AGENT_RUN_AGENT_ID",
+    "AGENT_RUN_EXECUTION_ID",
+    "AGENT_BRIDGE_SESSION_ID",
+    "BRIDGE_SESSION_ID",
+    "CLAUDE_CODE_SESSION_ID",
+    "CLAUDE_SESSION_ID",
+];
+
+/// One MCP stdio client speaking JSON-RPC line by line.
+struct Client {
+    _process: Process,
+    input: std::process::ChildStdin,
+    output: BufReader<std::process::ChildStdout>,
+    id: u64,
+}
+
+impl Client {
+    fn start(command: &mut std::process::Command) -> Result<Self> {
+        let mut process = Process(
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?,
+        );
+        let input = process
+            .0
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing stdin"))?;
+        let output = BufReader::new(
+            process
+                .0
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("missing stdout"))?,
+        );
+        let mut client = Self {
+            _process: process,
+            input,
+            output,
+            id: 0,
+        };
+        client.request(
+            "initialize",
+            json!({
+                "protocolVersion":"2025-11-25","capabilities":{},
+                "clientInfo":{"name":"notes-test","version":"1"}
+            }),
+        )?;
+        writeln!(
+            client.input,
+            "{}",
+            json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}})
+        )?;
+        Ok(client)
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+        self.id += 1;
+        let value = json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params});
+        writeln!(self.input, "{value}")?;
+        self.input.flush()?;
+        let mut line = String::new();
+        self.output.read_line(&mut line)?;
+        let response: Value = serde_json::from_str(&line)?;
+        ensure!(
+            response["id"] == self.id,
+            "out-of-order response {response}"
+        );
+        Ok(response)
+    }
+
+    /// Call a tool and return `(text, structuredContent)`, failing on a tool error.
+    fn call(&mut self, name: &str, arguments: Value) -> Result<(String, Value)> {
+        let response = self.raw(name, arguments)?;
+        ensure!(
+            response["result"]["isError"] != true,
+            "{name} failed: {response}"
+        );
+        Ok((
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            response["result"]["structuredContent"].clone(),
+        ))
+    }
+
+    fn raw(&mut self, name: &str, arguments: Value) -> Result<Value> {
+        self.request("tools/call", json!({"name":name,"arguments":arguments}))
+    }
+}
+
+/// Wait until the resident has projected a note into the index.
+fn projected(index: &Path, reference: &str, present: bool) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let conn = Connection::open_with_flags(index, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let count: i64 = conn.query_row(
+            "SELECT count(*) FROM chunks WHERE ref=?",
+            [reference],
+            |row| row.get(0),
+        )?;
+        if (count > 0) == present {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "{reference} projection did not reach {present}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn note_ref(data: &Value) -> Result<String> {
+    Ok(format!(
+        "note-{}",
+        data["id"]
+            .as_i64()
+            .ok_or_else(|| anyhow::anyhow!("missing id in {data}"))?
+    ))
+}
+
+#[test]
+fn notes_are_written_found_listed_superseded_forgotten_and_undone() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("atlas");
+    fs::create_dir_all(root.join("src"))?;
+    let socket_dir = temp.path().join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    let service = temp.path().join("config.toml");
+    fs::write(&service, "")?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "//! Upload helpers.\n\n/// Retry budget for flaky uploads.\npub fn upload_retry_budget(attempts: u32) -> u32 {\n    attempts.saturating_mul(3).min(12)\n}\n",
+    )?;
+    fs::write(
+        root.join("README.md"),
+        "# Atlas\n\nUploads retry with a budget.\n",
+    )?;
+    git(&root, &["init", "-q", "-b", "main"])?;
+    git(&root, &["add", "."])?;
+    git(&root, &["commit", "-q", "-m", "Add upload helpers"])?;
+    git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    let memory = || {
+        let mut command = memory_bin();
+        command
+            .current_dir(&root)
+            .arg("--service-config")
+            .arg(&service);
+        for name in IDENTITY {
+            command.env_remove(name);
+        }
+        command
+    };
+    execute(memory().arg("init"))?;
+    execute(memory().args(["build", "--bm25"]))?;
+    let index = root.join(".agent-memory/index.sqlite");
+    let mut server = Process(
+        memory()
+            .args(["serve", "--refresh-seconds", "1", "--socket"])
+            .arg(&socket)
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !socket.exists() {
+        ensure!(
+            Instant::now() < deadline && server.0.try_wait()?.is_none(),
+            "notes resident did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut owner = Client::start(memory().args(["mcp", "--socket"]).arg(&socket))?;
+    let tools = owner.request("tools/list", json!({}))?;
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["name"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    for name in [
+        "memory_note_add",
+        "memory_note_update",
+        "memory_note_supersede",
+        "memory_note_list",
+        "memory_note_forget",
+    ] {
+        ensure!(names.contains(&name), "{name} missing from {names:?}");
+    }
+
+    // Several categories, one with a code anchor.
+    let (text, gotcha) = owner.call(
+        "memory_note_add",
+        json!({
+            "category":"gotcha",
+            "title":"Upload retry budget caps at twelve attempts",
+            "body":"upload_retry_budget silently clamps to 12, so raising attempts above 4 changes nothing.",
+            "fields":{"severity":"med","workaround":"raise the cap in upload_retry_budget"},
+            "links":[{"kind":"triggered_by","target":"atlas@origin/main:src/lib.rs:4-6"}],
+            "labels":["uploads"]
+        }),
+    )?;
+    ensure!(text.contains("note-"), "{text}");
+    ensure!(gotcha["action"] == "added", "{gotcha}");
+    ensure!(gotcha["quota"].is_null(), "the owner is exempt: {gotcha}");
+    ensure!(
+        gotcha["links"][0]["rev"]
+            .as_str()
+            .is_some_and(|rev| rev.len() == 40),
+        "anchors pin a full revision: {gotcha}"
+    );
+    let gotcha_ref = note_ref(&gotcha)?;
+    let (_, decision) = owner.call(
+        "memory_note_add",
+        json!({
+            "category":"decision",
+            "title":"Uploads use a fixed retry budget",
+            "body":"We keep a fixed budget instead of exponential backoff to bound upload latency.",
+            "fields":{"rationale":"bounded latency for interactive uploads"}
+        }),
+    )?;
+    let decision_ref = note_ref(&decision)?;
+    let (_, task) = owner.call(
+        "memory_note_add",
+        json!({
+            "category":"task",
+            "title":"Make the retry cap configurable",
+            "body":"Expose the upload retry cap in the service config.",
+            "fields":{"status":"in_progress","priority":"p1","assignee":"ag-test"}
+        }),
+    )?;
+    let task_ref = note_ref(&task)?;
+    let (_, todo) = owner.call(
+        "memory_note_add",
+        json!({
+            "category":"todo","title":"Document retry budget","body":"README does not mention the retry clamp.",
+            "author":{"agent_id":"ag-spoofed","launch_id":"00000000-0000-4000-8000-00000000beef"}
+        }),
+    )?;
+    ensure!(todo["action"] == "added", "{todo}");
+    // Attribution in tool arguments is dropped: the owner stays exempt and unspoofed.
+    ensure!(todo["quota"].is_null(), "{todo}");
+    let invalid = owner.raw(
+        "memory_note_add",
+        json!({"category":"rumor","title":"x","body":"y"}),
+    )?;
+    ensure!(invalid["result"]["isError"] == true, "{invalid}");
+    ensure!(
+        invalid["result"]["structuredContent"]["error"]["code"] == "note_invalid",
+        "{invalid}"
+    );
+
+    // A write while another writer holds the index is not blocked; the fresh lane finds it.
+    let mut lock = Connection::open(&index)?;
+    lock.busy_timeout(Duration::from_secs(1))?;
+    let held = lock.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let started = Instant::now();
+    let (_, fact) = owner.call(
+        "memory_note_add",
+        json!({
+            "category":"fact",
+            "title":"Zephyrine uploads go through the retry budget",
+            "body":"The zephyrine importer calls upload_retry_budget for each batch."
+        }),
+    )?;
+    let elapsed = started.elapsed();
+    ensure!(
+        elapsed < Duration::from_secs(2),
+        "note write waited for the index lock: {elapsed:?}"
+    );
+    let fact_ref = note_ref(&fact)?;
+    let (page, _) = owner.call("memory_search", json!({"query":"zephyrine importer"}))?;
+    ensure!(
+        page.contains(&fact_ref),
+        "fresh lane missed {fact_ref}: {page}"
+    );
+    let (status, _) = owner.call("memory_status", json!({}))?;
+    ensure!(status.contains("Notes: 5 live"), "{status}");
+    ensure!(status.contains("pending projection"), "{status}");
+    held.rollback()?;
+    drop(lock);
+    projected(&index, &fact_ref, true)?;
+    projected(&index, &gotcha_ref, true)?;
+    let (page, _) = owner.call("memory_search", json!({"query":"zephyrine importer"}))?;
+    ensure!(
+        page.contains(&fact_ref),
+        "projection missed {fact_ref}: {page}"
+    );
+    ensure!(page.contains("[note:fact]"), "{page}");
+
+    // Code pages mention notes attached to the shown code unless the note is a seed itself.
+    let (page, _) = owner.call("memory_search", json!({"query":"saturating_mul"}))?;
+    ensure!(
+        page.contains("Notes on shown code") && page.contains(&gotcha_ref),
+        "missing note footer: {page}"
+    );
+    ensure!(
+        !page.contains(&format!("[note:gotcha] {gotcha_ref}")),
+        "{page}"
+    );
+    let (shown, _) = owner.call("memory_show", json!({"reference":gotcha_ref}))?;
+    ensure!(
+        shown.contains("gotcha") && shown.contains("triggered_by"),
+        "{shown}"
+    );
+
+    // Lists per category and by task status.
+    let (_, tasks) = owner.call(
+        "memory_note_list",
+        json!({"category":"task","status":"in_progress"}),
+    )?;
+    ensure!(tasks["total"] == 1, "{tasks}");
+    ensure!(tasks["items"][0]["id"] == task_ref, "{tasks}");
+    let (_, open) = owner.call(
+        "memory_note_list",
+        json!({"category":"task","status":"open"}),
+    )?;
+    ensure!(open["total"] == 0, "{open}");
+    let (listed, gotchas) = owner.call("memory_note_list", json!({"category":"gotcha"}))?;
+    ensure!(
+        gotchas["total"] == 1 && listed.contains(&gotcha_ref),
+        "{listed}"
+    );
+
+    // Supersede replaces the decision; the old one leaves the live list.
+    let (_, replaced) = owner.call(
+        "memory_note_supersede",
+        json!({
+            "id":decision_ref,
+            "title":"Uploads use exponential backoff within the retry budget",
+            "body":"Backoff now grows exponentially, still capped by the retry budget.",
+            "reason":"latency measurements favored backoff"
+        }),
+    )?;
+    ensure!(replaced["action"] == "superseded", "{replaced}");
+    ensure!(
+        replaced["replaced"].as_i64().map(|id| format!("note-{id}")) == Some(decision_ref.clone()),
+        "{replaced}"
+    );
+    let (_, decisions) = owner.call("memory_note_list", json!({"category":"decision"}))?;
+    ensure!(decisions["total"] == 1, "{decisions}");
+    ensure!(decisions["items"][0]["id"] != decision_ref, "{decisions}");
+    let (_, old) = owner.call(
+        "memory_note_list",
+        json!({"category":"decision","state":"superseded"}),
+    )?;
+    ensure!(old["items"][0]["id"] == decision_ref, "{old}");
+
+    // Forget hides the note at once; CLI undo restores it.
+    let (_, forgotten) = owner.call(
+        "memory_note_forget",
+        json!({"id":fact_ref,"reason":"importer was removed"}),
+    )?;
+    let batch = forgotten["batch"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing batch"))?
+        .to_owned();
+    let (page, _) = owner.call("memory_search", json!({"query":"zephyrine importer"}))?;
+    ensure!(
+        !page.contains(&fact_ref),
+        "forgotten note still found: {page}"
+    );
+    projected(&index, &fact_ref, false)?;
+    let journal = execute(memory().args(["notes", "journal", "--note"]).arg(&fact_ref))?;
+    let journal = String::from_utf8_lossy(&journal.stdout).into_owned();
+    ensure!(
+        journal.contains("forget") && journal.contains(&batch),
+        "{journal}"
+    );
+    let undo = execute(memory().args(["notes", "undo"]).arg(&batch))?;
+    let undo = String::from_utf8_lossy(&undo.stdout).into_owned();
+    ensure!(undo.contains(&fact_ref), "{undo}");
+    projected(&index, &fact_ref, true)?;
+    let (page, _) = owner.call("memory_search", json!({"query":"zephyrine importer"}))?;
+    ensure!(
+        page.contains(&fact_ref),
+        "undo did not restore {fact_ref}: {page}"
+    );
+    let listed = execute(memory().args(["notes", "list", "--category", "fact"]))?;
+    ensure!(
+        String::from_utf8_lossy(&listed.stdout).contains(&fact_ref),
+        "CLI list"
+    );
+
+    // A Run-launched agent is attributed and quota-limited even under the owner's UID.
+    let mut agent = Client::start(memory().args(["mcp", "--socket"]).arg(&socket).env(
+        "AGENT_RUN_LAUNCH_ID",
+        "00000000-0000-4000-8000-000000000001",
+    ))?;
+    let (_, howto) = agent.call(
+        "memory_note_add",
+        json!({
+            "category":"howto",
+            "title":"Rebuild the upload index",
+            "body":"Run the build with --bm25 to refresh the upload index locally.",
+            "fields":{"command":"agent-memory build --bm25"},
+            "state":"unverified"
+        }),
+    )?;
+    ensure!(howto["quota"]["used"] == 1, "{howto}");
+    ensure!(howto["state"] == "unverified", "{howto}");
+    let (_, mine) = owner.call(
+        "memory_note_list",
+        json!({"category":"howto","state":"unverified"}),
+    )?;
+    ensure!(mine["total"] == 1, "{mine}");
+    Ok(())
+}

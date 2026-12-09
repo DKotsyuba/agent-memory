@@ -269,6 +269,56 @@ reads already-fetched refs and relies on the operator or stack to update them. T
 latest result. A failed refresh preserves the earlier committed index. An
 existing hybrid index requires the configured embedding credential to refresh.
 
+### Agent notes
+
+Agents record durable findings with the MCP note tools: `memory_note_add`,
+`memory_note_update`, `memory_note_supersede`, `memory_note_list` and
+`memory_note_forget`. A note has a category, a one-line title, a body, labels,
+category fields and links to code, files, symbols, commits, Run reports, Pool records
+or other notes (`note-N`). The categories are:
+
+| Category | Use | Fields |
+| --- | --- | --- |
+| `fact` | a verified statement about the system | `source_hint` |
+| `decision` | a choice and its rationale | `status` (accepted, rejected, proposed), `decided_by`, `rationale`, `alternatives` |
+| `convention` | a rule code should follow | `strength` (must, should) |
+| `gotcha` | a trap and its workaround | `symptom`, `trigger`, `workaround`, `severity` |
+| `howto` | a verified procedure | `command`, `prereqs`, `verified_at` |
+| `todo` | a follow-up noticed while working | `status` (open, done) |
+| `task` | an actionable work item | `status` (open, in_progress, blocked, done, cancelled), `priority` (p0–p3), `assignee`, `parent` |
+
+Notes are private to the memory service: they live in `.agent-memory/notes.sqlite`
+and are never exported to Git. Every write goes through the resident, which
+redacts credentials, merges exact duplicates, reports near duplicates and applies
+quotas. A write returns before the note is projected into the index; search finds
+it at once through a fresh lane and through the index after the next projection.
+Unverified notes rank below code and documentation. `memory_show note-N` shows the
+full note, and `memory_status` reports note counts.
+
+```toml
+# Service or workspace config; workspace keys override service keys.
+[notes]
+# enabled = true
+# adds_per_hour = 20        # per author
+# mutations_per_hour = 60
+# max_live = 5000           # live notes per workspace
+# max_unverified = 300
+# body_max_bytes = 4000
+# max_note_seeds = 2        # note seeds per search page
+```
+
+Every mutation is journaled. The service owner can review and revert changes on the
+store directly:
+
+```sh
+agent-memory notes list --category task --status open
+agent-memory notes journal --note note-12
+agent-memory notes undo b-1a2b3c4d5e6f7a8b   # a whole batch; j-42 reverts one entry
+```
+
+When `[run]` is enabled, the resident verifies an agent's `AGENT_RUN_LAUNCH_ID`
+read-only against Run's `state.db` and records the agent lineage and model.
+
 ### Run and Pool archives
 
 Set `broker_socket` under `[run]` to enable conversation ingestion through

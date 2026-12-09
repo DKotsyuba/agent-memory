@@ -401,6 +401,19 @@ pub(crate) fn build(
     snapshot
         .chunks
         .extend(archive::report_chunks(&tx, &archive)?);
+    // Live agent notes are projected like any other source; their marks are recorded once
+    // the index commits.
+    let notes_path = agent_memory_core::notes::path_for(&workspace.db);
+    let notes_plan = match agent_memory_core::notes::open_readable(&notes_path)? {
+        Some(notes) => agent_memory_core::notes::project::plan(&notes, false)?,
+        None => agent_memory_core::notes::project::Plan::default(),
+    };
+    snapshot.chunks.extend(
+        notes_plan
+            .live
+            .iter()
+            .map(agent_memory_core::notes::project::Projection::chunk),
+    );
     let file_count = snapshot.files.len();
     let cached = Instant::now();
     refresh::stage_sources(&tx, &snapshot.files, redactor)?;
@@ -425,7 +438,7 @@ pub(crate) fn build(
     let commits = std::mem::take(&mut snapshot.commits);
     let cancelled = AtomicBool::new(false);
     let mut history_commits_read = 0;
-    let (bindings, generated, reused, tokens) = std::thread::scope(|scope| -> Result<_> {
+    let (mut bindings, generated, reused, tokens) = std::thread::scope(|scope| -> Result<_> {
         let history = scope.spawn(|| {
             let started = Instant::now();
             let history_pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
@@ -572,6 +585,10 @@ pub(crate) fn build(
         Ok((bindings, generated, reused, tokens + probe_tokens))
     })?;
     let work_history = work::link(&tx, &work_commits, &archive, snapshot.work_gaps)?;
+    bindings.extend(agent_memory_core::notes::project::stage_graph(
+        &tx,
+        &notes_plan.live,
+    )?);
     phase_name(Phase::Publish);
     let published = Instant::now();
     let graph_delta = refresh::finish(&tx, model_id.as_deref())?;
@@ -658,6 +675,10 @@ pub(crate) fn build(
     store::set_meta(&tx, "last_build", &serde_json::to_string(&report)?)?;
     store::mark_generation(&tx)?;
     tx.commit()?;
+    if !notes_plan.marks.is_empty() {
+        let notes = agent_memory_core::notes::open_writable(&notes_path)?;
+        agent_memory_core::notes::project::mark(&notes, &notes_plan.marks)?;
+    }
     Ok(report)
 }
 
