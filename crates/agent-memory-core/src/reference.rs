@@ -31,7 +31,7 @@ impl FromStr for Lines {
 pub struct FileRef<'a> {
     /// Repository name within the workspace.
     pub repo: &'a str,
-    /// Pinned Git object ID or the origin/main alias.
+    /// Pinned Git object ID or a snapshot base alias such as `origin/main` or `HEAD`.
     pub rev: &'a str,
     /// Repository-relative file path.
     pub path: &'a str,
@@ -47,10 +47,7 @@ impl<'a> FileRef<'a> {
         let (identity, location) = text.split_once(':').context("expected repo@rev:path")?;
         let (repo, rev) = identity.split_once('@').context("expected repo@rev")?;
         ensure!(valid_repo(repo), "invalid repository name");
-        ensure!(
-            rev == "origin/main" || valid_oid(rev, 7),
-            "invalid revision"
-        );
+        ensure!(valid_base(rev) || valid_oid(rev, 7), "invalid revision");
         let (path, lines, part) = if let Some((path, range)) = location.split_once(':') {
             let (range, part) = match range.split_once('#') {
                 Some((range, part)) => {
@@ -140,6 +137,26 @@ pub fn valid_path(path: &str) -> bool {
         && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
+/// Check a snapshot base alias: `HEAD` or a remote-tracking branch `REMOTE/BRANCH`.
+///
+/// Every component is a nonempty run of ASCII letters, digits, `-`, `_` and `.` that does
+/// not start with `.` or `-` and does not end with `.lock`, so an alias can never carry a
+/// Git revision expression, traversal or ref delimiter. Aliases contain `/` (or are `HEAD`)
+/// and therefore never collide with hexadecimal object names.
+pub fn valid_base(base: &str) -> bool {
+    base == "HEAD"
+        || (base.len() <= 200
+            && base.contains('/')
+            && base.split('/').all(|part| {
+                !part.is_empty()
+                    && !part.starts_with(['.', '-'])
+                    && !part.ends_with(".lock")
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            }))
+}
+
 /// Accept abbreviated or full SHA-1/SHA-256 object names.
 pub fn valid_oid(oid: &str, minimum: usize) -> bool {
     (minimum..=64).contains(&oid.len()) && oid.bytes().all(|b| b.is_ascii_hexdigit())
@@ -170,8 +187,16 @@ mod tests {
         let parsed = FileRef::parse(text)?;
         assert_eq!(parsed.to_string(), text);
         assert_eq!(parsed.lines, Some(Lines { first: 2, last: 7 }));
+        for alias in ["r@HEAD:a", "r@origin/master:a", "r@upstream/release/1.x:a"] {
+            assert_eq!(FileRef::parse(alias)?.to_string(), alias);
+        }
         for invalid in [
-            "r@HEAD:a",
+            "r@HEAD~1:a",
+            "r@main:a",
+            "r@origin/../x:a",
+            "r@origin/.hidden:a",
+            "r@origin/x.lock:a",
+            "r@origin//x:a",
             "r@abcdef1^:a",
             "r@abcdef1:/a",
             "r@abcdef1:a/../b",
@@ -183,17 +208,59 @@ mod tests {
         }
         Ok(())
     }
+
+    /// Display each member's own base alias, pin it and the legacy alias, and keep
+    /// `origin/main` for members without a recorded base.
+    #[test]
+    fn labels_use_member_base_aliases() {
+        let platform = "a".repeat(40);
+        let family = "b".repeat(40);
+        let labels = Labels {
+            primary: [
+                ("platform".to_owned(), platform.clone()),
+                ("family".to_owned(), family.clone()),
+            ]
+            .into(),
+            bases: [("platform".to_owned(), "origin/master".to_owned())].into(),
+            worktrees: Default::default(),
+        };
+        let exact = format!("platform@{platform}:src/app.py:3-4#2");
+        assert_eq!(
+            labels.display(&exact),
+            "platform@origin/master:src/app.py:3-4"
+        );
+        assert_eq!(
+            labels.display(&format!("family@{family}:a.rs")),
+            "family@origin/main:a.rs"
+        );
+        for alias in ["origin/master", "origin/main"] {
+            assert_eq!(
+                labels.pin(&format!("platform@{alias}:src/app.py")),
+                format!("platform@{platform}:src/app.py")
+            );
+        }
+        assert_eq!(
+            labels.pin("platform@HEAD:src/app.py"),
+            "platform@HEAD:src/app.py"
+        );
+        assert_eq!(
+            labels.evidence(&format!("calls platform@{platform}:src/app.py:3-4")),
+            "calls platform@origin/master:src/app.py:3-4"
+        );
+    }
 }
 
 /// Snapshot labels for rendering external refs while retaining exact indexed IDs.
 #[derive(Debug, Default)]
 pub struct Labels {
     primary: std::collections::BTreeMap<String, String>,
+    bases: std::collections::BTreeMap<String, String>,
     worktrees: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
 impl Labels {
-    /// Read the primary revision and configured checkout names from snapshot metadata.
+    /// Read the primary revision, base aliases and configured checkout names from snapshot
+    /// metadata. A repository without a recorded base uses [`crate::source::DEFAULT_BASE`].
     pub fn from_snapshot(conn: &rusqlite::Connection) -> Result<Self> {
         let Some(snapshot) = crate::store::meta(conn, "last_build")? else {
             return Ok(Self::default());
@@ -205,15 +272,38 @@ impl Labels {
             .flatten()
             .filter_map(|(repo, revs)| Some((repo.clone(), revs.get(0)?.as_str()?.into())))
             .collect();
+        let bases = model["bases"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(repo, base)| {
+                let base = base.as_str().filter(|base| valid_base(base))?;
+                Some((repo.clone(), base.to_owned()))
+            })
+            .collect();
         let worktrees = serde_json::from_value(model["worktrees"].clone()).unwrap_or_default();
-        Ok(Self { primary, worktrees })
+        Ok(Self {
+            primary,
+            bases,
+            worktrees,
+        })
     }
 
-    /// Reopen a displayed main alias at the revision used to build the index.
+    /// The base alias displayed for a repository's pinned snapshot revision.
+    pub fn base<'a>(&'a self, repo: &str) -> &'a str {
+        self.bases
+            .get(repo)
+            .map_or(crate::source::DEFAULT_BASE, String::as_str)
+    }
+
+    /// Reopen a displayed base alias at the revision used to build the index. The legacy
+    /// `origin/main` alias also names the pinned snapshot of a repository with another base.
     pub fn pin(&self, reference: &str) -> String {
         if let Ok(file) = FileRef::parse(reference) {
-            if file.rev == "origin/main" {
-                if let Some(rev) = self.primary.get(file.repo) {
+            if valid_base(file.rev) {
+                if (file.rev == self.base(file.repo) || file.rev == crate::source::DEFAULT_BASE)
+                    && let Some(rev) = self.primary.get(file.repo)
+                {
                     return FileRef { rev, ..file }.to_string();
                 }
             } else if file.rev.len() < 40 {
@@ -243,7 +333,7 @@ impl Labels {
         self.primary.keys().map(String::as_str)
     }
 
-    /// Check whether an exact hash denotes this index's origin/main snapshot.
+    /// Check whether an exact hash denotes this index's pinned base snapshot.
     pub fn is_primary(&self, repo: &str, rev: &str) -> bool {
         self.primary.get(repo).is_some_and(|sha| sha == rev)
     }
@@ -261,7 +351,7 @@ impl Labels {
     pub fn display(&self, reference: &str) -> String {
         if let Ok(file) = FileRef::parse(reference) {
             let rev = if self.is_primary(file.repo, file.rev) {
-                "origin/main"
+                self.base(file.repo)
             } else {
                 short(file.rev)
             };
@@ -322,7 +412,7 @@ impl Labels {
                 .and_then(|part| part.strip_prefix(sha))
                 .unwrap_or("");
             let rev = if suffix == ":" && self.is_primary(repo, sha) {
-                "origin/main"
+                self.base(repo)
             } else {
                 short(sha)
             };

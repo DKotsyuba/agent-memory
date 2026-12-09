@@ -5,6 +5,7 @@ mod config;
 mod eval;
 mod history_cache;
 mod presentation;
+mod registration;
 mod registry;
 mod resident;
 
@@ -48,11 +49,42 @@ struct Cli {
     command: Operation,
 }
 
+/// Whether a workspace may send redacted text to the embedding provider.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Embeddings {
+    /// Use the service's embedding provider (the default when the service allows it).
+    On,
+    /// Keep the workspace lexical: BM25 and graph only, no provider requests.
+    Off,
+}
+
 /// Local workspace actions.
 #[derive(Subcommand)]
 enum Operation {
-    /// Create a private .agent-memory directory and default workspace config.
-    Init,
+    /// Detect member repositories and their bases, then register the project with the
+    /// resident service when it lies under a configured register root; otherwise create a
+    /// private local .agent-memory directory and config. Running it again adds new members.
+    Init {
+        /// `off` records a lexical-only workspace (BM25 and graph, no embedding requests).
+        /// Omit to follow the service config.
+        #[arg(long, value_enum)]
+        embeddings: Option<Embeddings>,
+        /// Create local state owned by the caller even under a register root.
+        #[arg(long)]
+        local: bool,
+        /// Override the configured socket path.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Stop the resident service from serving a registered project.
+    Unregister {
+        /// Also delete the project's .agent-memory index once its workers stop.
+        #[arg(long)]
+        delete_index: bool,
+        /// Override the configured socket path.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Rebuild the index from the configured sources.
     Build {
         /// Skip OpenAI requests and build a lexical-only index.
@@ -172,7 +204,9 @@ enum Operation {
         #[arg(long)]
         bm25: bool,
     },
-    /// Show workspace coverage, snapshot revisions and on-disk index size.
+    /// Show workspace coverage, snapshot revisions and on-disk index size. A workspace whose
+    /// state only the resident service can read reports through the resident, including the
+    /// progress of a running build.
     Status,
 }
 
@@ -197,7 +231,11 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = if matches!(
         cli.command,
-        Operation::Serve { .. } | Operation::Mcp { .. } | Operation::Refresh { .. }
+        Operation::Serve { .. }
+            | Operation::Mcp { .. }
+            | Operation::Refresh { .. }
+            | Operation::Init { .. }
+            | Operation::Unregister { .. }
     ) {
         resident::run(cli)
     } else {
@@ -224,22 +262,26 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
     let root = cli.root.as_deref();
     let index = cli.index_dir.as_deref();
     let name = cli.workspace.as_deref();
-    if matches!(cli.command, Operation::Init) {
-        let config = config::init(root, index, name)?;
-        writeln!(out, "Workspace config: {}", config.display())?;
+    if matches!(cli.command, Operation::Status) {
+        let local = (|| -> Result<_> {
+            let workspace = config::discover(root, index, name)?;
+            let conn = store::readable(&workspace.db)?;
+            let report = store::meta(&conn, "last_build")?.context("no completed build")?;
+            Ok((report, fs::metadata(&workspace.db)?.len()))
+        })();
+        match local {
+            Ok((report, size)) => write_report(out, serde_json::from_str(&report)?, size)?,
+            Err(error) if index.is_none() => match resident::status(&cli)
+                .with_context(|| format!("{error:#}; resident status failed"))?
+            {
+                Some(page) => out.write_all(page.as_bytes())?,
+                None => return Err(error),
+            },
+            Err(error) => return Err(error),
+        }
         return Ok(());
     }
     let workspace = config::discover(root, index, name)?;
-    if matches!(cli.command, Operation::Status) {
-        let conn = store::readable(&workspace.db)?;
-        let report = store::meta(&conn, "last_build")?.context("no completed build")?;
-        write_report(
-            out,
-            serde_json::from_str(&report)?,
-            fs::metadata(&workspace.db)?.len(),
-        )?;
-        return Ok(());
-    }
     if matches!(cli.command, Operation::GraphStats) {
         let conn = store::readable(&workspace.db)?;
         serde_json::to_writer_pretty(&mut *out, &graph::stats(&conn)?)?;
@@ -283,7 +325,11 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
     );
     match cli.command {
         Operation::Build { bm25 } => {
-            let client = registry::embedder(&embedding.provider, &redactor, bm25);
+            let client = registry::embedder(
+                &embedding.provider,
+                &redactor,
+                bm25 || !workspace.embeddings,
+            );
             let report = build::build(
                 &workspace,
                 &redactor,
@@ -291,6 +337,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 client.as_deref(),
                 &registry::sources(&workspace)?,
                 false,
+                None,
             )?;
             write_report(
                 out,
@@ -313,7 +360,11 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 "use at most {} facets",
                 agent_memory_mcp::MAX_FACETS
             );
-            let client = registry::embedder(&embedding.provider, &redactor, bm25);
+            let client = registry::embedder(
+                &embedding.provider,
+                &redactor,
+                bm25 || !workspace.embeddings,
+            );
             let mut conn = store::readable(&workspace.db)?;
             let db_snapshot = conn.transaction()?;
             let mut search = search::Search::new(&db_snapshot, client.as_deref(), &redactor)?;
@@ -371,7 +422,11 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             }
         }
         Operation::Eval { dataset, bm25 } => {
-            let client = registry::embedder(&embedding.provider, &redactor, bm25);
+            let client = registry::embedder(
+                &embedding.provider,
+                &redactor,
+                bm25 || !workspace.embeddings,
+            );
             eval::run(out, &workspace, &redactor, client.as_deref(), &dataset)?;
         }
         Operation::ImportPrototype { database } => {
@@ -431,7 +486,8 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 },
             )?;
         }
-        Operation::Init
+        Operation::Init { .. }
+        | Operation::Unregister { .. }
         | Operation::Status
         | Operation::GraphStats
         | Operation::Forget { .. }
@@ -553,7 +609,7 @@ fn render_show(
             write_show_source(out, &body, focused_query, bounds, full, compact)?;
         }
         if let Some(conn) = index {
-            let rev: Option<String> = if parsed.rev == "origin/main" {
+            let rev: Option<String> = if agent_memory_core::reference::valid_base(parsed.rev) {
                 conn.query_row("SELECT rev FROM nodes WHERE repo=? AND path=? AND kind='file' ORDER BY id LIMIT 1",
                             [parsed.repo,parsed.path],|row|row.get(0)).ok()
             } else {

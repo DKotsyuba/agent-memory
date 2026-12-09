@@ -4,7 +4,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File},
     io::{BufReader, BufWriter, Seek, Write},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -38,6 +41,9 @@ pub(crate) struct BuildReport {
     pub chunks: usize,
     pub sources: BTreeMap<String, usize>,
     pub revisions: BTreeMap<String, Vec<String>>,
+    /// Base aliases of members whose base is not `origin/main`, displayed in their refs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bases: BTreeMap<String, String>,
     #[serde(default)]
     pub worktrees: BTreeMap<String, BTreeMap<String, String>>,
     pub reports: usize,
@@ -61,7 +67,63 @@ pub(crate) struct BuildReport {
     pub estimated_embedding_usd: Option<f64>,
 }
 
+/// Live state of a running build, shared with the resident's status page.
+#[derive(Default)]
+pub(crate) struct Progress {
+    phase: Mutex<Option<(Instant, &'static str)>>,
+    chunks: AtomicUsize,
+    to_embed: AtomicUsize,
+    embedded: AtomicUsize,
+}
+
+impl Progress {
+    /// Begin a build: reset counters and record the start time.
+    pub(crate) fn start(&self) {
+        self.chunks.store(0, Ordering::Relaxed);
+        self.to_embed.store(0, Ordering::Relaxed);
+        self.embedded.store(0, Ordering::Relaxed);
+        if let Ok(mut phase) = self.phase.lock() {
+            *phase = Some((Instant::now(), "checking sources"));
+        }
+    }
+
+    /// Name the current phase of a running build.
+    fn phase(&self, name: &'static str) {
+        if let Ok(mut phase) = self.phase.lock()
+            && let Some((_, current)) = phase.as_mut()
+        {
+            *current = name;
+        }
+    }
+
+    /// Mark the build as no longer running.
+    pub(crate) fn finish(&self) {
+        if let Ok(mut phase) = self.phase.lock() {
+            *phase = None;
+        }
+    }
+
+    /// One line describing a running build, or `None` when idle.
+    pub(crate) fn describe(&self) -> Option<String> {
+        let (started, phase) = (*self.phase.lock().ok()?)?;
+        let mut text = format!("{phase}, {:.0} s elapsed", started.elapsed().as_secs_f64());
+        let chunks = self.chunks.load(Ordering::Relaxed);
+        if chunks > 0 {
+            text.push_str(&format!(", {chunks} chunks"));
+        }
+        let to_embed = self.to_embed.load(Ordering::Relaxed);
+        if to_embed > 0 {
+            text.push_str(&format!(
+                ", {} of {to_embed} embedding inputs done",
+                self.embedded.load(Ordering::Relaxed)
+            ));
+        }
+        Some(text)
+    }
+}
+
 /// Publish a coherent replacement snapshot. Source failures roll back the index update.
+/// `progress` receives phase and chunk counts while the build runs.
 pub(crate) fn build(
     workspace: &Workspace,
     redactor: &Redactor,
@@ -69,8 +131,14 @@ pub(crate) fn build(
     client: Option<&dyn Embedder>,
     plugins: &[Box<dyn SourcePlugin + '_>],
     preserve_vectors: bool,
+    progress: Option<&Progress>,
 ) -> Result<BuildReport> {
     let start = Instant::now();
+    let phase_name = |name| {
+        if let Some(progress) = progress {
+            progress.phase(name);
+        }
+    };
     let mut store = store::writable(&workspace.db)?;
     let excluded = workspace.excluded_runs()?;
     let stamp = stamp(workspace, provider, client.is_some(), plugins, &excluded)?;
@@ -123,6 +191,7 @@ pub(crate) fn build(
         [],
         |r| r.get(0),
     )?;
+    phase_name("collecting sources");
     let phase = Instant::now();
     let tx = refresh::begin(&mut store)?;
     let mut timings = BTreeMap::from([("graph_reset".into(), phase.elapsed().as_secs_f64())]);
@@ -224,6 +293,7 @@ pub(crate) fn build(
     snapshot
         .chunks
         .extend(archive::report_chunks(&tx, &archive)?);
+    phase_name("indexing");
     let cached = Instant::now();
     refresh::stage_sources(&tx, &snapshot.files, redactor)?;
     timings.insert("source_blobs".into(), cached.elapsed().as_secs_f64());
@@ -281,6 +351,9 @@ pub(crate) fn build(
             redactor,
             |chunks| {
                 timings.insert("prepare_chunks".into(), phase.elapsed().as_secs_f64());
+                if let Some(progress) = progress {
+                    progress.chunks.store(chunks.len(), Ordering::Relaxed);
+                }
                 // A fresh model has no matching vectors. Start its requests before FTS staging.
                 if matching.is_none()
                     && let Some((client, _, _)) = &sampled
@@ -291,7 +364,9 @@ pub(crate) fn build(
                     deduplicated = duplicates;
                     let cancel = &cancelled;
                     embedding =
-                        Some(scope.spawn(move || embed_to_spool(file, &inputs, client, cancel)));
+                        Some(scope.spawn(move || {
+                            embed_to_spool(file, &inputs, client, cancel, progress)
+                        }));
                 }
                 let stage_start = Instant::now();
                 let (ids, missing, kept) = refresh::stage(&tx, chunks, model_id.as_deref())?;
@@ -307,7 +382,9 @@ pub(crate) fn build(
                     deduplicated = duplicates;
                     let cancel = &cancelled;
                     embedding =
-                        Some(scope.spawn(move || embed_to_spool(file, &inputs, client, cancel)));
+                        Some(scope.spawn(move || {
+                            embed_to_spool(file, &inputs, client, cancel, progress)
+                        }));
                 }
                 let (changes, seconds, read) = history
                     .join()
@@ -371,6 +448,7 @@ pub(crate) fn build(
         Ok((bindings, generated, reused, tokens + probe_tokens))
     })?;
     let work_history = work::link(&tx, &work_commits, &archive, snapshot.work_gaps)?;
+    phase_name("publishing");
     let published = Instant::now();
     let graph_delta = refresh::finish(&tx, model_id.as_deref())?;
     timings.insert("graph_publish".into(), published.elapsed().as_secs_f64());
@@ -390,6 +468,12 @@ pub(crate) fn build(
         chunks: snapshot.chunks.len(),
         sources,
         revisions: snapshot.revisions,
+        bases: workspace
+            .repos
+            .iter()
+            .filter(|repo| repo.base() != agent_memory_core::source::DEFAULT_BASE)
+            .map(|repo| (repo.name.clone(), repo.base().to_owned()))
+            .collect(),
         worktrees: snapshot.worktrees,
         reports: snapshot.reports,
         unavailable_reports: snapshot.unavailable_reports,
@@ -528,13 +612,18 @@ struct Spool {
 }
 
 /// Embed while graph writing proceeds. The private spool contains only row IDs and vectors.
+/// `progress` counts submitted and completed inputs.
 fn embed_to_spool(
     file: File,
     inputs: &[(i64, String)],
     client: &dyn Embedder,
     cancel: &AtomicBool,
+    progress: Option<&Progress>,
 ) -> Result<Spool> {
     let start = Instant::now();
+    if let Some(progress) = progress {
+        progress.to_embed.store(inputs.len(), Ordering::Relaxed);
+    }
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(CONCURRENCY)
         .build()?;
@@ -562,6 +651,9 @@ fn embed_to_spool(
                     client.provider().dimensions,
                     &mut tally,
                 )?;
+                if let Some(progress) = progress {
+                    progress.embedded.fetch_add(first.len(), Ordering::Relaxed);
+                }
                 std::thread::scope(|scope| -> Result<()> {
                     let (send, recv) = std::sync::mpsc::sync_channel(CONCURRENCY);
                     let failed = AtomicBool::new(false);
@@ -587,13 +679,18 @@ fn embed_to_spool(
                     let mut warned = false;
                     while let Ok((batch, response)) = recv.recv() {
                         match response {
-                            Ok(response) => spool_batch(
-                                &mut output,
-                                batch,
-                                response,
-                                client.provider().dimensions,
-                                &mut tally,
-                            )?,
+                            Ok(response) => {
+                                spool_batch(
+                                    &mut output,
+                                    batch,
+                                    response,
+                                    client.provider().dimensions,
+                                    &mut tally,
+                                )?;
+                                if let Some(progress) = progress {
+                                    progress.embedded.fetch_add(batch.len(), Ordering::Relaxed);
+                                }
+                            }
                             Err(error) if !warned => {
                                 eprintln!(
                                     "using lexical search for remaining unembedded chunks: {error:#}"

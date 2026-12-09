@@ -2,23 +2,39 @@
 
 Local project memory for code, docs, commits, and verified Run and Pool records. Hybrid FTS5 and vector search connects evidence across the repositories in a project. Search locally or use the resident service through MCP.
 
-## Initialize and use
+## Add a project
 
-Run the following command on dobi. It generates an `agent-mcp` workspace with the nine family repositories.
+Run one command in the project root. No config edits or service restart are needed.
 
 ```sh
-agent-memory init --root /home/pluto/projects/agent-mcp
-agent-memory build --root /home/pluto/projects/agent-mcp
-cd /home/pluto/projects/agent-mcp/agent-run
+cd /home/pluto/projects/analytix
+agent-memory init                    # or: agent-memory init --embeddings off
+agent-memory status                  # follow the first build
+```
+
+`init` detects the members. The root is the only member when it is a Git repository. Otherwise each Git repository directly under the root is a member. It skips hidden directories, symlinks, linked worktrees, `worktrees/`, `tmp/` and dependency or build directories, and it prints what it found and skipped. Each member gets a snapshot base: the target of `origin/HEAD`, else `origin/main`, else `origin/master`, else the local `HEAD` of a repository without those remote refs.
+
+When the root lies under a `register_roots` prefix of the service config, `init` asks the resident service over its socket to register the project. The service validates the request, creates `.agent-memory/` as the service user, records the registration in its own state directory, and starts the first build in the background. Agents whose working directory is inside the project get it through the MCP tools right away. `agent-memory status` and `memory_status` report the build phase, chunk and embedding counts, and the last error. The caller's `init` adds `/.agent-memory/` to the root and member repositories' Git `info/exclude` files.
+
+The first build sends redacted code, documentation and commit text to the configured embedding provider, and `init` says so. `init --embeddings off` records `embeddings = false` in the workspace config, which keeps the project local with BM25 and graph search only. Without the flag the workspace follows the service config, and a lexical-only service (`bm25 = true`) always wins.
+
+Run `init` again after adding repositories. It adds the new members and never removes existing ones. `agent-memory unregister` stops serving the project and keeps its index for a later `init`. `agent-memory unregister --delete-index` also deletes `.agent-memory/` once its workers stop. If `.agent-memory/` already exists and belongs to another user, the service refuses to use it and asks you to remove it. It never changes the permissions of another user's files.
+
+Outside a register root, or with `init --local`, `init` creates caller-owned local state as before. Run `agent-memory build` and then the read commands. On dobi the curated `agent-mcp` root gets the nine family repositories:
+
+```sh
+agent-memory init --root /path/to/project --local
+agent-memory build --root /path/to/project
+cd /path/to/project/agent-run
 agent-memory search "How does Agent Run verify a final answer?"
 agent-memory show 'agent-run@origin/main:README.md' --full
 agent-memory graph-stats
 agent-memory status
 ```
 
-Discovery starts at the current directory or `--root` and uses the nearest ancestor with `.agent-memory/config.toml`. Use `--root` to select a workspace from a linked worktree outside that tree. `--workspace NAME` verifies the discovered name. With `init` it sets the new workspace's name. Each workspace owns its config, SQLite index, snapshot metadata, and graph. A future resident process can open several workspaces independently. Graph links stay within one workspace and its database.
+Discovery starts at the current directory or `--root` and uses the nearest ancestor with `.agent-memory/config.toml`. Use `--root` to select a workspace from a linked worktree outside that tree. `--workspace NAME` verifies the discovered name. With `init` it sets the new workspace's name. Without `--root`, `init` revisits the nearest ancestor that already has `.agent-memory/`. Each workspace owns its config, SQLite index, snapshot metadata, and graph. Graph links stay within one workspace and its database.
 
-`init` creates the state directory and config with Unix modes 0700 and 0600. It adds `/.agent-memory/` to the root and member repositories' Git `info/exclude` files when they are checkouts. Run `init` again after adding members to apply the local exclusion to them. To try the CLI against an existing project without writing to that project or its Git metadata, supply both `--root PROJECT` and `--index-dir NEW_DIRECTORY` to `init` and subsequent commands. This puts the config and index in the specified directory while paths still resolve against the logical project root.
+Local `init` creates the state directory and config with Unix modes 0700 and 0600. To try the CLI against an existing project without writing to that project or its Git metadata, supply both `--root PROJECT` and `--index-dir NEW_DIRECTORY` to `init` and subsequent commands. This puts the config and index in the specified directory while paths still resolve against the logical project root.
 
 ## Workspace sources
 
@@ -34,6 +50,7 @@ excluded_run_ids = []
 [[repos]]
 name = "agent-run"
 path = "agent-run"
+# base = "origin/master"   # or "HEAD"; omitted means origin/main
 # worktrees = ["../worktrees/agent-run/storage-design"]
 
 [files]
@@ -47,7 +64,7 @@ binary = "/home/agent-mcp/.local/bin/agent-run"
 workdirs = ["../worktrees/agent-run"]
 ```
 
-Member paths and optional `docs_roots` are relative to the project root. `build` reads tracked Git objects at each member's local `origin/main`, plus changed files and reachable commits from listed unmerged worktree HEADs. Docs follow the same committed snapshots. A nonempty `docs_roots` limits documentation to those directories.
+Member paths and optional `docs_roots` are relative to the project root. `build` reads tracked Git objects at each member's local base, plus changed files and reachable commits from listed worktree HEADs not merged into it. A member's `base` is `HEAD` or a remote-tracking branch such as `origin/master`. Without the key it is `origin/main`. Docs follow the same committed snapshots. A nonempty `docs_roots` limits documentation to those directories. `embeddings = false` makes the workspace lexical-only.
 
 The `[files]` glob lists independently select `docs`, `code`, `config`, `migrations`, `schemas`, and `skip`. They match case-insensitive repository-relative paths. A skip match wins, followed by schemas, migrations, docs, config, and code. Defaults include JavaScript and Go, SQL migrations, and TOML, JSON, and YAML. They skip generated trees, fixtures, vendor directories, and lockfiles. Credential paths and held-out material are filtered before classification.
 
@@ -55,7 +72,7 @@ The `[files]` glob lists independently select `docs`, `code`, `config`, `migrati
 
 `search` keeps hybrid seeds in their flat ranking and adds a bounded **Related** block with edge direction, confidence, and source evidence. `--graph` explicitly enables expansion and `--no-graph` returns the same seeds alone. Implementation queries favor production declarations and deduplicate paired code and doc-comment hits. Syntax spans retain their parent reference. `--facet TEXT` adds up to three facets, and `--evidence` prints the answer page that MCP search returns.
 
-Use `show REF --query QUESTION` for line-numbered evidence windows, `show REF FIRST-LAST` for an explicit range, and `show REF --full` for full committed source or an archived report. Code refs use `repo@sha:path:FIRST-LAST`. Full file refs also accept `repo@origin/main:path`. Show includes incoming and outgoing links and unresolved observations. `graph-stats` reports node, edge and role counts and cross-repository coverage. `search --stdin` keeps a pinned snapshot and emits one timed JSON result per line.
+Use `show REF --query QUESTION` for line-numbered evidence windows, `show REF FIRST-LAST` for an explicit range, and `show REF --full` for full committed source or an archived report. Code refs use `repo@sha:path:FIRST-LAST`. Full file refs also accept the member's base alias, such as `repo@origin/main:path`, `repo@origin/master:path` or `repo@HEAD:path`. The `origin/main` alias opens any member's pinned base snapshot. Show includes incoming and outgoing links and unresolved observations. `graph-stats` reports node, edge and role counts and cross-repository coverage. `search --stdin` keeps a pinned snapshot and emits one timed JSON result per line.
 
 ### Durable reports
 
@@ -117,7 +134,7 @@ Pack also accepts an entire quoted chain line. Windows are ordered by relevance 
 
 Build checks Git revisions, Run report metadata, configuration, and the embedding fingerprint before refreshing an unchanged index. Changed snapshots retain matching chunk rows and vectors, including chunks readdressed under a new Git revision. The graph is rebuilt against the new snapshot and only new or changed embedding inputs are sent to the provider.
 
-Search consolidates identical excerpts across indexed snapshots and labels matching worktrees. It gives each symbol one seed slot shared with its doc comments and evidence spans. Displayed refs use the index's pinned origin/main revision or a 12-character commit prefix. Existing full refs still work.
+Search consolidates identical excerpts across indexed snapshots and labels matching worktrees. It gives each symbol one seed slot shared with its doc comments and evidence spans. Displayed refs use the member's base alias for the index's pinned base revision, or a 12-character commit prefix. Existing full refs still work.
 
 Run build once on an older index to migrate its stored search vectors to normalized int8. The provider fingerprint probe remains f32 and is checked against a fresh f32 embedding. Migration keeps the original chunk and model identities and compacts the SQLite file when there are enough free pages to reclaim. An unmigrated read-only index continues to use its original f32 vectors.
 
@@ -125,17 +142,34 @@ Chain expansion follows indexed calls, references, and contracts. A file-only en
 
 ## Resident service and MCP
 
-Register the project roots in the service TOML. Each project keeps its own
-config, SQLite index, and archive in its private `.agent-memory/` directory.
-The resident keeps vector data warm for concurrent reads and serializes
-refreshes within each workspace.
+The resident serves the project roots listed in the service TOML together with
+the projects registered by `init`. Each project keeps its own config, SQLite
+index, and archive in its private `.agent-memory/` directory. The resident
+keeps vector data warm for concurrent reads and serializes refreshes within
+each workspace.
 
 ```toml
 [service]
 workspaces = ["/home/pluto/projects/agent-mcp"]
+register_roots = ["/home/pluto/projects"]
 refresh_seconds = 30
 # socket = "/run/agent-memory/memory.sock"
+# state_dir = "/var/lib/agent-memory"
 ```
+
+`register_roots` enables registration. It is empty by default, which disables
+registration. A registered root must be an existing directory strictly inside
+one of these prefixes, both canonicalized, and the request must name its
+canonical path, so a symlink cannot lead outside. The caller's UID must be on
+`allowed_uids` or be the service UID, and the caller must own the root or be
+able to write it through its group or other permission bits. Registered and
+listed roots must not contain each other. The resident persists registrations
+in `registrations.json` (mode 0600) in its state directory. That is
+`state_dir`, then `$STATE_DIRECTORY` from systemd, then
+`$XDG_STATE_HOME/agent-memory`. It loads them at startup with the static
+`workspaces`. A registration outside the current `register_roots` is kept but
+not served. The socket methods `register` and `unregister` take a `root` and
+are not exposed through MCP.
 
 ```sh
 agent-memory --service-config /path/to/service.toml serve
@@ -190,7 +224,7 @@ newline-delimited JSON request and reply per connection. For example,
 returns a result page or a safe error code.
 
 For shared access on dobi, add these settings to the existing `[service]` section
-and keep `workspaces` set to the registered project roots.
+and keep `workspaces` and `register_roots` set.
 
 ```toml
 socket_gid = 986
@@ -206,11 +240,11 @@ The kernel peer UID must also be on the allowlist. The service UID always has
 access and retains exclusive access to refresh. The service config must be
 readable by clients. Keep the embedding key and all workspace state private.
 MCP authenticates the resident using `socket_uid` when supplied or the owner
-of a protected shared runtime directory. Shared callers select only registered
-workspaces and receive an unavailable error when the resident is down. The
+of a protected shared runtime directory. Shared callers select only listed or
+registered workspaces and receive an unavailable error when the resident is down. The
 service UID can fall back to in-process read-only access.
 
-Periodic refresh reads local `origin/main` and configured worktree HEADs. It
+Periodic refresh reads each member's local base and configured worktree HEADs. It
 reads already-fetched refs and relies on the operator or stack to update them. The
 `refresh` command queues an immediate check, and `memory_status` reports its
 latest result. A failed refresh preserves the earlier committed index. An
@@ -264,7 +298,7 @@ prefix to `run.workdirs` in older family configs to cover this product's work.
 
 ### Release bundle
 
-`cargo xtask package --out NEW_DIRECTORY` builds version 0.6.0 and verifies the
+`cargo xtask package --out NEW_DIRECTORY` builds version 0.7.0 and verifies the
 family bundle under `NEW_DIRECTORY/release/`. The outer directory contains the
 user and system unit templates, service configuration, README, and changelog.
 A package from a modified worktree carries a `LOCAL-BUILD.txt` marker. Its

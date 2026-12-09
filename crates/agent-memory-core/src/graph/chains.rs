@@ -38,7 +38,7 @@ pub struct Hop {
 }
 
 static EVIDENCE_REV: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\w.-]+@(?:origin/main|[0-9a-f]{7,64}):")
+    Regex::new(r"[\w.-]+@(?:HEAD|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+|[0-9a-f]{7,64}):")
         .unwrap_or_else(|e| panic!("checked evidence revision pattern: {e}"))
 });
 
@@ -85,11 +85,17 @@ pub(super) fn locate(conn: &Connection, reference: &str) -> Result<Option<i64>> 
     let base: Option<(i64, String)> = conn
         .prepare_cached(
             "SELECT id,rev FROM nodes WHERE repo=?1 AND path=?2 AND kind IN ('file','migration')
-         AND (?3='origin/main' OR rev LIKE ?3||'%') ORDER BY ref LIMIT 1",
+         AND (?4 OR rev LIKE ?3||'%') ORDER BY ref LIMIT 1",
         )?
-        .query_row(params![file.repo, file.path, file.rev], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+        .query_row(
+            params![
+                file.repo,
+                file.path,
+                file.rev,
+                crate::reference::valid_base(file.rev)
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .optional()?;
     let Some((id, rev)) = base else {
         return Ok(None);
@@ -728,7 +734,7 @@ fn evidence_site(evidence: &str, file: &str) -> Option<Lines> {
 pub fn proof_sites(evidence: &str) -> impl Iterator<Item = &str> {
     static SITE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"[A-Za-z0-9_.-]+@(?:origin/main|[0-9a-f]{7,64}):[^\s:<>⟨⟩\[\]|]+:[0-9]+(?:-[0-9]+)?",
+            r"[A-Za-z0-9_.-]+@(?:HEAD|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+|[0-9a-f]{7,64}):[^\s:<>⟨⟩\[\]|]+:[0-9]+(?:-[0-9]+)?",
         )
         .unwrap_or_else(|error| panic!("checked evidence-site pattern: {error}"))
     });

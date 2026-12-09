@@ -1,8 +1,10 @@
 //! Git-object source for documents, code, configuration, and commit history.
 
+mod detect;
 #[cfg(unix)]
 mod history;
 mod work;
+pub use detect::{Checkout, checkout_kind, detect_base};
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,13 +20,12 @@ use agent_memory_core::{
     classify::{Classifier, FileKind},
     language::LanguagePlugin,
     redact::{Redactor, eligible, safe_identifier},
-    reference::{FileRef, valid_oid},
-    source::{Change, CommitSource, Repo, SnapshotFile, SourceBatch, SourcePlugin},
+    reference::{FileRef, valid_base, valid_oid},
+    source::{Change, CommitSource, DEFAULT_BASE, Repo, SnapshotFile, SourceBatch, SourcePlugin},
 };
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 
-const MAIN: &str = "refs/remotes/origin/main";
 const MAX_FILE: usize = 1_000_000;
 const MAX_TREE_LOG: usize = 64 * 1024 * 1024;
 
@@ -50,7 +51,9 @@ impl SourcePlugin for GitSource<'_> {
             .repos
             .par_iter()
             .map(|repo| {
-                let mut out = format!("{}:{}\n", repo.name, revision(&repo.path, MAIN)?);
+                let base = revision(&repo.path, &repo.base_revision())
+                    .with_context(|| format!("{}: resolve base {}", repo.name, repo.base()))?;
+                let mut out = format!("{}:{base}\n", repo.name);
                 for checkout in &repo.worktrees {
                     out.push_str(&revision(checkout, "HEAD")?);
                     out.push('\n');
@@ -150,10 +153,12 @@ impl GitSource<'_> {
         Some(kind)
     }
 
-    /// Pin origin/main and include only differing blobs and commits from unmerged HEADs.
+    /// Pin the member's base and include only differing blobs and commits from HEADs not
+    /// merged into it.
     fn repo(&self, snapshot: &mut SourceBatch, repo: &Repo, redactor: &Redactor) -> Result<()> {
-        let main = revision(&repo.path, MAIN)?;
-        let primary = tree(&repo.path, &main, redactor, None, |path| {
+        let base = revision(&repo.path, &repo.base_revision())
+            .with_context(|| format!("resolve base {}", repo.base()))?;
+        let primary = tree(&repo.path, &base, redactor, None, |path| {
             self.file_kind(repo, path)
         })?;
         let mut input = FileInput {
@@ -162,8 +167,8 @@ impl GitSource<'_> {
                 .index
                 .and_then(|path| agent_memory_core::store::readable(path).ok()),
         };
-        let mut revisions = vec![main.clone()];
-        self.files(snapshot, repo, &main, primary.iter(), &mut input, redactor)?;
+        let mut revisions = vec![base.clone()];
+        self.files(snapshot, repo, &base, primary.iter(), &mut input, redactor)?;
         let common = common_dir(&repo.path)?;
         for worktree in &repo.worktrees {
             ensure!(
@@ -175,7 +180,7 @@ impl GitSource<'_> {
                 continue;
             }
             let status = git(worktree)
-                .args(["merge-base", "--is-ancestor", &head, &main])
+                .args(["merge-base", "--is-ancestor", &head, &base])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()?;
@@ -310,14 +315,21 @@ impl GitSource<'_> {
     }
 
     /// Resolve full source from the requested Git tree, bypassing any dirty worktree content.
+    /// A base alias, including the legacy `origin/main`, reads the member's configured base.
     pub fn show(&self, reference: &FileRef<'_>, redactor: &Redactor) -> Result<String> {
         let repo = self
             .repos
             .iter()
             .find(|repo| repo.name == reference.repo)
             .context("repository is not configured")?;
-        let rev = if reference.rev == "origin/main" {
-            MAIN
+        let base;
+        let rev = if valid_base(reference.rev) {
+            ensure!(
+                reference.rev == repo.base() || reference.rev == DEFAULT_BASE,
+                "revision alias is not the member's configured base"
+            );
+            base = repo.base_revision();
+            &base
         } else {
             reference.rev
         };

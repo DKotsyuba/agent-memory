@@ -145,6 +145,29 @@ pub struct TraceArgs {
     pub query: Option<String>,
 }
 
+/// Ask the resident to serve a project root, creating its private state as the service user.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RegisterArgs {
+    /// Canonical absolute project root.
+    pub root: PathBuf,
+    /// Workspace name for a new registration; defaults to the root's directory name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// `Some(false)` records a lexical-only workspace; `None` follows the service config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embeddings: Option<bool>,
+}
+
+/// Stop serving a registered project.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct UnregisterArgs {
+    /// Canonical absolute path at or inside the registered project root.
+    pub root: PathBuf,
+    /// Also delete the project's `.agent-memory` state once its workers stop.
+    #[serde(default)]
+    pub delete_index: bool,
+}
+
 /// The closed resident method set. MCP only exposes the read variants.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "method", content = "arguments", rename_all = "snake_case")]
@@ -161,6 +184,10 @@ pub enum Method {
     Status,
     /// Explicitly refresh one workspace.
     Refresh,
+    /// Register a project root with the resident. Never exposed through MCP.
+    Register(RegisterArgs),
+    /// Stop serving a registered project root. Never exposed through MCP.
+    Unregister(UnregisterArgs),
 }
 
 /// One bounded socket request.
@@ -271,6 +298,26 @@ pub enum ResidentError {
     Busy,
     /// Agent Memory could not complete the request. Check memory_status and retry, or check the resident logs if it persists.
     RequestFailed,
+    /// The workspace's first index is still being built. Check memory_status for progress and retry.
+    Building,
+    /// Registration is disabled. The service config lists no register_roots.
+    RegistrationDisabled,
+    /// The root is not an existing directory strictly inside a configured register root.
+    RootOutside,
+    /// The caller neither owns nor can write the project root.
+    RootDenied,
+    /// The service user cannot create or read state inside the project root.
+    ServiceAccess,
+    /// The project's .agent-memory belongs to another user and the service cannot use it.
+    StateConflict,
+    /// Another served workspace already uses this name.
+    NameConflict,
+    /// The root contains, or lies inside, another served workspace's root.
+    RootOverlap,
+    /// The root is not registered with the resident.
+    NotRegistered,
+    /// The workspace is configured in the service config and cannot be unregistered.
+    StaticWorkspace,
 }
 
 impl ResidentError {
@@ -297,6 +344,16 @@ impl ResidentError {
             Self::NotReady,
             Self::Busy,
             Self::RequestFailed,
+            Self::Building,
+            Self::RegistrationDisabled,
+            Self::RootOutside,
+            Self::RootDenied,
+            Self::ServiceAccess,
+            Self::StateConflict,
+            Self::NameConflict,
+            Self::RootOverlap,
+            Self::NotRegistered,
+            Self::StaticWorkspace,
         ]
         .into_iter()
         .find(|error| error.code() == code)
@@ -368,6 +425,46 @@ impl ResidentError {
             Self::RequestFailed => (
                 "request_unavailable",
                 "Agent Memory could not complete the request. Check memory_status and retry, or check the resident logs if it persists.",
+            ),
+            Self::Building => (
+                "index_building",
+                "The workspace's first index is still being built. Check memory_status for progress and retry.",
+            ),
+            Self::RegistrationDisabled => (
+                "registration_disabled",
+                "Project registration is disabled. Add register_roots to the [service] section of the service config.",
+            ),
+            Self::RootOutside => (
+                "root_outside",
+                "The project root must be an existing directory strictly inside a configured register root, without symlinks leading outside it.",
+            ),
+            Self::RootDenied => (
+                "root_denied",
+                "Only the owner of the project root, or a user who can write to it, can register or unregister it.",
+            ),
+            Self::ServiceAccess => (
+                "service_access",
+                "The Agent Memory service user cannot create or read .agent-memory in the project root. Give the service group read, write and search access to the root.",
+            ),
+            Self::StateConflict => (
+                "state_conflict",
+                "The project's .agent-memory belongs to another user, so the service cannot use it. Remove it and register again.",
+            ),
+            Self::NameConflict => (
+                "name_conflict",
+                "Another served workspace already uses this name. Choose a different name with --workspace.",
+            ),
+            Self::RootOverlap => (
+                "root_overlap",
+                "The root contains or lies inside a workspace that is already served. Run init in that workspace's root instead.",
+            ),
+            Self::NotRegistered => (
+                "not_registered",
+                "No registered workspace contains this path.",
+            ),
+            Self::StaticWorkspace => (
+                "static_workspace",
+                "This workspace is listed in the service config's workspaces and cannot be unregistered. Remove it there and restart the service.",
             ),
         }
     }

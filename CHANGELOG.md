@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.7.0
+
+- `agent-memory init` registers a project under a configured `register_roots` prefix with the resident over its socket. The service validates the caller and the canonical root, creates and owns `.agent-memory/`, persists the registration in its own state directory, starts the first build in the background and serves the project without a restart. `agent-memory unregister [--delete-index]` stops serving it.
+- Detect members on `init`: the root repository, or the Git repositories directly under the root, skipping hidden, scratch, dependency and build directories, symlinks and linked worktrees. Running `init` again adds new members.
+- Pin each member to a configurable `base`: the `origin/HEAD` target, `origin/main`, `origin/master`, or the local `HEAD`. Refs display the member's base alias. Members without the key keep `origin/main`.
+- `init --embeddings off` records a lexical-only workspace. `init` states which provider receives redacted text.
+- `status` and `memory_status` report the running build's phase, chunk and embedding counts, and the last error. Reads before the first completed build return an index-building error.
+
 ## 0.6.0
 
 - Retrieve up to three search facets in the same call and reserve a seed for each. Collapse overlapping spans and older revisions of one declaration into the current copy.

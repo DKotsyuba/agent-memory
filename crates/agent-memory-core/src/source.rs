@@ -18,6 +18,28 @@ pub struct Repo {
     /// Configured checkout paths resolved against the same root.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worktrees: Vec<PathBuf>,
+    /// Snapshot base: `HEAD` or a remote-tracking branch such as `origin/master`.
+    /// Omitted means [`DEFAULT_BASE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+}
+
+/// Snapshot base of a member repository without an explicit `base`.
+pub const DEFAULT_BASE: &str = "origin/main";
+
+impl Repo {
+    /// The configured snapshot base, which is also the ref alias for its pinned revision.
+    pub fn base(&self) -> &str {
+        self.base.as_deref().unwrap_or(DEFAULT_BASE)
+    }
+
+    /// The Git revision to resolve for the snapshot base: `HEAD` or `refs/remotes/<base>`.
+    pub fn base_revision(&self) -> String {
+        match self.base() {
+            "HEAD" => "HEAD".to_owned(),
+            remote => format!("refs/remotes/{remote}"),
+        }
+    }
 }
 
 /// Searchable material and coverage metadata supplied by one source.

@@ -627,7 +627,7 @@ impl<'a> Search<'a> {
         ))
     }
 
-    /// Prefer the origin/main copy of a byte-identical excerpt. The indexed embedding
+    /// Prefer the pinned base copy of a byte-identical excerpt. The indexed embedding
     /// prefix narrows lookup, while full text and title equality prove equivalence.
     fn canonical(&self, id: i64) -> Result<(i64, Vec<String>)> {
         let mut stmt = self.conn.prepare_cached(

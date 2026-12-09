@@ -880,3 +880,298 @@ fn mcp_evidence_honors_budgets_ranges_and_typed_errors() -> Result<()> {
     );
     Ok(())
 }
+
+/// Register a project through `init` with a private resident, follow its background build,
+/// search it with its own base alias, add a member, survive a restart and unregister it.
+#[test]
+fn init_registers_projects_with_the_resident() -> Result<()> {
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::{fs::PermissionsExt, net::UnixStream},
+        process::Child,
+        time::{Duration, Instant},
+    };
+
+    struct Process(Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let projects = base.join("projects");
+    let app = projects.join("app");
+    let platform = app.join("platform");
+    let docs = app.join("docs");
+    for (repo, branch, text) in [
+        (&platform, "master", "masteronlyplatform guide"),
+        (&docs, "main", "localdocsnotes guide"),
+    ] {
+        fs::create_dir_all(repo)?;
+        fs::write(repo.join("README.md"), format!("# Guide\n{text}\n"))?;
+        git(repo, &["init", "-q", "-b", branch])?;
+        git(repo, &["add", "."])?;
+        git(repo, &["commit", "-q", "-m", "Add fixture"])?;
+    }
+    git(
+        &platform,
+        &["update-ref", "refs/remotes/origin/master", "HEAD"],
+    )?;
+    fs::create_dir_all(app.join("tmp"))?;
+    let socket_dir = base.join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    let service = base.join("service.toml");
+    fs::write(
+        &service,
+        format!(
+            "[service]\nregister_roots = [{:?}]\nstate_dir = {:?}\nbm25 = true\nrefresh_seconds = 3600\n",
+            projects.to_str().unwrap_or_default(),
+            base.join("state").to_str().unwrap_or_default()
+        ),
+    )?;
+    let memory = |cwd: &Path| {
+        let mut command = Command::new(BIN);
+        command
+            .current_dir(cwd)
+            .arg("--service-config")
+            .arg(&service);
+        command
+    };
+    let serve = || -> Result<Process> {
+        let server = Process(
+            memory(&base)
+                .args(["serve", "--socket"])
+                .arg(&socket)
+                .spawn()?,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut server = server;
+        while UnixStream::connect(&socket).is_err() {
+            ensure!(
+                Instant::now() < deadline && server.0.try_wait()?.is_none(),
+                "registration resident did not start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(server)
+    };
+    let ask = |request: Value| -> Result<Value> {
+        let mut stream = UnixStream::connect(&socket)?;
+        writeln!(stream, "{request}")?;
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    };
+    let status = |cwd: &Path| ask(json!({"version":1,"selection":{"cwd":cwd},"method":"status"}));
+    let built = |needle: &str| -> Result<String> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let response = status(&platform)?;
+            let text = response["result"]["text"].as_str().unwrap_or_default();
+            if text.contains(needle) && text.contains("\"chunks\"") {
+                return Ok(text.to_owned());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "build did not finish: {response}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let text = |output: Output| String::from_utf8_lossy(&output.stdout).into_owned();
+
+    let server = serve()?;
+    let registered = text(execute(
+        memory(&app).args(["init", "--socket"]).arg(&socket),
+    )?);
+    assert!(
+        registered.contains("Registered workspace app"),
+        "{registered}"
+    );
+    assert!(
+        registered.contains("platform  platform  base origin/master"),
+        "{registered}"
+    );
+    assert!(registered.contains("docs  docs  base HEAD"), "{registered}");
+    assert!(
+        registered.contains("tmp (scratch directory)"),
+        "{registered}"
+    );
+    assert!(registered.contains("Embeddings: off"), "{registered}");
+    let page = built("refresh")?;
+    assert!(page.starts_with("Workspace app\n"), "{page}");
+    git(&platform, &["check-ignore", "-q", ".agent-memory/x"])?;
+    git(&docs, &["check-ignore", "-q", ".agent-memory/x"])?;
+
+    let search = ask(json!({
+        "version":1,"selection":{"cwd":docs},"method":"search",
+        "arguments":{"query":"masteronlyplatform guide"}
+    }))?;
+    let found = search["result"]["text"].as_str().unwrap_or_default();
+    assert!(found.contains("2  masteronlyplatform guide"), "{search}");
+    // Each member's base alias opens its pinned snapshot.
+    for (reference, marker) in [
+        ("platform@origin/master:README.md", "masteronlyplatform"),
+        ("docs@HEAD:README.md", "localdocsnotes"),
+    ] {
+        let shown = ask(json!({
+            "version":1,"selection":{"cwd":app},"method":"show",
+            "arguments":{"reference":reference,"full":true}
+        }))?;
+        assert!(
+            shown["result"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(marker)),
+            "{shown}"
+        );
+    }
+    let cli = text(execute(
+        memory(&platform)
+            .args(["search", "--bm25", "masteronlyplatform"])
+            .env("AGENT_MEMORY_CONFIG", &service),
+    )?);
+    assert!(cli.contains("platform@origin/master:README.md"), "{cli}");
+    let again = text(execute(
+        memory(&platform).args(["init", "--socket"]).arg(&socket),
+    )?);
+    assert!(again.contains("Already registered"), "{again}");
+    let nested = memory(&platform)
+        .args(["init", "--root"])
+        .arg(&platform)
+        .arg("--socket")
+        .arg(&socket)
+        .output()?;
+    assert!(
+        String::from_utf8_lossy(&nested.stderr).contains("lies inside a workspace"),
+        "{nested:?}"
+    );
+
+    // A failing first build is reported with its cause and leaves reads unavailable.
+    let broken = projects.join("broken");
+    let member = broken.join("member");
+    fs::create_dir_all(&member)?;
+    fs::write(member.join("a.md"), "broken\n")?;
+    git(&member, &["init", "-q", "-b", "main"])?;
+    git(&member, &["add", "."])?;
+    git(&member, &["commit", "-q", "-m", "Add broken"])?;
+    fs::create_dir(broken.join(".agent-memory"))?;
+    fs::set_permissions(
+        broken.join(".agent-memory"),
+        fs::Permissions::from_mode(0o700),
+    )?;
+    fs::write(
+        broken.join(".agent-memory/config.toml"),
+        "name = \"broken\"\n[[repos]]\nname = \"member\"\npath = \"member\"\nbase = \"origin/gone\"\n",
+    )?;
+    fs::set_permissions(
+        broken.join(".agent-memory/config.toml"),
+        fs::Permissions::from_mode(0o600),
+    )?;
+    execute(memory(&broken).args(["init", "--socket"]).arg(&socket))?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let page = status(&member)?["result"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if page.contains("first build failed") {
+            assert!(page.contains("resolve base origin/gone"), "{page}");
+            assert!(page.contains("No completed build yet."), "{page}");
+            break;
+        }
+        ensure!(Instant::now() < deadline, "failure not reported: {page}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let unavailable = ask(json!({
+        "version":1,"selection":{"workspace":"broken"},"method":"search",
+        "arguments":{"query":"broken"}
+    }))?;
+    assert_eq!(unavailable["error"], "index_not_ready", "{unavailable}");
+    execute(
+        memory(&broken)
+            .args(["unregister", "--delete-index", "--socket"])
+            .arg(&socket),
+    )?;
+
+    let later = app.join("later");
+    fs::create_dir_all(&later)?;
+    fs::write(later.join("notes.md"), "laterrepositorymarker\n")?;
+    git(&later, &["init", "-q", "-b", "main"])?;
+    git(&later, &["add", "."])?;
+    git(&later, &["commit", "-q", "-m", "Add later"])?;
+    let updated = text(execute(
+        memory(&app).args(["init", "--socket"]).arg(&socket),
+    )?);
+    assert!(updated.contains("Updated workspace app"), "{updated}");
+    assert!(updated.contains("Added: later"), "{updated}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let response = ask(json!({
+            "version":1,"selection":{"workspace":"app"},"method":"search",
+            "arguments":{"query":"laterrepositorymarker"}
+        }))?;
+        if response["result"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("1  laterrepositorymarker"))
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "added member not indexed: {response}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    drop(server);
+    let server = serve()?;
+    let restarted = status(&app)?;
+    assert!(
+        restarted["result"]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Workspace app\n")),
+        "{restarted}"
+    );
+    let state: Value = serde_json::from_slice(&fs::read(base.join("state/registrations.json"))?)?;
+    assert_eq!(state["workspaces"][0]["root"], json!(app));
+
+    let removed = text(execute(
+        memory(&docs)
+            .args(["unregister", "--delete-index", "--socket"])
+            .arg(&socket),
+    )?);
+    assert!(removed.contains("Stopped serving"), "{removed}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.join(".agent-memory").exists() {
+        ensure!(
+            Instant::now() < deadline,
+            "unregistered index was not deleted"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(status(&app)?["error"], "invalid_cwd");
+    let missing = memory(&app)
+        .args(["unregister", "--socket"])
+        .arg(&socket)
+        .output()?;
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no registered workspace"));
+
+    let local = text(execute(
+        memory(&base)
+            .args(["init", "--embeddings", "off", "--socket"])
+            .arg(&socket),
+    )?);
+    assert!(local.contains("Workspace config:"), "{local}");
+    assert!(
+        fs::read_to_string(base.join(".agent-memory/config.toml"))?.contains("embeddings = false")
+    );
+    drop(server);
+    Ok(())
+}

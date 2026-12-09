@@ -514,12 +514,15 @@ fn evidence_order(
 
 /// The seed's list line with its role, current marker, facet and collapsed revisions.
 fn header((at, seed): (usize, &Seed<'_>)) -> String {
-    let current =
-        if seed.row.role == "production" && seed.row.hit.reference.contains("@origin/main:") {
-            " (current)"
-        } else {
-            ""
-        };
+    // Displayed refs name the pinned base snapshot by its alias rather than a hash.
+    let current = if seed.row.role == "production"
+        && agent_memory_core::reference::FileRef::parse(&seed.row.hit.reference)
+            .is_ok_and(|file| agent_memory_core::reference::valid_base(file.rev))
+    {
+        " (current)"
+    } else {
+        ""
+    };
     let facet = seed
         .facet
         .map(|facet| format!(" [facet {}]", facet + 1))

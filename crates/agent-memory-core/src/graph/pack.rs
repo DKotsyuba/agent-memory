@@ -1224,7 +1224,7 @@ mod tests {
         assert!(text.contains("   30  if quota.exhausted()"));
     }
 
-    /// Resolve scope from the same commit as the supplied origin/main body.
+    /// Resolve scope from the same commit as the supplied base-alias body.
     #[test]
     fn guard_scope_uses_primary_snapshot() -> Result<()> {
         let directory = tempfile::tempdir()?;

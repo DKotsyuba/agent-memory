@@ -12,7 +12,7 @@ use agent_memory_core::{
     embedding::Embedder,
     graph::{self, Chain},
     redact::Redactor,
-    reference::{FileRef, Labels, Lines},
+    reference::{FileRef, Labels, Lines, valid_base},
     search::Search,
     store,
 };
@@ -62,7 +62,11 @@ impl Gold {
         if let Some(path) = &self.path {
             FileRef {
                 repo: &self.repo,
-                rev: self.commit.as_deref().unwrap_or("origin/main"),
+                // The default alias pins to each member's base snapshot, whatever its base.
+                rev: self
+                    .commit
+                    .as_deref()
+                    .unwrap_or(agent_memory_core::source::DEFAULT_BASE),
                 path,
                 lines: self.lines(),
                 part: None,
@@ -114,10 +118,17 @@ impl Gold {
         Ok(conn
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM chunks WHERE repo=?1 AND path=?2
-             AND (?3='origin/main' OR rev LIKE ?3||'%') AND first_line<=?4 AND last_line>=?5)",
+             AND (?6 OR rev LIKE ?3||'%') AND first_line<=?4 AND last_line>=?5)",
             )?
             .query_row(
-                params![file.repo, file.path, file.rev, last, first],
+                params![
+                    file.repo,
+                    file.path,
+                    file.rev,
+                    last,
+                    first,
+                    valid_base(file.rev)
+                ],
                 |row| row.get(0),
             )?)
     }
@@ -135,9 +146,9 @@ impl Gold {
             .map_or((1, i64::MAX), |line| (line.first as i64, line.last as i64));
         conn.prepare_cached(
             "SELECT DISTINCT n.id FROM nodes n LEFT JOIN spans s ON n.id=s.node_id
-             WHERE n.repo=?1 AND n.path=?2 AND (?3='origin/main' OR n.rev LIKE ?3||'%')
+             WHERE n.repo=?1 AND n.path=?2 AND (?6 OR n.rev LIKE ?3||'%')
              AND ((s.first_line<=?4 AND s.last_line>=?5) OR (s.node_id IS NULL AND ?4=9223372036854775807))"
-        )?.query_map(params![file.repo,file.path,file.rev,last,first], |row| row.get(0))?
+        )?.query_map(params![file.repo,file.path,file.rev,last,first,valid_base(file.rev)], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
 }
