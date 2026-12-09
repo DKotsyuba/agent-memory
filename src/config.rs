@@ -132,6 +132,10 @@ struct Settings {
     /// Omitted follows the service configuration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     embeddings: Option<bool>,
+    /// Seconds between resident `git fetch` runs for this workspace; `0` disables them.
+    /// Omitted follows `service.fetch_seconds`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fetch_seconds: Option<u64>,
 }
 
 /// The isolated sources and SQLite location for one project. The resident can
@@ -156,6 +160,8 @@ pub(crate) struct Workspace {
     embedding: EmbeddingSettings,
     /// False when the workspace config opts out of embedding requests.
     pub embeddings: bool,
+    /// Workspace override of the resident fetch interval; `Some(0)` disables fetching.
+    pub fetch_seconds: Option<u64>,
 }
 
 /// The workspace's `.agent-memory` belongs to another user, usually the memory service.
@@ -438,6 +444,7 @@ fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
         excluded_runs_file: settings.excluded_runs_file.map(|file| data.join(file)),
         embedding: settings.embedding,
         embeddings: settings.embeddings != Some(false),
+        fetch_seconds: settings.fetch_seconds,
     })
 }
 
@@ -658,6 +665,7 @@ fn defaults(
         excluded_runs_file: None,
         embedding: EmbeddingSettings::default(),
         embeddings,
+        fetch_seconds: None,
     };
     Ok((settings, skipped))
 }
@@ -798,6 +806,8 @@ pub(crate) struct ResidentSettings {
     pub allowed_uids: BTreeSet<u32>,
     pub workspaces: Vec<PathBuf>,
     pub refresh_seconds: u64,
+    /// Seconds between periodic `git fetch` runs of each member's base branch; `0` disables.
+    pub fetch_seconds: u64,
     pub bm25: bool,
     /// Directories whose descendants allowed callers may register with `init`. Empty
     /// disables registration.
@@ -817,6 +827,7 @@ impl Default for ResidentSettings {
             allowed_uids: BTreeSet::new(),
             workspaces: Vec::new(),
             refresh_seconds: 30,
+            fetch_seconds: 300,
             bm25: false,
             register_roots: Vec::new(),
             state_dir: None,
@@ -1300,6 +1311,14 @@ mod tests {
         assert_eq!(again.added, ["later"]);
         assert_eq!(again.embeddings, Some(false));
         assert_eq!(discover(Some(&root), None, None)?.repos.len(), 4);
+        // Fetching follows the service unless the workspace overrides it.
+        assert_eq!(ResidentSettings::default().fetch_seconds, 300);
+        assert_eq!(workspace.fetch_seconds, None);
+        let config = root.join(DIR).join(CONFIG);
+        let mut text = fs::read_to_string(&config)?;
+        text.insert_str(0, "fetch_seconds = 0\n");
+        fs::write(&config, text)?;
+        assert_eq!(discover(Some(&root), None, None)?.fetch_seconds, Some(0));
         let unchanged = init(Some(&root), None, InitOptions::default())?;
         assert!(!unchanged.changed && unchanged.added.is_empty());
         Ok(())

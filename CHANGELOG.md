@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.7.5
+
+- Combines 0.7.1 (progress, readable CLI, resident read routing), 0.7.2 (periodic fetch), 0.7.3 (Pool history fixes) and 0.7.4 (vanished worktrees, config reload).
+
 ## 0.7.4
 
 - A refresh no longer fails because a configured linked worktree was removed or pruned, or because its `HEAD` or blobs no longer resolve (`resolve Git revision: exit status: 128` left the previous index in place for days). The build skips each such worktree, retires its unmerged files and commits from the snapshot, and records a warning that names the repository, the path and the failing revision. Warnings are in the build report (`warnings`) and show as a `Warnings` row in `status`. A worktree that belongs to another repository is still a configuration error.
@@ -26,6 +30,11 @@
 - `serve` logs its socket, version, workspace counts, refresh interval and registration roots at startup.
 - `AGENT_MEMORY_HERMETIC=1` (always on in unit tests, set by the integration tests) ignores `/etc/agent-memory/config.toml` and the default socket so tests and demos cannot reach an installed service. Tests that previously ran `init` without a service config now pass one.
 - `chrono` (already built through `rmcp`) is a direct dependency for local timestamps; `rustix` gains its `termios` feature for the terminal width.
+## 0.7.2
+
+- The resident periodically runs `git fetch` for each workspace member whose base is a remote-tracking branch, so memory no longer lags behind the remote. `service.fetch_seconds` sets the interval (default 300, `0` disables) and a workspace's `.agent-memory/config.toml` can override it with `fetch_seconds`. Only the base branch, and the remote's default branch when it differs, is fetched into its `refs/remotes/` ref; working trees, the index and local branches are never touched.
+- Fetches are non-interactive (no terminal or askpass prompts, SSH `BatchMode`), time out after 60 s, disable hooks and maintenance, run one per repository at a time with bounded parallelism and jitter, and wake an ordinary refresh when a ref moved. A repository the service user cannot fetch records an error and does not fail the refresh.
+- `status` and `memory_status` list each repository's last fetch result and age.
 
 ## 0.7.0
 
