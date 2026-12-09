@@ -1,10 +1,12 @@
 //! Git-object source for documents, code, configuration, and commit history.
 
 mod detect;
+mod fetch;
 #[cfg(unix)]
 mod history;
 mod work;
 pub use detect::{Checkout, checkout_kind, detect_base};
+pub use fetch::{fetch_base, remote_base};
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::{BTreeMap, BTreeSet},

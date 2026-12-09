@@ -39,6 +39,8 @@ use crate::{
     registry,
 };
 
+mod fetch;
+
 const READERS: usize = 2;
 const PAGE_BYTES: usize = MAX_TEXT - 160;
 
@@ -385,6 +387,8 @@ struct Target {
     workspace: Workspace,
     service_config: Option<PathBuf>,
     bm25: bool,
+    /// Seconds between fetches of the members' remote bases; zero disables fetching.
+    fetch_seconds: u64,
 }
 
 impl Target {
@@ -396,6 +400,7 @@ impl Target {
     ) -> Self {
         Self {
             bm25: settings.bm25 || !workspace.embeddings,
+            fetch_seconds: workspace.fetch_seconds.unwrap_or(settings.fetch_seconds),
             workspace,
             service_config,
         }
@@ -686,14 +691,37 @@ type Job = (Request, Reply);
 struct WorkspaceState {
     last: Mutex<String>,
     build: build::Progress,
+    /// Last fetch result per remote-based member.
+    fetches: Mutex<fetch::FetchBoard>,
+    /// Wakes the refresh worker for an ordinary stamp-checked refresh after a fetch moved refs.
+    wake: tokio::sync::Notify,
 }
 
 impl WorkspaceState {
-    fn new() -> Self {
+    fn new(target: &Target) -> Self {
         Self {
             last: Mutex::new("awaiting source check".into()),
             build: build::Progress::default(),
+            fetches: Mutex::new(fetch::FetchBoard::new(target)),
+            wake: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Record one member's fetch result and return the previous one.
+    fn record_fetch(&self, name: &str, outcome: fetch::Outcome) -> Option<fetch::Outcome> {
+        self.fetches.lock().ok()?.record(name, outcome)
+    }
+
+    /// The service line with the per-member fetch lines that follow it.
+    fn report(&self) -> String {
+        let mut text = self.describe();
+        if let Ok(board) = self.fetches.lock() {
+            for line in board.describe() {
+                text.push('\n');
+                text.push_str(&line);
+            }
+        }
+        text
     }
 
     /// Record the outcome of the latest refresh.
@@ -836,7 +864,7 @@ fn spawn_resident(
         let warm = Arc::clone(&target);
         side.spawn_blocking(move || warm_provider(&warm));
     }
-    let state = Arc::new(WorkspaceState::new());
+    let state = Arc::new(WorkspaceState::new(&target));
     let retired = Arc::new(AtomicBool::new(false));
     let pages = Arc::new(ResponseCache::default());
     let readers = std::array::from_fn(|_| {
@@ -860,7 +888,16 @@ fn spawn_resident(
         if let Some(previous) = after {
             let _ = previous.await;
         }
-        refresh_worker(worker_target, seconds, signals, worker_state).await;
+        // The fetch loop never ends on its own; it stops with the refresh worker.
+        tokio::select! {
+            () = refresh_worker(
+                Arc::clone(&worker_target),
+                seconds,
+                signals,
+                Arc::clone(&worker_state),
+            ) => {}
+            () = fetch::fetch_worker(worker_target, worker_state) => {}
+        }
         drop(done);
         worker_retired.load(Ordering::Relaxed)
     });
@@ -963,7 +1000,7 @@ fn read_worker(
         let mut job = Some((request, reply));
         while let Some((request, reply)) = job.take() {
             if !reply.is_closed() {
-                let state = refresh.describe();
+                let state = refresh.report();
                 let page = (|| {
                     let tx = conn.unchecked_transaction()?;
                     // Reading the publication identity pins the SQLite snapshot used below.
@@ -1035,7 +1072,7 @@ fn unbuilt_status(target: &Target, state: &WorkspaceState) -> Result<Page> {
         format!(
             "Workspace {}\nService {}\nNo completed build yet.\n",
             target.workspace.name,
-            state.describe()
+            state.report()
         ),
         None,
     )
@@ -1059,6 +1096,7 @@ async fn refresh_worker(
                 if message.is_none() { break; }
                 true
             },
+            () = status.wake.notified() => false,
             _ = timer.tick() => false,
         };
         let current = Arc::clone(&target);

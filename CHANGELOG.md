@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.7.2
+
+- The resident periodically runs `git fetch` for each workspace member whose base is a remote-tracking branch, so memory no longer lags behind the remote. `service.fetch_seconds` sets the interval (default 300, `0` disables) and a workspace's `.agent-memory/config.toml` can override it with `fetch_seconds`. Only the base branch, and the remote's default branch when it differs, is fetched into its `refs/remotes/` ref; working trees, the index and local branches are never touched.
+- Fetches are non-interactive (no terminal or askpass prompts, SSH `BatchMode`), time out after 60 s, disable hooks and maintenance, run one per repository at a time with bounded parallelism and jitter, and wake an ordinary refresh when a ref moved. A repository the service user cannot fetch records an error and does not fail the refresh.
+- `status` and `memory_status` list each repository's last fetch result and age.
+
 ## 0.7.0
 
 - `agent-memory init` registers a project under a configured `register_roots` prefix with the resident over its socket. The service validates the caller and the canonical root, creates and owns `.agent-memory/`, persists the registration in its own state directory, starts the first build in the background and serves the project without a restart. `agent-memory unregister [--delete-index]` stops serving it.

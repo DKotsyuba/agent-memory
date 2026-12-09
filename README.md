@@ -153,6 +153,7 @@ each workspace.
 workspaces = ["/home/pluto/projects/agent-mcp"]
 register_roots = ["/home/pluto/projects"]
 refresh_seconds = 30
+fetch_seconds = 300
 # socket = "/run/agent-memory/memory.sock"
 # state_dir = "/var/lib/agent-memory"
 ```
@@ -170,6 +171,31 @@ in `registrations.json` (mode 0600) in its state directory. That is
 `workspaces`. A registration outside the current `register_roots` is kept but
 not served. The socket methods `register` and `unregister` take a `root` and
 are not exposed through MCP.
+
+Each refresh reads only refs that are already fetched. `fetch_seconds` (default
+300, `0` disables) makes the resident run `git fetch` for every member whose
+`base` is a remote-tracking branch such as `origin/main`; a member on `HEAD` is
+never fetched. A workspace can override the interval with `fetch_seconds` in its
+`.agent-memory/config.toml`. A fetch updates only that member's
+`refs/remotes/<remote>/<base>` ref, plus the remote's default branch when it
+differs, and never touches a working tree, the index or a local branch. It runs
+as the service user, so that user needs read access to the remote (for SSH, an
+unencrypted key or agent in its environment; for HTTPS, a credential helper) and
+write access to the repository's Git directory. Fetches never prompt: terminal
+and askpass prompts are off and SSH runs with `BatchMode=yes`. Hooks and
+maintenance are disabled, the repository's own `core.sshCommand` is ignored, a
+fetch times out after 60 s, and only the `file`, `git`, `http`, `https` and `ssh`
+protocols are allowed. At most four fetches run at once across workspaces, one
+per repository, with a random delay of up to a tenth of the interval. A fetch
+that moves a ref wakes an ordinary refresh. A repository the service user cannot
+fetch (owned by another user, no usable key, unreachable remote) shows its error
+in `status` and `memory_status` while refreshes continue from the refs it has:
+
+```text
+Fetch every 300s
+  agent-run origin/main: updated 2m ago
+  agent-mcp origin/main: failed 2m ago: fetch origin/main: exit status: 128: ...
+```
 
 ```sh
 agent-memory --service-config /path/to/service.toml serve
@@ -298,7 +324,7 @@ prefix to `run.workdirs` in older family configs to cover this product's work.
 
 ### Release bundle
 
-`cargo xtask package --out NEW_DIRECTORY` builds version 0.7.0 and verifies the
+`cargo xtask package --out NEW_DIRECTORY` builds version 0.7.2 and verifies the
 family bundle under `NEW_DIRECTORY/release/`. The outer directory contains the
 user and system unit templates, service configuration, README, and changelog.
 A package from a modified worktree carries a `LOCAL-BUILD.txt` marker. Its
