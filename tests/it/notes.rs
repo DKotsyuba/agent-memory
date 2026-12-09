@@ -587,3 +587,352 @@ fn an_edit_to_an_anchored_function_flags_its_note_within_one_refresh() -> Result
     );
     Ok(())
 }
+
+/// The names a client sees in `tools/list`.
+fn tool_names(client: &mut Client) -> Result<Vec<String>> {
+    let tools = client.request("tools/list", json!({}))?;
+    Ok(tools["result"]["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool["name"].as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// The structured error code of a refused tool call.
+fn refused(client: &mut Client, name: &str, arguments: Value) -> Result<String> {
+    let response = client.raw(name, arguments)?;
+    ensure!(
+        response["result"]["isError"] == true,
+        "{name} should fail: {response}"
+    );
+    Ok(response["result"]["structuredContent"]["error"]["code"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned())
+}
+
+/// Phase 3 on the memory side: a seeded workspace with planted duplicates, a stale note and
+/// a wrong claim is vacuumed through the vacuum MCP profile by a scripted agent within its
+/// budget; duplicates merge, the doubtful claim lands in unverified, the confirmed note is
+/// refused, the digest reports the queue once, and one owner undo restores everything.
+#[test]
+fn a_scripted_vacuum_agent_tidies_notes_within_budget_and_one_undo_restores_them() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("atlas");
+    fs::create_dir_all(root.join("src"))?;
+    let socket_dir = temp.path().join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    let service = temp.path().join("config.toml");
+    fs::write(
+        &service,
+        "[notes.vacuum]\nmin_work = 3\nmax_actions = 3\nmax_minutes = 10\n",
+    )?;
+    let source = "//! Upload helpers.\n\n/// Retry budget for flaky uploads.\npub fn upload_retry_budget(attempts: u32) -> u32 {\n    attempts.saturating_mul(3).min(12)\n}\n";
+    fs::write(root.join("src/lib.rs"), source)?;
+    let commit = |message: &str| -> Result<()> {
+        git(&root, &["add", "."])?;
+        git(&root, &["commit", "-q", "-m", message])?;
+        git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+        Ok(())
+    };
+    git(&root, &["init", "-q", "-b", "main"])?;
+    commit("Add upload helpers")?;
+    let memory = || {
+        let mut command = memory_bin();
+        command
+            .current_dir(&root)
+            .arg("--service-config")
+            .arg(&service);
+        for name in IDENTITY {
+            command.env_remove(name);
+        }
+        command
+    };
+    execute(memory().arg("init"))?;
+    execute(memory().args(["build", "--bm25"]))?;
+    let mut server = Process(
+        memory()
+            .args(["serve", "--refresh-seconds", "1", "--socket"])
+            .arg(&socket)
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !socket.exists() {
+        ensure!(
+            Instant::now() < deadline && server.0.try_wait()?.is_none(),
+            "notes resident did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut owner = Client::start(memory().args(["mcp", "--socket"]).arg(&socket))?;
+    let names = tool_names(&mut owner)?;
+    for name in ["memory_note_review", "memory_note_undo"] {
+        ensure!(names.iter().any(|n| n == name), "{name} missing: {names:?}");
+    }
+    for name in ["memory_note_merge", "memory_note_triage"] {
+        ensure!(!names.iter().any(|n| n == name), "{name} is vacuum-only");
+    }
+    let add = |client: &mut Client, arguments: Value| -> Result<String> {
+        note_ref(&client.call("memory_note_add", arguments)?.1)
+    };
+    // Seed: two near duplicates, a doubtful claim, a confirmed convention, a stale gotcha.
+    let dup_a = add(
+        &mut owner,
+        json!({"category":"fact","title":"Upload retries are capped at twelve",
+               "body":"upload_retry_budget never returns more than 12 attempts."}),
+    )?;
+    let dup_b = add(
+        &mut owner,
+        json!({"category":"fact","title":"Twelve is the upload retry ceiling",
+               "body":"The retry budget for uploads tops out at 12."}),
+    )?;
+    let wrong = add(
+        &mut owner,
+        json!({"category":"fact","title":"Uploads never retry",
+               "body":"Upload failures are returned at once without retries."}),
+    )?;
+    let confirmed = add(
+        &mut owner,
+        json!({"category":"convention","title":"Helpers saturate instead of overflowing",
+               "body":"Arithmetic in helpers uses saturating operations."}),
+    )?;
+    let stale = add(
+        &mut owner,
+        json!({"category":"gotcha","title":"The retry cap hides larger attempt counts",
+               "body":"Raising attempts above 4 changes nothing because of the cap.",
+               "links":[{"kind":"triggered_by","target":"atlas@origin/main:src/lib.rs:4-6"}]}),
+    )?;
+    let (_, review) = owner.call(
+        "memory_note_review",
+        json!({"id":confirmed,"action":"confirm","reason":"owner checked"}),
+    )?;
+    ensure!(review["action"] == "confirmed", "{review}");
+    let response = owner.raw("memory_note_merge", json!({}))?;
+    ensure!(
+        response["error"].is_object(),
+        "vacuum tools are not offered outside the profile: {response}"
+    );
+    // A comment-only edit inside the function flags the gotcha.
+    fs::write(
+        root.join("src/lib.rs"),
+        source.replace("min(12)", "min(12) // cap"),
+    )?;
+    commit("Comment the cap")?;
+    wait_for(
+        &mut owner,
+        "memory_note_list",
+        &json!({"state":"stale"}),
+        "note not flagged",
+        |_, data| data["total"] == 1,
+    )?;
+    let before = owner
+        .call("memory_note_list", json!({"state":"all","limit":20}))?
+        .1;
+
+    // The launcher: plan, then open the batch.
+    let notes_json = |args: &[&str]| -> Result<Value> {
+        let output = execute(
+            memory()
+                .arg("--json")
+                .arg("notes")
+                .args(args)
+                .arg("--socket")
+                .arg(&socket),
+        )?;
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let plan = notes_json(&["vacuum", "plan"])?;
+    ensure!(plan["due"] == true && plan["batch_id"].is_null(), "{plan}");
+    let plan = notes_json(&["vacuum", "apply"])?;
+    let batch = plan["batch_id"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("no batch: {plan}"))?
+        .to_owned();
+    ensure!(
+        plan["max_actions"] == 3 && plan["model"] == "claude-haiku-5-5",
+        "{plan}"
+    );
+    let brief = plan["brief"].as_str().unwrap_or_default();
+    for id in [&dup_a, &dup_b, &wrong, &stale] {
+        ensure!(
+            brief.contains(id.as_str()),
+            "{id} missing from the brief: {brief}"
+        );
+    }
+    let args: Vec<String> = serde_json::from_value(plan["mcp_args"].clone())?;
+    ensure!(args.contains(&batch), "{args:?}");
+    let again = notes_json(&["vacuum", "apply"])?;
+    ensure!(again["due"] == false, "one open batch: {again}");
+
+    // The scripted vacuum agent, started the way Run starts it.
+    let mut agent = Client::start(
+        memory()
+            .args(&args)
+            .arg("--socket")
+            .arg(&socket)
+            .env("AGENT_RUN_AGENT_ID", "ag-20261210-000000-vacuum0001"),
+    )?;
+    let names = tool_names(&mut agent)?;
+    for name in [
+        "memory_note_merge",
+        "memory_note_triage",
+        "memory_note_update",
+        "memory_show",
+    ] {
+        ensure!(names.iter().any(|n| n == name), "{name} missing: {names:?}");
+    }
+    for name in [
+        "memory_note_add",
+        "memory_note_forget",
+        "memory_note_undo",
+        "memory_note_review",
+    ] {
+        ensure!(
+            !names.iter().any(|n| n == name),
+            "{name} offered to the vacuum"
+        );
+    }
+    let (_, merged) = agent.call(
+        "memory_note_merge",
+        json!({"survivor":dup_a,"ids":[dup_b],"title":"Upload retries are capped at twelve",
+               "body":"upload_retry_budget never returns more than 12 attempts, however many are asked for.",
+               "reason":"same claim"}),
+    )?;
+    ensure!(
+        merged["action"] == "merged" && merged["batch"] == batch.as_str(),
+        "{merged}"
+    );
+    let (_, moved) = agent.call(
+        "memory_note_triage",
+        json!({"id":wrong,"action":"move_unverified","reason":"upload_retry_budget shows retries exist"}),
+    )?;
+    ensure!(moved["state"] == "unverified", "{moved}");
+    ensure!(
+        refused(
+            &mut agent,
+            "memory_note_update",
+            json!({"id":confirmed,"body":"Rewritten.","reason":"tighter"})
+        )? == "note_forbidden",
+        "confirmed notes are protected"
+    );
+    ensure!(
+        refused(
+            &mut agent,
+            "memory_note_triage",
+            json!({"id":wrong,"action":"forget","reason":"wrong"})
+        )? == "note_forbidden",
+        "forget needs a §10.4 case"
+    );
+    ensure!(
+        refused(
+            &mut agent,
+            "memory_note_update",
+            json!({"id":stale,"add_labels":["uploads"]})
+        )? == "note_invalid",
+        "a vacuum change needs a reason"
+    );
+    let (_, unstaled) = agent.call(
+        "memory_note_triage",
+        json!({"id":stale,"action":"unstale","reason":"only a comment changed"}),
+    )?;
+    ensure!(unstaled["state"] == "active", "{unstaled}");
+    ensure!(
+        refused(
+            &mut agent,
+            "memory_note_update",
+            json!({"id":stale,"add_labels":["uploads"],"reason":"label"})
+        )? == "note_forbidden",
+        "the budget of 3 actions is used"
+    );
+    let (_, list) = owner.call("memory_note_list", json!({"state":"stale"}))?;
+    ensure!(list["total"] == 0, "unstaled: {list}");
+
+    // Run closes the batch; its execution is the excluded Run report.
+    let closed = notes_json(&["vacuum", "close", &batch])?;
+    ensure!(
+        closed["execution_id"] == "ag-20261210-000000-vacuum0001",
+        "{closed}"
+    );
+    let summary = closed["summary"].as_str().unwrap_or_default();
+    ensure!(
+        summary.contains("2 merge")
+            && summary.contains("1 move_unverified")
+            && summary.contains("3/3 actions"),
+        "{summary}"
+    );
+    let digest = notes_json(&["review-digest"])?;
+    ensure!(
+        digest["kind"] == "agent-memory/notes-review"
+            && digest["unverified"] == 1
+            && digest["notify"] == true
+            && digest["batch"] == batch.as_str()
+            && digest["sample"][0]["id"] == wrong.as_str(),
+        "{digest}"
+    );
+    let acked = notes_json(&[
+        "review-digest",
+        "--ack",
+        digest["digest"].as_str().unwrap_or_default(),
+    ])?;
+    ensure!(acked["notify"] == false, "{acked}");
+    ensure!(
+        notes_json(&["review-digest"])?["notify"] == false,
+        "acknowledged"
+    );
+
+    // One owner undo of the vacuum batch restores every note.
+    let (_, undone) = owner.call("memory_note_undo", json!({"batch":batch}))?;
+    ensure!(
+        undone["conflicts"].as_array().is_some_and(Vec::is_empty),
+        "{undone}"
+    );
+    let after = owner
+        .call("memory_note_list", json!({"state":"all","limit":20}))?
+        .1;
+    let view = |page: &Value| -> Vec<(Value, Value, Value)> {
+        page["items"]
+            .as_array()
+            .map(|items| {
+                let mut rows: Vec<_> = items
+                    .iter()
+                    .map(|item| {
+                        (
+                            item["id"].clone(),
+                            item["state"].clone(),
+                            item["title"].clone(),
+                        )
+                    })
+                    .collect();
+                rows.sort_by_key(|row| row.0.to_string());
+                rows
+            })
+            .unwrap_or_default()
+    };
+    ensure!(view(&after) == view(&before), "{after}\nvs\n{before}");
+    let (_, list) = owner.call("memory_note_list", json!({"state":"stale"}))?;
+    ensure!(list["total"] == 1, "the gotcha is stale again: {list}");
+    let refused_plan = execute(
+        memory()
+            .args(["notes", "vacuum", "close", "b-unknown", "--socket"])
+            .arg(&socket),
+    );
+    ensure!(refused_plan.is_err(), "unknown batch is refused");
+    let notes = Connection::open_with_flags(
+        root.join(".agent-memory/notes.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let execution: String = notes.query_row(
+        "SELECT execution_id FROM vacuum_batches WHERE batch_id=?",
+        [&batch],
+        |r| r.get(0),
+    )?;
+    ensure!(execution == "ag-20261210-000000-vacuum0001");
+    Ok(())
+}

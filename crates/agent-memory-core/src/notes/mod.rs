@@ -5,16 +5,20 @@
 //! only holds a projection (chunk, node and link edges per live note). Every mutation is
 //! journaled with full before/after snapshots in the same transaction, so it can be undone.
 
+pub mod curate;
 mod db;
 pub mod project;
 pub mod read;
 pub mod stale;
+pub mod vacuum;
 pub mod write;
 
 #[cfg(test)]
 mod stale_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod vacuum_tests;
 
 use std::fmt;
 
@@ -363,6 +367,50 @@ pub struct Limits {
     pub journal_retention_days: u32,
     /// Note seeds per search page unless the query is about notes.
     pub max_note_seeds: usize,
+    /// The `[notes.vacuum]` table.
+    pub vacuum: VacuumSettings,
+}
+
+/// `[notes.vacuum]`: when a vacuum batch is due and what it may do.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct VacuumSettings {
+    /// `false` makes `vacuum plan` never due (a forced apply still works).
+    pub enabled: bool,
+    /// Schedule hint for the launcher, for example `daily 03:30`; memory does not run it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<String>,
+    /// Interval hint for the launcher instead of `schedule`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interval_hours: Option<u32>,
+    /// A batch is due only with at least this many work items.
+    pub min_work: usize,
+    /// Model the launcher should run the vacuum agent with.
+    pub model: String,
+    /// Reasoning effort for the vacuum agent.
+    pub effort: String,
+    /// Mutating tool calls per batch, enforced by the resident.
+    pub max_actions: u32,
+    /// Minutes after which the batch refuses mutations and closes.
+    pub max_minutes: u32,
+    /// Superseded notes and done todos older than this may be forgotten.
+    pub forget_after_days: u32,
+}
+
+impl Default for VacuumSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            schedule: None,
+            interval_hours: None,
+            min_work: 10,
+            model: "claude-haiku-5-5".into(),
+            effort: "low".into(),
+            max_actions: 60,
+            max_minutes: 20,
+            forget_after_days: 30,
+        }
+    }
 }
 
 impl Default for Limits {
@@ -382,6 +430,7 @@ impl Default for Limits {
             howto_reverify_days: 90,
             journal_retention_days: 180,
             max_note_seeds: 2,
+            vacuum: VacuumSettings::default(),
         }
     }
 }
@@ -433,6 +482,11 @@ impl NoteError {
     /// An optimistic concurrency or uniqueness conflict.
     pub fn conflict(reason: impl Into<String>) -> Self {
         Self::new("note_conflict", None, reason)
+    }
+
+    /// A profile or vacuum rule refuses the mutation.
+    pub fn forbidden(reason: impl Into<String>) -> Self {
+        Self::new("note_forbidden", None, reason)
     }
 
     /// No note has the requested id.

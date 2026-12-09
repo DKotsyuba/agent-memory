@@ -110,6 +110,63 @@ pub(crate) enum NotesCommand {
         /// Batch id or journal entry.
         target: String,
     },
+    /// Vacuum batches for the launcher, through the resident: `plan` reports whether a
+    /// vacuum is due, `apply` also opens the batch and returns the agent brief and MCP args,
+    /// `close` ends a batch and binds its Run execution.
+    Vacuum {
+        #[command(subcommand)]
+        action: VacuumAction,
+        /// Override the configured socket path.
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+    },
+    /// The unverified review queue as the notice contract for Agent Run, through the
+    /// resident. `notify` says whether a notice is due; `--ack DIGEST` records its delivery.
+    ReviewDigest {
+        /// Record that the notice for this digest was delivered.
+        #[arg(long)]
+        ack: Option<String>,
+        /// Override the configured socket path.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+}
+
+/// `notes vacuum` actions.
+#[derive(Subcommand, Clone)]
+pub(crate) enum VacuumAction {
+    /// Report whether a vacuum is due and the work list, without opening a batch.
+    Plan {
+        /// Ignore `enabled` and `min_work`.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Open a batch when due; prints the brief, model, budget and `mcp_args`.
+    Apply {
+        /// Ignore `enabled` and `min_work`.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Close a batch and write its summary.
+    Close {
+        /// The batch (b-…).
+        batch: String,
+        /// The Run execution that ran it; its report is excluded from the Run source.
+        #[arg(long)]
+        execution: Option<String>,
+        /// Why it closed (default `finished`).
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+/// Note tools offered by `agent-memory mcp`.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum NotesProfile {
+    /// Read tools, note writes, review and undo.
+    Default,
+    /// A vacuum agent: read tools plus update, supersede, merge and triage in one batch.
+    Vacuum,
 }
 
 /// Local workspace actions.
@@ -256,6 +313,12 @@ enum Operation {
         /// Override the configured socket path.
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Note tools to offer; `vacuum` needs `--batch` from `notes vacuum apply`.
+        #[arg(long, value_enum, default_value_t = NotesProfile::Default)]
+        notes_profile: NotesProfile,
+        /// The open vacuum batch the vacuum profile joins.
+        #[arg(long, required_if_eq("notes_profile", "vacuum"))]
+        batch: Option<String>,
     },
     /// Queue a refresh in the resident service.
     Refresh {
@@ -313,6 +376,9 @@ fn main() -> ExitCode {
             | Operation::Init { .. }
             | Operation::Unregister { .. }
             | Operation::Status { follow: true, .. }
+            | Operation::Notes {
+                command: NotesCommand::Vacuum { .. } | NotesCommand::ReviewDigest { .. }
+            }
     ) {
         resident::run(cli)
     } else {

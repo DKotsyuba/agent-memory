@@ -7,13 +7,17 @@ use std::path::Path;
 use agent_memory_core::{
     notes::{
         self, Author, Limits, NoteError,
+        curate::{self, Review, Triage},
         read::{self, ListQuery},
+        vacuum::{self, Action},
         write::{self, Change, Context, Draft, LinkInput, UndoTarget},
     },
     redact::Redactor,
     store,
 };
-use agent_memory_mcp::{AuthorHint, Method, NoteLink, NoteListArgs, Page};
+use agent_memory_mcp::{
+    AuthorHint, Method, NoteLink, NoteListArgs, NoteVacuumArgs, Page, ReviewDigestArgs,
+};
 use anyhow::{Context as _, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
@@ -132,22 +136,133 @@ fn run(
     }
     let path = notes::path_for(&inputs.workspace.db);
     let index = store::readable(&inputs.workspace.db).ok();
-    let ctx = Context {
-        redactor: inputs.redactor,
-        index: index.as_ref(),
-        limits: inputs.limits,
-        now: notes::now_ms(),
-        workspace: &inputs.workspace.name,
-    };
+    let now = notes::now_ms();
     let mut opened = None;
     let conn = match conn {
         Some(conn) => conn,
         None => opened.insert(notes::open_writable(&path)?),
     };
     let tx = write::begin(conn)?;
+    let page = match method {
+        Method::NoteVacuum(args) => vacuum_method(&tx, &args, inputs, now)?,
+        Method::ReviewDigest(args) => digest_method(&tx, &args, inputs, now)?,
+        method => {
+            let hint = hint_of(&method).cloned().unwrap_or_default();
+            let mut author = author(Some(&hint), inputs);
+            let batch = join_batch(&tx, &method, &hint, &mut author, now)?;
+            let ctx = Context {
+                redactor: inputs.redactor,
+                index: index.as_ref(),
+                limits: inputs.limits,
+                now,
+                workspace: &inputs.workspace.name,
+                batch: batch.as_deref(),
+            };
+            mutate(&tx, &ctx, &author, method, inputs)?
+        }
+    };
+    tx.commit()?;
+    Ok(page)
+}
+
+/// The front end's hint of a note mutation.
+fn hint_of(method: &Method) -> Option<&AuthorHint> {
+    match method {
+        Method::NoteAdd(args) => args.author.as_ref(),
+        Method::NoteUpdate(args) => args.author.as_ref(),
+        Method::NoteSupersede(args) => args.note.author.as_ref(),
+        Method::NoteForget(args) => args.author.as_ref(),
+        Method::NoteMerge(args) => args.author.as_ref(),
+        Method::NoteTriage(args) => args.author.as_ref(),
+        Method::NoteReview(args) => args.author.as_ref(),
+        Method::NoteUndo(args) => args.author.as_ref(),
+        _ => None,
+    }
+}
+
+/// Choose the batch a mutation joins and enforce the vacuum rules of design §10.4: a vacuum
+/// call is admitted against the batch budget and deadline, needs a reason, and may not
+/// touch confirmed notes beyond re-anchoring or forget outside the allowed cases. Reviews
+/// share one batch per author session; other writes start their own batch.
+fn join_batch(
+    tx: &rusqlite::Transaction<'_>,
+    method: &Method,
+    hint: &AuthorHint,
+    author: &mut Author,
+    now: i64,
+) -> Result<Option<String>> {
+    let Some(batch) = hint.batch.as_deref() else {
+        return match method {
+            Method::NoteMerge(_) | Method::NoteTriage(_) => Err(NoteError::forbidden(
+                "merge and triage belong to a vacuum run: agent-memory mcp --notes-profile vacuum --batch <id>",
+            )
+            .into()),
+            Method::NoteReview(_) => Ok(Some(vacuum::review_batch(tx, author, now)?)),
+            _ => Ok(None),
+        };
+    };
+    let ids;
+    let (action, reason) = match method {
+        Method::NoteUpdate(args) => (
+            Action::Update(notes::note_id(&args.id)?),
+            args.reason.as_deref(),
+        ),
+        Method::NoteSupersede(args) => (
+            Action::Supersede(notes::note_id(&args.id)?),
+            args.reason.as_deref(),
+        ),
+        Method::NoteMerge(args) => {
+            ids = args
+                .ids
+                .iter()
+                .map(|id| notes::note_id(id))
+                .collect::<Result<Vec<_>, NoteError>>()?;
+            (
+                Action::Merge {
+                    survivor: notes::note_id(&args.survivor)?,
+                    ids: &ids,
+                },
+                Some(args.reason.as_str()),
+            )
+        }
+        Method::NoteTriage(args) => (
+            Action::Triage {
+                id: notes::note_id(&args.id)?,
+                action: &args.action,
+            },
+            Some(args.reason.as_str()),
+        ),
+        _ => {
+            return Err(NoteError::forbidden(
+                "the vacuum profile only updates, supersedes, merges and triages notes",
+            )
+            .into());
+        }
+    };
+    if reason.is_none_or(|text| text.trim().is_empty()) {
+        return Err(NoteError::invalid("reason", "every vacuum change needs a reason").into());
+    }
+    let admitted = vacuum::admit(tx, batch, now)?;
+    vacuum::check(tx, &admitted, action, now)?;
+    if let Some(execution) = hint.agent_id.as_deref().or(hint.launch_id.as_deref()) {
+        vacuum::bind_execution(tx, batch, execution)?;
+    }
+    // The batch budget bounds the vacuum, so hourly quotas do not apply to it.
+    author.kind = "vacuum".into();
+    author.exempt = true;
+    Ok(Some(admitted.batch))
+}
+
+/// Run one note mutation in the caller's transaction and render its outcome.
+fn mutate(
+    tx: &rusqlite::Transaction<'_>,
+    ctx: &Context<'_>,
+    author: &Author,
+    method: Method,
+    inputs: &Inputs<'_>,
+) -> Result<Page> {
     let outcome = match method {
         Method::NoteAdd(args) => {
-            let author = author(args.author.as_ref(), inputs);
             let draft = Draft {
                 category: args.category,
                 title: args.title,
@@ -159,10 +274,9 @@ fn run(
                 repo: args.repo,
                 model: args.model,
             };
-            write::add(&tx, &ctx, &author, &draft)?
+            write::add(tx, ctx, author, &draft)?
         }
         Method::NoteUpdate(args) => {
-            let author = author(args.author.as_ref(), inputs);
             let id = notes::note_id(&args.id)?;
             let change = Change {
                 title: args.title,
@@ -178,11 +292,10 @@ fn run(
                 reason: args.reason,
                 expect_revision: args.expect_revision,
             };
-            write::update(&tx, &ctx, &author, id, &change)?
+            write::update(tx, ctx, author, id, &change)?
         }
         Method::NoteSupersede(args) => {
             let note = args.note;
-            let author = author(note.author.as_ref(), inputs);
             let id = notes::note_id(&args.id)?;
             let draft = Draft {
                 category: note.category.unwrap_or_default(),
@@ -195,20 +308,232 @@ fn run(
                 repo: note.repo,
                 model: note.model,
             };
-            write::supersede(&tx, &ctx, &author, id, &draft, args.reason.as_deref())?
+            write::supersede(tx, ctx, author, id, &draft, args.reason.as_deref())?
         }
         Method::NoteForget(args) => {
-            let author = author(args.author.as_ref(), inputs);
             let id = notes::note_id(&args.id)?;
-            write::forget(&tx, &ctx, &author, id, &args.reason)?
+            write::forget(tx, ctx, author, id, &args.reason)?
+        }
+        Method::NoteMerge(args) => {
+            let ids = args
+                .ids
+                .iter()
+                .map(|id| notes::note_id(id))
+                .collect::<Result<Vec<_>, NoteError>>()?;
+            curate::merge(
+                tx,
+                ctx,
+                author,
+                notes::note_id(&args.survivor)?,
+                &ids,
+                (&args.title, &args.body),
+                &args.reason,
+            )?
+        }
+        Method::NoteTriage(args) => {
+            let action = Triage::parse(&args.action).ok_or_else(|| {
+                NoteError::invalid("action", "move_unverified, reanchor, unstale or forget")
+            })?;
+            curate::triage(
+                tx,
+                ctx,
+                author,
+                notes::note_id(&args.id)?,
+                action,
+                &args.reason,
+                (args.link.as_deref(), args.reference.as_deref()),
+            )?
+        }
+        Method::NoteReview(args) => {
+            let action = Review::parse(&args.action)
+                .ok_or_else(|| NoteError::invalid("action", "confirm, fix, reject or delete"))?;
+            let change = Change {
+                title: args.title,
+                body: args.body,
+                add_labels: args.add_labels.unwrap_or_default(),
+                add_links: links(args.add_links),
+                remove_links: args.remove_links.unwrap_or_default(),
+                fields: args.fields,
+                reason: args.reason.clone(),
+                ..Change::default()
+            };
+            curate::review(
+                tx,
+                ctx,
+                author,
+                notes::note_id(&args.id)?,
+                action,
+                &change,
+                args.reason.as_deref(),
+            )?
+        }
+        Method::NoteUndo(args) => {
+            let target = match (args.batch, args.journal_id) {
+                (Some(batch), None) => undo_target(&batch)?,
+                (None, Some(id)) if id > 0 => UndoTarget::Journal(id),
+                _ => {
+                    return Err(
+                        NoteError::invalid("batch", "give one of batch or journal_id").into(),
+                    );
+                }
+            };
+            let launched = author.launch.is_some() || author.kind == "run";
+            if undo_batch(tx, &target)?
+                .is_some_and(|batch| curate::owner_only(tx, &batch).unwrap_or(true))
+                && (inputs.uid != inputs.owner || launched)
+            {
+                return Err(NoteError::forbidden(
+                    "an owner review batch can only be undone by the owner (agent-memory notes undo)",
+                )
+                .into());
+            }
+            let report = write::undo(tx, author, &target, ctx.now)?;
+            return Ok(Page {
+                text: undo_text(&report, false),
+                cursor: None,
+                data: Some(serde_json::to_value(&report)?),
+            });
         }
         _ => bail!("not a note method"),
     };
-    tx.commit()?;
     Ok(Page {
         text: outcome.text(),
         cursor: None,
         data: Some(serde_json::to_value(&outcome)?),
+    })
+}
+
+/// The batch an undo target belongs to.
+fn undo_batch(conn: &Connection, target: &UndoTarget) -> Result<Option<String>> {
+    Ok(match target {
+        UndoTarget::Batch(batch) => Some(batch.clone()),
+        UndoTarget::Journal(id) => conn
+            .query_row("SELECT batch_id FROM note_journal WHERE id=?", [id], |r| {
+                r.get(0)
+            })
+            .optional()?,
+    })
+}
+
+fn undo_text(report: &write::UndoReport, cli: bool) -> String {
+    let mut text = format!(
+        "Undo batch {}: restored {}",
+        report.batch,
+        if report.restored.is_empty() {
+            "nothing".to_owned()
+        } else {
+            report
+                .restored
+                .iter()
+                .map(|id| format!("note-{id}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    );
+    text.push('\n');
+    for conflict in &report.conflicts {
+        text.push_str(&format!("Skipped: {conflict}\n"));
+    }
+    if cli {
+        text.push_str(
+            "The resident projects the change at its next source check; `agent-memory notes undo` on the new batch reverts it.\n",
+        );
+    }
+    text
+}
+
+/// `note_vacuum`: plan, open (`apply`) or close a vacuum batch for the launcher.
+fn vacuum_method(
+    tx: &rusqlite::Transaction<'_>,
+    args: &NoteVacuumArgs,
+    inputs: &Inputs<'_>,
+    now: i64,
+) -> Result<Page> {
+    let workspace = inputs.workspace;
+    match args.action.as_str() {
+        "plan" | "apply" => {
+            let root = workspace.root.to_string_lossy();
+            let plan = vacuum::plan(
+                tx,
+                &inputs.limits.vacuum,
+                (&workspace.name, &root),
+                now,
+                args.action == "apply",
+                args.force,
+            )?;
+            let mut text = format!(
+                "vacuum {}: {} ({} work items)\n",
+                if plan.due { "due" } else { "not due" },
+                plan.reason,
+                plan.work.len()
+            );
+            if let Some(batch) = &plan.batch_id {
+                text.push_str(&format!(
+                    "opened {batch}: model {} effort {}, {} actions, {} minutes\nmcp args: {}\n",
+                    plan.model,
+                    plan.effort,
+                    plan.max_actions,
+                    plan.max_minutes,
+                    plan.mcp_args.join(" ")
+                ));
+            }
+            Ok(Page {
+                text,
+                cursor: None,
+                data: Some(serde_json::to_value(&plan)?),
+            })
+        }
+        "close" => {
+            let batch = args
+                .batch
+                .as_deref()
+                .ok_or_else(|| NoteError::invalid("batch", "name the vacuum batch to close"))?;
+            let closed = vacuum::close(
+                tx,
+                batch,
+                now,
+                args.reason.as_deref().unwrap_or("finished"),
+                args.execution.as_deref(),
+            )?;
+            Ok(Page {
+                text: format!("{}: {}\n", closed.batch, closed.summary),
+                cursor: None,
+                data: Some(serde_json::to_value(&closed)?),
+            })
+        }
+        _ => Err(NoteError::invalid("action", "plan, apply or close").into()),
+    }
+}
+
+/// `review_digest`: the unverified queue for the Run notice, or the acknowledgement of a
+/// delivered notice.
+fn digest_method(
+    tx: &rusqlite::Transaction<'_>,
+    args: &ReviewDigestArgs,
+    inputs: &Inputs<'_>,
+    now: i64,
+) -> Result<Page> {
+    vacuum::close_expired(tx, now)?;
+    let name = &inputs.workspace.name;
+    let digest = match &args.ack {
+        Some(digest) => vacuum::acknowledge(tx, name, digest, now)?,
+        None => vacuum::review_digest(tx, name, now)?,
+    };
+    let text = if digest.notice.is_empty() {
+        format!(
+            "{} unverified notes; notify: {} ({})\n",
+            digest.unverified, digest.notify, digest.why
+        )
+    } else {
+        format!(
+            "{}\nnotify: {} ({})\n",
+            digest.notice, digest.notify, digest.why
+        )
+    };
+    Ok(Page {
+        text,
+        cursor: None,
+        data: Some(serde_json::to_value(&digest)?),
     })
 }
 
@@ -412,28 +737,11 @@ pub(crate) fn cli(
             let author = Author::cli(rustix::process::geteuid().as_raw());
             let report = write::undo(&tx, &author, &target, notes::now_ms())?;
             tx.commit()?;
-            let mut text = format!(
-                "Undo batch {}: restored {}",
-                report.batch,
-                if report.restored.is_empty() {
-                    "nothing".to_owned()
-                } else {
-                    report
-                        .restored
-                        .iter()
-                        .map(|id| format!("note-{id}"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                }
-            );
-            text.push('\n');
-            for conflict in &report.conflicts {
-                text.push_str(&format!("Skipped: {conflict}\n"));
-            }
-            text.push_str(
-                "The resident projects the change at its next source check; `agent-memory notes undo` on the new batch reverts it.\n",
-            );
+            let text = undo_text(&report, true);
             (text, serde_json::to_value(&report)?)
+        }
+        crate::NotesCommand::Vacuum { .. } | crate::NotesCommand::ReviewDigest { .. } => {
+            unreachable!("resident client commands")
         }
     };
     if json_output {

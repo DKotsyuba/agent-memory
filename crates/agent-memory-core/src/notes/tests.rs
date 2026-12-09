@@ -44,6 +44,7 @@ impl Fixture {
             limits: &self.limits,
             now,
             workspace: "ws",
+            batch: None,
         };
         let outcome = write::forget(&tx, &ctx, &agent(), id, "obsolete")?;
         tx.commit()?;
@@ -58,6 +59,7 @@ impl Fixture {
             limits: &self.limits,
             now,
             workspace: "ws",
+            batch: None,
         };
         let outcome = write::add(&tx, &ctx, author, draft)?;
         tx.commit()?;
@@ -72,6 +74,7 @@ impl Fixture {
             limits: &self.limits,
             now,
             workspace: "ws",
+            batch: None,
         };
         let outcome = write::update(&tx, &ctx, &agent(), id, change)?;
         tx.commit()?;
@@ -292,6 +295,7 @@ fn update_supersede_forget_and_tasks() -> Result<()> {
         limits: &f.limits,
         now: NOW + 13,
         workspace: "ws",
+        batch: None,
     };
     let replaced = write::supersede(
         &tx,

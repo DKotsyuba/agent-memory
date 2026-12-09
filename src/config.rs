@@ -469,7 +469,8 @@ impl Workspace {
             .max()
     }
 
-    /// Combine the permanent provenance exclusions with this workspace's list.
+    /// Combine the permanent provenance exclusions with this workspace's list and the Run
+    /// executions of its vacuum batches.
     pub(crate) fn excluded_runs(&self) -> Result<BTreeSet<String>> {
         let mut ids = BTreeSet::new();
         add_ids(&mut ids, include_str!("../excluded-runs.txt"));
@@ -479,6 +480,16 @@ impl Workspace {
         if let Some(path) = &self.excluded_runs_file {
             private_file(path)?;
             add_ids(&mut ids, &fs::read_to_string(path)?);
+        }
+        // Vacuum runs only tidy notes; their reports are housekeeping, not project memory.
+        // Best effort: an unreadable notes store must not stop the build.
+        let notes = agent_memory_core::notes::path_for(&self.db);
+        match agent_memory_core::notes::open_readable(&notes).and_then(|conn| {
+            conn.map(|conn| agent_memory_core::notes::vacuum::executions(&conn))
+                .transpose()
+        }) {
+            Ok(executions) => ids.extend(executions.unwrap_or_default()),
+            Err(error) => eprintln!("vacuum executions unavailable: {error:#}"),
         }
         Ok(ids)
     }
@@ -973,7 +984,13 @@ pub(crate) fn notes_limits(
     let (service, _) = service_settings(service_config)?;
     let mut table = service.notes.unwrap_or_default();
     for (key, value) in workspace.notes.clone().unwrap_or_default() {
-        table.insert(key, value);
+        // `[notes.vacuum]` layers key by key like the top-level limits.
+        match (table.get_mut(&key), value) {
+            (Some(toml::Value::Table(base)), toml::Value::Table(local)) => base.extend(local),
+            (_, value) => {
+                table.insert(key, value);
+            }
+        }
     }
     table.try_into().context("invalid [notes] settings")
 }
@@ -1182,6 +1199,54 @@ mod tests {
         fs::write(&config, format!("{base}\n[notes]\nadds_per_minute = 1\n"))?;
         let workspace = discover(Some(&root), None, None)?;
         assert!(notes_limits(&workspace, Some(&service)).is_err());
+        // `[notes.vacuum]` layers key by key.
+        fs::write(
+            &service,
+            "[notes.vacuum]\nmax_actions = 9\nmodel = \"claude-sonnet-5-5\"\n",
+        )?;
+        fs::write(
+            &config,
+            format!("{base}\n[notes.vacuum]\nmax_actions = 4\n"),
+        )?;
+        let workspace = discover(Some(&root), None, None)?;
+        let vacuum = notes_limits(&workspace, Some(&service))?.vacuum;
+        assert_eq!(
+            (vacuum.max_actions, vacuum.model.as_str()),
+            (4, "claude-sonnet-5-5")
+        );
+        assert_eq!(vacuum.forget_after_days, 30);
+        Ok(())
+    }
+
+    /// The Run executions of vacuum batches join the excluded runs.
+    #[test]
+    fn vacuum_executions_are_excluded_runs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        fs::create_dir(&root)?;
+        init(
+            Some(&root),
+            None,
+            InitOptions {
+                name: Some("vacuum-test"),
+                exclude: true,
+                ..InitOptions::default()
+            },
+        )?;
+        let workspace = discover(Some(&root), None, None)?;
+        let before = workspace.excluded_runs()?;
+        let notes = agent_memory_core::notes::open_writable(&agent_memory_core::notes::path_for(
+            &workspace.db,
+        ))?;
+        notes.execute_batch(
+            "INSERT INTO note_batches(id,actor_kind,kind,started_at) VALUES('b-1','vacuum','vacuum',1);
+             INSERT INTO vacuum_batches(batch_id,max_actions,deadline,forget_after_days,work,execution_id)
+               VALUES('b-1',5,2,30,'[]','ag-20261210-000000-vacuum0001');",
+        )?;
+        let after = workspace.excluded_runs()?;
+        assert!(!before.contains("ag-20261210-000000-vacuum0001"));
+        assert!(after.contains("ag-20261210-000000-vacuum0001"));
+        assert_eq!(after.len(), before.len() + 1);
         Ok(())
     }
 

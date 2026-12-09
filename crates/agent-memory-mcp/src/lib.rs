@@ -185,6 +185,9 @@ pub struct AuthorHint {
     /// Model named by the tool call's `model` argument.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Vacuum batch of an MCP started with `--notes-profile vacuum --batch <id>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<String>,
 }
 
 /// `memory_note_add` arguments.
@@ -370,6 +373,118 @@ pub struct NoteForgetArgs {
     pub author: Option<AuthorHint>,
 }
 
+/// `memory_note_merge` arguments (vacuum profile).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct NoteMergeArgs {
+    /// The note that stays (`note-N`).
+    pub survivor: String,
+    /// Notes merged into the survivor.
+    pub ids: Vec<String>,
+    /// Survivor title after the merge.
+    pub title: String,
+    /// Survivor body after the merge.
+    pub body: String,
+    /// Why they are one note.
+    pub reason: String,
+    /// Attribution set by the front end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<AuthorHint>,
+}
+
+/// `memory_note_triage` arguments (vacuum profile).
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct NoteTriageArgs {
+    /// `note-N`.
+    pub id: String,
+    /// `move_unverified`, `reanchor`, `unstale` or `forget`.
+    pub action: String,
+    /// Why.
+    pub reason: String,
+    /// `reanchor`: target of the link to replace; default the first broken anchor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// `reanchor`: the current ref.
+    #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// Attribution set by the front end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<AuthorHint>,
+}
+
+/// `memory_note_review` arguments.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct NoteReviewArgs {
+    /// `note-N`.
+    pub id: String,
+    /// `confirm`, `fix`, `reject` or `delete`.
+    pub action: String,
+    /// `fix`: new title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// `fix`: new body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// `fix`: add labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_labels: Option<Vec<String>>,
+    /// `fix`: add links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_links: Option<Vec<NoteLink>>,
+    /// `fix`: remove links by target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_links: Option<Vec<String>>,
+    /// `fix`: set fields; null clears one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Why; required for `reject` and `delete`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Attribution set by the front end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<AuthorHint>,
+}
+
+/// `memory_note_undo` arguments: one of `batch` or `journal_id`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct NoteUndoArgs {
+    /// Batch id `b-…`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<String>,
+    /// One journal entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_id: Option<i64>,
+    /// Attribution set by the front end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<AuthorHint>,
+}
+
+/// Vacuum batch lifecycle for the launcher. A socket method, never an MCP tool.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct NoteVacuumArgs {
+    /// `plan` (read-only), `apply` (create the batch when due) or `close`.
+    pub action: String,
+    /// Plan even when disabled or below `min_work`.
+    #[serde(default)]
+    pub force: bool,
+    /// `close`: the batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<String>,
+    /// `close`: the Run execution that ran it, excluded from the Run source.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<String>,
+    /// `close`: why (`finished` by default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Review queue digest for the Run maintenance notice. A socket method, never an MCP tool.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ReviewDigestArgs {
+    /// Record that a notice for this digest was delivered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack: Option<String>,
+}
+
 /// Stop serving a registered project.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct UnregisterArgs {
@@ -413,15 +528,42 @@ pub enum Method {
     NoteList(NoteListArgs),
     /// Soft-delete a note.
     NoteForget(NoteForgetArgs),
+    /// Merge near duplicates (vacuum).
+    NoteMerge(NoteMergeArgs),
+    /// Triage one note (vacuum).
+    NoteTriage(NoteTriageArgs),
+    /// Owner review decision.
+    NoteReview(NoteReviewArgs),
+    /// Revert a batch or journal entry.
+    NoteUndo(NoteUndoArgs),
+    /// Vacuum plan, batch creation and close. Never exposed through MCP.
+    NoteVacuum(NoteVacuumArgs),
+    /// Review queue digest and notice acknowledgement. Never exposed through MCP.
+    ReviewDigest(ReviewDigestArgs),
 }
 
 impl Method {
-    /// Whether the method changes `notes.sqlite`.
+    /// Whether the method changes `notes.sqlite`. Vacuum and digest calls may close
+    /// expired batches, so they count as writes.
     pub fn writes_notes(&self) -> bool {
         matches!(
             self,
-            Self::NoteAdd(_) | Self::NoteUpdate(_) | Self::NoteSupersede(_) | Self::NoteForget(_)
+            Self::NoteAdd(_)
+                | Self::NoteUpdate(_)
+                | Self::NoteSupersede(_)
+                | Self::NoteForget(_)
+                | Self::NoteMerge(_)
+                | Self::NoteTriage(_)
+                | Self::NoteReview(_)
+                | Self::NoteUndo(_)
+                | Self::NoteVacuum(_)
+                | Self::ReviewDigest(_)
         )
+    }
+
+    /// Whether the resident's notes lane answers the method.
+    pub fn is_note_method(&self) -> bool {
+        self.writes_notes() || matches!(self, Self::NoteList(_))
     }
 
     /// Attach the front end's attribution hint to a note write.
@@ -431,6 +573,10 @@ impl Method {
             Self::NoteUpdate(args) => args.author = Some(hint),
             Self::NoteSupersede(args) => args.note.author = Some(hint),
             Self::NoteForget(args) => args.author = Some(hint),
+            Self::NoteMerge(args) => args.author = Some(hint),
+            Self::NoteTriage(args) => args.author = Some(hint),
+            Self::NoteReview(args) => args.author = Some(hint),
+            Self::NoteUndo(args) => args.author = Some(hint),
             _ => {}
         }
     }
@@ -799,10 +945,49 @@ struct StatusArgs {
     cursor: Option<String>,
 }
 
+/// Which note tools an MCP front end offers (design §5.2, §10.3).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Profile {
+    /// Every client: read tools, note writes, review and undo.
+    #[default]
+    Default,
+    /// A vacuum agent: read tools plus update, supersede, merge and triage, all joined to
+    /// the batch.
+    Vacuum {
+        /// The open vacuum batch.
+        batch: String,
+    },
+}
+
+impl Profile {
+    /// Whether the profile offers the tool.
+    pub fn offers(&self, tool: &str) -> bool {
+        let vacuum_only = matches!(tool, "memory_note_merge" | "memory_note_triage");
+        match self {
+            Self::Default => !vacuum_only,
+            Self::Vacuum { .. } => {
+                vacuum_only
+                    || matches!(
+                        tool,
+                        "memory_search"
+                            | "memory_show"
+                            | "memory_pack"
+                            | "memory_trace"
+                            | "memory_status"
+                            | "memory_note_list"
+                            | "memory_note_update"
+                            | "memory_note_supersede"
+                    )
+            }
+        }
+    }
+}
+
 struct Memory {
     backend: Backend,
     cwd: PathBuf,
     categories: Vec<String>,
+    profile: Profile,
 }
 
 /// Bounded attribution value from the environment or client info.
@@ -840,6 +1025,7 @@ fn author_hint(ctx: &RequestContext<RoleServer>) -> AuthorHint {
         ]),
         client,
         model: None,
+        batch: None,
     }
 }
 
@@ -1039,7 +1225,7 @@ impl ServerHandler for Memory {
         _: RequestContext<RoleServer>,
     ) -> std::result::Result<ListToolsResult, ErrorData> {
         use serde_json::json;
-        Ok(ListToolsResult::with_all_items(vec![
+        let tools = vec![
             definition(
                 "memory_search",
                 "Start with the whole question and add up to 3 facets naming its distinct parts (component, producer/consumer, exact symbol; optional repo/symbol hints). One call returns numbered source lines for the best refs plus referenced constant and callee definitions: answer from them. Search again only for a facet reported missing.",
@@ -1147,7 +1333,55 @@ impl ServerHandler for Memory {
                 &["id", "reason"],
                 json!({"id":{"type":"string","description":"note-N"}, "reason":{"type":"string"}}),
             ),
-        ]))
+            definition(
+                "memory_note_review",
+                "Record the owner's decision on a note, usually from the unverified queue: confirm (active and protected from vacuum changes), fix (new revision with title/body/fields/links, then confirm), reject (stays unverified with your reason; the vacuum may forget it) or delete (forget). Use only with the owner's decision.",
+                &["id", "action"],
+                json!({
+                    "id":{"type":"string","description":"note-N"},
+                    "action":{"type":"string","enum":["confirm","fix","reject","delete"]},
+                    "title":{"type":"string","maxLength":120}, "body":{"type":"string"},
+                    "fields":{"type":"object"}, "add_labels":{"type":"array","items":{"type":"string"}},
+                    "add_links": link_schema(), "remove_links":{"type":"array","items":{"type":"string"}},
+                    "reason":{"type":"string","description":"Required for reject and delete."}
+                }),
+            ),
+            definition(
+                "memory_note_undo",
+                "Revert a batch (b-… from a write, vacuum or review result or the journal) or one journal entry. Entries changed later are skipped and reported. The undo is itself a batch and can be undone.",
+                &[],
+                json!({"batch":{"type":"string","description":"b-…"}, "journal_id":{"type":"integer","minimum":1}}),
+            ),
+            definition(
+                "memory_note_merge",
+                "Merge near-duplicate notes of one category into the survivor: it gets the given title and body plus the union of labels and links; the others become superseded by it. Confirmed notes cannot be merged.",
+                &["survivor", "ids", "title", "body", "reason"],
+                json!({
+                    "survivor":{"type":"string","description":"note-N that stays"},
+                    "ids":{"type":"array","minItems":1,"maxItems":10,"items":{"type":"string"}},
+                    "title":{"type":"string","maxLength":120}, "body":{"type":"string"},
+                    "reason":{"type":"string"}
+                }),
+            ),
+            definition(
+                "memory_note_triage",
+                "Triage one note: move_unverified (doubtful: code contradicts it or provenance is thin), reanchor (replace a broken anchor with the current ref after checking the code), unstale (the code change does not affect the claim), forget (only exact duplicates, old superseded notes, old done todos, or notes rejected by a review).",
+                &["id", "action", "reason"],
+                json!({
+                    "id":{"type":"string","description":"note-N"},
+                    "action":{"type":"string","enum":["move_unverified","reanchor","unstale","forget"]},
+                    "reason":{"type":"string"},
+                    "link":{"type":"string","description":"reanchor: target of the link to replace; default the first broken anchor"},
+                    "ref":{"type":"string","description":"reanchor: the current ref from memory_search or memory_show"}
+                }),
+            ),
+        ];
+        Ok(ListToolsResult::with_all_items(
+            tools
+                .into_iter()
+                .filter(|tool| self.profile.offers(&tool.name))
+                .collect(),
+        ))
     }
 
     async fn call_tool(
@@ -1155,6 +1389,12 @@ impl ServerHandler for Memory {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, ErrorData> {
+        if !self.profile.offers(&request.name) {
+            return Err(ErrorData::invalid_params(
+                "This memory tool is not offered by this MCP profile.",
+                None,
+            ));
+        }
         let mut value = serde_json::Value::Object(request.arguments.unwrap_or_default());
         let note_tool = request.name.starts_with("memory_note_");
         if note_tool && let Some(map) = value.as_object_mut() {
@@ -1214,6 +1454,9 @@ impl ServerHandler for Memory {
             "memory_note_update" => &["id"][..],
             "memory_note_supersede" => &["id", "title", "body"][..],
             "memory_note_forget" => &["id", "reason"][..],
+            "memory_note_review" => &["id", "action"][..],
+            "memory_note_merge" => &["survivor", "ids", "title", "body", "reason"][..],
+            "memory_note_triage" => &["id", "action", "reason"][..],
             _ => &[][..],
         };
         if let Some(field) = required
@@ -1251,6 +1494,10 @@ impl ServerHandler for Memory {
             "memory_note_supersede" => read!(NoteSupersede, NoteSupersedeArgs),
             "memory_note_list" => read!(NoteList, NoteListArgs),
             "memory_note_forget" => read!(NoteForget, NoteForgetArgs),
+            "memory_note_review" => read!(NoteReview, NoteReviewArgs),
+            "memory_note_undo" => read!(NoteUndo, NoteUndoArgs),
+            "memory_note_merge" => read!(NoteMerge, NoteMergeArgs),
+            "memory_note_triage" => read!(NoteTriage, NoteTriageArgs),
             _ => return Err(ErrorData::invalid_params("unknown memory tool", None)),
         };
         let mut method = method;
@@ -1265,6 +1512,9 @@ impl ServerHandler for Memory {
             {
                 hint.model = identity(model.clone());
             }
+            if let Profile::Vacuum { batch } = &self.profile {
+                hint.batch = Some(batch.clone());
+            }
             method.set_author(hint);
         }
         self.dispatch(ctx, selection, cursor, method)
@@ -1273,7 +1523,13 @@ impl ServerHandler for Memory {
     }
 
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
+        let server = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        if matches!(self.profile, Profile::Vacuum { .. }) {
+            return server.with_instructions(
+                "Agent-memory vacuum profile: tidy the notes named in your brief with memory_note_merge, memory_note_triage, memory_note_update and memory_note_supersede. Every change needs a reason and counts against the batch budget. Check code with memory_show before re-anchoring. When in doubt, move the note to unverified with a reason.",
+            );
+        }
+        server.with_instructions(
             "Agent-memory: read-only code and history search plus agent-written notes. Select a workspace explicitly when you have multiple roots. Search once with the whole question and its distinct facets, answer from the shown lines, batch outstanding refs in one pack, and search again only for a missing facet. Record durable findings (facts, decisions, conventions, gotchas, howtos, todos, tasks) with memory_note_add.",
         )
     }
@@ -1290,10 +1546,21 @@ pub async fn serve_with_categories(
     cwd: PathBuf,
     categories: Vec<String>,
 ) -> Result<()> {
+    serve_with_profile(backend, cwd, categories, Profile::Default).await
+}
+
+/// Run MCP over stdio with the note tools of `profile`.
+pub async fn serve_with_profile(
+    backend: Backend,
+    cwd: PathBuf,
+    categories: Vec<String>,
+    profile: Profile,
+) -> Result<()> {
     let server = Memory {
         backend,
         cwd,
         categories,
+        profile,
     }
     .serve(rmcp::transport::stdio())
     .await?;
@@ -1367,6 +1634,58 @@ mod tests {
         assert!(!list.writes_notes());
         assert_eq!(filters.reference.as_deref(), Some("r@main:a.rs"));
         assert_eq!(filters.status.as_deref(), Some("blocked"));
+        Ok(())
+    }
+
+    /// Vacuum tools exist only in the vacuum profile; review and undo only outside it.
+    /// Curation methods carry the hint, and the CLI-only methods are note writes.
+    #[test]
+    fn profiles_and_curation_wire_shapes() -> Result<()> {
+        let vacuum = Profile::Vacuum {
+            batch: "b-1".into(),
+        };
+        for tool in ["memory_note_merge", "memory_note_triage"] {
+            assert!(vacuum.offers(tool) && !Profile::Default.offers(tool));
+        }
+        for tool in [
+            "memory_note_add",
+            "memory_note_forget",
+            "memory_note_undo",
+            "memory_note_review",
+        ] {
+            assert!(!vacuum.offers(tool) && Profile::Default.offers(tool));
+        }
+        assert!(vacuum.offers("memory_note_update") && vacuum.offers("memory_search"));
+        let mut triage: Method = serde_json::from_value(serde_json::json!({
+            "method": "note_triage",
+            "arguments": {"id": "note-4", "action": "reanchor", "reason": "moved", "ref": "r@main:a.rs:1-4"}
+        }))?;
+        triage.set_author(AuthorHint {
+            batch: Some("b-1".into()),
+            ..AuthorHint::default()
+        });
+        let Method::NoteTriage(args) = &triage else {
+            anyhow::bail!("wrong method");
+        };
+        assert_eq!(args.reference.as_deref(), Some("r@main:a.rs:1-4"));
+        assert_eq!(
+            args.author.as_ref().and_then(|a| a.batch.as_deref()),
+            Some("b-1")
+        );
+        let wire = serde_json::to_value(&triage)?;
+        assert_eq!(wire["arguments"]["ref"], "r@main:a.rs:1-4");
+        assert_eq!(wire["arguments"]["author"]["batch"], "b-1");
+        let vacuum: Method = serde_json::from_value(serde_json::json!({
+            "method": "note_vacuum", "arguments": {"action": "apply"}
+        }))?;
+        assert!(vacuum.writes_notes() && vacuum.is_note_method());
+        let digest: Method = serde_json::from_value(
+            serde_json::json!({"method": "review_digest", "arguments": {}}),
+        )?;
+        assert!(matches!(
+            digest,
+            Method::ReviewDigest(ReviewDigestArgs { ack: None })
+        ));
         Ok(())
     }
 }

@@ -18,8 +18,8 @@ use std::{
 
 use agent_memory_core::{graph, query_cache::QueryCache, redact::Redactor, search::Search, store};
 use agent_memory_mcp::{
-    ExchangeError, MAX_FRAME, MAX_TEXT, Method, Page, RegisterArgs, Request, ResidentError,
-    Response, Selection, UnregisterArgs, VERSION,
+    ExchangeError, MAX_FRAME, MAX_TEXT, Method, NoteVacuumArgs, Page, Profile, RegisterArgs,
+    Request, ResidentError, Response, ReviewDigestArgs, Selection, UnregisterArgs, VERSION,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::OptionalExtension;
@@ -33,7 +33,7 @@ use tokio::{
 };
 
 use crate::{
-    Cli, Embeddings, Operation, build,
+    Cli, Embeddings, NotesCommand, NotesProfile, Operation, VacuumAction, build,
     config::{self, EmbeddingConfig, Workspace},
     follow, progress,
     registration::{self, Peer, Registration, Registry},
@@ -55,8 +55,12 @@ pub(super) fn run(cli: Cli) -> Result<()> {
             let settings = config::resident_settings(cli.service_config.as_deref())?;
             let socket = match &cli.command {
                 Operation::Serve { socket, .. }
-                | Operation::Mcp { socket }
+                | Operation::Mcp { socket, .. }
                 | Operation::Refresh { socket }
+                | Operation::Notes {
+                    command:
+                        NotesCommand::Vacuum { socket, .. } | NotesCommand::ReviewDigest { socket, .. },
+                }
                 | Operation::Init { socket, .. }
                 | Operation::Status { socket, .. }
                 | Operation::Unregister { socket, .. } => socket
@@ -125,9 +129,87 @@ pub(super) fn run(cli: Cli) -> Result<()> {
                     Ok(())
                 }
                 Operation::Mcp { .. } => mcp(cli, settings, socket).await,
+                Operation::Notes { command } => {
+                    let method = match command {
+                        NotesCommand::Vacuum { action, .. } => {
+                            Method::NoteVacuum(match action {
+                                VacuumAction::Plan { force } => NoteVacuumArgs {
+                                    action: "plan".into(),
+                                    force: *force,
+                                    ..NoteVacuumArgs::default()
+                                },
+                                VacuumAction::Apply { force } => NoteVacuumArgs {
+                                    action: "apply".into(),
+                                    force: *force,
+                                    ..NoteVacuumArgs::default()
+                                },
+                                VacuumAction::Close {
+                                    batch,
+                                    execution,
+                                    reason,
+                                } => NoteVacuumArgs {
+                                    action: "close".into(),
+                                    batch: Some(batch.clone()),
+                                    execution: execution.clone(),
+                                    reason: reason.clone(),
+                                    ..NoteVacuumArgs::default()
+                                },
+                            })
+                        }
+                        NotesCommand::ReviewDigest { ack, .. } => {
+                            Method::ReviewDigest(ReviewDigestArgs { ack: ack.clone() })
+                        }
+                        _ => unreachable!(),
+                    };
+                    notes_call(&cli, &settings, &socket, method).await
+                }
                 _ => unreachable!(),
             }
         })
+}
+
+/// Send a notes maintenance method to the resident and print its page: the JSON result
+/// with `--json`, else the text. A refused call (`data.error`) exits nonzero.
+async fn notes_call(
+    cli: &Cli,
+    settings: &config::ResidentSettings,
+    socket: &Path,
+    method: Method,
+) -> Result<()> {
+    let page = call(
+        settings,
+        socket,
+        &Request {
+            version: VERSION,
+            selection: Selection {
+                workspace: cli.workspace.clone(),
+                cwd: Some(cli.cwd()?),
+            },
+            cursor: None,
+            method,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        ExchangeError::Absent => anyhow::anyhow!("agent-memory resident is not running"),
+        ExchangeError::Failed(error) => error,
+    })?;
+    let error = page
+        .data
+        .as_ref()
+        .and_then(|data| data.get("error"))
+        .map(ToString::to_string);
+    let mut out = io::stdout().lock();
+    if cli.json {
+        serde_json::to_writer_pretty(&mut out, &page.data.unwrap_or_default())?;
+        writeln!(out)?;
+    } else {
+        out.write_all(page.text.as_bytes())?;
+    }
+    if let Some(error) = error {
+        bail!("refused: {error}");
+    }
+    Ok(())
 }
 
 impl Cli {
@@ -852,6 +934,16 @@ fn registered_targets(
 
 async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> Result<()> {
     let cwd = cli.cwd()?;
+    let profile = match &cli.command {
+        Operation::Mcp {
+            notes_profile: NotesProfile::Vacuum,
+            batch: Some(batch),
+            ..
+        } => Profile::Vacuum {
+            batch: batch.clone(),
+        },
+        _ => Profile::Default,
+    };
     let configured = cli.root.is_some()
         || !settings.workspaces.is_empty()
         || !settings.register_roots.is_empty();
@@ -947,7 +1039,7 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
         .iter()
         .map(|category| category.name.to_owned())
         .collect();
-    agent_memory_mcp::serve_with_categories(backend, cwd, categories).await
+    agent_memory_mcp::serve_with_profile(backend, cwd, categories, profile).await
 }
 
 type Reply = oneshot::Sender<Result<Page>>;
@@ -2212,7 +2304,7 @@ async fn handle(
     }
     let result = async {
         ensure!(request.version == VERSION, "unsupported resident protocol");
-        if request.method.writes_notes() || matches!(request.method, Method::NoteList(_)) {
+        if request.method.is_note_method() {
             return served
                 .select(&request.selection)?
                 .notes(request, uid, access.owner)
@@ -2678,7 +2770,13 @@ fn render<'a>(
         Method::NoteAdd(_)
         | Method::NoteUpdate(_)
         | Method::NoteSupersede(_)
-        | Method::NoteForget(_) => bail!(ResidentError::NotesUnavailable),
+        | Method::NoteForget(_)
+        | Method::NoteMerge(_)
+        | Method::NoteTriage(_)
+        | Method::NoteReview(_)
+        | Method::NoteUndo(_)
+        | Method::NoteVacuum(_)
+        | Method::ReviewDigest(_) => bail!(ResidentError::NotesUnavailable),
         Method::Refresh => bail!("read-only backend cannot refresh"),
         Method::Register(_) | Method::Unregister(_) => {
             bail!("read-only backend cannot change registrations")

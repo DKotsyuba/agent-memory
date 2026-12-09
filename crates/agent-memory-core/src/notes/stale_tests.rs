@@ -453,6 +453,7 @@ impl Store {
             limits: &self.limits,
             now: NOW,
             workspace: "ws",
+            batch: None,
         };
         let tx = write::begin(&mut self.notes)?;
         let outcome = write::add(&tx, &ctx, &Author::cli(0), draft)?;
@@ -468,6 +469,7 @@ impl Store {
             limits: &limits,
             now,
             workspace: "ws",
+            batch: None,
         };
         let tx = write::begin(&mut self.notes)?;
         let outcome = write::update(&tx, &ctx, &Author::cli(0), id, change)?;

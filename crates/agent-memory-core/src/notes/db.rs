@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 const APPLICATION_ID: i32 = 0x414D_4E54; // AMNT
-const VERSION: i32 = 1;
+const VERSION: i32 = 2;
 
 /// The notes store that belongs to a workspace index.
 pub fn path_for(index: &Path) -> PathBuf {
@@ -81,7 +81,12 @@ fn migrate(conn: &mut Connection) -> Result<()> {
                 tx.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
             ensure!(objects == 0, "database belongs to another application");
             tx.execute_batch(include_str!("schema.sql"))?;
+            tx.execute_batch(include_str!("v2.sql"))?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+            tx.pragma_update(None, "user_version", VERSION)?;
+        }
+        (APPLICATION_ID, 1) => {
+            tx.execute_batch(include_str!("v2.sql"))?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
         (APPLICATION_ID, VERSION) => {}

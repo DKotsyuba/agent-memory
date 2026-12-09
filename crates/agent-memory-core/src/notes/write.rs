@@ -37,6 +37,8 @@ pub struct Context<'a> {
     pub now: i64,
     /// Workspace name recorded on each note.
     pub workspace: &'a str,
+    /// An open vacuum or review batch the mutation joins; `None` starts a `write` batch.
+    pub batch: Option<&'a str>,
 }
 
 /// One requested link: `{kind, target}` with a memory ref as target.
@@ -231,6 +233,9 @@ pub struct Outcome {
     /// The note replaced by a supersede.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub replaced: Option<i64>,
+    /// Notes merged into this one (now superseded by it).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub merged: Vec<i64>,
     /// Journal batch of this mutation; empty when nothing was written.
     pub batch: String,
     /// Number of redacted spans in the submitted text.
@@ -279,6 +284,10 @@ impl Outcome {
         );
         if let Some(old) = self.replaced {
             let _ = writeln!(out, "supersedes: note-{old} (now superseded)");
+        }
+        if !self.merged.is_empty() {
+            let list: Vec<_> = self.merged.iter().map(|id| format!("note-{id}")).collect();
+            let _ = writeln!(out, "merged: {} (now superseded)", list.join(", "));
         }
         let _ = writeln!(out, "title: {}", self.title);
         for link in &self.links {
@@ -355,7 +364,7 @@ struct Prepared {
     redacted: usize,
 }
 
-fn redact(ctx: &Context<'_>, text: &str, count: &mut usize) -> String {
+pub(crate) fn redact(ctx: &Context<'_>, text: &str, count: &mut usize) -> String {
     let out = ctx.redactor.text(text);
     *count += out
         .matches(PLACEHOLDER)
@@ -364,7 +373,7 @@ fn redact(ctx: &Context<'_>, text: &str, count: &mut usize) -> String {
     out
 }
 
-fn clean_title(ctx: &Context<'_>, title: &str, count: &mut usize) -> Result<String> {
+pub(crate) fn clean_title(ctx: &Context<'_>, title: &str, count: &mut usize) -> Result<String> {
     let title = redact(
         ctx,
         &title.split_whitespace().collect::<Vec<_>>().join(" "),
@@ -383,7 +392,7 @@ fn clean_title(ctx: &Context<'_>, title: &str, count: &mut usize) -> Result<Stri
     Ok(title)
 }
 
-fn clean_body(ctx: &Context<'_>, body: &str, count: &mut usize) -> Result<String> {
+pub(crate) fn clean_body(ctx: &Context<'_>, body: &str, count: &mut usize) -> Result<String> {
     let body = redact(ctx, body.trim(), count);
     if body.is_empty() {
         return Err(NoteError::invalid("body", "must not be empty").into());
@@ -405,7 +414,7 @@ fn clean_body(ctx: &Context<'_>, body: &str, count: &mut usize) -> Result<String
     Ok(body)
 }
 
-fn clean_labels(ctx: &Context<'_>, labels: &[String]) -> Result<Vec<String>> {
+pub(crate) fn clean_labels(ctx: &Context<'_>, labels: &[String]) -> Result<Vec<String>> {
     let mut out = BTreeSet::new();
     for label in labels {
         let label = label.trim().to_ascii_lowercase();
@@ -433,7 +442,7 @@ fn clean_labels(ctx: &Context<'_>, labels: &[String]) -> Result<Vec<String>> {
     Ok(out.into_iter().collect())
 }
 
-fn parse_state(value: Option<&str>, default: State) -> Result<State> {
+pub(crate) fn parse_state(value: Option<&str>, default: State) -> Result<State> {
     match value.map(str::trim) {
         None | Some("") => Ok(default),
         Some("active") => Ok(State::Active),
@@ -443,7 +452,7 @@ fn parse_state(value: Option<&str>, default: State) -> Result<State> {
 }
 
 /// Validate fields against the category, apply defaults for missing values when `defaults`.
-fn clean_fields(
+pub(crate) fn clean_fields(
     ctx: &Context<'_>,
     tx: &Connection,
     category: &Category,
@@ -794,7 +803,7 @@ fn resolve_link(
 
 /// Whether a newly resolved link takes the place of a stored one: the same target, or a
 /// broken or moved anchor of the same kind on the same file or symbol.
-fn reanchors(known: &LinkRow, link: &LinkRow) -> bool {
+pub(crate) fn reanchors(known: &LinkRow, link: &LinkRow) -> bool {
     if known.kind != link.kind {
         return false;
     }
@@ -816,7 +825,7 @@ fn reanchors(known: &LinkRow, link: &LinkRow) -> bool {
         }
 }
 
-fn resolve_links(
+pub(crate) fn resolve_links(
     ctx: &Context<'_>,
     tx: &Connection,
     category: &Category,
@@ -842,7 +851,7 @@ fn resolve_links(
     Ok(out)
 }
 
-fn lookup_category(name: &str) -> Result<&'static Category> {
+pub(crate) fn lookup_category(name: &str) -> Result<&'static Category> {
     category(name.trim()).ok_or_else(|| {
         NoteError::invalid("category", format!("use one of {}", category_names())).into()
     })
@@ -912,13 +921,31 @@ fn next_seq(tx: &Connection) -> Result<i64> {
     )?)
 }
 
-fn begin_batch(tx: &Connection, author: &Author, kind: &str, now: i64) -> Result<String> {
-    let id: String = tx.query_row("SELECT 'b-'||lower(hex(randomblob(8)))", [], |r| r.get(0))?;
-    let actor = if author.exempt {
+/// The batch a mutation journals into: the context's open batch, or a new `write` batch.
+pub(crate) fn batch_for(tx: &Connection, ctx: &Context<'_>, author: &Author) -> Result<String> {
+    match ctx.batch {
+        Some(batch) => Ok(batch.to_owned()),
+        None => begin_batch(tx, author, "write", ctx.now),
+    }
+}
+
+/// The `actor_id` recorded on an author's batches.
+pub(crate) fn batch_actor(author: &Author) -> String {
+    if author.exempt {
         format!("exempt:{}", author.key())
     } else {
         author.key()
-    };
+    }
+}
+
+pub(crate) fn begin_batch(
+    tx: &Connection,
+    author: &Author,
+    kind: &str,
+    now: i64,
+) -> Result<String> {
+    let id: String = tx.query_row("SELECT 'b-'||lower(hex(randomblob(8)))", [], |r| r.get(0))?;
+    let actor = batch_actor(author);
     tx.execute(
         "INSERT INTO note_batches(id,actor_kind,actor_id,kind,started_at,finished_at) VALUES(?,?,?,?,?,?)",
         params![id, author.kind, actor, kind, now, now],
@@ -1270,7 +1297,7 @@ pub(crate) fn store(tx: &Connection, snap: &Snapshot) -> Result<()> {
     write_parts(tx, snap)
 }
 
-fn revision(tx: &Connection, snap: &Snapshot, actor: &str) -> Result<()> {
+pub(crate) fn revision(tx: &Connection, snap: &Snapshot, actor: &str) -> Result<()> {
     tx.execute(
         "INSERT OR REPLACE INTO note_revisions(note_id,revision,at,actor,title,body,fields)
          VALUES(?,?,?,?,?,?,?)",
@@ -1292,7 +1319,12 @@ fn revision(tx: &Connection, snap: &Snapshot, actor: &str) -> Result<()> {
 }
 
 /// A unique-index violation on the live digest means another live note already says this.
-fn duplicate_of(tx: &Connection, category: &str, title: &str, body: &str) -> Result<Option<i64>> {
+pub(crate) fn duplicate_of(
+    tx: &Connection,
+    category: &str,
+    title: &str,
+    body: &str,
+) -> Result<Option<i64>> {
     Ok(tx
         .query_row(
             "SELECT id FROM notes WHERE text_digest=? AND state IN ('active','unverified')",
@@ -1303,7 +1335,7 @@ fn duplicate_of(tx: &Connection, category: &str, title: &str, body: &str) -> Res
 }
 
 /// Enforce hourly and workspace quotas from the journal; `None` for exempt authors.
-fn check_quota(
+pub(crate) fn check_quota(
     tx: &Connection,
     ctx: &Context<'_>,
     author: &Author,
@@ -1430,7 +1462,7 @@ fn near_duplicates(tx: &Connection, snap: &Snapshot, now: i64) -> Result<Vec<Sim
     Ok(out)
 }
 
-fn outcome(
+pub(crate) fn outcome(
     action: &'static str,
     snap: &Snapshot,
     batch: String,
@@ -1445,6 +1477,7 @@ fn outcome(
         revision: snap.revision,
         title: snap.title.clone(),
         replaced: None,
+        merged: Vec::new(),
         batch,
         redacted,
         links: snap.links.clone(),
@@ -1492,7 +1525,7 @@ fn merge_duplicate(
         String::new()
     } else {
         after.updated_at = ctx.now;
-        let batch = begin_batch(tx, author, "write", ctx.now)?;
+        let batch = batch_for(tx, ctx, author)?;
         store(tx, &after)?;
         journal(
             tx,
@@ -1560,7 +1593,7 @@ pub fn add(
     let mut warnings = Vec::new();
     let quota = check_quota(tx, ctx, author, true, &mut warnings)?;
     let mut snap = new_snapshot(ctx, author, &prepared, draft.model.as_deref());
-    let batch = begin_batch(tx, author, "write", ctx.now)?;
+    let batch = batch_for(tx, ctx, author)?;
     let id = insert(tx, &mut snap)?;
     journal(tx, (&batch, ctx.now), "add", id, None, None, Some(&snap))?;
     let similar = near_duplicates(tx, &snap, ctx.now)?;
@@ -1571,7 +1604,7 @@ pub fn add(
     Ok(result)
 }
 
-fn live(tx: &Connection, id: i64, action: &str) -> Result<Snapshot> {
+pub(crate) fn live(tx: &Connection, id: i64, action: &str) -> Result<Snapshot> {
     let snap = snapshot(tx, id)?.ok_or_else(|| NoteError::not_found(id))?;
     if !snap.state().live() {
         return Err(NoteError::invalid(
@@ -1593,6 +1626,18 @@ pub fn update(
     author: &Author,
     id: i64,
     change: &Change,
+) -> Result<Outcome> {
+    update_as(tx, ctx, author, id, change, "update")
+}
+
+/// [`update`] journaled under another operation name (`reanchor`, `unstale`, `fix`).
+pub(crate) fn update_as(
+    tx: &Transaction<'_>,
+    ctx: &Context<'_>,
+    author: &Author,
+    id: i64,
+    change: &Change,
+    op: &str,
 ) -> Result<Outcome> {
     if !ctx.limits.enabled {
         return Err(NoteError::disabled().into());
@@ -1719,7 +1764,7 @@ pub fn update(
     check_quota(tx, ctx, author, false, &mut Vec::new())?;
     after.revision += 1;
     after.updated_at = ctx.now;
-    let batch = begin_batch(tx, author, "write", ctx.now)?;
+    let batch = batch_for(tx, ctx, author)?;
     store(tx, &after)?;
     revision(tx, &after, &author.kind)?;
     let mut ignored = 0;
@@ -1730,7 +1775,7 @@ pub fn update(
     journal(
         tx,
         (&batch, ctx.now),
-        "update",
+        op,
         id,
         reason.as_deref(),
         Some(&before),
@@ -1764,7 +1809,7 @@ pub fn supersede(
     }
     let mut warnings = Vec::new();
     let quota = check_quota(tx, ctx, author, true, &mut warnings)?;
-    let batch = begin_batch(tx, author, "write", ctx.now)?;
+    let batch = batch_for(tx, ctx, author)?;
     let mut ignored = 0;
     let reason = reason.map(|r| redact(ctx, crate::chunk::prefix(r.trim(), 300), &mut ignored));
     // The old note leaves the live set first, so an unchanged text may be restated.
@@ -1826,7 +1871,7 @@ pub fn forget(
     let mut after = before.clone();
     after.state = State::Forgotten.as_str().to_owned();
     after.updated_at = ctx.now;
-    let batch = begin_batch(tx, author, "write", ctx.now)?;
+    let batch = batch_for(tx, ctx, author)?;
     store(tx, &after)?;
     journal(
         tx,
@@ -1872,6 +1917,15 @@ pub fn undo(
                     .into());
                 }
                 Some(None) => {}
+            }
+            // Undoing an open vacuum batch ends it first, so no later action joins it.
+            let vacuum: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM vacuum_batches WHERE batch_id=?)",
+                [batch],
+                |r| r.get(0),
+            )?;
+            if vacuum {
+                super::vacuum::close(tx, batch, now, "undone", None)?;
             }
             let entries = tx
                 .prepare(

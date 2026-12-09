@@ -371,6 +371,54 @@ agent-memory notes undo b-1a2b3c4d5e6f7a8b   # a whole batch; j-42 reverts one e
 When `[run]` is enabled, the resident verifies an agent's `AGENT_RUN_LAUNCH_ID`
 read-only against Run's `state.db` and records the agent lineage and model.
 
+#### Review, undo and the vacuum
+
+`memory_note_review` records the owner's decision on a note, usually one from the
+unverified queue (`memory_note_list {"state":"unverified"}`): `confirm` makes it active
+and protects it from vacuum changes, `fix` edits and confirms it, `reject` keeps it
+unverified with the reason (the vacuum may then forget it) and `delete` forgets it. The
+calls of one review session (30 minutes idle) share one batch. `memory_note_undo
+{"batch":"b-…"}` or `{"journal_id":N}` reverts a batch or one entry; entries changed later
+are skipped and reported. Only the owner, without a Run launch, may undo an owner review
+batch.
+
+The vacuum is an agent that tidies notes: it merges near duplicates, rewrites verbose
+notes, re-anchors or unflags stale notes and moves doubtful notes to the unverified queue.
+Memory decides whether a vacuum is due and what it may touch; Agent Run launches the
+agent. The launcher calls
+
+```sh
+agent-memory --json notes vacuum plan            # due?, reason, work list; changes nothing
+agent-memory --json notes vacuum apply           # opens a batch when due: brief, model, mcp_args
+agent-memory --json notes vacuum close b-… --execution <run id>
+agent-memory --json notes review-digest          # unverified queue and whether to notify
+agent-memory --json notes review-digest --ack sha256:…
+```
+
+and starts the agent with the brief, model and effort from `apply`, and with the memory
+MCP server run as `agent-memory <mcp_args>` (`mcp --notes-profile vacuum --batch b-…`).
+That profile offers only the read tools, `memory_note_list`, `memory_note_update`,
+`memory_note_supersede`, `memory_note_merge` and `memory_note_triage`
+(`move_unverified`, `reanchor`, `unstale`, `forget`). The resident enforces the batch:
+every change needs a reason and counts against `max_actions`, the batch refuses changes
+after `max_minutes`, confirmed notes may only be re-anchored, merges stay within one
+category, and `forget` is allowed only for an exact duplicate, a note superseded or a
+`todo` done more than `forget_after_days` ago, or a note rejected by a review. One
+`agent-memory notes undo b-…` reverts the whole run. The Run executions bound to vacuum
+batches are excluded from the Run source.
+
+```toml
+[notes.vacuum]
+# enabled = true
+# min_work = 10              # skip when fewer notes need a look
+# model = "claude-haiku-5-5"
+# effort = "low"
+# max_actions = 60           # per batch, enforced by the resident
+# max_minutes = 20
+# forget_after_days = 30
+# schedule = "daily 03:30"   # read by the launcher; or interval_hours = 24
+```
+
 ### Run and Pool archives
 
 Set `broker_socket` under `[run]` to enable conversation ingestion through

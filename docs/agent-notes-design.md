@@ -839,3 +839,113 @@ or deviate from §7:
   block undoing an author's change. The restored anchors are checked again by the next refresh.
 - **`unregister --delete-index`** removes everything in `.agent-memory/` except `notes.sqlite`
   and its WAL files; `--include-notes` removes the directory.
+
+## 21. Phase 3 implementation notes (memory side)
+
+Phase 3's memory side shipped in 0.8.2 (`crates/agent-memory-core/src/notes/vacuum.rs`,
+`curate.rs`, `src/notes.rs`). The Run launcher and schedule, the Bridge notice and the Hub page
+live in other repositories; §21.3 is their contract. These points refine or deviate from
+§10–§12:
+
+- **Commands.** §10.2's `vacuum-plan`/`vacuum-launch` became `agent-memory notes vacuum
+  plan|apply|close` over one socket method `note_vacuum {action, force?, batch?, execution?,
+  reason?}`. `plan` never writes (except closing expired batches); `apply` is `plan` plus opening
+  the batch when due. There is no `vacuum-launch` wrapper in memory: launching is Run's job.
+- **Schema v2** of `notes.sqlite`: `vacuum_batches(batch_id, max_actions, actions, deadline,
+  forget_after_days, work, execution_id, closed_reason)` beside the `note_batches` row (kind
+  `vacuum`, `finished_at` NULL while open) and `review_notices(at, digest, unverified, batch)`.
+  At most one vacuum batch is open per workspace.
+- **Work list** order: stale, near-duplicate (a `note_similar` pair seen since the last vacuum
+  with a live partner), new, changed, then forget candidates (superseded notes and done todos
+  older than `forget_after_days`). Confirmed notes appear only when stale. "Since the last
+  vacuum" is the start of the latest batch that was not undone. Capped at 3 × `max_actions`.
+- **Budget.** The `actions` counter is incremented inside the mutation's transaction, so a
+  refused or failed call uses no budget. The deadline is `max_minutes` after `apply`; a call
+  after it is refused, and the next `plan`, `apply` or `review-digest` closes the batch with
+  reason `deadline`.
+- **Enforcement** happens in the resident before the core write, keyed on the batch the MCP
+  front end attaches to every write (`AuthorHint.batch`, from `--batch`). In the vacuum
+  profile only update, supersede, merge and triage are accepted, each with a non-empty reason.
+  "Flagging stale" on a confirmed note (§10.4) is the refresh's job, not a vacuum tool, so the
+  vacuum may only `reanchor` a confirmed note. Forget case (a) compares normalized title and
+  body against live notes of any category; case (c) accepts `done` only (todos have no
+  `dropped` status); case (d) needs a `reject` journal entry in a review batch that was not
+  undone. Merge and triage without a vacuum batch are refused.
+- **Attribution.** Vacuum changes are stored with author kind `vacuum` and are exempt from the
+  hourly quotas; the batch budget bounds them. The first `AGENT_RUN_AGENT_ID` (or launch id) seen
+  on a vacuum write binds the batch's `execution_id`; `close --execution` binds it when the agent
+  wrote nothing.
+- **Triage actions.** `reanchor` replaces the named link (default: the first non-fresh code,
+  file or symbol link) with `ref`, journaled as `reanchor`. `unstale` re-fingerprints every
+  stale or gone code, file or symbol link at the base revision, journaled as `unstale`; path
+  globs and commits cannot be unstaled. `move_unverified` respects `max_unverified` (refused
+  as "queue full").
+- **Merge** supersedes the merged notes first (journal op `merge`, `superseded_by` = survivor),
+  then stores the survivor's new revision with the union of labels and links (journal op
+  `merge`). An accepted decision keeps its wording as in update.
+- **Review** adds `reject` to §5.2's `confirm/fix/delete`: it keeps the note unverified with
+  `rejected by review: <reason>`, which is what forget case (d) needs. A review session is the
+  author's review batch whose last call is less than 30 minutes old.
+- **Undo** of a vacuum batch also closes it (reason `undone`). The owner-only rule for review
+  batches allows the owner UID without a Run launch or agent id.
+- **Notify rules**, in order: empty queue → no; digest equal to the last acknowledged notice →
+  no; a vacuum batch closed after the last notice and the last review, which moved notes to
+  unverified and was not the last notice's batch → yes (once per batch, even inside the review
+  snooze); a review within 12 h → no; a notice within 24 h → yes only if the queue grew by 10;
+  otherwise yes. Only `--ack` records a notice; reading the digest changes nothing.
+- **Run exclusion.** `Workspace::excluded_runs()` adds every `vacuum_batches.execution_id`, so
+  the refresh stamp changes when a vacuum is bound and the report is dropped like any excluded
+  run.
+
+### 21.1 Acceptance coverage
+
+`notes::vacuum_tests` (core) and `notes::a_scripted_vacuum_agent_tidies_notes_within_budget_and_one_undo_restores_them`
+(integration: real resident, CLI and two MCP clients) seed duplicates, a stale note, a wrong
+claim and a confirmed note; a scripted agent started with the plan's `mcp_args` and
+`AGENT_RUN_AGENT_ID` merges, moves to unverified and unstales within a budget of 3; the
+confirmed edit, an ineligible forget, a missing reason and the fourth action are refused;
+`close` reports the counts and the bound execution; `review-digest` notifies once and stays
+quiet after `--ack`; one owner `memory_note_undo` restores every note, including the stale flag.
+
+### 21.2 Not done in memory
+
+The Bridge background inject and the Hub page (§14, `notes_overview`) are not implemented;
+`schedule`/`interval_hours` are parsed but only the launcher reads them.
+
+### 21.3 Integration contract for Run, Bridge and Hub
+
+All commands run on the host with the workspace selected by `--root <dir>` (or the working
+directory) and optionally `--workspace <name>`; with `--json` they print the structured result,
+and a refused call exits non-zero after printing `{"error":{"code","field","reason"}}`. The CLI
+reaches the resident over its socket (`--socket` overrides), so the caller needs an allowlisted
+UID, not file access. The same calls are resident socket methods (`{"version":1,"selection":
+{"cwd"|"workspace"},"method":"note_vacuum"|"review_digest","arguments":{…}}`).
+
+Launcher (Run schedule or timer), per workspace, on `schedule`/`interval_hours`:
+
+1. `agent-memory --json --root <dir> notes vacuum apply` →
+   `{due, reason, batch_id, workspace, workdir, model, effort, max_actions, max_minutes,
+   deadline, work[], mcp_args[], brief, brief_version}`. If `due` is false, stop.
+2. Start a Run agent with `model`, `effort`, working directory `workdir`, a read-only workdir
+   policy, a wall-clock limit of `max_minutes`, `brief` as the prompt, and one MCP server
+   `agent-memory <mcp_args…>` (`--root <workdir> --workspace <name> mcp --notes-profile vacuum
+   --batch <batch_id>`). Run must export `AGENT_RUN_AGENT_ID` (or `AGENT_RUN_EXECUTION_ID`) to
+   the MCP process, which binds the execution to the batch.
+3. When the execution ends (any outcome): `agent-memory --json --root <dir> notes vacuum close
+   <batch_id> --execution <execution id> [--reason finished|failed|timeout]` →
+   `{batch, summary, execution_id, closed_now}`. Closing twice is harmless.
+4. Then, and once a day for every workspace: `agent-memory --json --root <dir> notes
+   review-digest` → `{kind:"agent-memory/notes-review", workspace, unverified, oldest_at,
+   sample[{id,category,title,reason}], batch, digest, next, notify, why, notice}`. If `notify`
+   is true, send `notice` (at most six lines) as a maintenance notice to the orchestrator bound
+   to the workspace; Bridge delivers it as a background inject. After delivery:
+   `agent-memory --root <dir> notes review-digest --ack <digest>`. A `note_conflict` on ack
+   means the queue changed; read the digest again.
+
+Run must not ingest the vacuum execution's report: memory excludes it itself once the
+execution id is bound, so no Run-side filter is needed. The owner reverts a whole run with
+`agent-memory notes undo <batch_id>` or `memory_note_undo {"batch":…}`.
+
+Hub (read-only): until `notes_overview` exists, the page can use `memory_note_list` (states
+`unverified`, `stale`), `agent-memory --json notes journal --batch <id>` for batch detail and
+`review-digest` for the header counts. Undo buttons wait for an authenticated write path (Q5).
