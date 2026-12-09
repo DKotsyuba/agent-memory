@@ -1446,73 +1446,6 @@ fn read_commands_route_through_the_resident_when_the_index_is_private() -> Resul
     let project = base.join("project");
     fs::create_dir(&project)?;
     git(&project, &["init", "-q", "-b", "main"])?;
-/// A private resident with `fetch_seconds` fetches each remote-based member's base from a local
-/// bare remote, refreshes its index when the base moves, reports per-repository results and
-/// leaves checkouts and local branches alone. A member whose remote is unreachable shows an
-/// error without breaking the others.
-#[test]
-fn resident_fetches_remote_bases_and_reports_them() -> Result<()> {
-    use serde_json::{Value, json};
-    use std::{
-        io::{BufRead, BufReader, Write},
-        os::unix::{fs::PermissionsExt, net::UnixStream},
-        process::Child,
-        time::{Duration, Instant},
-    };
-
-    struct Process(Child);
-    impl Drop for Process {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let rev = |path: &Path, name: &str| -> Result<String> {
-        Ok(String::from_utf8(git(path, &["rev-parse", name])?.stdout)?
-            .trim()
-            .to_owned())
-    };
-
-    let temp = tempfile::tempdir()?;
-    let base = temp.path().canonicalize()?;
-    let projects = base.join("projects");
-    let app = projects.join("app");
-    let (remote, publisher) = (base.join("remote.git"), base.join("publisher"));
-    let (platform, offline, local) = (app.join("platform"), app.join("offline"), app.join("local"));
-    fs::create_dir_all(&app)?;
-    fs::create_dir(&remote)?;
-    git(&remote, &["init", "-q", "--bare", "-b", "main"])?;
-    git(&base, &["clone", "-q", "remote.git", "publisher"])?;
-    git(&publisher, &["checkout", "-q", "-B", "main"])?;
-    fs::write(publisher.join("README.md"), "# Guide\nfirstremotetext\n")?;
-    git(&publisher, &["add", "."])?;
-    git(&publisher, &["commit", "-q", "-m", "First"])?;
-    git(&publisher, &["push", "-q", "origin", "main"])?;
-    let remote_path = remote.to_str().unwrap_or_default();
-    git(&app, &["clone", "-q", remote_path, "platform"])?;
-    for repo in [&offline, &local] {
-        fs::create_dir_all(repo)?;
-        fs::write(repo.join("README.md"), "# Other\nplainlocaltext\n")?;
-        git(repo, &["init", "-q", "-b", "main"])?;
-        git(repo, &["add", "."])?;
-        git(repo, &["commit", "-q", "-m", "Add fixture"])?;
-    }
-    let missing = base.join("missing.git");
-    git(
-        &offline,
-        &[
-            "remote",
-            "add",
-            "origin",
-            missing.to_str().unwrap_or_default(),
-        ],
-    )?;
-    git(
-        &offline,
-        &["update-ref", "refs/remotes/origin/main", "HEAD"],
-    )?;
-    let head = rev(&platform, "HEAD")?;
-
     let socket_dir = base.join("socket");
     fs::create_dir(&socket_dir)?;
     fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
@@ -1529,15 +1462,6 @@ fn resident_fetches_remote_bases_and_reports_them() -> Result<()> {
         let mut command = memory_bin();
         command
             .current_dir(&project)
-            "[service]\nregister_roots = [{:?}]\nstate_dir = {:?}\nbm25 = true\nrefresh_seconds = 3600\nfetch_seconds = 1\n",
-            projects.to_str().unwrap_or_default(),
-            base.join("state").to_str().unwrap_or_default()
-        ),
-    )?;
-    let memory = || {
-        let mut command = Command::new(BIN);
-        command
-            .current_dir(&base)
             .arg("--service-config")
             .arg(&service);
         command
@@ -1684,6 +1608,97 @@ fn search_text_matches_the_golden_page() -> Result<()> {
 Next: show ⟨ledger@origin/main:src/lib.rs:1-1⟩ --query QUESTION
 ";
     assert_eq!(page, golden);
+    Ok(())
+}
+
+/// A private resident with `fetch_seconds` fetches each remote-based member's base from a local
+/// bare remote, refreshes its index when the base moves, reports per-repository results and
+/// leaves checkouts and local branches alone. A member whose remote is unreachable shows an
+/// error without breaking the others.
+#[test]
+fn resident_fetches_remote_bases_and_reports_them() -> Result<()> {
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::{fs::PermissionsExt, net::UnixStream},
+        process::Child,
+        time::{Duration, Instant},
+    };
+
+    struct Process(Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let rev = |path: &Path, name: &str| -> Result<String> {
+        Ok(String::from_utf8(git(path, &["rev-parse", name])?.stdout)?
+            .trim()
+            .to_owned())
+    };
+
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let projects = base.join("projects");
+    let app = projects.join("app");
+    let (remote, publisher) = (base.join("remote.git"), base.join("publisher"));
+    let (platform, offline, local) = (app.join("platform"), app.join("offline"), app.join("local"));
+    fs::create_dir_all(&app)?;
+    fs::create_dir(&remote)?;
+    git(&remote, &["init", "-q", "--bare", "-b", "main"])?;
+    git(&base, &["clone", "-q", "remote.git", "publisher"])?;
+    git(&publisher, &["checkout", "-q", "-B", "main"])?;
+    fs::write(publisher.join("README.md"), "# Guide\nfirstremotetext\n")?;
+    git(&publisher, &["add", "."])?;
+    git(&publisher, &["commit", "-q", "-m", "First"])?;
+    git(&publisher, &["push", "-q", "origin", "main"])?;
+    let remote_path = remote.to_str().unwrap_or_default();
+    git(&app, &["clone", "-q", remote_path, "platform"])?;
+    for repo in [&offline, &local] {
+        fs::create_dir_all(repo)?;
+        fs::write(repo.join("README.md"), "# Other\nplainlocaltext\n")?;
+        git(repo, &["init", "-q", "-b", "main"])?;
+        git(repo, &["add", "."])?;
+        git(repo, &["commit", "-q", "-m", "Add fixture"])?;
+    }
+    let missing = base.join("missing.git");
+    git(
+        &offline,
+        &[
+            "remote",
+            "add",
+            "origin",
+            missing.to_str().unwrap_or_default(),
+        ],
+    )?;
+    git(
+        &offline,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    )?;
+    let head = rev(&platform, "HEAD")?;
+
+    let socket_dir = base.join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    let service = base.join("service.toml");
+    fs::write(
+        &service,
+        format!(
+            "[service]\nregister_roots = [{:?}]\nstate_dir = {:?}\nbm25 = true\nrefresh_seconds = 3600\nfetch_seconds = 1\n",
+            projects.to_str().unwrap_or_default(),
+            base.join("state").to_str().unwrap_or_default()
+        ),
+    )?;
+    let memory = || {
+        let mut command = Command::new(BIN);
+        command
+            .current_dir(&base)
+            .arg("--service-config")
+            .arg(&service);
+        command
+    };
     let mut server = Process(memory().args(["serve", "--socket"]).arg(&socket).spawn()?);
     let deadline = Instant::now() + Duration::from_secs(10);
     while UnixStream::connect(&socket).is_err() {
