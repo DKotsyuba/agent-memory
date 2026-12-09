@@ -120,6 +120,7 @@ pub fn openable(reference: &str) -> bool {
         return valid_repo(repo) && valid_oid(oid, 7);
     }
     (base.starts_with("ag-") || base.starts_with("pool-")) && crate::archive::valid_id(base)
+        || crate::notes::parse_ref(base).is_some()
 }
 
 /// Check the repository-name subset used in refs.

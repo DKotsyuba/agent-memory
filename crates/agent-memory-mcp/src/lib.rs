@@ -158,6 +158,218 @@ pub struct RegisterArgs {
     pub embeddings: Option<bool>,
 }
 
+/// One requested note link.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct NoteLink {
+    /// Link kind from the category's vocabulary.
+    pub kind: String,
+    /// Memory ref of the target.
+    pub target: String,
+}
+
+/// Attribution hint attached by the MCP front end; never taken from tool arguments.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct AuthorHint {
+    /// `AGENT_RUN_LAUNCH_ID` of the calling agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_id: Option<String>,
+    /// Run agent or execution id from the environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Bridge or Claude Code session id from the environment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// MCP clientInfo `name/version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    /// Model named by the tool call's `model` argument.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// `memory_note_add` arguments.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct NoteAddArgs {
+    /// Category name.
+    pub category: String,
+    /// One-line claim.
+    pub title: String,
+    /// Atomic body.
+    pub body: String,
+    /// Free-form labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Vec<String>>,
+    /// Links to code, commits, records or notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<Vec<NoteLink>>,
+    /// Category-specific fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<serde_json::Map<String, serde_json::Value>>,
+    /// `active` (default) or `unverified`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Member repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Author model override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Attribution set by the front end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<AuthorHint>,
+}
+
+/// `memory_note_update` arguments.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct NoteUpdateArgs {
+    /// `note-N`.
+    pub id: String,
+    /// New title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// New body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    /// Replace all labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Vec<String>>,
+    /// Add labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_labels: Option<Vec<String>>,
+    /// Replace all links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<Vec<NoteLink>>,
+    /// Add links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add_links: Option<Vec<NoteLink>>,
+    /// Remove links by target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remove_links: Option<Vec<String>>,
+    /// Set fields; null clears one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Move to another category.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// `active` or `unverified`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Why it changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Revision last read, for optimistic concurrency.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_revision: Option<i64>,
+    /// Author model override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Attribution set by the front end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<AuthorHint>,
+}
+
+/// `memory_note_supersede` arguments: a new note replacing `id`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct NoteSupersedeArgs {
+    /// The note being replaced.
+    pub id: String,
+    /// The replacement; `category` defaults to the old note's.
+    #[serde(flatten)]
+    pub note: NoteSupersedeBody,
+    /// Why the claim changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Replacement note of a supersede; like [`NoteAddArgs`] with an optional category.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct NoteSupersedeBody {
+    /// Category; defaults to the replaced note's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// One-line claim.
+    pub title: String,
+    /// Atomic body.
+    pub body: String,
+    /// Labels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub labels: Option<Vec<String>>,
+    /// Links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<Vec<NoteLink>>,
+    /// Category fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<serde_json::Map<String, serde_json::Value>>,
+    /// `active` or `unverified`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Member repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Author model override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Attribution set by the front end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<AuthorHint>,
+}
+
+/// `memory_note_list` filters.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct NoteListArgs {
+    /// Category.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// State filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Status field (decision, todo, task).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Task assignee.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    /// Parent task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// Label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Author id, kind or model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    /// Member repository.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Notes anchored in a file or span.
+    #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
+    /// Full-text query within notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// Changed on or after `YYYY-MM-DD`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// `updated`, `created` or `stale`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort: Option<String>,
+    /// Page size 1–20.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// `memory_note_forget` arguments.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct NoteForgetArgs {
+    /// `note-N`.
+    pub id: String,
+    /// Why it is forgotten.
+    pub reason: String,
+    /// Attribution set by the front end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<AuthorHint>,
+}
+
 /// Stop serving a registered project.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct UnregisterArgs {
@@ -188,6 +400,37 @@ pub enum Method {
     Register(RegisterArgs),
     /// Stop serving a registered project root. Never exposed through MCP.
     Unregister(UnregisterArgs),
+    /// Create a note.
+    NoteAdd(NoteAddArgs),
+    /// Refine a note (new revision).
+    NoteUpdate(NoteUpdateArgs),
+    /// Replace a note with a new one.
+    NoteSupersede(NoteSupersedeArgs),
+    /// List notes.
+    NoteList(NoteListArgs),
+    /// Soft-delete a note.
+    NoteForget(NoteForgetArgs),
+}
+
+impl Method {
+    /// Whether the method changes `notes.sqlite`.
+    pub fn writes_notes(&self) -> bool {
+        matches!(
+            self,
+            Self::NoteAdd(_) | Self::NoteUpdate(_) | Self::NoteSupersede(_) | Self::NoteForget(_)
+        )
+    }
+
+    /// Attach the front end's attribution hint to a note write.
+    pub fn set_author(&mut self, hint: AuthorHint) {
+        match self {
+            Self::NoteAdd(args) => args.author = Some(hint),
+            Self::NoteUpdate(args) => args.author = Some(hint),
+            Self::NoteSupersede(args) => args.note.author = Some(hint),
+            Self::NoteForget(args) => args.author = Some(hint),
+            _ => {}
+        }
+    }
 }
 
 /// One bounded socket request.
@@ -212,6 +455,9 @@ pub struct Page {
     pub text: String,
     /// Opaque next page cursor.
     pub cursor: Option<String>,
+    /// Structured result for MCP `structuredContent`; an `error` member marks a failed call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
 }
 
 impl Page {
@@ -318,6 +564,8 @@ pub enum ResidentError {
     NotRegistered,
     /// The workspace is configured in the service config and cannot be unregistered.
     StaticWorkspace,
+    /// Note writes need a running resident of version 0.8.0 or newer.
+    NotesUnavailable,
 }
 
 impl ResidentError {
@@ -354,6 +602,7 @@ impl ResidentError {
             Self::RootOverlap,
             Self::NotRegistered,
             Self::StaticWorkspace,
+            Self::NotesUnavailable,
         ]
         .into_iter()
         .find(|error| error.code() == code)
@@ -466,6 +715,10 @@ impl ResidentError {
                 "static_workspace",
                 "This workspace is listed in the service config's workspaces and cannot be unregistered. Remove it there and restart the service.",
             ),
+            Self::NotesUnavailable => (
+                "notes_unavailable",
+                "Notes need a running agent-memory resident of version 0.8.0 or newer. The read-only fallback cannot write notes.",
+            ),
         }
     }
 }
@@ -546,6 +799,45 @@ struct StatusArgs {
 struct Memory {
     backend: Backend,
     cwd: PathBuf,
+    categories: Vec<String>,
+}
+
+/// Bounded attribution value from the environment or client info.
+fn identity(value: Option<String>) -> Option<String> {
+    value.map(|value| value.trim().to_owned()).filter(|value| {
+        !value.is_empty()
+            && value.len() <= 128
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._:/@+-".contains(&b))
+    })
+}
+
+/// Build the attribution hint from the process environment and MCP clientInfo.
+fn author_hint(ctx: &RequestContext<RoleServer>) -> AuthorHint {
+    let env = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| identity(std::env::var(name).ok()))
+    };
+    let client = ctx.peer.peer_info().and_then(|info| {
+        identity(Some(format!(
+            "{}/{}",
+            info.client_info.name, info.client_info.version
+        )))
+    });
+    AuthorHint {
+        launch_id: env(&["AGENT_RUN_LAUNCH_ID"]),
+        agent_id: env(&["AGENT_RUN_AGENT_ID", "AGENT_RUN_EXECUTION_ID"]),
+        session_id: env(&[
+            "AGENT_BRIDGE_SESSION_ID",
+            "BRIDGE_SESSION_ID",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_SESSION_ID",
+        ]),
+        client,
+        model: None,
+    }
 }
 
 impl Memory {
@@ -596,7 +888,11 @@ impl Memory {
             cursor,
             method,
         };
-        let result = (self.backend)(request.clone()).await.and_then(|page| {
+        let result = (self.backend)(request.clone()).await.and_then(|mut page| {
+            let data = page.data.take();
+            let failed = data
+                .as_ref()
+                .is_some_and(|data| data.get("error").is_some());
             let continuation = page
                 .cursor
                 .clone()
@@ -616,15 +912,33 @@ impl Memory {
                     } else if let Some(cwd) = &request.selection.cwd {
                         arguments["cwd"] = serde_json::to_value(cwd)?;
                     }
-                    Ok::<_, serde_json::Error>(serde_json::json!({"next_arguments":arguments}))
+                    Ok::<_, serde_json::Error>(arguments)
                 })
                 .transpose()?;
-            Ok((page.render()?, continuation))
+            let structured = match (data, continuation) {
+                (None, None) => None,
+                (data, next) => {
+                    let mut value = match data {
+                        Some(serde_json::Value::Object(map)) => serde_json::Value::Object(map),
+                        Some(other) => serde_json::json!({ "result": other }),
+                        None => serde_json::json!({}),
+                    };
+                    if let Some(next) = next {
+                        value["next_arguments"] = next;
+                    }
+                    Some(value)
+                }
+            };
+            Ok((page.render()?, structured, failed))
         });
         Ok(match result {
-            Ok((text, continuation)) => {
-                let mut result = CallToolResult::success(vec![ContentBlock::text(text)]);
-                result.structured_content = continuation;
+            Ok((text, structured, failed)) => {
+                let mut result = if failed {
+                    CallToolResult::error(vec![ContentBlock::text(text)])
+                } else {
+                    CallToolResult::success(vec![ContentBlock::text(text)])
+                };
+                result.structured_content = structured;
                 result
             }
             Err(error) => {
@@ -656,6 +970,41 @@ fn valid_facet(item: &serde_json::Value) -> bool {
         }
         _ => false,
     }
+}
+
+fn category_schema(categories: &[String]) -> serde_json::Value {
+    if categories.is_empty() {
+        serde_json::json!({"type":"string"})
+    } else {
+        serde_json::json!({"type":"string","enum":categories})
+    }
+}
+
+fn link_schema() -> serde_json::Value {
+    serde_json::json!({"type":"array","maxItems":16,"items":{"type":"object","properties":{
+        "kind":{"type":"string"},
+        "target":{"type":"string","description":"repo@rev:path:A-B, repo@rev:path, symbol:<key>, repo@<sha>, repo:<glob>, ag-…, pool-… or note-N"}
+    },"required":["kind","target"]}})
+}
+
+/// Shared note properties of add, update and supersede.
+fn note_properties(categories: &[String], add: bool) -> serde_json::Value {
+    use serde_json::json;
+    let mut properties = json!({
+        "category": category_schema(categories),
+        "title":{"type":"string","maxLength":120},
+        "body":{"type":"string","description":"At most 4000 bytes; one claim per note."},
+        "labels":{"type":"array","maxItems":8,"items":{"type":"string"}},
+        "links": link_schema(),
+        "fields":{"type":"object","description":"Category fields. decision: status accepted|rejected|proposed, decided_by, decided_at, rationale, alternatives. convention: strength must|should. gotcha: symptom, trigger, workaround, severity low|med|high. howto: command, verified_at, verified_by, prereqs. todo: status open|done. task: status open|in_progress|blocked|done|cancelled, priority p0-p3, assignee, parent (note-N of a task). fact: source_hint."},
+        "state":{"type":"string","enum":["active","unverified"]},
+        "repo":{"type":"string"},
+        "model":{"type":"string","description":"Your model name, for attribution."}
+    });
+    if !add && let Some(map) = properties.as_object_mut() {
+        map.remove("model");
+    }
+    properties
 }
 
 /// Construct the common selection schema and method-specific properties.
@@ -728,6 +1077,73 @@ impl ServerHandler for Memory {
                 &[],
                 json!({}),
             ),
+            definition(
+                "memory_note_add",
+                "Record one durable, atomic note for later agents: a fact, decision, convention, gotcha, howto, todo (follow-up/tech debt) or task (work item with status). Link the code it is about with refs copied from memory_search. Secrets are redacted; exact duplicates are merged. Use state unverified when unsure.",
+                &["category", "title", "body"],
+                note_properties(&self.categories, true),
+            ),
+            definition(
+                "memory_note_update",
+                "Refine the same claim of a note (wording, fields, labels, links, task status) as a new revision. Use memory_note_supersede when the claim itself changed; accepted decisions must be superseded.",
+                &["id"],
+                {
+                    let mut properties = note_properties(&self.categories, false);
+                    if let Some(map) = properties.as_object_mut() {
+                        map.insert("id".into(), json!({"type":"string","description":"note-N"}));
+                        for field in ["add_labels", "remove_links"] {
+                            map.insert(
+                                field.into(),
+                                json!({"type":"array","items":{"type":"string"}}),
+                            );
+                        }
+                        map.insert("add_links".into(), link_schema());
+                        map.insert("reason".into(), json!({"type":"string"}));
+                        map.insert(
+                            "expect_revision".into(),
+                            json!({"type":"integer","minimum":1}),
+                        );
+                        map.remove("repo");
+                    }
+                    properties
+                },
+            ),
+            definition(
+                "memory_note_supersede",
+                "Replace a note whose claim changed: creates a new note and marks the old one superseded (kept for history, out of search).",
+                &["id", "title", "body"],
+                {
+                    let mut properties = note_properties(&self.categories, false);
+                    if let Some(map) = properties.as_object_mut() {
+                        map.insert(
+                            "id".into(),
+                            json!({"type":"string","description":"note-N being replaced"}),
+                        );
+                        map.insert("reason".into(), json!({"type":"string"}));
+                    }
+                    properties
+                },
+            ),
+            definition(
+                "memory_note_list",
+                "List notes of one category or all: filter by state (active default, unverified, stale, superseded, forgotten, all), status (decision/todo/task), assignee, parent task, label, author, repo, ref (anchored in a file or span) or query; page with next_arguments.",
+                &[],
+                json!({
+                    "category": category_schema(&self.categories),
+                    "state":{"type":"string","enum":["active","unverified","stale","superseded","forgotten","all"]},
+                    "status":{"type":"string"}, "assignee":{"type":"string"}, "parent":{"type":"string"},
+                    "label":{"type":"string"}, "author":{"type":"string"}, "repo":{"type":"string"},
+                    "ref":{"type":"string"}, "query":{"type":"string"}, "since":{"type":"string","description":"YYYY-MM-DD"},
+                    "sort":{"type":"string","enum":["updated","created","stale"]},
+                    "limit":{"type":"integer","minimum":1,"maximum":20,"default":10}
+                }),
+            ),
+            definition(
+                "memory_note_forget",
+                "Soft-delete a wrong or obsolete note with a reason. It leaves search and lists but stays in history; the owner can undo it.",
+                &["id", "reason"],
+                json!({"id":{"type":"string","description":"note-N"}, "reason":{"type":"string"}}),
+            ),
         ]))
     }
 
@@ -736,7 +1152,12 @@ impl ServerHandler for Memory {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, ErrorData> {
-        let value = serde_json::Value::Object(request.arguments.unwrap_or_default());
+        let mut value = serde_json::Value::Object(request.arguments.unwrap_or_default());
+        let note_tool = request.name.starts_with("memory_note_");
+        if note_tool && let Some(map) = value.as_object_mut() {
+            // Attribution comes from the front end only.
+            map.remove("author");
+        }
         // Check wire shapes without including untrusted field contents in the error.
         for (field, kind) in [
             ("workspace", "string"),
@@ -757,6 +1178,9 @@ impl ServerHandler for Memory {
             ("budget", "nonnegative integer"),
             ("depth", "nonnegative integer"),
         ] {
+            if note_tool && !matches!(field, "workspace" | "cwd" | "cursor" | "query") {
+                continue;
+            }
             let Some(value) = value.get(field).filter(|value| !value.is_null()) else {
                 continue;
             };
@@ -783,6 +1207,10 @@ impl ServerHandler for Memory {
             "memory_search" => &["query"][..],
             "memory_show" | "memory_trace" => &["reference"][..],
             "memory_pack" => &["refs", "query"][..],
+            "memory_note_add" => &["category", "title", "body"][..],
+            "memory_note_update" => &["id"][..],
+            "memory_note_supersede" => &["id", "title", "body"][..],
+            "memory_note_forget" => &["id", "reason"][..],
             _ => &[][..],
         };
         if let Some(field) = required
@@ -815,8 +1243,27 @@ impl ServerHandler for Memory {
                 let args: StatusArgs = serde_json::from_value(value).map_err(invalid)?;
                 (args.selection, args.cursor, Method::Status)
             }
+            "memory_note_add" => read!(NoteAdd, NoteAddArgs),
+            "memory_note_update" => read!(NoteUpdate, NoteUpdateArgs),
+            "memory_note_supersede" => read!(NoteSupersede, NoteSupersedeArgs),
+            "memory_note_list" => read!(NoteList, NoteListArgs),
+            "memory_note_forget" => read!(NoteForget, NoteForgetArgs),
             _ => return Err(ErrorData::invalid_params("unknown memory tool", None)),
         };
+        let mut method = method;
+        if method.writes_notes() {
+            let mut hint = author_hint(&ctx);
+            if let Method::NoteAdd(NoteAddArgs { model, .. })
+            | Method::NoteUpdate(NoteUpdateArgs { model, .. })
+            | Method::NoteSupersede(NoteSupersedeArgs {
+                note: NoteSupersedeBody { model, .. },
+                ..
+            }) = &method
+            {
+                hint.model = identity(model.clone());
+            }
+            method.set_author(hint);
+        }
         self.dispatch(ctx, selection, cursor, method)
             .await
             .map(Into::into)
@@ -824,16 +1271,29 @@ impl ServerHandler for Memory {
 
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Read-only agent-memory. Select a workspace explicitly when you have multiple roots. Search once with the whole question and its distinct facets, answer from the shown lines, batch outstanding refs in one pack, and search again only for a missing facet.",
+            "Agent-memory: read-only code and history search plus agent-written notes. Select a workspace explicitly when you have multiple roots. Search once with the whole question and its distinct facets, answer from the shown lines, batch outstanding refs in one pack, and search again only for a missing facet. Record durable findings (facts, decisions, conventions, gotchas, howtos, todos, tasks) with memory_note_add.",
         )
     }
 }
 
 /// Run MCP over stdio with protocol-only stdout.
 pub async fn serve(backend: Backend, cwd: PathBuf) -> Result<()> {
-    let server = Memory { backend, cwd }
-        .serve(rmcp::transport::stdio())
-        .await?;
+    serve_with_categories(backend, cwd, Vec::new()).await
+}
+
+/// Run MCP over stdio, advertising the note categories in the tool schemas.
+pub async fn serve_with_categories(
+    backend: Backend,
+    cwd: PathBuf,
+    categories: Vec<String>,
+) -> Result<()> {
+    let server = Memory {
+        backend,
+        cwd,
+        categories,
+    }
+    .serve(rmcp::transport::stdio())
+    .await?;
     server.waiting().await?;
     Ok(())
 }
@@ -863,6 +1323,47 @@ mod tests {
             round_trip,
             serde_json::json!({"query": "outbox tick", "repo": "agent-pool"})
         );
+        Ok(())
+    }
+    /// Note methods travel as tagged resident methods; supersede flattens the replacement,
+    /// and only the front end's hint becomes the author.
+    #[test]
+    fn note_method_wire_shapes() -> Result<()> {
+        let mut method: Method = serde_json::from_value(serde_json::json!({
+            "method": "note_supersede",
+            "arguments": {"id": "note-3", "title": "New claim", "body": "Why it changed.",
+                          "reason": "measured", "fields": {"status": "accepted"}}
+        }))?;
+        assert!(method.writes_notes());
+        method.set_author(AuthorHint {
+            session_id: Some("s-1".into()),
+            ..AuthorHint::default()
+        });
+        let Method::NoteSupersede(args) = &method else {
+            anyhow::bail!("wrong method");
+        };
+        assert_eq!(args.id, "note-3");
+        assert_eq!(args.note.title, "New claim");
+        assert_eq!(args.reason.as_deref(), Some("measured"));
+        assert_eq!(
+            args.note
+                .author
+                .as_ref()
+                .and_then(|a| a.session_id.as_deref()),
+            Some("s-1")
+        );
+        let wire = serde_json::to_value(&method)?;
+        assert_eq!(wire["method"], "note_supersede");
+        assert_eq!(wire["arguments"]["title"], "New claim");
+        let list: Method = serde_json::from_value(serde_json::json!({
+            "method": "note_list", "arguments": {"category": "task", "status": "blocked", "ref": "r@main:a.rs"}
+        }))?;
+        let Method::NoteList(filters) = &list else {
+            anyhow::bail!("wrong method");
+        };
+        assert!(!list.writes_notes());
+        assert_eq!(filters.reference.as_deref(), Some("r@main:a.rs"));
+        assert_eq!(filters.status.as_deref(), Some("blocked"));
         Ok(())
     }
 }

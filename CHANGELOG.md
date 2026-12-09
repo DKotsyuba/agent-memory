@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.8.0
+
+- Agent notes (phase 1 of `docs/agent-notes-design.md`). Agents record durable findings in seven categories (`fact`, `decision`, `convention`, `gotcha`, `howto`, `todo`, `task`) with five new MCP tools: `memory_note_add`, `memory_note_update`, `memory_note_supersede`, `memory_note_list` and `memory_note_forget`. Notes live in a private `.agent-memory/notes.sqlite` (WAL, mode 0600) next to the index and are never exported to Git. The category set is one registry (`agent_memory_core::notes::CATEGORIES`); adding a category is one entry plus its `note_<name>` extension table.
+- `task` is an actionable work item with a status lifecycle (`open`, `in_progress`, `blocked`, `done`, `cancelled`), optional priority `p0`–`p3`, assignee and parent task; `todo` is a follow-up with `open`/`done` only. `memory_note_list` filters by category, state, status, assignee, parent, label, author, repo, anchored ref, text and date.
+- Writes are validated and redacted. They enforce size limits, exact-duplicate merge and lexical near-duplicate hints, per-author hourly quotas (20 adds by default) and a workspace cap (5,000 live notes); the `[notes]` table in the service or workspace config changes them. Code, file and symbol links are anchored to the served revision with a fingerprint of the linked lines. Every mutation is journaled with full before and after snapshots; `agent-memory notes undo <batch|j-N>` reverts it, and the undo is itself undoable. `agent-memory notes list` and `notes journal` read the store locally.
+- Attribution: the MCP front end attaches `AGENT_RUN_LAUNCH_ID`, a Run agent id or a Bridge/Claude session id from its environment plus `clientInfo`; arguments named `author` are dropped. The resident adds the kernel peer UID and, when the workspace's Run source is enabled, verifies the launch read-only against Run's `state.db` to record the agent lineage and model. The service owner without a Run launch is exempt from quotas.
+- Notes are searchable like any other source: each live note is projected into `index.sqlite` as a `note-N` chunk, a `note:<category>` node and typed `note_<kind>` edges to its links, embedded like docs in hybrid workspaces. A write never waits for the index: the resident projects dirty notes in one short transaction after each write and at every source check, full builds include them, and until then a fresh lane matches unprojected notes lexically so an agent reads its own writes. Unverified notes rank below every code and document seed; decisions and conventions rank higher for "why" questions; at most two note seeds appear per page unless the query is about notes; closed todos and tasks are left out.
+- `memory_show note-N` (and `show note-N`) prints fields, anchored links with excerpts, revisions and the journal. Search pages show a `Notes on shown code` footer naming up to two gotchas, conventions or accepted decisions linked to the shown files, and `memory_status` adds a `Notes:` line with live, unverified, stale, open-task and pending-projection counts.
+- Index schema v10 widens the chunk source and role checks for notes; the migration rewrites the chunk table in place (about 4 s for a 1.1 GB index).
+- Without a running resident, the in-process fallback lists notes but refuses writes with `notes_unavailable`.
+- Includes 0.7.2 to 0.7.5 (periodic fetch, Pool history fixes, vanished worktrees and config reload). The resident refresh loop wakes on fetched refs, refresh signals and note projections alike.
+
 ## 0.7.5
 
 - Combines 0.7.1 (progress, readable CLI, resident read routing), 0.7.2 (periodic fetch), 0.7.3 (Pool history fixes) and 0.7.4 (vanished worktrees, config reload).

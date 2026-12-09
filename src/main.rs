@@ -6,6 +6,7 @@ mod eval;
 mod follow;
 mod history_cache;
 mod human;
+mod notes;
 mod presentation;
 mod progress;
 mod registration;
@@ -15,7 +16,7 @@ mod resident;
 use std::{
     fs,
     io::{self, BufRead, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     time::Instant,
 };
@@ -63,6 +64,52 @@ enum Embeddings {
     On,
     /// Keep the workspace lexical: BM25 and graph only, no provider requests.
     Off,
+}
+
+/// Agent-notes maintenance on the local private store.
+#[derive(Subcommand)]
+pub(crate) enum NotesCommand {
+    /// List notes, newest change first.
+    List {
+        /// One category (fact, decision, convention, gotcha, howto, todo, task).
+        #[arg(long)]
+        category: Option<String>,
+        /// active (default), unverified, stale, superseded, forgotten or all.
+        #[arg(long)]
+        state: Option<String>,
+        /// Status field of decisions, todos and tasks.
+        #[arg(long)]
+        status: Option<String>,
+        /// One label.
+        #[arg(long)]
+        label: Option<String>,
+        /// Full-text query within notes.
+        #[arg(long)]
+        query: Option<String>,
+        /// Page size, 1 through 20.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=20))]
+        limit: u32,
+        /// Continue from the cursor printed by an earlier page.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Show journal entries, newest first.
+    Journal {
+        /// Only this batch (b-…).
+        #[arg(long)]
+        batch: Option<String>,
+        /// Only this note (note-N).
+        #[arg(long)]
+        note: Option<String>,
+        /// Maximum entries.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Revert a batch (b-…) or one journal entry (j-N). The undo is itself undoable.
+    Undo {
+        /// Batch id or journal entry.
+        target: String,
+    },
 }
 
 /// Local workspace actions.
@@ -182,6 +229,11 @@ enum Operation {
         /// Interpret the ID as an Agent Pool ID.
         #[arg(long)]
         pool: bool,
+    },
+    /// List agent notes, read their journal, or undo a journal batch or entry.
+    Notes {
+        #[command(subcommand)]
+        command: NotesCommand,
     },
     /// Serve configured workspaces over the local Unix socket.
     Serve {
@@ -380,6 +432,9 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
         tx.commit()?;
         writeln!(out, "Forgot {removed} archived records for {id}")?;
         return Ok(());
+    }
+    if let Operation::Notes { command } = &cli.command {
+        return notes::cli(out, &workspace, command, cli.json);
     }
     let state_dir = workspace
         .db
@@ -582,6 +637,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
         | Operation::Status { .. }
         | Operation::GraphStats
         | Operation::Forget { .. }
+        | Operation::Notes { .. }
         | Operation::Serve { .. }
         | Operation::Mcp { .. }
         | Operation::Refresh { .. } => {
@@ -635,6 +691,24 @@ fn render_show(
         .map(Labels::from_snapshot)
         .transpose()?
         .unwrap_or_default();
+    // Notes live in the private store next to the index, not in the archive.
+    if let Some(id) = agent_memory_core::notes::parse_ref(reference) {
+        let conn = index.context("index unavailable")?;
+        let path = conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .context("index path unknown")?;
+        let notes = agent_memory_core::notes::open_readable(&agent_memory_core::notes::path_for(
+            Path::new(path),
+        ))?
+        .with_context(|| format!("unknown note {reference}"))?;
+        let text = agent_memory_core::notes::read::show(&notes, id, Some(&labels))?;
+        out.write_all(text.as_bytes())?;
+        if !text.ends_with('\n') {
+            writeln!(out)?;
+        }
+        return Ok(());
+    }
     let reference = labels.pin(reference);
     let mut location = None;
     if !reference.contains(':') {

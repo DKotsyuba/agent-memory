@@ -34,6 +34,11 @@ impl ChunkLinks {
         self.1.iter().copied()
     }
 
+    /// Add bindings produced outside the source graph passes, such as projected notes.
+    pub fn extend(&mut self, bindings: impl IntoIterator<Item = (String, i64)>) {
+        self.0.extend(bindings);
+    }
+
     /// Reconcile chunk associations after a candidate graph has been published.
     pub fn reconcile(self, tx: &Transaction<'_>) -> Result<()> {
         super::publication::reconcile_bindings(tx, &self.0)

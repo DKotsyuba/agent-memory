@@ -136,6 +136,9 @@ struct Settings {
     /// Omitted follows `service.fetch_seconds`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     fetch_seconds: Option<u64>,
+    /// Agent-notes limits and quotas overriding the service `[notes]` table key by key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notes: Option<toml::Table>,
 }
 
 /// The isolated sources and SQLite location for one project. The resident can
@@ -162,6 +165,8 @@ pub(crate) struct Workspace {
     pub embeddings: bool,
     /// Workspace override of the resident fetch interval; `Some(0)` disables fetching.
     pub fetch_seconds: Option<u64>,
+    /// Workspace `[notes]` overrides, layered over the service table by [`notes_limits`].
+    notes: Option<toml::Table>,
 }
 
 /// The workspace's `.agent-memory` belongs to another user, usually the memory service.
@@ -445,6 +450,7 @@ fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
         embedding: settings.embedding,
         embeddings: settings.embeddings != Some(false),
         fetch_seconds: settings.fetch_seconds,
+        notes: settings.notes,
     })
 }
 
@@ -666,6 +672,7 @@ fn defaults(
         embedding: EmbeddingSettings::default(),
         embeddings,
         fetch_seconds: None,
+        notes: None,
     };
     Ok((settings, skipped))
 }
@@ -793,6 +800,7 @@ enum Credential {
 struct ServiceConfig {
     embedding: EmbeddingSettings,
     service: ResidentSettings,
+    notes: Option<toml::Table>,
 }
 
 /// Installed and scratch resident settings.
@@ -954,6 +962,20 @@ pub(crate) fn resident_settings(path: Option<&Path>) -> Result<ResidentSettings>
     let (service, _) = service_settings(path)?;
     service.service.validate()?;
     Ok(service.service)
+}
+
+/// Agent-notes limits: builtin defaults, then the service `[notes]` table, then the
+/// workspace `[notes]` table, merged key by key. Unknown keys are rejected.
+pub(crate) fn notes_limits(
+    workspace: &Workspace,
+    service_config: Option<&Path>,
+) -> Result<agent_memory_core::notes::Limits> {
+    let (service, _) = service_settings(service_config)?;
+    let mut table = service.notes.unwrap_or_default();
+    for (key, value) in workspace.notes.clone().unwrap_or_default() {
+        table.insert(key, value);
+    }
+    table.try_into().context("invalid [notes] settings")
 }
 
 impl EmbeddingConfig {
@@ -1130,6 +1152,39 @@ mod tests {
     }
 
     /// Resolve service defaults, scoped credentials, and strict project overrides.
+    #[test]
+    fn notes_limits_layer_service_then_workspace() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        fs::create_dir(&root)?;
+        let config = init(
+            Some(&root),
+            None,
+            InitOptions {
+                name: Some("notes-test"),
+                exclude: true,
+                ..InitOptions::default()
+            },
+        )?
+        .config;
+        let service = temp.path().join("service.toml");
+        fs::write(&service, "[notes]\nadds_per_hour = 5\nmax_live = 50\n")?;
+        let base = fs::read_to_string(&config)?;
+        fs::write(&config, format!("{base}\n[notes]\nmax_live = 7\n"))?;
+        let workspace = discover(Some(&root), None, None)?;
+        let limits = notes_limits(&workspace, Some(&service))?;
+        assert_eq!(limits.adds_per_hour, 5);
+        assert_eq!(limits.max_live, 7);
+        assert_eq!(
+            limits.max_note_seeds,
+            agent_memory_core::notes::Limits::default().max_note_seeds
+        );
+        fs::write(&config, format!("{base}\n[notes]\nadds_per_minute = 1\n"))?;
+        let workspace = discover(Some(&root), None, None)?;
+        assert!(notes_limits(&workspace, Some(&service)).is_err());
+        Ok(())
+    }
+
     #[test]
     fn provider_config_precedence() -> Result<()> {
         let temp = tempfile::tempdir()?;

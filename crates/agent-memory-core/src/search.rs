@@ -219,6 +219,8 @@ pub struct Search<'a> {
     embedding_ms: Option<f64>,
     redactor: &'a Redactor,
     labels: Labels,
+    fresh: crate::notes::read::Fresh,
+    max_note_seeds: usize,
 }
 
 impl<'a> Search<'a> {
@@ -265,7 +267,33 @@ impl<'a> Search<'a> {
             embedding_ms: None,
             redactor,
             labels: Labels::from_snapshot(conn)?,
+            fresh: crate::notes::read::Fresh::default(),
+            max_note_seeds: 2,
         })
+    }
+
+    /// Overlay notes written since the last projection (read-your-writes). Replaces any
+    /// earlier overlay; call before each query.
+    pub fn set_fresh_notes(&mut self, fresh: crate::notes::read::Fresh) {
+        self.fresh = fresh;
+    }
+
+    /// Limit note seeds per page unless the query is about notes.
+    pub fn set_max_note_seeds(&mut self, limit: usize) {
+        self.max_note_seeds = limit;
+    }
+
+    /// Ranking metadata of a projected note chunk.
+    fn note_meta(&self, id: i64) -> Result<Option<crate::notes::project::NoteMeta>> {
+        let body: Option<Option<String>> = self
+            .conn
+            .prepare_cached(
+                "SELECT n.body FROM chunk_nodes j JOIN nodes n ON n.id=j.node_id
+                 WHERE j.chunk_id=? AND n.kind LIKE 'note:%' LIMIT 1",
+            )?
+            .query_row([id], |row| row.get(0))
+            .optional()?;
+        Ok(body.and_then(|body| crate::notes::project::NoteMeta::parse(body.as_deref())))
     }
 
     /// Return the top fused seeds, with lexical ranking when query encoding fails.
@@ -531,6 +559,7 @@ impl<'a> Search<'a> {
         let prefer_code = !rationale && code_query(text);
         let prefer_data = prefer_code && data_flow_query(text);
         let named = query_repos(text, &self.labels);
+        let about_notes = notes_query(text);
         let explicit = text.contains(['`', '_']) || text.contains("::");
         let semantic_weight =
             if !explicit && text.trim_start().to_ascii_lowercase().starts_with("if ") {
@@ -555,6 +584,17 @@ impl<'a> Search<'a> {
                 id
             };
             let hit = store::by_id(self.conn, id)?;
+            let mut note_rank = None;
+            if role == "note" {
+                if self.fresh.hidden.contains(&hit.reference) {
+                    continue;
+                }
+                let meta = self.note_meta(id)?.unwrap_or_default();
+                let Some(adjusted) = note_ranking(&meta, rationale, about_notes) else {
+                    continue;
+                };
+                note_rank = Some(adjusted);
+            }
             let file = crate::reference::FileRef::parse(&hit.reference).ok();
             let styles = file
                 .as_ref()
@@ -567,7 +607,7 @@ impl<'a> Search<'a> {
             if !rationale && role == "orchestrator" {
                 score *= 1.10;
             }
-            if rationale {
+            if rationale && note_rank.is_none() {
                 score *= match role.as_str() {
                     "orchestrator" => 2.4,
                     "decision" | "proposal" | "leader" => 1.65,
@@ -587,12 +627,18 @@ impl<'a> Search<'a> {
             {
                 score *= 0.81;
             }
-            let priority = match (prefer_code, role.as_str(), styles && prefer_data) {
+            let mut priority = match (prefer_code, role.as_str(), styles && prefer_data) {
                 (true, "production", false) => 0,
                 (true, "test", _) => 3,
                 (true, "production", true) => 2,
                 _ => 1,
             };
+            let mut tag = tag;
+            if let Some((multiplier, tier, label)) = note_rank {
+                score *= multiplier;
+                priority = tier;
+                tag = label;
+            }
             ranked.push((
                 priority,
                 alias,
@@ -604,6 +650,33 @@ impl<'a> Search<'a> {
                     tag,
                     parent,
                     also_in,
+                    variants: Vec::new(),
+                },
+            ));
+        }
+        // Fresh lane: notes not yet projected rank as a lexical-only projected note would.
+        for note in &self.fresh.hits {
+            let Some((multiplier, tier, label)) = note_ranking(&note.meta, rationale, about_notes)
+            else {
+                continue;
+            };
+            let id = crate::notes::parse_ref(&note.reference).unwrap_or(0);
+            ranked.push((
+                tier,
+                -id,
+                RankedHit {
+                    score: multiplier / (RRF_OFFSET + (note.rank + 1) as f64),
+                    hit: Hit {
+                        reference: note.reference.clone(),
+                        source: "note".into(),
+                        title: note.title.clone(),
+                        body: note.body.clone(),
+                    },
+                    role: "note".into(),
+                    kind: Some(format!("note:{}", note.meta.category)),
+                    tag: label,
+                    parent: None,
+                    also_in: Vec::new(),
                     variants: Vec::new(),
                 },
             ));
@@ -621,6 +694,16 @@ impl<'a> Search<'a> {
             refine_file_slots(&mut ranked, &redacted, limit);
         }
         collapse_duplicates(&mut ranked, &self.labels);
+        if !about_notes {
+            let mut notes = 0;
+            ranked.retain(|row| {
+                if row.2.role != "note" {
+                    return true;
+                }
+                notes += 1;
+                notes <= self.max_note_seeds
+            });
+        }
         Ok((
             ranked.into_iter().take(limit).map(|row| row.2).collect(),
             facet_ids,
@@ -1312,6 +1395,65 @@ fn expression(question: &str) -> String {
         .map(|word| format!("\"{word}\""))
         .collect::<Vec<_>>()
         .join(" OR ")
+}
+
+/// The FTS5 expression search runs for a question, for the notes fresh lane.
+pub fn lexical_expression(redactor: &Redactor, question: &str) -> String {
+    expression(prefix(redactor.text(question).trim(), 4096))
+}
+
+/// Whether the question asks about notes themselves, lifting the note seed cap and
+/// including closed todos and tasks.
+fn notes_query(question: &str) -> bool {
+    let lower = question.to_lowercase();
+    lower.contains("note-")
+        || lower.split(|ch: char| !ch.is_alphanumeric()).any(|word| {
+            matches!(
+                word,
+                "note"
+                    | "notes"
+                    | "todo"
+                    | "todos"
+                    | "task"
+                    | "tasks"
+                    | "decision"
+                    | "decisions"
+                    | "convention"
+                    | "conventions"
+                    | "gotcha"
+                    | "gotchas"
+                    | "howto"
+            )
+        })
+}
+
+/// Score multiplier, priority tier and label of a note seed, or `None` when it must not be
+/// a seed. Unverified notes take tier 4, below every code, test and doc seed.
+fn note_ranking(
+    meta: &crate::notes::project::NoteMeta,
+    rationale: bool,
+    about_notes: bool,
+) -> Option<(f64, usize, Option<String>)> {
+    if meta.closed() && !about_notes {
+        return None;
+    }
+    let mut multiplier = 1.0;
+    let mut label = None;
+    if meta.confirmed {
+        multiplier *= 1.10;
+        label = Some("confirmed".to_owned());
+    }
+    if rationale {
+        multiplier *= crate::notes::category(&meta.category).map_or(1.0, |c| c.rationale);
+    }
+    if let Some(reason) = &meta.stale {
+        multiplier *= 0.70;
+        label = Some(format!("STALE {reason}"));
+    }
+    if meta.unverified() {
+        return Some((multiplier * 0.5, 4, Some("UNVERIFIED".into())));
+    }
+    Some((multiplier, 1, label))
 }
 
 /// Fuse rank lists with equal weight and prefer lexical position for equal scores.

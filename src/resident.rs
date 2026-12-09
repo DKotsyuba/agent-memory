@@ -871,6 +871,10 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
                 Err(ExchangeError::Absent) if rustix::process::geteuid().as_raw() != owner => {
                     Err(ResidentError::Unavailable.into())
                 }
+                // Note writes need the resident's projection lane and the owner's state.
+                Err(ExchangeError::Absent) if request.method.writes_notes() => {
+                    Err(ResidentError::NotesUnavailable.into())
+                }
                 Err(ExchangeError::Absent) => {
                     let permit = capacity.try_acquire_owned().context(ResidentError::Busy)?;
                     tokio::task::spawn_blocking(move || {
@@ -910,6 +914,11 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
                         let client =
                             registry::embedder(&embedding.provider, &redactor, target.bm25);
                         let mut search = None;
+                        let notes = agent_memory_core::notes::open_readable(
+                            &agent_memory_core::notes::path_for(&target.workspace.db),
+                        )
+                        .ok()
+                        .flatten();
                         render(
                             &target,
                             &tx,
@@ -918,6 +927,7 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
                                 client: client.as_deref(),
                                 cache: None,
                                 blobs: &mut crate::SourceCache::default(),
+                                notes: notes.as_ref(),
                             },
                             &mut search,
                             request,
@@ -929,7 +939,11 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
             }
         })
     });
-    agent_memory_mcp::serve(backend, cwd).await
+    let categories = agent_memory_core::notes::CATEGORIES
+        .iter()
+        .map(|category| category.name.to_owned())
+        .collect();
+    agent_memory_mcp::serve_with_categories(backend, cwd, categories).await
 }
 
 type Reply = oneshot::Sender<Result<Page>>;
@@ -1050,6 +1064,10 @@ struct Resident {
     readers: [mpsc::Sender<Job>; READERS],
     next_reader: AtomicUsize,
     refresh: mpsc::Sender<()>,
+    /// Wakes the refresh worker to project notes written since its last pass.
+    project: mpsc::Sender<()>,
+    /// The single writer of this workspace's notes store.
+    notes: Arc<crate::notes::Writer>,
     state: Arc<WorkspaceState>,
     /// Set before an unregistered entry is dropped so its workers' exit is expected.
     retired: Arc<AtomicBool>,
@@ -1072,6 +1090,7 @@ impl Resident {
             return Ok(Page {
                 text: format!("{message} for {}", self.target.workspace.name),
                 cursor: None,
+                data: None,
             });
         }
         let (reply, result) = oneshot::channel();
@@ -1084,6 +1103,26 @@ impl Resident {
             }
         }
         Err(ResidentError::Busy.into())
+    }
+
+    /// Answer a note method on the blocking pool. Writes go to `notes.sqlite` only, so they
+    /// never wait for a running build; the projection lane is woken afterwards.
+    async fn notes(&self, request: Request, uid: u32, owner: u32) -> Result<Page> {
+        let writes = request.method.writes_notes();
+        let target = Arc::clone(&self.target);
+        let writer = Arc::clone(&self.notes);
+        let page =
+            tokio::task::spawn_blocking(move || note_method(&target, &writer, request, uid, owner))
+                .await??;
+        if writes
+            && page
+                .data
+                .as_ref()
+                .is_some_and(|data| data.get("error").is_none())
+        {
+            let _ = self.project.try_send(());
+        }
+        Ok(page)
     }
 
     /// Stop serving: mark worker exits as expected and hand back the stop signal.
@@ -1174,6 +1213,7 @@ fn spawn_resident(
         send
     });
     let (refresh, signals) = mpsc::channel(1);
+    let (project, projections) = mpsc::channel(1);
     let (done, stopped) = oneshot::channel::<()>();
     let worker_state = Arc::clone(&state);
     let worker_retired = Arc::clone(&retired);
@@ -1188,6 +1228,7 @@ fn spawn_resident(
                 Arc::clone(&worker_target),
                 seconds,
                 signals,
+                projections,
                 Arc::clone(&worker_state),
             ) => {}
             () = fetch::fetch_worker(worker_target, worker_state) => {}
@@ -1200,6 +1241,8 @@ fn spawn_resident(
         readers,
         next_reader: AtomicUsize::new(0),
         refresh,
+        project,
+        notes: Arc::default(),
         state,
         retired,
         stopped: Mutex::new(Some(stopped)),
@@ -1289,6 +1332,8 @@ fn read_worker(
         });
         let mut search = None;
         let mut blobs = crate::SourceCache::default();
+        let notes_path = agent_memory_core::notes::path_for(&target.workspace.db);
+        let mut notes = None;
         let mut version = None;
         let mut generation = [0; 32];
         let mut job = Some((request, reply));
@@ -1325,7 +1370,24 @@ fn read_worker(
                         version = Some(current);
                         generation = key_generation;
                     }
-                    let key = page_key(&request)?;
+                    // The notes store appears with the first note; open it lazily.
+                    if notes.is_none() {
+                        notes = agent_memory_core::notes::open_readable(&notes_path)
+                            .ok()
+                            .flatten();
+                    }
+                    let stamp = notes
+                        .as_ref()
+                        .map(agent_memory_core::notes::read::stamp)
+                        .transpose()?
+                        .unwrap_or(0);
+                    // Fresh-lane results and note pages change with every note mutation.
+                    let key = page_key(&request)?.map(|key| -> [u8; 32] {
+                        let mut hasher = Sha256::new();
+                        hasher.update(key);
+                        hasher.update(stamp.to_le_bytes());
+                        hasher.finalize().into()
+                    });
                     if let Some(key) = key
                         && let Some(page) = pages.get(generation, key)
                     {
@@ -1340,6 +1402,7 @@ fn read_worker(
                             client: client.as_deref(),
                             cache: cache.as_ref(),
                             blobs: &mut blobs,
+                            notes: notes.as_ref(),
                         },
                         &mut search,
                         request,
@@ -1378,6 +1441,7 @@ async fn refresh_worker(
     target: Arc<Target>,
     seconds: u64,
     mut signals: mpsc::Receiver<()>,
+    mut projections: mpsc::Receiver<()>,
     status: Arc<WorkspaceState>,
 ) {
     let mut timer = tokio::time::interval(Duration::from_secs(seconds));
@@ -1388,13 +1452,63 @@ async fn refresh_worker(
             biased;
             message = signals.recv() => {
                 if message.is_none() { break; }
-                true
+                Some(true)
             },
-            () = status.wake.notified() => false,
-            _ = timer.tick() => false,
+            message = projections.recv() => {
+                if message.is_none() { break; }
+                None
+            },
+            () = status.wake.notified() => Some(false),
+            _ = timer.tick() => Some(false),
         };
+        if let Some(forced) = forced {
+            build_pass(&target, forced, &status).await;
+        }
+        // Notes written since the last pass, including during a build, are projected in
+        // one short index transaction.
         let current = Arc::clone(&target);
-        let state = Arc::clone(&status);
+        match tokio::task::spawn_blocking(move || project_notes(&current)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!(
+                "workspace {} note projection failed: {error:#}",
+                target.workspace.name
+            ),
+            Err(error) => eprintln!(
+                "workspace {} note projection stopped: {error}",
+                target.workspace.name
+            ),
+        }
+    }
+}
+
+/// Project dirty notes into a built index. Before the first build the build projects them.
+fn project_notes(target: &Target) -> Result<()> {
+    use agent_memory_core::notes;
+    let path = notes::path_for(&target.workspace.db);
+    if !path.exists() || !has_build(target) {
+        return Ok(());
+    }
+    let notes_conn = notes::open_writable(&path)?;
+    let dirty: bool = notes_conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM notes WHERE projected_seq<seq)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !dirty {
+        return Ok(());
+    }
+    let (embedding, redactor) = target.context(false)?;
+    let client = registry::embedder(&embedding.provider, &redactor, target.bm25);
+    let mut index = store::writable(&target.workspace.db)?;
+    notes::project::fast_path(&mut index, &notes_conn, client.as_deref())?;
+    Ok(())
+}
+
+/// One source check or forced build, recording its outcome in `status`.
+async fn build_pass(target: &Arc<Target>, forced: bool, status: &Arc<WorkspaceState>) {
+    {
+        let current = Arc::clone(target);
+        let state = Arc::clone(status);
         match tokio::task::spawn_blocking(move || refresh(&current, forced, &state.build)).await {
             Ok(Ok(Some(message))) => {
                 status.set(message);
@@ -1405,7 +1519,7 @@ async fn refresh_worker(
                     "workspace {} refresh failed: {error:#}",
                     target.workspace.name
                 );
-                status.fail(failure(&target, &error));
+                status.fail(failure(target, &error));
             }
             Err(error) => {
                 eprintln!(
@@ -1803,6 +1917,7 @@ impl Registrar {
                         root.display()
                     ),
                     cursor: None,
+                    data: None,
                 });
             }
             Prepared::Ready(ready) => *ready,
@@ -1823,6 +1938,7 @@ impl Registrar {
                     entry.state.describe()
                 ),
                 cursor: None,
+                data: None,
             });
         }
         if !records.iter().any(|record| record.root == root) {
@@ -1871,6 +1987,7 @@ impl Registrar {
                 describe_registration(&report, &target),
             ),
             cursor: None,
+            data: None,
         })
     }
 
@@ -1953,7 +2070,11 @@ impl Registrar {
                 config::DIR
             ));
         }
-        Ok(Page { text, cursor: None })
+        Ok(Page {
+            text,
+            cursor: None,
+            data: None,
+        })
     }
 }
 
@@ -2037,6 +2158,12 @@ async fn handle(
     }
     let result = async {
         ensure!(request.version == VERSION, "unsupported resident protocol");
+        if request.method.writes_notes() || matches!(request.method, Method::NoteList(_)) {
+            return served
+                .select(&request.selection)?
+                .notes(request, uid, access.owner)
+                .await;
+        }
         match request.method {
             Method::Register(args) => {
                 registrar
@@ -2198,6 +2325,48 @@ struct ReadInputs<'a, 'b> {
     client: Option<&'a dyn agent_memory_core::embedding::Embedder>,
     cache: Option<&'a QueryCache>,
     blobs: &'b mut crate::SourceCache,
+    /// The private notes store, absent until the first note.
+    notes: Option<&'b rusqlite::Connection>,
+}
+
+/// Run one note method for a peer: writes as the attributed author, lists read-only.
+fn note_method(
+    target: &Target,
+    writer: &crate::notes::Writer,
+    request: Request,
+    uid: u32,
+    owner: u32,
+) -> Result<Page> {
+    ensure!(request.version == VERSION, "unsupported resident protocol");
+    if let Method::NoteList(args) = request.method {
+        return crate::notes::list_method(args, request.cursor.as_deref(), &target.workspace);
+    }
+    ensure!(
+        request.cursor.is_none(),
+        "note writes do not accept a continuation"
+    );
+    #[cfg(feature = "source-run")]
+    let run_home = target
+        .workspace
+        .run
+        .enabled
+        .then_some(target.workspace.run.home.as_path());
+    #[cfg(not(feature = "source-run"))]
+    let run_home = None;
+    writer.write(
+        &target.workspace,
+        || {
+            let (_, redactor) = target.context(false)?;
+            let limits = config::notes_limits(&target.workspace, target.service_config.as_deref())?;
+            Ok((redactor, limits))
+        },
+        request.method,
+        crate::notes::Caller {
+            uid,
+            owner,
+            run_home,
+        },
+    )
 }
 
 /// Produce bounded pages from the same renderers as the one-shot CLI.
@@ -2238,14 +2407,25 @@ fn render<'a>(
                 })
                 .collect();
             if search.is_none() {
-                *search = Some(Search::with_query_cache(
-                    conn,
-                    backend.client,
-                    redactor,
-                    backend.cache,
-                )?);
+                let mut session =
+                    Search::with_query_cache(conn, backend.client, redactor, backend.cache)?;
+                if let Ok(limits) =
+                    config::notes_limits(workspace, target.service_config.as_deref())
+                {
+                    session.set_max_note_seeds(limits.max_note_seeds);
+                }
+                *search = Some(session);
             }
             let search = search.as_mut().context("search session unavailable")?;
+            // Read-your-writes: notes not yet projected are matched lexically in the store.
+            let fresh = match backend.notes {
+                Some(notes) => agent_memory_core::notes::read::fresh(
+                    notes,
+                    &agent_memory_core::search::lexical_expression(redactor, &args.query),
+                )?,
+                None => agent_memory_core::notes::read::Fresh::default(),
+            };
+            search.set_fresh_notes(fresh);
             let result = crate::run_faceted_query(
                 search,
                 &args.query,
@@ -2289,6 +2469,24 @@ fn render<'a>(
                 )?
                 .as_bytes(),
             );
+            let shown: Vec<String> = result
+                .hits
+                .iter()
+                .map(|seed| seed.hit.reference.clone())
+                .collect();
+            let listed: BTreeSet<String> = shown
+                .iter()
+                .filter(|reference| agent_memory_core::notes::parse_ref(reference).is_some())
+                .cloned()
+                .collect();
+            if let Some(footer) =
+                agent_memory_core::notes::project::attached(conn, &shown, &listed)?
+            {
+                if !text.ends_with(b"\n") {
+                    text.push(b'\n');
+                }
+                writeln!(text, "{}", footer.trim_end())?;
+            }
         }
         Method::Show(args) => {
             validate_reference(&args.reference)?;
@@ -2399,6 +2597,7 @@ fn render<'a>(
             return Ok(Page {
                 text: page.text,
                 cursor: page.next,
+                data: None,
             });
         }
         Method::Status => {
@@ -2411,7 +2610,21 @@ fn render<'a>(
                 )?,
                 None => writeln!(text, "No completed build yet.")?,
             }
+            if let Some(notes) = backend.notes {
+                writeln!(
+                    text,
+                    "{}",
+                    agent_memory_core::notes::read::status_line(notes)?.trim_end()
+                )?;
+            }
         }
+        Method::NoteList(args) => {
+            return crate::notes::list_method(args, request.cursor.as_deref(), workspace);
+        }
+        Method::NoteAdd(_)
+        | Method::NoteUpdate(_)
+        | Method::NoteSupersede(_)
+        | Method::NoteForget(_) => bail!(ResidentError::NotesUnavailable),
         Method::Refresh => bail!("read-only backend cannot refresh"),
         Method::Register(_) | Method::Unregister(_) => {
             bail!("read-only backend cannot change registrations")
@@ -2471,6 +2684,7 @@ pub(super) fn paginate(text: String, cursor: Option<&str>) -> Result<Page> {
         return Ok(Page {
             text: tail.into(),
             cursor: None,
+            data: None,
         });
     }
     let prefix = agent_memory_core::chunk::prefix(tail, PAGE_BYTES);
@@ -2478,6 +2692,7 @@ pub(super) fn paginate(text: String, cursor: Option<&str>) -> Result<Page> {
     Ok(Page {
         text: prefix[..end].into(),
         cursor: Some(format!("{}:{digest}", start + end)),
+        data: None,
     })
 }
 

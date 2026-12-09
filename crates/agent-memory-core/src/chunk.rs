@@ -18,6 +18,8 @@ pub enum Source {
     Pool,
     /// Tracked source, configuration, migration, or schema text.
     Code,
+    /// An agent-written note projected from `notes.sqlite`.
+    Note,
 }
 
 impl Source {
@@ -29,6 +31,7 @@ impl Source {
             Self::Report => "report",
             Self::Pool => "pool",
             Self::Code => "code",
+            Self::Note => "note",
         }
     }
 
