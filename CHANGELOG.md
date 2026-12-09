@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.7.3
+
+- Fix Pool chat seats never linking to workspace Run lineages. Run records a chat seat's Pool store as `store_` plus the UUID's 32 hex digits, while the observer spells the same store as a UUID, so the store check dropped every chat seat admission. Closed chat pools expose no roster on the observer, so those admissions are their only link. Store IDs now compare by identity.
+- Fix Pool collection failing under normal Pool activity. The observer's source revision advances more than once a second even when no pool changes, yet one revision fence was held across slow per-pool history reads and re-checked at the end, so any longer read ended in `stale` or "records changed mid-read". The inventory is now read first under one fence, per-pool reads follow with each pool's own revision, and a `stale` answer repeats the read up to three times. The unchanged-refresh stamp now covers per-pool revisions instead of the global revision, so it no longer changes on every check.
+- Keep Run seat admissions for a lineage the index already holds a window for after Run prunes its agent row, so a link first observed after pruning still resolves.
+- `status`, `--json` and `memory_status` report Pool source health: `Pool source  reachable, 48 pools seen, 2 in scope, 1 linked; Run attests 5 seats, 3 for another Pool store, 1 pools no longer retained`. The report carries `pool_health` with `reachable`, `pools_seen`, `pools_in_scope`, `pools_linked`, `seats_linked`, `run_attestations`, `run_attestations_other_store` and `run_attestations_missing_pool`, so an empty link set explains itself.
+- Observer refusals name the operation and the observer's error code, for example `request inventory_snapshot could not be completed (stale)`.
+
 ## 0.7.1
 
 - `agent-memory init` follows the first background build: one redrawn progress line on a terminal (`[#########......] 63%  embed  2 711/4 214 files  61 202/97 324 inputs  2m10s  ETA 1m15s`), plain lines at phase changes and every 15 s otherwise, then a summary with chunks, files, duration, embedding tokens and approximate cost, or the failure cause with exit status 1. Ctrl-C stops following only and prints how to resume. `init --no-follow` returns right after registration. New `agent-memory status --follow` (`-f`) follows a running build and `status --socket` overrides the socket.

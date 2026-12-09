@@ -253,12 +253,46 @@ fn report_rows(block: &mut Block, report: &Value, size: u64) {
     if pool > 0 {
         block.row("Pool records", count(pool));
     }
+    if let Some(line) = pool_source(&report["pool_health"]) {
+        block.row("Pool source", line);
+    }
     block.row("Index size", bytes(size));
     block.row("Embeddings", embeddings(report));
     let members = members(report);
     if !members.is_empty() {
         block.row("Members", members);
     }
+}
+
+/// The Pool observer line: reachability and how many pools it could tie to the workspace.
+/// Absent when the build did not read the Pool source.
+fn pool_source(health: &Value) -> Option<String> {
+    if !health.is_object() {
+        return None;
+    }
+    if health["reachable"] != true {
+        return Some("unreachable".into());
+    }
+    let mut out = format!(
+        "reachable, {} pools seen, {} in scope, {} linked",
+        count(number(health, "pools_seen")),
+        count(number(health, "pools_in_scope")),
+        count(number(health, "pools_linked")),
+    );
+    let attested = number(health, "run_attestations");
+    if attested > 0 {
+        let _ = write!(out, "; Run attests {} seats", count(attested));
+        for (key, label) in [
+            ("run_attestations_other_store", "for another Pool store"),
+            ("run_attestations_missing_pool", "pools no longer retained"),
+        ] {
+            let n = number(health, key);
+            if n > 0 {
+                let _ = write!(out, ", {} {label}", count(n));
+            }
+        }
+    }
+    Some(out)
 }
 
 /// The three slowest build phases, for `build`.
@@ -621,6 +655,31 @@ mod tests {
         assert_eq!(seconds(0.4), "0.4s");
         assert_eq!(seconds(252.4), "4m12s");
         assert_eq!(time(1_796_848_800, &zone()), "2026-12-09 21:40 +01:00");
+    }
+
+    /// The Pool line shows reachability, scope and why Run admissions did not link.
+    #[test]
+    fn pool_source_line_explains_empty_links() {
+        assert_eq!(pool_source(&Value::Null), None);
+        assert_eq!(
+            pool_source(
+                &json!({"reachable": true, "pools_seen": 48, "pools_in_scope": 0,
+                "pools_linked": 0, "run_attestations": 0})
+            ),
+            Some("reachable, 48 pools seen, 0 in scope, 0 linked".into())
+        );
+        assert_eq!(
+            pool_source(
+                &json!({"reachable": true, "pools_seen": 1200, "pools_in_scope": 2,
+                "pools_linked": 1, "run_attestations": 5, "run_attestations_other_store": 3,
+                "run_attestations_missing_pool": 1})
+            ),
+            Some(
+                "reachable, 1 200 pools seen, 2 in scope, 1 linked; Run attests 5 seats, \
+                 3 for another Pool store, 1 pools no longer retained"
+                    .into()
+            )
+        );
     }
 
     /// Golden text of `build` for a fixed report and zone.

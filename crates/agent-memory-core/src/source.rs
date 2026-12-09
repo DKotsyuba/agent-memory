@@ -69,6 +69,8 @@ pub struct SourceBatch {
     pub work_pool_cursors: Vec<(String, u64)>,
     /// Observer-safe authorship by archived Pool post.
     pub work_pool_posts: Vec<crate::work::PoolPost>,
+    /// Pool observer coverage for this collection, when the Pool source ran.
+    pub work_pool_health: Option<crate::work::PoolHealth>,
     /// Complete conversation-owner observation for retention reconciliation.
     pub work_present: Option<(
         crate::archive::RecordSource,

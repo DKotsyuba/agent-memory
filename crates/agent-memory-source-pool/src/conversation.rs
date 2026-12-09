@@ -31,7 +31,7 @@ impl PoolSource<'_> {
             })
             .collect();
         let direct_admissions = known.pool_bindings.iter().filter(|binding| {
-            binding.store == store
+            super::same_store(&binding.store, store)
                 && binding.member.pool == pool
                 && lineages.contains_key(binding.member.lineage.as_str())
         });
@@ -374,7 +374,7 @@ mod tests {
         let vote = json!({"event_id":4,"kind":"vote_recorded","author":member,"body":"Verify cosine parity"});
         let accepted =
             json!({"event_id":5,"kind":"proposal_accepted","author":leader,"body":"Adopt int8"});
-        for index in 0..4 {
+        for index in 0..3 {
             let deadline = Instant::now() + Duration::from_secs(3);
             let mut stream = loop {
                 match listener.accept() {
@@ -392,7 +392,7 @@ mod tests {
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line)?;
             let request: Value = serde_json::from_str(&line)?;
-            let (kind, data) = if index == 0 || index == 3 {
+            let (kind, data) = if index == 0 {
                 assert_eq!(request["operation"], "inventory_snapshot");
                 ("inventory_snapshot", inventory.clone())
             } else {
