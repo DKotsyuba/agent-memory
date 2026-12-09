@@ -71,6 +71,9 @@ pub(crate) struct BuildReport {
     /// and cause. Absent in reports written before 0.7.4.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// What the Pool observer showed during this build; absent when the Pool source is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_health: Option<work::PoolHealth>,
     pub embedding_provider: Provider,
     pub embedded_chunks: usize,
     pub embedding_tokens: u64,
@@ -317,8 +320,10 @@ pub(crate) fn build(
         .runs
         .retain(|run| !excluded.contains(&run.execution) && !excluded.contains(&run.lineage));
     let mut observed_executions = HashSet::new();
+    let mut pool_health = None;
     for plugin in plugins {
         let batch = plugin.collect_work(redactor, &known)?;
+        pool_health = batch.work_pool_health.or(pool_health);
         snapshot.chunks.extend(batch.chunks);
         snapshot.files.extend(batch.files);
         snapshot.changes.extend(batch.changes);
@@ -640,6 +645,7 @@ pub(crate) fn build(
             .count(),
         work_history,
         warnings: bounded_warnings(snapshot.warnings),
+        pool_health,
         embedding_provider: provider.clone(),
         embedded_chunks: embedded,
         embedding_tokens: tokens,

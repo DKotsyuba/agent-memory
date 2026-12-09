@@ -275,6 +275,30 @@ pub fn save_commits(tx: &Transaction<'_>, observed: &[WorkCommit]) -> Result<Vec
         .collect()
 }
 
+/// What one Pool observer collection saw, so an empty link set stays explainable.
+///
+/// Present in a build report only when the Pool source ran; a failed collection fails
+/// the build instead of producing a health record.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolHealth {
+    /// The observer answered and its inventory was read completely.
+    pub reachable: bool,
+    /// Pools in the observer's retained inventory.
+    pub pools_seen: usize,
+    /// Pools selected by explicit ID or by a verified workspace seat.
+    pub pools_in_scope: usize,
+    /// Selected pools with at least one seat proven to a workspace Run lineage.
+    pub pools_linked: usize,
+    /// Proven seats across all linked pools.
+    pub seats_linked: usize,
+    /// Run-side seat admissions for workspace lineages.
+    pub run_attestations: usize,
+    /// Admissions naming another Pool store than the one observed.
+    pub run_attestations_other_store: usize,
+    /// Admissions for this store whose pool the observer no longer retains.
+    pub run_attestations_missing_pool: usize,
+}
+
 /// Build coverage counters for durable work records.
 #[derive(Default, Serialize, Deserialize)]
 pub struct Coverage {

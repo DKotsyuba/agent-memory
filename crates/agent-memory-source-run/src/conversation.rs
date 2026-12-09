@@ -150,7 +150,16 @@ pub(super) fn collect(
         batch.work_runs.push(item.window);
         records.append(&mut item.records);
     }
-    batch.work_pool_bindings = pool_bindings(&conn, &live)?;
+    // Run prunes agent rows long before it prunes seat admissions, so a lineage this index
+    // already holds a window for stays attestable after its row is gone.
+    let mut attestable = live.clone();
+    attestable.extend(
+        previous
+            .iter()
+            .map(|window| window.lineage.clone())
+            .filter(|lineage| !excluded.contains(lineage)),
+    );
+    batch.work_pool_bindings = pool_bindings(&conn, &attestable)?;
     batch.work_present = Some((RecordSource::Report, live));
     Ok(())
 }
@@ -450,5 +459,46 @@ mod tests {
         ));
         assert!(!runtime_event(steer));
         assert_eq!(substantive_turn(steer), steer);
+    }
+
+    /// Both Run seat projections yield bindings, but only for attestable lineages.
+    #[test]
+    fn reads_chat_and_managed_seat_attestations_for_attestable_lineages() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE managed_enrollment_members(pool_store_id,pool_id,member_id,lineage_root_id);
+             CREATE TABLE lineage_pool_chat(root_agent_id,chat_json);
+             INSERT INTO managed_enrollment_members VALUES
+               ('00000000-0000-4000-8000-000000000001','managed','m1','kept'),
+               ('00000000-0000-4000-8000-000000000001','managed','m2','dropped');
+             INSERT INTO lineage_pool_chat VALUES
+               ('kept','{\"version\":1,\"pool_id\":\"chat\",\"seat_id\":\"s1\",
+                 \"pool_store_id\":\"store_00000000000000000000000000000001\"}'),
+               ('dropped','{\"pool_id\":\"chat\",\"seat_id\":\"s2\",\"pool_store_id\":\"x\"}');",
+        )?;
+        let kept = BTreeSet::from(["kept".to_owned()]);
+        let mut bindings: Vec<_> = pool_bindings(&conn, &kept)?
+            .into_iter()
+            .map(|b| (b.store, b.member.pool, b.member.member, b.member.lineage))
+            .collect();
+        bindings.sort();
+        assert_eq!(
+            bindings,
+            [
+                (
+                    "00000000-0000-4000-8000-000000000001".to_owned(),
+                    "managed".to_owned(),
+                    "m1".to_owned(),
+                    "kept".to_owned()
+                ),
+                (
+                    "store_00000000000000000000000000000001".to_owned(),
+                    "chat".to_owned(),
+                    "s1".to_owned(),
+                    "kept".to_owned()
+                ),
+            ]
+        );
+        Ok(())
     }
 }

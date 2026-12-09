@@ -1,6 +1,8 @@
 //! Import workspace Pool conversations and decisions from the authenticated observer.
 
 mod conversation;
+#[cfg(test)]
+mod health;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,7 +16,7 @@ use agent_memory_core::{
     archive::{Record, RecordSource, RecordState, valid_id},
     redact::Redactor,
     source::{SourceBatch, SourcePlugin},
-    work::SourceState,
+    work::{PoolHealth, SourceState},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -23,6 +25,8 @@ use sha2::{Digest, Sha256};
 const FRAME: usize = 1024 * 1024;
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 const MAX_PAGES: usize = 1024;
+/// Repeat a read this many times when the observer reports a moved fence.
+const STALE_RETRIES: usize = 3;
 
 /// Owner-approved Pool endpoint and workspace selection.
 pub struct PoolSource<'a> {
@@ -39,9 +43,25 @@ pub struct PoolSource<'a> {
 }
 
 impl SourcePlugin for PoolSource<'_> {
+    /// Identify the observed content, not the observer's global source revision, which
+    /// advances with unrelated Pool bookkeeping and would defeat every unchanged check.
     fn stamp(&self) -> Result<Option<String>> {
-        let first = self.inventory(&Value::Null)?;
-        Ok(Some(serde_json::to_string(source(&first)?)?))
+        let (current, entries) = self.settled(|| self.enumerate())?;
+        let mut digest = Sha256::new();
+        digest.update(string(&current, "store_id")?.as_bytes());
+        for entry in &entries {
+            let pool = &entry["pool"];
+            digest.update(
+                json!([
+                    string(pool, "pool_id")?,
+                    number(pool, "revision")?,
+                    pool["closed"],
+                    entry["completion_id"]
+                ])
+                .to_string(),
+            );
+        }
+        Ok(Some(format!("{:x}", digest.finalize())))
     }
 
     fn collect(&self, redactor: &Redactor) -> Result<SourceBatch> {
@@ -54,16 +74,14 @@ impl SourcePlugin for PoolSource<'_> {
 }
 
 impl PoolSource<'_> {
-    fn collect_pools(
-        &self,
-        redactor: &Redactor,
-        known: Option<&SourceState>,
-    ) -> Result<SourceBatch> {
-        let mut batch = SourceBatch::default();
-        let mut records = Vec::new();
+    /// Read the whole inventory first, under one source fence, before any per-pool work.
+    ///
+    /// The source revision advances with unrelated Pool activity, often more than once a
+    /// second, so a fence held across slow history reads could never be satisfied.
+    fn enumerate(&self) -> Result<(Value, Vec<Value>)> {
         let mut cursor = Value::Null;
-        let mut fence = None;
-        let mut selected = BTreeSet::new();
+        let mut fence: Option<Value> = None;
+        let mut entries = Vec::new();
         for _ in 0..MAX_PAGES {
             let page = self.inventory(&cursor)?;
             let current = source(&page)?;
@@ -71,61 +89,9 @@ impl PoolSource<'_> {
                 fence.get_or_insert_with(|| current.clone()) == current,
                 "Pool inventory changed mid-read"
             );
-            for entry in items(&page, "pools")? {
-                let pool = &entry["pool"];
-                let id = string(pool, "pool_id")?;
-                if self.excluded_ids.contains(id) || !valid_id(id) {
-                    continue;
-                }
-                let mut members = Vec::new();
-                if let Some(known) = known {
-                    members =
-                        self.workspace_members(entry, id, string(current, "store_id")?, known)?;
-                }
-                if !self.pool_ids.contains(id) && (!self.auto || members.is_empty()) {
-                    continue;
-                }
-                batch.work_members.extend(members);
-                ensure!(
-                    selected.insert(id.to_owned()),
-                    "duplicate Pool inventory record"
-                );
-                let title = string(pool, "name")?;
-                let revision = number(pool, "revision")?;
-                let kind = entry["kind"].as_str();
-                match kind {
-                    Some("managed") | None => {
-                        self.decisions(id, title, revision, redactor, &mut records)?
-                    }
-                    Some("chat") => {
-                        records.push(self.chat_summary(id, title, revision, pool, redactor)?)
-                    }
-                    Some(_) => bail!("unknown Pool kind"),
-                }
-                if let Some(completion) = entry["completion_id"].as_str() {
-                    let record = if kind == Some("chat") {
-                        self.chat_completion(id, title, completion, redactor)?
-                    } else {
-                        self.completion(id, title, completion, redactor)?
-                    };
-                    records.push(record);
-                }
-                if let Some(known) = known {
-                    let history = conversation::History {
-                        pool: id,
-                        title,
-                        revision,
-                        redactor,
-                    };
-                    conversation::archive(self, &history, known, &mut batch, &mut records)?;
-                }
-            }
+            entries.extend_from_slice(items(&page, "pools")?);
             if !more(&page)? {
-                let latest = self.inventory(&Value::Null)?;
-                ensure!(source(&latest)? == current, "Pool records changed mid-read");
-                batch.records = Some((RecordSource::Pool, records));
-                batch.work_present = Some((RecordSource::Pool, selected));
-                return Ok(batch);
+                return Ok((current.clone(), entries));
             }
             let next = &page["next_cursor"];
             ensure!(
@@ -135,6 +101,102 @@ impl PoolSource<'_> {
             cursor = next.clone();
         }
         bail!("Pool inventory exceeded its pagination limit")
+    }
+
+    /// Run `read`, repeating it when the observer reports that a fenced page or pool moved.
+    fn settled<T>(&self, mut read: impl FnMut() -> Result<T>) -> Result<T> {
+        let mut retries = 0;
+        loop {
+            match read() {
+                Err(error) if retries < STALE_RETRIES && is_stale(&error) => retries += 1,
+                other => return other,
+            }
+        }
+    }
+
+    fn collect_pools(
+        &self,
+        redactor: &Redactor,
+        known: Option<&SourceState>,
+    ) -> Result<SourceBatch> {
+        self.settled(|| self.collect_once(redactor, known))
+    }
+
+    fn collect_once(
+        &self,
+        redactor: &Redactor,
+        known: Option<&SourceState>,
+    ) -> Result<SourceBatch> {
+        let mut batch = SourceBatch::default();
+        let mut records = Vec::new();
+        let mut selected = BTreeSet::new();
+        let mut health = PoolHealth {
+            reachable: true,
+            ..PoolHealth::default()
+        };
+        let mut seen = BTreeSet::new();
+        let (current, entries) = self.enumerate()?;
+        let store = string(&current, "store_id")?;
+        for entry in &entries {
+            let pool = &entry["pool"];
+            let id = string(pool, "pool_id")?;
+            health.pools_seen += 1;
+            seen.insert(id.to_owned());
+            if self.excluded_ids.contains(id) || !valid_id(id) {
+                continue;
+            }
+            let mut members = Vec::new();
+            if let Some(known) = known {
+                members = self.workspace_members(entry, id, store, known)?;
+            }
+            if !self.pool_ids.contains(id) && (!self.auto || members.is_empty()) {
+                continue;
+            }
+            health.pools_linked += usize::from(!members.is_empty());
+            health.seats_linked += members.len();
+            batch.work_members.extend(members);
+            ensure!(
+                selected.insert(id.to_owned()),
+                "duplicate Pool inventory record"
+            );
+            let title = string(pool, "name")?;
+            let revision = number(pool, "revision")?;
+            let kind = entry["kind"].as_str();
+            match kind {
+                Some("managed") | None => {
+                    self.decisions(id, title, revision, redactor, &mut records)?
+                }
+                Some("chat") => {
+                    records.push(self.chat_summary(id, title, revision, pool, redactor)?)
+                }
+                Some(_) => bail!("unknown Pool kind"),
+            }
+            if let Some(completion) = entry["completion_id"].as_str() {
+                let record = if kind == Some("chat") {
+                    self.chat_completion(id, title, completion, redactor)?
+                } else {
+                    self.completion(id, title, completion, redactor)?
+                };
+                records.push(record);
+            }
+            if let Some(known) = known {
+                let history = conversation::History {
+                    pool: id,
+                    title,
+                    revision,
+                    redactor,
+                };
+                conversation::archive(self, &history, known, &mut batch, &mut records)?;
+            }
+        }
+        health.pools_in_scope = selected.len();
+        if let Some(known) = known {
+            attestations(known, store, &seen, &mut health);
+        }
+        batch.work_pool_health = Some(health);
+        batch.records = Some((RecordSource::Pool, records));
+        batch.work_present = Some((RecordSource::Pool, selected));
+        Ok(batch)
     }
 }
 
@@ -168,7 +230,14 @@ impl PoolSource<'_> {
             if body["error"]["code"] == "unauthorized" {
                 bail!("Agent Pool observer denied access");
             }
-            bail!("Agent Pool observer request could not be completed");
+            // The code is a closed observer enum, never request content.
+            let code = body["error"]["code"].as_str().unwrap_or("unknown");
+            let code: String = code
+                .chars()
+                .filter(|c| c.is_ascii_lowercase() || *c == '_')
+                .take(32)
+                .collect();
+            bail!("Agent Pool observer request {operation} could not be completed ({code})");
         }
         body.get("data")
             .filter(|data| data.is_object())
@@ -475,6 +544,45 @@ impl PoolSource<'_> {
     }
 }
 
+/// Whether a Run-recorded Pool store ID names the observer's store.
+///
+/// The observer spells its store as a UUID. Run records the same store as
+/// `store_` followed by the UUID's 32 hex digits, so exact comparison would
+/// never match a chat seat admission.
+pub(crate) fn same_store(recorded: &str, observed: &str) -> bool {
+    let canonical = |id: &str| {
+        id.strip_prefix("store_")
+            .unwrap_or(id)
+            .replace('-', "")
+            .to_ascii_lowercase()
+    };
+    !observed.is_empty() && canonical(recorded) == canonical(observed)
+}
+
+/// Explain, from Run's seat admissions alone, why a workspace may have no linked pool.
+fn attestations(
+    known: &SourceState,
+    store: &str,
+    seen: &BTreeSet<String>,
+    health: &mut PoolHealth,
+) {
+    let mut missing = BTreeSet::new();
+    for binding in &known.pool_bindings {
+        health.run_attestations += 1;
+        if !same_store(&binding.store, store) {
+            health.run_attestations_other_store += 1;
+        } else if !seen.contains(&binding.member.pool) {
+            missing.insert(binding.member.pool.as_str());
+        }
+    }
+    health.run_attestations_missing_pool = missing.len();
+}
+
+/// Whether the observer refused a request because the pool or inventory page had moved.
+fn is_stale(error: &anyhow::Error) -> bool {
+    error.to_string().ends_with("(stale)")
+}
+
 fn source(page: &Value) -> Result<&Value> {
     let source = &page["source"];
     string(source, "store_id")?;
@@ -631,7 +739,7 @@ mod tests {
         let text = "Pass ✓";
         let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
         let mut prior = None;
-        for _ in 0..6 {
+        for _ in 0..5 {
             let deadline = Instant::now() + Duration::from_secs(3);
             let (mut stream, _) = loop {
                 match listener.accept() {

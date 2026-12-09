@@ -285,8 +285,14 @@ Agent Pool ingestion discovers pools when the observer can prove a seat
 belongs to a Run lineage in the workspace. It uses public Run IDs, frozen
 managed completion facts, previously verified seat bindings, and Run admission
 metadata for the same Pool store. Opaque seats without any of that evidence
-remain unlinked. The service account needs a read grant on the observer
-socket. Set `peer_uid` when the observer runs under a different UID.
+remain unlinked. The observer exposes a seat's Run agent only for pools that
+are still open, and Run prunes old agent rows, so a pool that closed before
+memory first saw its Run lineage cannot be linked automatically; list its ID
+under `ids` to archive its records without lineage links. `status` shows the
+Pool source line (reachable, pools seen, in scope, linked, and Run seat
+admissions that did not match) so an empty link set is explained. The service
+account needs a read grant on the observer socket. Set `peer_uid` when the
+observer runs under a different UID.
 
 ```toml
 [pool]
@@ -318,6 +324,7 @@ prefix to `run.workdirs` in older family configs to cover this product's work.
 ### Release bundle
 
 `cargo xtask package --out NEW_DIRECTORY` builds version 0.7.4 and verifies the
+`cargo xtask package --out NEW_DIRECTORY` builds version 0.7.3 and verifies the
 family bundle under `NEW_DIRECTORY/release/`. The outer directory contains the
 user and system unit templates, service configuration, README, and changelog.
 A package from a modified worktree carries a `LOCAL-BUILD.txt` marker. Its
