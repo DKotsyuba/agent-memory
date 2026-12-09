@@ -158,6 +158,25 @@ pub(crate) struct Workspace {
     pub embeddings: bool,
 }
 
+/// The workspace's `.agent-memory` belongs to another user, usually the memory service.
+/// Read commands fall back to the resident; the others report it.
+#[derive(Debug)]
+pub(crate) struct PrivateState(pub PathBuf);
+
+impl std::fmt::Display for PrivateState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is private to another user, usually the memory service. `search`, `show`, \
+             `trace`, `pack` and `status` read through the running service; this command needs \
+             the index itself, so run it as the service user",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for PrivateState {}
+
 /// Resolve settings from the nearest ancestor of the invocation directory or from an explicit state directory.
 pub(crate) fn discover(
     start: Option<&Path>,
@@ -174,11 +193,7 @@ pub(crate) fn discover(
             Ok(_) => return load(root, &data, name),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                bail!(
-                    "{} is private to another user, usually the memory service. Use the MCP \
-                     memory tools, or `agent-memory status` while the service runs",
-                    data.display()
-                )
+                return Err(PrivateState(data).into());
             }
             Err(error) => return Err(error).context("locate workspace configuration"),
         }
@@ -893,6 +908,9 @@ fn service_settings(path: Option<&Path>) -> Result<(ServiceConfig, PathBuf)> {
     let file = explicit
         .clone()
         .unwrap_or_else(|| PathBuf::from("/etc/agent-memory/config.toml"));
+    if explicit.is_none() && hermetic() {
+        return Ok((ServiceConfig::default(), file));
+    }
     let service = match read_toml(&file) {
         Ok(service) => service,
         Err(error)
@@ -906,6 +924,18 @@ fn service_settings(path: Option<&Path>) -> Result<(ServiceConfig, PathBuf)> {
         Err(error) => return Err(error),
     };
     Ok((service, file))
+}
+
+/// Environment variable that isolates a process from the installed service: set to any
+/// non-empty value, the system config `/etc/agent-memory/config.toml` is not read and the
+/// default socket is an unreachable path. An explicit `--service-config`, `AGENT_MEMORY_CONFIG`
+/// or `--socket` still applies. Tests and demos set it so they can never reach a real resident.
+pub(crate) const HERMETIC: &str = "AGENT_MEMORY_HERMETIC";
+
+/// Whether this process must not reach the installed service implicitly. Unit tests are
+/// always hermetic.
+pub(crate) fn hermetic() -> bool {
+    cfg!(test) || env::var_os(HERMETIC).is_some_and(|value| !value.is_empty())
 }
 
 /// Resolve socket configuration identically for the server and both clients.
@@ -1059,6 +1089,17 @@ fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 
 #[cfg(test)]
 mod tests {
+    /// Unit tests never read the system service config or inherit an `AGENT_MEMORY_CONFIG`
+    /// socket, so a test cannot register with an installed resident.
+    #[test]
+    fn unit_tests_are_hermetic() -> anyhow::Result<()> {
+        assert!(super::hermetic());
+        let (service, _) = super::service_settings(None)?;
+        assert!(service.service.register_roots.is_empty());
+        assert!(service.service.socket.is_none());
+        Ok(())
+    }
+
     use super::*;
 
     /// TOML group ingress stays opt-in and accepts Unix octal modes.

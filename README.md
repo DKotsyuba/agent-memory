@@ -9,12 +9,21 @@ Run one command in the project root. No config edits or service restart are need
 ```sh
 cd /home/pluto/projects/analytix
 agent-memory init                    # or: agent-memory init --embeddings off
-agent-memory status                  # follow the first build
 ```
+
+`init` registers the project and then follows its first build until it finishes. On a terminal it redraws one progress line:
+
+```text
+[#########......] 63%  embed  2 711/4 214 files  61 202/97 324 inputs  2m10s  ETA 1m15s
+```
+
+When the build ends the line is replaced by a summary (`Done: 97 324 chunks from 4 214 files in 4m12s (full build); 97 324 embedded, ~38 112 044 tokens, ~$0.76`), or by the failure and its cause, with exit status 1. Ctrl-C stops following only; the build keeps running in the resident, and the message says how to resume: `agent-memory status --follow`. `init --no-follow` returns as soon as the project is registered. Without a terminal (pipes, CI) `init` prints a plain line at each phase change and every 15 seconds, then the same summary. `agent-memory status --follow` (`-f`) does the same for a build that is already running, and prints the normal status when none is.
+
+The percent is weighted by phase and never goes down. With embeddings: check 0-2, scan 2-10, parse (files parsed of total) 10-25, graph (files declared of total) 25-35, embed (inputs done of total) 35-90, link 90-95, publish 95-100. Lexical-only builds use check 0-3, scan 3-15, parse 15-45, graph 45-65, link 65-95, publish 95-100. A running build never shows more than 99%. The ETA appears while embedding, from the measured input rate. The summary shows embedding tokens and an approximate dollar cost when the provider prices its tokens.
 
 `init` detects the members. The root is the only member when it is a Git repository. Otherwise each Git repository directly under the root is a member. It skips hidden directories, symlinks, linked worktrees, `worktrees/`, `tmp/` and dependency or build directories, and it prints what it found and skipped. Each member gets a snapshot base: the target of `origin/HEAD`, else `origin/main`, else `origin/master`, else the local `HEAD` of a repository without those remote refs.
 
-When the root lies under a `register_roots` prefix of the service config, `init` asks the resident service over its socket to register the project. The service validates the request, creates `.agent-memory/` as the service user, records the registration in its own state directory, and starts the first build in the background. Agents whose working directory is inside the project get it through the MCP tools right away. `agent-memory status` and `memory_status` report the build phase, chunk and embedding counts, and the last error. The caller's `init` adds `/.agent-memory/` to the root and member repositories' Git `info/exclude` files.
+When the root lies under a `register_roots` prefix of the service config, `init` asks the resident service over its socket to register the project. The service validates the request, creates `.agent-memory/` as the service user, records the registration in its own state directory, and starts the first build in the background. Agents whose working directory is inside the project get it through the MCP tools right away. `agent-memory status` and `memory_status` report the build phase, chunk and embedding counts, and the last error. The socket status page also carries one `Progress {json}` line (phase, weighted percent, files, chunks, embedding inputs, ETA, outcome counter and failure flag); fields are only ever added. The caller's `init` adds `/.agent-memory/` to the root and member repositories' Git `info/exclude` files.
 
 The first build sends redacted code, documentation and commit text to the configured embedding provider, and `init` says so. `init --embeddings off` records `embeddings = false` in the workspace config, which keeps the project local with BM25 and graph search only. Without the flag the workspace follows the service config, and a lexical-only service (`bm25 = true`) always wins.
 
@@ -31,6 +40,16 @@ agent-memory show 'agent-run@origin/main:README.md' --full
 agent-memory graph-stats
 agent-memory status
 ```
+
+## CLI output
+
+Every command prints text for people by default: aligned key/value blocks and small tables with sizes in KB/MB/GB, durations, local times, thousands separators and money as `$0.34`. `status` shows the workspace, its state (ready, building with the live progress line, or failed), the last build time and age, contents, index size, the embedding model with approximate cost, members with their bases and snapshot revisions, and the last refresh result. `build`, `graph-stats` and `eval` print summaries and tables too.
+
+`--json` (a global flag, for example `agent-memory --json status`) prints the machine-readable JSON that 0.7.0 printed by default for `build`, `status`, `graph-stats` and `eval`. Scripts should pass it; the text may change between versions. `search --stdin` keeps printing one JSON object per line. MCP tool responses are unchanged.
+
+`search`, `show`, `trace` and `pack` read the index in process. When `.agent-memory` belongs to another user (the memory service), they ask the running resident over its socket instead, like the MCP tools, and print its evidence pages (a continuation prints `Next cursor`; `pack --cursor` resumes it). `search --stdin`, `build`, `eval` and `graph-stats` need the index itself and report that.
+
+`AGENT_MEMORY_HERMETIC=1` isolates a process from the installed service: it does not read `/etc/agent-memory/config.toml` and its default socket is unreachable, so only an explicit `--service-config`, `AGENT_MEMORY_CONFIG` or `--socket` can reach a resident. The test suite sets it for every command it runs; use it for demos too.
 
 Discovery starts at the current directory or `--root` and uses the nearest ancestor with `.agent-memory/config.toml`. Use `--root` to select a workspace from a linked worktree outside that tree. `--workspace NAME` verifies the discovered name. With `init` it sets the new workspace's name. Without `--root`, `init` revisits the nearest ancestor that already has `.agent-memory/`. Each workspace owns its config, SQLite index, snapshot metadata, and graph. Graph links stay within one workspace and its database.
 
@@ -298,7 +317,7 @@ prefix to `run.workdirs` in older family configs to cover this product's work.
 
 ### Release bundle
 
-`cargo xtask package --out NEW_DIRECTORY` builds version 0.7.0 and verifies the
+`cargo xtask package --out NEW_DIRECTORY` builds version 0.7.1 and verifies the
 family bundle under `NEW_DIRECTORY/release/`. The outer directory contains the
 user and system unit templates, service configuration, README, and changelog.
 A package from a modified worktree carries a `LOCAL-BUILD.txt` marker. Its

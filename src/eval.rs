@@ -279,6 +279,7 @@ pub(super) fn run(
     redactor: &Redactor,
     client: Option<&dyn Embedder>,
     dataset: &Path,
+    json: bool,
 ) -> Result<()> {
     let inputs: Vec<Question> =
         serde_json::from_slice(&fs::read(dataset)?).context("invalid evaluation set")?;
@@ -368,8 +369,12 @@ pub(super) fn run(
             },
         );
     }
-    serde_json::to_writer_pretty(&mut *output, &report)?;
-    writeln!(output)?;
+    if json {
+        serde_json::to_writer_pretty(&mut *output, &report)?;
+        writeln!(output)?;
+    } else {
+        output.write_all(crate::human::eval(&serde_json::to_value(&report)?).as_bytes())?;
+    }
     Ok(())
 }
 

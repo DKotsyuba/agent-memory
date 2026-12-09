@@ -4,7 +4,7 @@ default-members = ["."]
 resolver = "3"
 
 [workspace.package]
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 rust-version = "1.98.1"
 license = "MIT"
@@ -69,7 +69,7 @@ agent-memory-mcp = { path = "crates/agent-memory-mcp" }
 agent-memory-source-pool = { path = "crates/agent-memory-source-pool", optional = true }
 tokio = { workspace = true, features = ["net", "io-util", "sync", "signal"] }
 fs2 = "0.4"
-rustix = { version = "1", features = ["process", "fs"] }
+rustix = { version = "1", features = ["process", "fs", "termios"] }
 agent-memory-proto-http = { path = "crates/agent-memory-proto-http", optional = true }
 agent-memory-proto-rpc = { path = "crates/agent-memory-proto-rpc", optional = true }
 agent-memory-proto-mcp = { path = "crates/agent-memory-proto-mcp", optional = true }
@@ -97,6 +97,7 @@ toml.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
 url = "2"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

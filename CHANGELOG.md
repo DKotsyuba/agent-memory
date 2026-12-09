@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 0.7.1
+
+- `agent-memory init` follows the first background build: one redrawn progress line on a terminal (`[#########......] 63%  embed  2 711/4 214 files  61 202/97 324 inputs  2m10s  ETA 1m15s`), plain lines at phase changes and every 15 s otherwise, then a summary with chunks, files, duration, embedding tokens and approximate cost, or the failure cause with exit status 1. Ctrl-C stops following only and prints how to resume. `init --no-follow` returns right after registration. New `agent-memory status --follow` (`-f`) follows a running build and `status --socket` overrides the socket.
+- The build reports structured progress: phase (check, scan, parse, graph, embed, link, publish), files processed of total per file phase, chunks, embedding inputs done of total, elapsed time and an ETA while embedding. The weighted percent (documented in the README) never decreases. The socket status page keeps its 0.7.0 lines and adds one `Progress {json}` line; reports record the file count.
+- CLI output is human-readable by default: `status` (workspace, state, last build time and age, contents, index size, embedding model and approximate cost, members with bases and revisions, last refresh), `build`, `graph-stats` and `eval` print aligned blocks and tables with KB/MB/GB sizes, durations, local times, thousands separators and `$0.34` amounts. The global `--json` flag prints the JSON that these commands printed in 0.7.0. `search --stdin` and MCP responses are unchanged, and plain `search` output ends in a newline.
+- `search`, `show`, `trace` and `pack` run by a user who cannot read the project's `.agent-memory` now ask the resident over its socket instead of failing.
+- `serve` logs its socket, version, workspace counts, refresh interval and registration roots at startup.
+- `AGENT_MEMORY_HERMETIC=1` (always on in unit tests, set by the integration tests) ignores `/etc/agent-memory/config.toml` and the default socket so tests and demos cannot reach an installed service. Tests that previously ran `init` without a service config now pass one.
+- `chrono` (already built through `rmcp`) is a direct dependency for local timestamps; `rustix` gains its `termios` feature for the terminal width.
+
 ## 0.7.0
 
 - `agent-memory init` registers a project under a configured `register_roots` prefix with the resident over its socket. The service validates the caller and the canonical root, creates and owns `.agent-memory/`, persists the registration in its own state directory, starts the first build in the background and serves the project without a restart. `agent-memory unregister [--delete-index]` stops serving it.

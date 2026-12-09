@@ -11,7 +11,7 @@ use std::{
     path::{Component, Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -35,6 +35,7 @@ use tokio::{
 use crate::{
     Cli, Embeddings, Operation, build,
     config::{self, EmbeddingConfig, Workspace},
+    follow, progress,
     registration::{self, Peer, Registration, Registry},
     registry,
 };
@@ -55,6 +56,7 @@ pub(super) fn run(cli: Cli) -> Result<()> {
                 | Operation::Mcp { socket }
                 | Operation::Refresh { socket }
                 | Operation::Init { socket, .. }
+                | Operation::Status { socket, .. }
                 | Operation::Unregister { socket, .. } => socket
                     .clone()
                     .or(settings.socket.clone())
@@ -68,11 +70,15 @@ pub(super) fn run(cli: Cli) -> Result<()> {
             );
             match &cli.command {
                 Operation::Init {
-                    embeddings, local, ..
+                    embeddings,
+                    local,
+                    no_follow,
+                    ..
                 } => {
                     let embeddings = embeddings.map(|choice| matches!(choice, Embeddings::On));
-                    init(&cli, &settings, &socket, embeddings, *local).await
+                    init(&cli, &settings, &socket, embeddings, *local, !*no_follow).await
                 }
+                Operation::Status { .. } => follow_status(&cli, &settings, &socket).await,
                 Operation::Unregister { delete_index, .. } => {
                     unregister(&cli, &settings, &socket, *delete_index).await
                 }
@@ -212,6 +218,7 @@ async fn init(
     socket: &Path,
     embeddings: Option<bool>,
     local: bool,
+    follow: bool,
 ) -> Result<()> {
     let root = init_root(cli)?;
     if local || cli.index_dir.is_some() || settings.registration_prefix(&root).is_none() {
@@ -246,7 +253,83 @@ async fn init(
             eprintln!("could not add /.agent-memory/ to Git info/exclude: {error:#}");
         }
     }
-    Ok(())
+    if !follow || page.text.contains("already served from the service config") {
+        return Ok(());
+    }
+    let poller = Poller {
+        settings: settings.clone(),
+        socket: socket.to_owned(),
+        selection: Selection {
+            workspace: cli.workspace.clone(),
+            cwd: Some(root),
+        },
+    };
+    match follow_build(&poller).await? {
+        follow::Ended::Idle(page) => {
+            // Nothing was running: the project was registered and built before.
+            let snapshot = progress::Snapshot::find(&page).unwrap_or_default();
+            follow::conclude(&mut io::stdout().lock(), &page, &snapshot)
+        }
+        follow::Ended::Finished | follow::Ended::NotStarted => Ok(()),
+    }
+}
+
+/// Terminal facts for drawing: whether stdout is a terminal and its width in columns.
+fn display_options() -> follow::Options {
+    use std::io::IsTerminal;
+    let tty = io::stdout().is_terminal();
+    let columns = rustix::termios::tcgetwinsize(io::stdout())
+        .ok()
+        .map(|size| usize::from(size.ws_col))
+        .filter(|columns| *columns > 0)
+        .or_else(|| {
+            env::var("COLUMNS")
+                .ok()
+                .and_then(|columns| columns.parse().ok())
+        })
+        .unwrap_or(80);
+    follow::Options {
+        tty,
+        columns,
+        poll: Duration::from_millis(if tty { 250 } else { 1000 }),
+        plain_every: Duration::from_secs(15),
+        start_wait: Duration::from_secs(30),
+    }
+}
+
+/// Follow the build the poller's workspace is running, stopping on Ctrl-C without touching it.
+async fn follow_build(poller: &Poller) -> Result<follow::Ended> {
+    let mut out = io::stdout().lock();
+    follow::follow(&mut out, &display_options(), || poller.page(), async {
+        // If the signal handler cannot be installed, never interrupt.
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    })
+    .await
+}
+
+/// `status --follow`: follow a running build, or print the status page when none is running.
+async fn follow_status(
+    cli: &Cli,
+    settings: &config::ResidentSettings,
+    socket: &Path,
+) -> Result<()> {
+    let poller = Poller {
+        settings: settings.clone(),
+        socket: socket.to_owned(),
+        selection: Selection {
+            workspace: cli.workspace.clone(),
+            cwd: Some(cli.cwd()?),
+        },
+    };
+    match follow_build(&poller).await? {
+        follow::Ended::Idle(page) => {
+            io::stdout().write_all(progress::strip(&page).as_bytes())?;
+            Ok(())
+        }
+        follow::Ended::Finished | follow::Ended::NotStarted => Ok(()),
+    }
 }
 
 /// Create or revisit caller-owned workspace state and report what was found.
@@ -312,60 +395,225 @@ async fn unregister(
     Ok(())
 }
 
-/// Read the status page for the selected workspace from the resident. `None` means no
-/// resident is reachable or it does not serve this workspace.
-pub(super) fn status(cli: &Cli) -> Result<Option<String>> {
+/// Answer `search`, `show`, `trace` or `pack` through the resident, for a caller who cannot
+/// read the index. The text is the resident's (the MCP evidence format). `--bm25`,
+/// `--evidence` and the resident's embedding settings are the service's choice here.
+pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
+    use agent_memory_mcp::{Facet, PackArgs, SearchArgs, ShowArgs, TraceArgs};
+    let (method, cursor, all_pages) = match &cli.command {
+        Operation::Search {
+            query,
+            limit,
+            no_graph,
+            facets,
+            ..
+        } => (
+            Method::Search(SearchArgs {
+                query: query.clone().context("missing search query")?,
+                k: Some(*limit),
+                graph: Some(!*no_graph),
+                facets: (!facets.is_empty()).then(|| {
+                    facets
+                        .iter()
+                        .map(|query| Facet {
+                            query: query.clone(),
+                            repo: None,
+                            symbol: None,
+                        })
+                        .collect()
+                }),
+            }),
+            None,
+            false,
+        ),
+        Operation::Show {
+            reference,
+            query,
+            full,
+            range,
+        } => {
+            let reference = match range {
+                Some(range)
+                    if reference
+                        .rsplit(':')
+                        .next()
+                        .is_some_and(|tail| tail.contains('-')) =>
+                {
+                    bail!(
+                        "put the line range in either the reference or the range argument, not both ({range})"
+                    )
+                }
+                Some(range) => format!("{reference}:{range}"),
+                None => reference.clone(),
+            };
+            (
+                Method::Show(ShowArgs {
+                    reference,
+                    query: query.clone(),
+                    full: Some(*full),
+                    links: Some(true),
+                }),
+                None,
+                true,
+            )
+        }
+        Operation::Trace {
+            reference,
+            depth,
+            query,
+        } => (
+            Method::Trace(TraceArgs {
+                reference: reference.clone(),
+                depth: Some(*depth),
+                query: Some(query.clone()),
+            }),
+            None,
+            false,
+        ),
+        Operation::Pack {
+            refs,
+            query,
+            budget,
+            cursor,
+        } => (
+            Method::Pack(PackArgs {
+                refs: refs.clone(),
+                query: query.clone(),
+                budget: Some(u64::from(*budget)),
+                seen: None,
+            }),
+            cursor.clone(),
+            false,
+        ),
+        _ => bail!("this command cannot run through the resident"),
+    };
     let settings = config::resident_settings(cli.service_config.as_deref())?;
     let socket = settings.socket.clone().unwrap_or_else(default_socket);
-    if !socket.is_absolute() || socket.components().any(|part| part == Component::ParentDir) {
-        return Ok(None);
-    }
+    ensure!(
+        socket.is_absolute() && !socket.components().any(|part| part == Component::ParentDir),
+        "resident socket must be an absolute path without parent traversal"
+    );
     let selection = Selection {
         workspace: cli.workspace.clone(),
         cwd: Some(cli.cwd()?),
     };
+    let root = cli.cwd()?;
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
-            let mut text = String::new();
-            let mut cursor = None;
-            loop {
+            let mut cursor = cursor;
+            for _ in 0..50 {
                 let request = Request {
                     version: VERSION,
                     selection: selection.clone(),
                     cursor: cursor.take(),
-                    method: Method::Status,
+                    method: method.clone(),
                 };
-                match call(&settings, &socket, &request).await {
-                    Ok(page) => {
-                        text.push_str(&page.text);
-                        match page.cursor {
-                            Some(next) => cursor = Some(next),
-                            None => return Ok(Some(text)),
-                        }
+                let page = call(&settings, &socket, &request).await.map_err(
+                    |error| match error {
+                        ExchangeError::Absent => anyhow::anyhow!(
+                            "the project's index is private to the memory service and no resident \
+                             answers at {}. Start the service, or run this as the service user",
+                            socket.display()
+                        ),
+                        other => explain(other, &root, &socket),
+                    },
+                )?;
+                out.write_all(page.text.as_bytes())?;
+                match page.cursor {
+                    Some(next) if all_pages => cursor = Some(next),
+                    Some(next) => {
+                        writeln!(out, "\nNext cursor {next}")?;
+                        return Ok(());
                     }
-                    Err(ExchangeError::Absent) => return Ok(None),
-                    Err(ExchangeError::Failed(error))
-                        if matches!(
-                            error.downcast_ref::<ResidentError>(),
-                            Some(
-                                ResidentError::Workspace
-                                    | ResidentError::Cwd
-                                    | ResidentError::Selection
-                                    | ResidentError::Unavailable
-                            )
-                        ) =>
-                    {
-                        return Ok(None);
-                    }
-                    Err(ExchangeError::Failed(error)) => return Err(error),
+                    None => return Ok(()),
                 }
             }
+            Ok(())
         })
 }
 
+/// Reads a workspace's status page from the resident.
+struct Poller {
+    settings: config::ResidentSettings,
+    socket: PathBuf,
+    selection: Selection,
+}
+
+impl Poller {
+    /// The full status page, following continuation cursors. `None` means no resident is
+    /// reachable or it does not serve this workspace.
+    async fn page(&self) -> Result<Option<String>> {
+        let mut text = String::new();
+        let mut cursor = None;
+        loop {
+            let request = Request {
+                version: VERSION,
+                selection: self.selection.clone(),
+                cursor: cursor.take(),
+                method: Method::Status,
+            };
+            match call(&self.settings, &self.socket, &request).await {
+                Ok(page) => {
+                    text.push_str(&page.text);
+                    match page.cursor {
+                        Some(next) => cursor = Some(next),
+                        None => return Ok(Some(text)),
+                    }
+                }
+                Err(ExchangeError::Absent) => return Ok(None),
+                Err(ExchangeError::Failed(error))
+                    if matches!(
+                        error.downcast_ref::<ResidentError>(),
+                        Some(
+                            ResidentError::Workspace
+                                | ResidentError::Cwd
+                                | ResidentError::Selection
+                                | ResidentError::Unavailable
+                        )
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(ExchangeError::Failed(error)) => return Err(error),
+            }
+        }
+    }
+}
+
+/// Read the status page for the selected workspace from the resident. `None` means no
+/// resident is reachable or it does not serve this workspace.
+pub(super) fn status(cli: &Cli) -> Result<Option<String>> {
+    let settings = config::resident_settings(cli.service_config.as_deref())?;
+    let socket = match &cli.command {
+        Operation::Status {
+            socket: Some(socket),
+            ..
+        } => socket.clone(),
+        _ => settings.socket.clone().unwrap_or_else(default_socket),
+    };
+    if !socket.is_absolute() || socket.components().any(|part| part == Component::ParentDir) {
+        return Ok(None);
+    }
+    let poller = Poller {
+        settings,
+        socket,
+        selection: Selection {
+            workspace: cli.workspace.clone(),
+            cwd: Some(cli.cwd()?),
+        },
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(poller.page())
+}
+
 fn default_socket() -> PathBuf {
+    if config::hermetic() {
+        return PathBuf::from("/nonexistent/agent-memory-hermetic/memory.sock");
+    }
     env::var_os("XDG_RUNTIME_DIR")
         .map_or_else(
             || {
@@ -686,6 +934,10 @@ type Job = (Request, Reply);
 struct WorkspaceState {
     last: Mutex<String>,
     build: build::Progress,
+    /// Refresh outcomes recorded, successes and failures, since the workspace was served.
+    settled: AtomicU64,
+    /// Whether the latest outcome was a failure.
+    failed: AtomicBool,
 }
 
 impl WorkspaceState {
@@ -693,27 +945,64 @@ impl WorkspaceState {
         Self {
             last: Mutex::new("awaiting source check".into()),
             build: build::Progress::default(),
+            settled: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
         }
     }
 
     /// Record the outcome of the latest refresh.
     fn set(&self, text: String) {
+        self.record(text, false);
+    }
+
+    /// Record a refresh that failed. The text is already redacted and bounded.
+    fn fail(&self, text: String) {
+        self.record(text, true);
+    }
+
+    fn record(&self, text: String, failed: bool) {
         if let Ok(mut last) = self.last.lock() {
             *last = text;
         }
+        self.failed.store(failed, Ordering::Release);
+        self.settled.fetch_add(1, Ordering::Release);
+    }
+
+    fn last(&self) -> String {
+        self.last
+            .lock()
+            .map(|last| last.clone())
+            .unwrap_or_default()
     }
 
     /// One status line: the running build's phase and counts, then the last outcome.
     fn describe(&self) -> String {
-        let last = self
-            .last
-            .lock()
-            .map(|last| last.clone())
-            .unwrap_or_default();
+        let last = self.last();
         match self.build.describe() {
             Some(running) => format!("building: {running}; last result: {last}"),
             None => last,
         }
+    }
+
+    /// The structured progress reading, including the latest outcome.
+    fn snapshot(&self) -> progress::Snapshot {
+        // Read the outcome first: a build that settles between the reads then shows as
+        // still running, never as finished without its outcome.
+        let settled = self.settled.load(Ordering::Acquire);
+        let failed = self.failed.load(Ordering::Acquire);
+        let last = self.last();
+        progress::Snapshot {
+            settled,
+            failed,
+            last,
+            ..self.build.snapshot()
+        }
+    }
+
+    /// The text after "Service " on a status page: the 0.7.0 line, then the structured
+    /// `Progress {json}` line the CLI follows.
+    fn describe_with_progress(&self) -> String {
+        format!("{}\n{}", self.describe(), self.snapshot().line())
     }
 
     /// True while a build is running.
@@ -963,7 +1252,7 @@ fn read_worker(
         let mut job = Some((request, reply));
         while let Some((request, reply)) = job.take() {
             if !reply.is_closed() {
-                let state = refresh.describe();
+                let state = refresh.describe_with_progress();
                 let page = (|| {
                     let tx = conn.unchecked_transaction()?;
                     // Reading the publication identity pins the SQLite snapshot used below.
@@ -1035,7 +1324,7 @@ fn unbuilt_status(target: &Target, state: &WorkspaceState) -> Result<Page> {
         format!(
             "Workspace {}\nService {}\nNo completed build yet.\n",
             target.workspace.name,
-            state.describe()
+            state.describe_with_progress()
         ),
         None,
     )
@@ -1073,14 +1362,14 @@ async fn refresh_worker(
                     "workspace {} refresh failed: {error:#}",
                     target.workspace.name
                 );
-                status.set(failure(&target, &error));
+                status.fail(failure(&target, &error));
             }
             Err(error) => {
                 eprintln!(
                     "workspace {} refresh worker stopped: {error}",
                     target.workspace.name
                 );
-                status.set("refresh worker failed".into());
+                status.fail("refresh worker failed".into());
             }
         }
     }
@@ -1139,7 +1428,7 @@ fn refresh(target: &Target, forced: bool, progress: &build::Progress) -> Result<
             return Ok(None);
         }
     }
-    progress.start();
+    progress.start(client.is_some());
     let _running = Running(progress);
     let report = build::build(
         &target.workspace,
@@ -1222,6 +1511,28 @@ async fn listen(
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let (listener, _socket) = Socket::bind(socket, settings)?;
+    eprintln!(
+        "agent-memory {} resident listening on {}\nWorkspaces: {} configured, {} registered; \
+         source check every {} s; project registration {}",
+        env!("CARGO_PKG_VERSION"),
+        socket.display(),
+        workspaces.len(),
+        registered.len(),
+        seconds,
+        if settings.register_roots.is_empty() {
+            "off".to_owned()
+        } else {
+            format!(
+                "allowed under {}",
+                settings
+                    .register_roots
+                    .iter()
+                    .map(|root| root.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    );
     let access = Arc::new(Ingress {
         owner: uid,
         allowed_uids: settings.allowed_uids.clone(),
@@ -1498,7 +1809,7 @@ impl Registrar {
         Ok(Page {
             text: format!(
                 "{verb} workspace {} at {}.\n{}{build} runs in the background. Follow it with \
-                 `agent-memory status` inside the project or the memory_status tool.\n",
+                 `agent-memory status --follow` inside the project or the memory_status tool.\n",
                 report.name,
                 root.display(),
                 describe_registration(&report, &target),
@@ -2116,6 +2427,45 @@ pub(super) fn paginate(text: String, cursor: Option<&str>) -> Result<Page> {
 
 #[cfg(test)]
 mod tests {
+    use super::WorkspaceState;
+
+    /// Status text keeps the 0.7.0 `Service` line and adds one parseable progress line that
+    /// records the latest outcome.
+    #[test]
+    fn status_text_adds_a_progress_line() {
+        let state = WorkspaceState::new();
+        let idle = state.describe_with_progress();
+        assert!(
+            idle.starts_with("awaiting source check\nProgress {"),
+            "{idle}"
+        );
+        state.build.start(false);
+        let running = state.describe_with_progress();
+        let (legacy, line) = running.split_once('\n').unwrap_or_default();
+        assert!(
+            legacy.starts_with("building: checking sources, "),
+            "{legacy}"
+        );
+        assert!(
+            legacy.ends_with("last result: awaiting source check"),
+            "{legacy}"
+        );
+        let snapshot = crate::progress::Snapshot::find(line);
+        assert!(snapshot.is_some_and(|s| s.running && s.phase == "check" && s.settled == 0));
+        state.build.finish();
+        state.fail("first build failed, retrying at the next source check: boom".into());
+        let failed = crate::progress::Snapshot::find(&state.describe_with_progress());
+        assert!(
+            failed.is_some_and(|s| !s.running
+                && s.failed
+                && s.settled == 1
+                && s.last.ends_with("boom"))
+        );
+        state.set("full refresh, 3 chunks".into());
+        let ok = state.snapshot();
+        assert!(!ok.failed && ok.settled == 2 && ok.last == "full refresh, 3 chunks");
+    }
+
     use super::*;
 
     /// Continuations bind the exact response and retain every byte of multibyte source.

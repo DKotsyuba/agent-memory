@@ -13,6 +13,40 @@ use rusqlite::Connection;
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-memory");
 
+/// The binary under test, isolated from the installed service: it reads no system config
+/// and its default socket is unreachable, so a test can only reach a resident it started.
+fn memory_bin() -> Command {
+    let mut command = Command::new(BIN);
+    command
+        .env("AGENT_MEMORY_HERMETIC", "1")
+        .env_remove("AGENT_MEMORY_CONFIG");
+    command
+}
+
+/// Without a socket or service config the CLI reaches nothing outside the test: `init`
+/// stays local and resident commands report that no resident runs.
+#[test]
+fn tests_cannot_reach_the_installed_service() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("project");
+    fs::create_dir(&root)?;
+    git(&root, &["init", "-q", "-b", "main"])?;
+    let init = execute(memory_bin().current_dir(&root).arg("init"))?;
+    let text = String::from_utf8_lossy(&init.stdout);
+    assert!(text.contains("Workspace config:"), "{text}");
+    assert!(!text.contains("Registered"), "{text}");
+    let refresh = memory_bin().current_dir(&root).arg("refresh").output()?;
+    assert!(!refresh.status.success());
+    let message = String::from_utf8_lossy(&refresh.stderr);
+    assert!(
+        message.contains("/nonexistent/agent-memory-hermetic/memory.sock")
+            || message.contains("resident"),
+        "{message}"
+    );
+    assert!(!message.contains("/run/agent-memory"), "{message}");
+    Ok(())
+}
+
 /// Capture the output of one command and return useful diagnostics for fixture failures.
 fn execute(command: &mut Command) -> Result<Output> {
     let output = command.output()?;
@@ -74,7 +108,13 @@ fn cli_uses_committed_workspace_sources() -> Result<()> {
     git(&linked, &["commit", "-m", "Add worktree fixture"])?;
     fs::write(root.join("docs/usage.md"), "dirtyreplacement")?;
 
-    execute(Command::new(BIN).current_dir(&root).arg("init"))?;
+    execute(
+        memory_bin()
+            .current_dir(&root)
+            .arg("--service-config")
+            .arg(&service)
+            .arg("init"),
+    )?;
     git(&root, &["check-ignore", "-q", ".agent-memory/config.toml"])?;
     assert!(!root.join(".gitignore").exists());
     let state = root.join(".agent-memory");
@@ -83,22 +123,64 @@ fn cli_uses_committed_workspace_sources() -> Result<()> {
         .replace("path = \".\"", "path = \".\"\nworktrees = [\"../linked\"]");
     fs::write(&file, config)?;
     let memory = || {
-        let mut command = Command::new(BIN);
+        let mut command = memory_bin();
         command
             .current_dir(root.join("docs"))
             .args(["--workspace", "family", "--service-config"])
             .arg(&service);
         command
     };
-    let output = execute(memory().args(["build", "--bm25"]))?;
+    // Text is the default; `--json` is the stable machine format.
+    let human = String::from_utf8(execute(memory().args(["build", "--bm25"]))?.stdout)?;
+    let squashed = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        squashed(&human).starts_with("Workspace family Result Built full index in "),
+        "{human}"
+    );
+    assert!(!human.contains('{'), "{human}");
+    let output = execute(memory().args(["--json", "build", "--bm25"]))?;
     let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     let unchanged: serde_json::Value =
-        serde_json::from_slice(&execute(memory().args(["build", "--bm25"]))?.stdout)?;
+        serde_json::from_slice(&execute(memory().args(["--json", "build", "--bm25"]))?.stdout)?;
     assert_eq!(unchanged["mode"], "unchanged");
     assert_eq!(
         report["revisions"]["family"].as_array().map(Vec::len),
         Some(2)
     );
+    // `status` and `status --json` describe the same build.
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&execute(memory().args(["--json", "status"]))?.stdout)?;
+    assert_eq!(status_json["chunks"], report["chunks"]);
+    assert!(
+        status_json["database_bytes"]
+            .as_u64()
+            .is_some_and(|size| size > 0)
+    );
+    let status_text = String::from_utf8(execute(memory().arg("status"))?.stdout)?;
+    let chunks = status_json["chunks"].as_u64().unwrap_or(0).to_string();
+    let status_squashed = squashed(&status_text);
+    assert!(
+        status_squashed.starts_with("Workspace family State ready Last build "),
+        "{status_text}"
+    );
+    assert!(
+        status_squashed.contains("Embeddings off (lexical search only)"),
+        "{status_text}"
+    );
+    assert!(
+        status_squashed.contains(&format!("Contents {chunks} chunks")),
+        "{status_text}"
+    );
+    assert!(!status_text.contains('{'), "{status_text}");
+    let stats_json: serde_json::Value =
+        serde_json::from_slice(&execute(memory().args(["--json", "graph-stats"]))?.stdout)?;
+    let stats_text = String::from_utf8(execute(memory().arg("graph-stats"))?.stdout)?;
+    assert!(stats_json["nodes"]["file"].as_u64().is_some_and(|n| n > 0));
+    assert!(
+        stats_text.starts_with("Nodes by kind\n  name"),
+        "{stats_text}"
+    );
+    assert!(!stats_text.contains('{'), "{stats_text}");
     let db = Connection::open_with_flags(
         state.join("index.sqlite"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -156,7 +238,7 @@ fn answer_page_attaches_definitions_and_facets() -> Result<()> {
     git(&root, &["commit", "-m", "Add stall fixture"])?;
     git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
     let memory = || {
-        let mut command = Command::new(BIN);
+        let mut command = memory_bin();
         command
             .current_dir(&root)
             .arg("--service-config")
@@ -691,7 +773,7 @@ fn mcp_evidence_honors_budgets_ranges_and_typed_errors() -> Result<()> {
     git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
 
     let memory = || {
-        let mut command = Command::new(BIN);
+        let mut command = memory_bin();
         command
             .current_dir(&root)
             .arg("--service-config")
@@ -936,7 +1018,7 @@ fn init_registers_projects_with_the_resident() -> Result<()> {
         ),
     )?;
     let memory = |cwd: &Path| {
-        let mut command = Command::new(BIN);
+        let mut command = memory_bin();
         command
             .current_dir(cwd)
             .arg("--service-config")
@@ -1004,7 +1086,43 @@ fn init_registers_projects_with_the_resident() -> Result<()> {
         "{registered}"
     );
     assert!(registered.contains("Embeddings: off"), "{registered}");
+    // Without a terminal, `init` follows the first build with plain lines and a summary.
+    assert!(
+        registered.contains("Follow it with `agent-memory status --follow`"),
+        "{registered}"
+    );
+    assert!(
+        !registered.contains('\x1b') && !registered.contains('\r'),
+        "{registered:?}"
+    );
+    let progress_lines: Vec<_> = registered.lines().filter(|l| l.contains("%  ")).collect();
+    assert!(
+        progress_lines.iter().all(|l| l
+            .split('%')
+            .next()
+            .is_some_and(|n| n.trim().parse::<u8>().is_ok())),
+        "{registered}"
+    );
+    let summary = registered
+        .lines()
+        .find(|line| line.starts_with("Done: "))
+        .unwrap_or_default();
+    assert!(
+        summary.contains(" chunks from ") && summary.contains(" files in "),
+        "{registered}"
+    );
     let page = built("refresh")?;
+    // The socket page carries one structured line next to the 0.7.0 text.
+    let line = page
+        .lines()
+        .find_map(|line| line.strip_prefix("Progress "))
+        .unwrap_or_default();
+    let reading: Value = serde_json::from_str(line)?;
+    assert_eq!(reading["v"], 1, "{page}");
+    assert_eq!(reading["running"], false, "{page}");
+    assert_eq!(reading["failed"], false, "{page}");
+    assert_eq!(reading["settled"], 1, "{page}");
+    assert!(page.contains("Service "), "{page}");
     assert!(page.starts_with("Workspace app\n"), "{page}");
     git(&platform, &["check-ignore", "-q", ".agent-memory/x"])?;
     git(&docs, &["check-ignore", "-q", ".agent-memory/x"])?;
@@ -1052,6 +1170,40 @@ fn init_registers_projects_with_the_resident() -> Result<()> {
         "{nested:?}"
     );
 
+    // `--no-follow` registers and returns without waiting for the build.
+    let lazy = projects.join("lazy");
+    fs::create_dir_all(&lazy)?;
+    fs::write(lazy.join("README.md"), "# Lazy\nlazynotes\n")?;
+    git(&lazy, &["init", "-q", "-b", "main"])?;
+    git(&lazy, &["add", "."])?;
+    git(&lazy, &["commit", "-q", "-m", "Add lazy"])?;
+    let quick = text(execute(
+        memory(&lazy)
+            .args(["init", "--no-follow", "--socket"])
+            .arg(&socket),
+    )?);
+    assert!(quick.contains("Registered workspace lazy"), "{quick}");
+    assert!(
+        !quick.contains("Done: ") && !quick.contains("%  "),
+        "{quick}"
+    );
+    // `status --follow` on a settled workspace prints the usual status page.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let idle = loop {
+        let page = text(execute(
+            memory(&lazy)
+                .args(["status", "--follow", "--socket"])
+                .arg(&socket),
+        )?);
+        if page.contains("\"chunks\"") {
+            break page;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "lazy build did not finish: {page}"
+        );
+    };
+    assert!(!idle.contains("Progress {"), "{idle}");
     // A failing first build is reported with its cause and leaves reads unavailable.
     let broken = projects.join("broken");
     let member = broken.join("member");
@@ -1073,7 +1225,17 @@ fn init_registers_projects_with_the_resident() -> Result<()> {
         broken.join(".agent-memory/config.toml"),
         fs::Permissions::from_mode(0o600),
     )?;
-    execute(memory(&broken).args(["init", "--socket"]).arg(&socket))?;
+    let failed = memory(&broken)
+        .args(["init", "--socket"])
+        .arg(&socket)
+        .output()?;
+    assert!(!failed.status.success(), "{failed:?}");
+    let message = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        message.contains("build failed: first build failed"),
+        "{message}"
+    );
+    assert!(message.contains("resolve base origin/gone"), "{message}");
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let page = status(&member)?["result"]["text"]
@@ -1173,5 +1335,194 @@ fn init_registers_projects_with_the_resident() -> Result<()> {
         fs::read_to_string(base.join(".agent-memory/config.toml"))?.contains("embeddings = false")
     );
     drop(server);
+    Ok(())
+}
+
+/// `search`, `show`, `trace` and `pack` run by a caller who cannot read `.agent-memory`
+/// (another user's private index) go through the resident socket, with the caller's
+/// options carried in the request and every page printed.
+#[test]
+fn read_commands_route_through_the_resident_when_the_index_is_private() -> Result<()> {
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+    };
+
+    /// Restores the project's state directory so the temp dir can be removed.
+    struct Unlock(std::path::PathBuf);
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let project = base.join("project");
+    fs::create_dir(&project)?;
+    git(&project, &["init", "-q", "-b", "main"])?;
+    let socket_dir = base.join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    let service = base.join("service.toml");
+    fs::write(
+        &service,
+        format!(
+            "[service]\nsocket = {:?}\n",
+            socket.to_str().unwrap_or_default()
+        ),
+    )?;
+    let memory = || {
+        let mut command = memory_bin();
+        command
+            .current_dir(&project)
+            .arg("--service-config")
+            .arg(&service);
+        command
+    };
+    execute(memory().arg("init"))?;
+    // The index is private: the caller cannot even look inside the state directory.
+    let state = project.join(".agent-memory");
+    let _unlock = Unlock(state.clone());
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o000))?;
+    let direct = memory().args(["build", "--bm25"]).output()?;
+    assert!(!direct.status.success());
+    assert!(
+        String::from_utf8_lossy(&direct.stderr).contains("private to another user"),
+        "{direct:?}"
+    );
+
+    let listener = UnixListener::bind(&socket)?;
+    let resident = std::thread::spawn(move || -> Result<Vec<Value>> {
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            let (stream, _) = listener.accept()?;
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line)?;
+            let request: Value = serde_json::from_str(&line)?;
+            let (text, cursor) = match (request["method"].as_str(), request["cursor"].as_str()) {
+                (Some("show"), None) => ("shown page one\n", Some("p2")),
+                (Some("show"), Some(_)) => ("shown page two\n", None),
+                (Some("pack"), _) => ("packed evidence\n", Some("c2")),
+                (Some(method), _) => (
+                    if method == "search" {
+                        "found evidence\n"
+                    } else {
+                        "traced path\n"
+                    },
+                    None,
+                ),
+                _ => ("?", None),
+            };
+            seen.push(request);
+            let mut stream = stream;
+            writeln!(
+                stream,
+                "{}",
+                json!({"version":1,"result":{"text":text,"cursor":cursor}})
+            )?;
+        }
+        Ok(seen)
+    });
+    let run = |args: &[&str]| -> Result<String> {
+        Ok(String::from_utf8(execute(memory().args(args))?.stdout)?)
+    };
+    assert_eq!(
+        run(&[
+            "search",
+            "-k",
+            "3",
+            "ledger proof",
+            "--facet",
+            "notice body"
+        ])?,
+        "found evidence\n"
+    );
+    assert_eq!(
+        run(&["show", "--full", "app@main:a.rs:1-3"])?,
+        "shown page one\nshown page two\n"
+    );
+    assert_eq!(
+        run(&["trace", "--depth", "2", "app@main:a.rs:1-3"])?,
+        "traced path\n"
+    );
+    let packed = run(&[
+        "pack",
+        "--query",
+        "q",
+        "--budget",
+        "4096",
+        "app@main:a.rs:1-3",
+    ])?;
+    assert_eq!(packed, "packed evidence\n\nNext cursor c2\n");
+    let seen = resident
+        .join()
+        .map_err(|_| anyhow::anyhow!("fake resident panicked"))??;
+    assert_eq!(seen[0]["method"], "search");
+    assert_eq!(seen[0]["arguments"]["query"], "ledger proof");
+    assert_eq!(seen[0]["arguments"]["k"], 3);
+    assert_eq!(seen[0]["arguments"]["graph"], true);
+    assert_eq!(seen[0]["arguments"]["facets"][0]["query"], "notice body");
+    assert_eq!(seen[1]["arguments"]["reference"], "app@main:a.rs:1-3");
+    assert_eq!(seen[1]["arguments"]["full"], true);
+    assert_eq!(seen[3]["arguments"]["depth"], 2);
+    assert_eq!(seen[2]["cursor"], "p2");
+    assert_eq!(seen[4]["arguments"]["budget"], 4096);
+    assert_eq!(
+        seen[4]["selection"]["cwd"],
+        project.to_str().unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// Golden text of a plain CLI search: ranked refs with previews and a next step, ending in a
+/// newline. Graph output is excluded because it names commit hashes.
+#[test]
+fn search_text_matches_the_golden_page() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("ledger");
+    fs::create_dir_all(root.join("docs"))?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("docs/ledger.md"),
+        "# Ledger guide\n\nThe ledgerproof sentinel explains how a ledger entry is verified.\n",
+    )?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "/// Verifies a ledger entry against its ledgerproof.\npub fn verify_ledger(entry: u32) -> bool {\n    entry > 0\n}\n",
+    )?;
+    git(&root, &["init", "-q", "-b", "main"])?;
+    git(&root, &["add", "."])?;
+    git(&root, &["commit", "-q", "-m", "Add ledger fixture"])?;
+    git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    let service = temp.path().join("service.toml");
+    fs::write(&service, "")?;
+    let memory = || {
+        let mut command = memory_bin();
+        command
+            .current_dir(&root)
+            .arg("--service-config")
+            .arg(&service);
+        command
+    };
+    execute(memory().arg("init"))?;
+    execute(memory().args(["build", "--bm25"]))?;
+    let page = String::from_utf8(
+        execute(memory().args(["search", "--bm25", "--no-graph", "ledgerproof"]))?.stdout,
+    )?;
+    let golden = "\
+1. [production] ledger@origin/main:src/lib.rs:1-1
+   /// Verifies a ledger entry against its ledgerproof.
+2. [doc] ledger@origin/main:docs/ledger.md:1-3
+   # Ledger guide
+   The ledgerproof sentinel explains how a ledger entry is verified.
+3. [production] ledger@origin/main:src/lib.rs:1-4
+   /// Verifies a ledger entry against its ledgerproof.
+   pub fn verify_ledger(entry: u32) -> bool {
+Next: show ⟨ledger@origin/main:src/lib.rs:1-1⟩ --query QUESTION
+";
+    assert_eq!(page, golden);
     Ok(())
 }

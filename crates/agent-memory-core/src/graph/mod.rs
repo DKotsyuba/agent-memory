@@ -13,7 +13,8 @@ pub use chains::{
     proof_sites, supported_hop, trace,
 };
 pub use index::{
-    ChunkLinks, index, index_with_protocols, index_with_ready_chunks, project_history,
+    ChunkLinks, IndexStage, index, index_with_progress, index_with_protocols,
+    index_with_ready_chunks, project_history,
 };
 pub use pack::{
     EvidencePage, EvidenceSource, Excerpt, PackCursorError, PackOptions, evidence_pack,

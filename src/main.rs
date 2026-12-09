@@ -3,8 +3,11 @@
 mod build;
 mod config;
 mod eval;
+mod follow;
 mod history_cache;
+mod human;
 mod presentation;
+mod progress;
 mod registration;
 mod registry;
 mod resident;
@@ -45,6 +48,10 @@ struct Cli {
     /// Service-level TOML defaults. Overrides AGENT_MEMORY_CONFIG.
     #[arg(long, global = true)]
     service_config: Option<PathBuf>,
+    /// Print machine-readable JSON instead of text, for `build`, `status`, `graph-stats` and
+    /// `eval`. The JSON is the stable interface for scripts; the text may change between versions.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Operation,
 }
@@ -75,6 +82,10 @@ enum Operation {
         /// Override the configured socket path.
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Return as soon as the project is registered instead of following the first build
+        /// (a progress bar on a terminal, plain lines otherwise) until it finishes.
+        #[arg(long)]
+        no_follow: bool,
     },
     /// Stop the resident service from serving a registered project.
     Unregister {
@@ -206,8 +217,17 @@ enum Operation {
     },
     /// Show workspace coverage, snapshot revisions and on-disk index size. A workspace whose
     /// state only the resident service can read reports through the resident, including the
-    /// progress of a running build.
-    Status,
+    /// progress of a running build. With `--follow`, a running build is followed until it
+    /// finishes: one redrawn progress bar on a terminal, plain lines otherwise. Ctrl-C stops
+    /// following only; the build continues in the resident.
+    Status {
+        /// Follow the running build to completion. Exits 1 when the build fails.
+        #[arg(short = 'f', long)]
+        follow: bool,
+        /// Override the configured socket path when asking the resident.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
 }
 
 /// Timed response for one input line, excluding stdout and session initialization.
@@ -236,6 +256,7 @@ fn main() -> ExitCode {
             | Operation::Refresh { .. }
             | Operation::Init { .. }
             | Operation::Unregister { .. }
+            | Operation::Status { follow: true, .. }
     ) {
         resident::run(cli)
     } else {
@@ -246,10 +267,18 @@ fn main() -> ExitCode {
         Err(error)
             if error
                 .downcast_ref::<io::Error>()
-                .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe) =>
+                .map(io::Error::kind)
+                .or_else(|| {
+                    error
+                        .downcast_ref::<serde_json::Error>()
+                        .and_then(serde_json::Error::io_error_kind)
+                })
+                == Some(io::ErrorKind::BrokenPipe) =>
         {
             ExitCode::SUCCESS
         }
+        // Following was stopped with Ctrl-C; the resume hint is already printed.
+        Err(error) if error.downcast_ref::<follow::Interrupted>().is_some() => ExitCode::from(130),
         Err(error) => {
             eprintln!("{error:#}");
             ExitCode::FAILURE
@@ -262,7 +291,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
     let root = cli.root.as_deref();
     let index = cli.index_dir.as_deref();
     let name = cli.workspace.as_deref();
-    if matches!(cli.command, Operation::Status) {
+    if matches!(cli.command, Operation::Status { .. }) {
         let local = (|| -> Result<_> {
             let workspace = config::discover(root, index, name)?;
             let conn = store::readable(&workspace.db)?;
@@ -270,22 +299,70 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             Ok((report, fs::metadata(&workspace.db)?.len()))
         })();
         match local {
-            Ok((report, size)) => write_report(out, serde_json::from_str(&report)?, size)?,
+            Ok((report, size)) if cli.json => {
+                write_report(out, serde_json::from_str(&report)?, size)?
+            }
+            Ok((report, size)) => {
+                let report: serde_json::Value = serde_json::from_str(&report)?;
+                let name = report["workspace"]
+                    .as_str()
+                    .unwrap_or("workspace")
+                    .to_owned();
+                out.write_all(
+                    human::status(
+                        &name,
+                        Some((&report, size)),
+                        &human::Service {
+                            line: None,
+                            progress: None,
+                        },
+                        now_unix(),
+                        &chrono::Local,
+                    )
+                    .as_bytes(),
+                )?;
+            }
             Err(error) if index.is_none() => match resident::status(&cli)
                 .with_context(|| format!("{error:#}; resident status failed"))?
             {
-                Some(page) => out.write_all(page.as_bytes())?,
+                Some(page) if cli.json => out.write_all(progress::strip(&page).as_bytes())?,
+                Some(page) => {
+                    out.write_all(human::status_page(&page, now_unix(), &chrono::Local).as_bytes())?
+                }
                 None => return Err(error),
             },
             Err(error) => return Err(error),
         }
         return Ok(());
     }
-    let workspace = config::discover(root, index, name)?;
+    let workspace = match config::discover(root, index, name) {
+        Ok(workspace) => workspace,
+        Err(error)
+            if index.is_none()
+                && error.downcast_ref::<config::PrivateState>().is_some()
+                && resident_read(&cli.command) =>
+        {
+            return resident::read(&cli, out);
+        }
+        Err(error) => return Err(error),
+    };
+    // A readable config over an index only the service can read is served by the resident.
+    if index.is_none()
+        && resident_read(&cli.command)
+        && fs::File::open(&workspace.db)
+            .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+    {
+        return resident::read(&cli, out);
+    }
     if matches!(cli.command, Operation::GraphStats) {
         let conn = store::readable(&workspace.db)?;
-        serde_json::to_writer_pretty(&mut *out, &graph::stats(&conn)?)?;
-        writeln!(out)?;
+        let stats = graph::stats(&conn)?;
+        if cli.json {
+            serde_json::to_writer_pretty(&mut *out, &stats)?;
+            writeln!(out)?;
+        } else {
+            out.write_all(human::graph_stats(&stats).as_bytes())?;
+        }
         return Ok(());
     }
     if let Operation::Forget { id, pool } = &cli.command {
@@ -339,11 +416,14 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 false,
                 None,
             )?;
-            write_report(
-                out,
-                serde_json::to_value(report)?,
-                fs::metadata(&workspace.db)?.len(),
-            )?;
+            let size = fs::metadata(&workspace.db)?.len();
+            if cli.json {
+                write_report(out, serde_json::to_value(report)?, size)?;
+            } else {
+                out.write_all(
+                    human::build(&serde_json::to_value(report)?, size, &chrono::Local).as_bytes(),
+                )?;
+            }
         }
         Operation::Search {
             query,
@@ -417,7 +497,11 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                     )?;
                     out.write_all(page.as_bytes())?;
                 } else {
-                    out.write_all(presentation::search(&result, false)?.as_bytes())?;
+                    let page = presentation::search(&result, false)?;
+                    out.write_all(page.as_bytes())?;
+                    if !page.is_empty() && !page.ends_with('\n') {
+                        writeln!(out)?;
+                    }
                 }
             }
         }
@@ -427,7 +511,14 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 &redactor,
                 bm25 || !workspace.embeddings,
             );
-            eval::run(out, &workspace, &redactor, client.as_deref(), &dataset)?;
+            eval::run(
+                out,
+                &workspace,
+                &redactor,
+                client.as_deref(),
+                &dataset,
+                cli.json,
+            )?;
         }
         Operation::ImportPrototype { database } => {
             let count = registry::import_prototype(&workspace, &database, &redactor)?;
@@ -488,7 +579,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
         }
         Operation::Init { .. }
         | Operation::Unregister { .. }
-        | Operation::Status
+        | Operation::Status { .. }
         | Operation::GraphStats
         | Operation::Forget { .. }
         | Operation::Serve { .. }
@@ -1159,6 +1250,24 @@ fn json_line(out: &mut impl Write, payload: &impl Serialize) -> Result<()> {
 }
 
 /// Print the committed build summary and actual database size.
+/// Commands the resident can answer when the index is not readable by the caller.
+fn resident_read(command: &Operation) -> bool {
+    matches!(
+        command,
+        Operation::Search { stdin: false, .. }
+            | Operation::Show { .. }
+            | Operation::Trace { .. }
+            | Operation::Pack { .. }
+    )
+}
+
+/// Seconds since the Unix epoch.
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
 fn write_report(out: &mut impl Write, mut report: serde_json::Value, size: u64) -> Result<()> {
     report["database_bytes"] = serde_json::Value::from(size);
     serde_json::to_writer_pretty(&mut *out, &report)?;

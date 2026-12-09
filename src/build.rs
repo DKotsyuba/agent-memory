@@ -6,7 +6,7 @@ use std::{
     io::{BufReader, BufWriter, Seek, Write},
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -16,7 +16,10 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::Workspace;
+use crate::{
+    config::Workspace,
+    progress::{self, Phase},
+};
 use agent_memory_core::{
     archive::{self, RecordSource, RecordState},
     embedding::{Embedder, Fingerprint, Provider},
@@ -39,6 +42,9 @@ pub(crate) struct BuildReport {
     pub built_at_unix: u64,
     pub seconds: f64,
     pub chunks: usize,
+    /// Source files in the snapshot; 0 in reports written before 0.7.1.
+    #[serde(default)]
+    pub files: usize,
     pub sources: BTreeMap<String, usize>,
     pub revisions: BTreeMap<String, Vec<String>>,
     /// Base aliases of members whose base is not `origin/main`, displayed in their refs.
@@ -67,45 +73,98 @@ pub(crate) struct BuildReport {
     pub estimated_embedding_usd: Option<f64>,
 }
 
+/// The running build's current phase and clocks.
+struct Live {
+    started: Instant,
+    phase: Phase,
+    phase_started: Instant,
+    /// Whether the build plans to embed; selects the percent bands.
+    embedding: bool,
+}
+
 /// Live state of a running build, shared with the resident's status page.
 #[derive(Default)]
 pub(crate) struct Progress {
-    phase: Mutex<Option<(Instant, &'static str)>>,
+    live: Mutex<Option<Live>>,
+    files_total: AtomicUsize,
+    files_done: AtomicUsize,
     chunks: AtomicUsize,
     to_embed: AtomicUsize,
     embedded: AtomicUsize,
+    /// Highest percent shown for the current build, so the bar never moves back.
+    high: AtomicU8,
 }
 
 impl Progress {
-    /// Begin a build: reset counters and record the start time.
-    pub(crate) fn start(&self) {
-        self.chunks.store(0, Ordering::Relaxed);
-        self.to_embed.store(0, Ordering::Relaxed);
-        self.embedded.store(0, Ordering::Relaxed);
-        if let Ok(mut phase) = self.phase.lock() {
-            *phase = Some((Instant::now(), "checking sources"));
+    /// Begin a build: reset counters and record the start time. `embedding` selects the
+    /// percent bands for a build that expects to embed chunks.
+    pub(crate) fn start(&self, embedding: bool) {
+        for counter in [
+            &self.files_total,
+            &self.files_done,
+            &self.chunks,
+            &self.to_embed,
+            &self.embedded,
+        ] {
+            counter.store(0, Ordering::Relaxed);
+        }
+        self.high.store(0, Ordering::Relaxed);
+        if let Ok(mut live) = self.live.lock() {
+            let now = Instant::now();
+            *live = Some(Live {
+                started: now,
+                phase: Phase::Check,
+                phase_started: now,
+                embedding,
+            });
         }
     }
 
-    /// Name the current phase of a running build.
-    fn phase(&self, name: &'static str) {
-        if let Ok(mut phase) = self.phase.lock()
-            && let Some((_, current)) = phase.as_mut()
+    /// Enter `next` unless the build is already at or past it.
+    fn phase(&self, next: Phase) {
+        if let Ok(mut live) = self.live.lock()
+            && let Some(live) = live.as_mut()
+            && next > live.phase
         {
-            *current = name;
+            live.phase = next;
+            live.phase_started = Instant::now();
+        }
+    }
+
+    /// Record the number of source files this build will process.
+    fn files(&self, total: usize) {
+        self.files_total.store(total, Ordering::Relaxed);
+        self.files_done.store(0, Ordering::Relaxed);
+    }
+
+    /// Record a per-file stage's finished count, entering that stage's phase.
+    fn files_finished(&self, stage: graph::IndexStage, done: usize) {
+        self.phase(match stage {
+            graph::IndexStage::Parse => Phase::Parse,
+            graph::IndexStage::Declare => Phase::Graph,
+        });
+        // Parse completions race across threads: keep the largest count.
+        if stage == graph::IndexStage::Declare {
+            self.files_done.store(done, Ordering::Relaxed);
+        } else {
+            self.files_done.fetch_max(done, Ordering::Relaxed);
         }
     }
 
     /// Mark the build as no longer running.
     pub(crate) fn finish(&self) {
-        if let Ok(mut phase) = self.phase.lock() {
-            *phase = None;
+        if let Ok(mut live) = self.live.lock() {
+            *live = None;
         }
     }
 
     /// One line describing a running build, or `None` when idle.
     pub(crate) fn describe(&self) -> Option<String> {
-        let (started, phase) = (*self.phase.lock().ok()?)?;
+        let (started, phase) = {
+            let live = self.live.lock().ok()?;
+            let live = live.as_ref()?;
+            (live.started, live.phase.legacy())
+        };
         let mut text = format!("{phase}, {:.0} s elapsed", started.elapsed().as_secs_f64());
         let chunks = self.chunks.load(Ordering::Relaxed);
         if chunks > 0 {
@@ -119,6 +178,55 @@ impl Progress {
             ));
         }
         Some(text)
+    }
+
+    /// The structured reading for the status page. Idle builds report `running: false`.
+    /// The percent is the weighted overall percent, held monotonic for the build.
+    pub(crate) fn snapshot(&self) -> progress::Snapshot {
+        let live = self.live.lock().ok().and_then(|live| {
+            live.as_ref()
+                .map(|live| (live.started, live.phase, live.phase_started, live.embedding))
+        });
+        let Some((started, phase, phase_started, embedding)) = live else {
+            return progress::Snapshot {
+                v: 1,
+                phase: "idle".into(),
+                ..progress::Snapshot::default()
+            };
+        };
+        let files_total = self.files_total.load(Ordering::Relaxed) as u64;
+        let files_done = self.files_done.load(Ordering::Relaxed) as u64;
+        let inputs_total = self.to_embed.load(Ordering::Relaxed) as u64;
+        let inputs_done = self.embedded.load(Ordering::Relaxed) as u64;
+        let (done, total) = match phase {
+            Phase::Parse | Phase::Graph => (files_done, files_total),
+            Phase::Embed => (inputs_done, inputs_total),
+            _ => (0, 0),
+        };
+        let now = progress::percent(embedding, phase, done, total);
+        let percent = self.high.fetch_max(now, Ordering::Relaxed).max(now);
+        progress::Snapshot {
+            v: 1,
+            running: true,
+            phase: phase.name().into(),
+            percent,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            // Per-file work is over once embedding starts.
+            files_done: if phase >= Phase::Embed {
+                files_total
+            } else {
+                files_done
+            },
+            files_total,
+            chunks: self.chunks.load(Ordering::Relaxed) as u64,
+            inputs_done,
+            inputs_total,
+            eta_ms: (phase == Phase::Embed)
+                .then(|| progress::eta(inputs_done, inputs_total, phase_started.elapsed()))
+                .flatten()
+                .map(|eta| eta.as_millis() as u64),
+            ..progress::Snapshot::default()
+        }
     }
 }
 
@@ -134,9 +242,9 @@ pub(crate) fn build(
     progress: Option<&Progress>,
 ) -> Result<BuildReport> {
     let start = Instant::now();
-    let phase_name = |name| {
+    let phase_name = |phase| {
         if let Some(progress) = progress {
-            progress.phase(name);
+            progress.phase(phase);
         }
     };
     let mut store = store::writable(&workspace.db)?;
@@ -191,7 +299,7 @@ pub(crate) fn build(
         [],
         |r| r.get(0),
     )?;
-    phase_name("collecting sources");
+    phase_name(Phase::Scan);
     let phase = Instant::now();
     let tx = refresh::begin(&mut store)?;
     let mut timings = BTreeMap::from([("graph_reset".into(), phase.elapsed().as_secs_f64())]);
@@ -293,9 +401,13 @@ pub(crate) fn build(
     snapshot
         .chunks
         .extend(archive::report_chunks(&tx, &archive)?);
-    phase_name("indexing");
+    let file_count = snapshot.files.len();
     let cached = Instant::now();
     refresh::stage_sources(&tx, &snapshot.files, redactor)?;
+    if let Some(progress) = progress {
+        progress.files(file_count);
+        progress.phase(Phase::Parse);
+    }
     timings.insert("source_blobs".into(), cached.elapsed().as_secs_f64());
     timings.insert("sources".into(), phase.elapsed().as_secs_f64());
     let phase = Instant::now();
@@ -343,12 +455,18 @@ pub(crate) fn build(
             let deduplicated = inputs.len() != count;
             Ok::<_, anyhow::Error>((file, inputs, deduplicated))
         };
-        let index = graph::index_with_ready_chunks(
+        let on_file = |stage, done| {
+            if let Some(progress) = progress {
+                progress.files_finished(stage, done);
+            }
+        };
+        let index = graph::index_with_progress(
             &tx,
             &mut snapshot,
             crate::registry::LANGUAGES,
             crate::registry::PROTOCOLS,
             redactor,
+            &on_file,
             |chunks| {
                 timings.insert("prepare_chunks".into(), phase.elapsed().as_secs_f64());
                 if let Some(progress) = progress {
@@ -363,6 +481,7 @@ pub(crate) fn build(
                     let client = *client;
                     deduplicated = duplicates;
                     let cancel = &cancelled;
+                    phase_name(Phase::Embed);
                     embedding =
                         Some(scope.spawn(move || {
                             embed_to_spool(file, &inputs, client, cancel, progress)
@@ -381,10 +500,14 @@ pub(crate) fn build(
                     let client = *client;
                     deduplicated = duplicates;
                     let cancel = &cancelled;
+                    phase_name(Phase::Embed);
                     embedding =
                         Some(scope.spawn(move || {
                             embed_to_spool(file, &inputs, client, cancel, progress)
                         }));
+                }
+                if embedding.is_none() {
+                    phase_name(Phase::Link);
                 }
                 let (changes, seconds, read) = history
                     .join()
@@ -411,6 +534,7 @@ pub(crate) fn build(
             let result = job
                 .join()
                 .map_err(|_| anyhow::anyhow!("embedding worker panicked"))??;
+            phase_name(Phase::Link);
             timings.insert("embedding_worker".into(), result.seconds);
             refresh::import_vectors(
                 &tx,
@@ -448,7 +572,7 @@ pub(crate) fn build(
         Ok((bindings, generated, reused, tokens + probe_tokens))
     })?;
     let work_history = work::link(&tx, &work_commits, &archive, snapshot.work_gaps)?;
-    phase_name("publishing");
+    phase_name(Phase::Publish);
     let published = Instant::now();
     let graph_delta = refresh::finish(&tx, model_id.as_deref())?;
     timings.insert("graph_publish".into(), published.elapsed().as_secs_f64());
@@ -466,6 +590,7 @@ pub(crate) fn build(
         built_at_unix: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
         seconds: start.elapsed().as_secs_f64(),
         chunks: snapshot.chunks.len(),
+        files: file_count,
         sources,
         revisions: snapshot.revisions,
         bases: workspace
@@ -742,4 +867,66 @@ fn spool_batch(
     tally.0 += batch.len();
     tally.1 += response.tokens;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A build's snapshot moves through the phases with a monotonic percent, counts files
+    /// per stage, and measures an ETA only while embedding.
+    #[test]
+    fn progress_snapshot_follows_the_phases() {
+        let progress = Progress::default();
+        assert!(!progress.snapshot().running);
+        assert_eq!(progress.snapshot().phase, "idle");
+        progress.start(true);
+        assert_eq!(progress.snapshot().phase, "check");
+        progress.phase(Phase::Scan);
+        progress.files(200);
+        progress.phase(Phase::Parse);
+        progress.files_finished(graph::IndexStage::Parse, 100);
+        // Out-of-order completions from worker threads never lower the count.
+        progress.files_finished(graph::IndexStage::Parse, 90);
+        let parsing = progress.snapshot();
+        assert_eq!(
+            (
+                parsing.phase.as_str(),
+                parsing.files_done,
+                parsing.files_total
+            ),
+            ("parse", 100, 200)
+        );
+        assert_eq!(parsing.percent, 17);
+        assert_eq!(parsing.eta_ms, None);
+        progress.files_finished(graph::IndexStage::Declare, 200);
+        assert_eq!(progress.snapshot().phase, "graph");
+        progress.phase(Phase::Embed);
+        progress.to_embed.store(1000, Ordering::Relaxed);
+        progress.embedded.store(250, Ordering::Relaxed);
+        let embedding = progress.snapshot();
+        assert_eq!(
+            (
+                embedding.files_done,
+                embedding.inputs_done,
+                embedding.inputs_total
+            ),
+            (200, 250, 1000)
+        );
+        assert!(embedding.percent >= parsing.percent);
+        // A phase going backwards is ignored, and the high-water mark holds the percent.
+        progress.phase(Phase::Scan);
+        progress.to_embed.store(0, Ordering::Relaxed);
+        let held = progress.snapshot();
+        assert_eq!(held.phase, "embed");
+        assert!(held.percent >= embedding.percent);
+        assert!(
+            progress
+                .describe()
+                .is_some_and(|text| text.starts_with("indexing, "))
+        );
+        progress.finish();
+        assert!(!progress.snapshot().running);
+        assert_eq!(progress.describe(), None);
+    }
 }
