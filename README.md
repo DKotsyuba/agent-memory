@@ -320,8 +320,11 @@ or other notes (`note-N`). The categories are:
 | `convention` | a rule code should follow | `strength` (must, should) |
 | `gotcha` | a trap and its workaround | `symptom`, `trigger`, `workaround`, `severity` |
 | `howto` | a verified procedure | `command`, `prereqs`, `verified_at` |
-| `todo` | a follow-up noticed while working | `status` (open, done) |
-| `task` | an actionable work item | `status` (open, in_progress, blocked, done, cancelled), `priority` (p0–p3), `assignee`, `parent` |
+| `todo` | tech debt or a follow-up noticed while working (wishes and ideas are `task`/`backlog`) | `status` (open, done) |
+| `task` | an actionable work item | `status` (backlog, open, in_progress, blocked, done, cancelled), `priority` (p0–p3), `assignee`, `parent` |
+
+`backlog` is a recorded idea or owner wish that is not decided yet; `open` is decided and waiting in the queue. File wishes as `backlog`, move them to `open` when the work is accepted. Backlog tasks are not listed in the brief and do not count as open work.
+
 
 Notes are private to the memory service: they live in `.agent-memory/notes.sqlite`
 and are never exported to Git. Every write goes through the resident, which
@@ -477,8 +480,8 @@ revisions, so a deliverer can skip a brief it already showed. `--json` adds `wor
 
 The same text is the socket method `brief` and the MCP tool `memory_brief` (`cwd`,
 `workspace`, `budget`, `counts`). `--counts` prints
-`Memory · <workspace>: tasks <open> open / <in progress> in progress / <blocked> blocked · todo <n> open · unverified <n> · stale <n> · digest <16 hex>`
-with zero segments omitted except tasks; its digest covers the counts only, so a hook can
+`Memory · <workspace>: tasks <open> open / <in progress> in progress / <blocked> blocked / <n> backlog · todo <n> open · unverified <n> · stale <n> · digest <16 hex>`
+with zero segments omitted except tasks (the `/ <n> backlog` segment appears only when there is a backlog); its digest covers the counts only, so a hook can
 print the line when it changes.
 
 An orchestrator whose working directory lies above the served workspaces (for example

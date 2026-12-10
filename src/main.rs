@@ -79,7 +79,7 @@ pub(crate) enum NotesCommand {
         /// active (default), unverified, stale, superseded, forgotten or all.
         #[arg(long)]
         state: Option<String>,
-        /// Status field of decisions, todos and tasks.
+        /// Status field of decisions, todos and tasks (tasks: backlog, open, in_progress, blocked, done, cancelled).
         #[arg(long)]
         status: Option<String>,
         /// One label.

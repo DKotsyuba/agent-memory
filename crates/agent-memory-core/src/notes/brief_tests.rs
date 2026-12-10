@@ -671,3 +671,69 @@ fn counts_line_omits_zero_segments_except_tasks() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn counts_line_shows_backlog_separately() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.add("task", "One", json!({"status": "open"}), None)?;
+    f.add("task", "Two", json!({"status": "in_progress"}), None)?;
+    f.add("task", "Wish A", json!({"status": "backlog"}), None)?;
+    f.add("task", "Wish B", json!({"status": "backlog"}), None)?;
+    let before = brief::counts(&f.notes, "ws")?.context("counts")?;
+    assert_eq!(
+        before.text,
+        format!(
+            "Memory · ws: tasks 1 open / 1 in progress / 0 blocked / 2 backlog · digest {}\n",
+            before.digest
+        )
+    );
+    assert_eq!(
+        (
+            before.open,
+            before.in_progress,
+            before.blocked,
+            before.backlog
+        ),
+        (1, 1, 0, 2)
+    );
+    // Promoting a wish to open moves the counts and the digest.
+    f.sql("UPDATE note_task SET status='open' WHERE note_id=(SELECT id FROM notes WHERE title='Wish A')")?;
+    let after = brief::counts(&f.notes, "ws")?.context("counts")?;
+    assert_eq!((after.open, after.backlog), (2, 1));
+    assert_ne!(before.digest, after.digest);
+    Ok(())
+}
+
+#[test]
+fn brief_never_lists_backlog_tasks_only_counts_them() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.add(
+        "task",
+        "Urgent wish",
+        json!({"status": "backlog", "priority": "p0"}),
+        None,
+    )?;
+    f.add(
+        "task",
+        "Urgent real work",
+        json!({"status": "open", "priority": "p0"}),
+        None,
+    )?;
+    f.add("task", "Another wish", json!({"status": "backlog"}), None)?;
+    let brief = brief::build(&f.notes, &options(None, 1800))?.context("brief")?;
+    assert!(brief.text.contains("Urgent real work"), "{}", brief.text);
+    assert!(!brief.text.contains("Urgent wish"), "{}", brief.text);
+    assert!(!brief.text.contains("Another wish"), "{}", brief.text);
+    assert!(brief.text.contains("Backlog: 2 tasks"), "{}", brief.text);
+    // A workspace without backlog keeps the old output.
+    let mut g = Fixture::new()?;
+    g.add(
+        "task",
+        "Only open",
+        json!({"status": "open", "priority": "p1"}),
+        None,
+    )?;
+    let plain = brief::build(&g.notes, &options(None, 1800))?.context("brief")?;
+    assert!(!plain.text.contains("Backlog"), "{}", plain.text);
+    Ok(())
+}

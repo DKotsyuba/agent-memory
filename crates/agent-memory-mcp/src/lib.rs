@@ -1204,7 +1204,7 @@ fn note_properties(categories: &[String], add: bool) -> serde_json::Value {
         "body":{"type":"string","description":"At most 4000 bytes; one claim per note."},
         "labels":{"type":"array","maxItems":8,"items":{"type":"string"}},
         "links": link_schema(),
-        "fields":{"type":"object","description":"Category fields. decision: status accepted|rejected|proposed, decided_by, decided_at, rationale, alternatives. convention: strength must|should. gotcha: symptom, trigger, workaround, severity low|med|high. howto: command, verified_at, verified_by, prereqs. todo: status open|done. task: status open|in_progress|blocked|done|cancelled, priority p0-p3, assignee, parent (note-N of a task). fact: source_hint."},
+        "fields":{"type":"object","description":"Category fields. decision: status accepted|rejected|proposed, decided_by, decided_at, rationale, alternatives. convention: strength must|should. gotcha: symptom, trigger, workaround, severity low|med|high. howto: command, verified_at, verified_by, prereqs. todo (tech debt only; wishes and ideas are task/backlog): status open|done. task: status backlog|open|in_progress|blocked|done|cancelled (backlog = recorded idea or owner wish not yet decided; open = decided, waiting in the queue), priority p0-p3, assignee, parent (note-N of a task). fact: source_hint."},
         "state":{"type":"string","enum":["active","unverified"]},
         "repo":{"type":"string"},
         "model":{"type":"string","description":"Your model name, for attribution."}
@@ -1296,7 +1296,7 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_note_add",
-                "Save what the next agent would otherwise rediscover. Call it when you find non-obvious behaviour or a trap (gotcha), learn a fact about the project, make or receive a decision, follow a project rule (convention), verify a procedure (howto), notice follow-up work or tech debt (todo) or take on a work item (task) — and before you finish a task. One atomic claim per note; link the code with refs copied from memory_search. Secrets are redacted; exact duplicates are merged. Use state unverified when unsure.",
+                "Save what the next agent would otherwise rediscover. Call it when you find non-obvious behaviour or a trap (gotcha), learn a fact about the project, make or receive a decision, follow a project rule (convention), verify a procedure (howto), notice tech debt (todo), record an owner wish or idea as a task with status backlog, or take on a work item (task, status open once decided) — and before you finish a task. One atomic claim per note; link the code with refs copied from memory_search. Secrets are redacted; exact duplicates are merged. Use state unverified when unsure.",
                 &["category", "title", "body"],
                 note_properties(&self.categories, true),
             ),

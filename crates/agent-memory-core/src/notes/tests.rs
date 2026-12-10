@@ -378,6 +378,65 @@ fn update_supersede_forget_and_tasks() -> Result<()> {
     Ok(())
 }
 
+/// `backlog` is a valid task status: stored, moved to and from every other status
+/// (statuses have no transition table), listed by filter, and left out of the open-task count.
+#[test]
+fn backlog_status_is_stored_listed_and_not_open_work() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let a = agent();
+    let fields = |status: &str| json!({"status": status}).as_object().cloned();
+    let mut wish = draft("task", "Maybe add dark mode", "An owner wish, not decided.");
+    wish.fields = fields("backlog").unwrap_or_default();
+    let wish = f.add(&a, &wish, NOW)?;
+    let mut queued = draft("task", "Fix the parser", "Decided and queued.");
+    queued.fields = fields("open").unwrap_or_default();
+    f.add(&a, &queued, NOW)?;
+    let listed = |f: &Fixture, status: &str| -> Result<Vec<String>> {
+        Ok(list(
+            &f.notes,
+            &ListQuery {
+                category: Some("task".into()),
+                status: Some(status.into()),
+                ..ListQuery::default()
+            },
+            None,
+            "ws",
+        )?
+        .items
+        .into_iter()
+        .map(|item| item.id)
+        .collect())
+    };
+    let id = format!("note-{}", wish.id);
+    assert_eq!(listed(&f, "backlog")?, vec![id.clone()]);
+    assert_eq!(listed(&f, "open")?.len(), 1);
+    assert!(status_line(&f.notes)?.contains("1 open tasks"));
+    // Every move to and from backlog is allowed.
+    let mut now = NOW + 10;
+    for status in [
+        "open",
+        "backlog",
+        "in_progress",
+        "backlog",
+        "cancelled",
+        "backlog",
+        "done",
+    ] {
+        now += 10;
+        f.update(
+            wish.id,
+            &Change {
+                fields: fields(status),
+                ..Change::default()
+            },
+            now,
+        )?;
+        assert!(listed(&f, status)?.contains(&id), "{status}");
+    }
+    assert!(listed(&f, "backlog")?.is_empty());
+    Ok(())
+}
+
 /// Undo restores the before snapshot, skips entries changed later and is itself undoable.
 #[test]
 fn journal_undo_and_redo() -> Result<()> {

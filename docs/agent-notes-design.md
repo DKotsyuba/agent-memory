@@ -147,10 +147,10 @@ indexes exist only where that category has a real query pattern.
 | `gotcha` | `symptom`, `trigger`, `workaround`, `severity` (`low`/`med`/`high`) | symptom/trigger go to FTS `extra`; symbol link index (§3.4) |
 | `howto` | `command` (redacted), `verified_at`, `verified_by` (Run id), `prereqs` | `(verified_at)` for age-based re-verification |
 | `todo` | `status` (`open`/`done`, default `open`) | `(status)` |
-| `task` | `status` (`open`/`in_progress`/`blocked`/`done`/`cancelled`, default `open`), `priority` (`p0`–`p3`), `assignee` (Run agent id or free text), `parent` (task `note-N`) | partial `(status, priority) WHERE status IN ('open','in_progress','blocked')`; `(parent)` |
+| `task` | `status` (`backlog`/`open`/`in_progress`/`blocked`/`done`/`cancelled`, default `open`), `priority` (`p0`–`p3`), `assignee` (Run agent id or free text), `parent` (task `note-N`) | partial `(status, priority) WHERE status IN ('open','in_progress','blocked')`; `(parent)` |
 
-`todo` is technical debt or a follow-up noticed while working: open or done, nothing more. `task`
-is an actionable work item with a lifecycle; `memory_note_list` filters tasks by `status`,
+`todo` is technical debt or a follow-up noticed while working: open or done, nothing more; wishes and ideas are tasks with status `backlog`. `task`
+is an actionable work item with a lifecycle. `backlog` is a recorded idea or owner wish not yet decided; `open` is decided and waiting in the queue. Status changes are free (no transition table): `backlog` ↔ `open` and every other move are plain `memory_note_update` edits; `backlog` is outside the partial index, brief sections, the `open tasks` count and vacuum rules. There is no CHECK on `status`, so adding the value needed no migration; `memory_note_list` filters tasks by `status`,
 `assignee` and `parent`. A task's `parent` must be an existing task and may not form a cycle.
 
 Category fields are passed as a `fields` object in the tools and validated per category. Changing
@@ -964,7 +964,7 @@ SessionStart hook, Agent Run through Bridge):
   progress 4, urgent open tasks 3, decisions 3, facts 3. Conventions: rules of other repos
   last, then `must` first, then the cwd's repo (or a label of its name), then newest. Gotchas: the
   cwd's repo first, then severity, then recency; with a repo of the cwd, that repo's and
-  workspace-wide (no `repo`). Tasks: `in_progress`, and `open` with p0/p1, by priority. Decisions:
+  workspace-wide (no `repo`). Tasks: `in_progress`, and `open` with p0/p1, by priority; `backlog` tasks are never listed, only counted in the `Review:` line as `Backlog: N tasks`. Decisions:
   `accepted` (or no status) created within seven days. Facts: `confirmed_at` set, or `repo` / a
   link in the cwd's repo.
   `Review:` counts live `unverified` and live `stale` notes. The cwd's repo is the member whose

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.8.7
+
+- Task notes have a new status, `backlog`: a recorded idea or owner wish that is not decided yet. `open` now means decided and waiting in the queue; `in_progress`, `blocked`, `done` and `cancelled` are unchanged. `backlog` is accepted wherever statuses are validated (`memory_note_add`/`update`, CLI), listable with `status=backlog`, and moves freely to and from the other statuses. Backlog tasks are not listed in the brief and no longer count as open work; the full brief shows one `Backlog: N tasks` pointer (on the `Review:` line) and the counts line adds `/ N backlog` after `blocked` when there are any (`Memory · ws: tasks 8 open / 3 in progress / 2 blocked / 20 backlog · …`). No storage migration: `status` has no CHECK constraint, so existing notes stay valid.
+- Tool descriptions: `memory_note_add`/`update` explain backlog versus open, and the `todo` category is for tech debt only; owner wishes go to task/backlog.
+
 ## 0.8.6
 
 - MCP server instructions and tool descriptions now say when and why to use each tool: memory_search first for any project question before grep or reading files (all repositories, docs, commits, work history and agent notes), memory_pack and memory_show instead of opening files, memory_trace for callers, callees and cross-repository links, memory_brief after a context reset, and memory_note_add for findings before finishing a task.

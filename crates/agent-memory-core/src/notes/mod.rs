@@ -259,7 +259,14 @@ pub const CATEGORIES: &[Category] = &[
         fields: &[
             choice(
                 "status",
-                &["open", "in_progress", "blocked", "done", "cancelled"],
+                &[
+                    "backlog",
+                    "open",
+                    "in_progress",
+                    "blocked",
+                    "done",
+                    "cancelled",
+                ],
                 Some("open"),
             ),
             choice("priority", &["p0", "p1", "p2", "p3"], None),

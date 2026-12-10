@@ -261,7 +261,13 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let review = review_line(unverified, stale);
+    let backlog: i64 = conn.query_row(
+        "SELECT count(*) FROM notes n JOIN note_task e ON e.note_id=n.id
+         WHERE n.state='active' AND e.status='backlog'",
+        [],
+        |r| r.get(0),
+    )?;
+    let review = review_line(unverified, stale, backlog);
     let scope = repo.unwrap_or("all repos");
     // The digest is fixed-width, so the header can be sized before the digest is known.
     let head = |digest: &str| {
@@ -332,10 +338,10 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
     }
     if keep_review && let Some(line) = &review {
         let _ = writeln!(body, "{line}");
-        hasher.update(format!("review {unverified} {stale}"));
+        hasher.update(format!("review {unverified} {stale} {backlog}"));
         object.insert(
             "Review".to_owned(),
-            json!([{"unverified": unverified, "stale": stale}]),
+            json!([{"unverified": unverified, "stale": stale, "backlog": backlog}]),
         );
     }
     let digest = hex(&hasher.finalize())[..16].to_owned();
@@ -356,8 +362,9 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
     }))
 }
 
-/// `Review:` line of the unverified and stale counts, when either is above zero.
-fn review_line(unverified: i64, stale: i64) -> Option<String> {
+/// `Review:` line of the unverified and stale counts, with the backlog task count as a
+/// one-line pointer (backlog tasks are never listed). `None` when all three are zero.
+fn review_line(unverified: i64, stale: i64, backlog: i64) -> Option<String> {
     let mut parts = Vec::new();
     if unverified > 0 {
         parts.push(format!("{unverified} unverified"));
@@ -365,7 +372,12 @@ fn review_line(unverified: i64, stale: i64) -> Option<String> {
     if stale > 0 {
         parts.push(format!("{stale} stale"));
     }
-    (!parts.is_empty()).then(|| format!("Review: {}", parts.join(", ")))
+    let review = (!parts.is_empty()).then(|| format!("Review: {}", parts.join(", ")));
+    match (review, backlog > 0) {
+        (Some(review), true) => Some(format!("{review} · Backlog: {backlog} tasks")),
+        (None, true) => Some(format!("Backlog: {backlog} tasks")),
+        (review, false) => review,
+    }
 }
 
 /// Whitespace collapsed to single spaces: one line.
@@ -536,6 +548,8 @@ pub struct Counts {
     pub in_progress: i64,
     /// Active tasks with status `blocked`.
     pub blocked: i64,
+    /// Active tasks with status `backlog` (recorded wishes, not yet decided).
+    pub backlog: i64,
     /// Active todos with status `open`.
     pub todo: i64,
     /// Notes waiting for review.
@@ -570,19 +584,23 @@ pub fn counts(conn: &Connection, workspace: &str) -> Result<Option<Counts>> {
             |r| r.get(0),
         )?)
     };
-    let (open, in_progress, blocked) = (
+    let (open, in_progress, blocked, backlog) = (
         count("note_task", "open")?,
         count("note_task", "in_progress")?,
         count("note_task", "blocked")?,
+        count("note_task", "backlog")?,
     );
     let todo = count("note_todo", "open")?;
     let digest = hex(&Sha256::digest(format!(
-        "{workspace}\0{open}\0{in_progress}\0{blocked}\0{todo}\0{unverified}\0{stale}"
+        "{workspace}\0{open}\0{in_progress}\0{blocked}\0{backlog}\0{todo}\0{unverified}\0{stale}"
     )))[..16]
         .to_owned();
     let mut text = format!(
         "Memory · {workspace}: tasks {open} open / {in_progress} in progress / {blocked} blocked"
     );
+    if backlog > 0 {
+        let _ = write!(text, " / {backlog} backlog");
+    }
     if todo > 0 {
         let _ = write!(text, " · todo {todo} open");
     }
@@ -599,6 +617,7 @@ pub fn counts(conn: &Connection, workspace: &str) -> Result<Option<Counts>> {
         open,
         in_progress,
         blocked,
+        backlog,
         todo,
         unverified,
         stale,
