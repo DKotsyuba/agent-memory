@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.12
 
 - Refresh speed (an incremental refresh of the agent-mcp workspace, 1721 files, 105k chunks, one changed repository): 27.5 s → 9.0 s build time (median of three paired release runs on a private copy of the live index; process wall time 28.1 → 9.4 s). Every graph table, chunk binding, vector, refresh stamp and `graph_delta` stays byte-identical to the previous build, so the published graph and its row identities do not change. Peak memory during a refresh rises from about 0.73 to 1.24 GB because the candidate and live child rows are held in memory.
   - Staged graph nodes no longer upsert into the candidate table with a per-row lookup into the live indexes: the live node and span identities are read once (on a separate read-only connection while files parse) and each candidate row is a plain insert. Declaration fell 6.2 → 1.2 s and history materialization 5.6 → 0.8 s.
@@ -13,6 +13,10 @@
 - First search page (`memory_search`, `search --evidence`): numbered windows go to three refs (one more than the reserved facet seeds when there are more facets) and share at most 2400 bytes. On the 40-question development set the page fell 3419 → 2970 bytes on average with 149 instead of 144 gold lines shown (precision 0.081 → 0.107) and the same 15 questions with gold evidence; search, chain and pack metrics are unchanged.
 - A facet counts as answered when any substantive block on the page covers it, so the footer no longer asks for a `Missing evidence for facet …` search when another seed already shows that facet's symbol.
 - Related lines name a declaration target: ``calls `publish` agent-run@…:240-312``.
+- Agent notes, hooks:
+  - `agent-memory hook search --host claude|codex` reads `PreToolUse`/`PostToolUse` events and, when a grep (the `Grep` tool or a `grep`/`rg` command) targets an indexed repository, prints one line suggesting `memory_search`: at most once per session and workspace, context only, never blocking the tool. Silent outside indexed repositories, without an index, for a `grep` of standard input and without a session id.
+  - Local miss log `agent-memory/hooks/misses.jsonl` in the hook's per-user state directory (`$XDG_STATE_HOME`, default `~/.local/state`), not in the workspace's `.agent-memory`, which hooks running as an agent user cannot write: one record per nudge and per grep that follows a `memory_search`/`memory_show`/`memory_pack` call in the session (`kind`, timestamp, workspace, repository, `indexed`, tool, pattern, paths, preceding memory call). Recorded on `PreToolUse` only, so a host registering both tool events logs one grep once. Redacted, mode 0600 in a mode 0700 directory, bounded to 256 KiB, no network.
+  - Fixed: `hook context` printed the counts lines twice when a session started above the served workspaces (an overview) and then moved into one of them. The overview shown at `SessionStart` now counts as shown; a prompt repeats only a line whose counts changed.
 
 ## 0.8.11
 
