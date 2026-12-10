@@ -40,7 +40,7 @@ pub struct Record {
 }
 
 /// Supported durable source namespaces.
-#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RecordSource {
     /// Finished Agent Run answer.
     Report,
@@ -97,7 +97,7 @@ pub fn refresh(
     excluded: &BTreeSet<String>,
 ) -> Result<()> {
     tx.execute(
-        "UPDATE source_records SET source_state='retired' WHERE source=? AND source_state='live'",
+        "UPDATE source_records SET source_state='retired' WHERE source=? AND source_state='live' AND kind NOT LIKE 'conversation-%'",
         [source.as_str()],
     )?;
     for record in records {
@@ -205,6 +205,17 @@ fn is_excluded(record: &Record, excluded: &BTreeSet<String>) -> bool {
 /// Insert a record unless an explicit forget permanently suppresses it.
 fn save(tx: &Transaction<'_>, record: &Record, update: bool) -> Result<bool> {
     ensure!(valid_id(&record.id), "invalid archived record ID");
+    // Suppress repeated agent prose across resumed executions. Operator turns retain
+    // their own source position even when their text is identical.
+    if record.source == RecordSource::Report && record.kind == "conversation-agent"
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM source_records WHERE source='report' AND kind='conversation-agent'
+              AND agent_id=? AND digest=? AND external_id<>?)",
+            params![record.agent_id,record.digest,record.id], |row| row.get::<_,bool>(0),
+        )?
+    {
+        return Ok(false);
+    }
     let params = params![
         record.source.as_str(),
         record.id,
@@ -280,6 +291,7 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRecord> {
     };
     let digest_kind = match row.get_ref(8)?.as_str()? {
         "answer-sha256" => "answer-sha256",
+        "redacted-conversation-sha256" => "redacted-conversation-sha256",
         "pool-record-sha256" => "pool-record-sha256",
         "pool-projection-sha256" => "pool-projection-sha256",
         _ => "reconstructed-sha256",

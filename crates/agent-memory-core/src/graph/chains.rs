@@ -38,7 +38,7 @@ pub struct Hop {
 }
 
 static EVIDENCE_REV: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\w.-]+@(?:origin/main|[0-9a-f]{7,64}):")
+    Regex::new(r"[\w.-]+@(?:HEAD|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+|[0-9a-f]{7,64}):")
         .unwrap_or_else(|e| panic!("checked evidence revision pattern: {e}"))
 });
 
@@ -85,11 +85,17 @@ pub(super) fn locate(conn: &Connection, reference: &str) -> Result<Option<i64>> 
     let base: Option<(i64, String)> = conn
         .prepare_cached(
             "SELECT id,rev FROM nodes WHERE repo=?1 AND path=?2 AND kind IN ('file','migration')
-         AND (?3='origin/main' OR rev LIKE ?3||'%') ORDER BY ref LIMIT 1",
+         AND (?4 OR rev LIKE ?3||'%') ORDER BY ref LIMIT 1",
         )?
-        .query_row(params![file.repo, file.path, file.rev], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
+        .query_row(
+            params![
+                file.repo,
+                file.path,
+                file.rev,
+                crate::reference::valid_base(file.rev)
+            ],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .optional()?;
     let Some((id, rev)) = base else {
         return Ok(None);
@@ -123,7 +129,12 @@ const BEAM: usize = 6;
 const FILE_VISITS: usize = 4;
 
 /// Attach directly referenced constants and a topical contract's other endpoint to an evidence pack.
-pub fn evidence_dependencies(conn: &Connection, refs: &[&str], query: &str) -> Result<Vec<String>> {
+pub fn evidence_dependencies(
+    conn: &Connection,
+    refs: &[&str],
+    query: &str,
+    include_predicates: bool,
+) -> Result<Vec<String>> {
     let intent = Intent::new(query);
     if intent.topics.is_empty() {
         return Ok(Vec::new());
@@ -142,6 +153,15 @@ pub fn evidence_dependencies(conn: &Connection, refs: &[&str], query: &str) -> R
                     intent.contract_fit(key, &item.evidence)
                 } else if item.edge == "references" && item.title.ends_with("(constant)") {
                     1.0 + intent.overlap(&item.title) as f64
+                } else if include_predicates
+                    && item.edge == "calls"
+                    && item.title.split(['(', ' ']).next().is_some_and(|name| {
+                        ["is_", "has_", "can_", "should_", "validate_", "check_"]
+                            .iter()
+                            .any(|prefix| name.starts_with(prefix))
+                    })
+                {
+                    intent.overlap(&item.title) as f64
                 } else {
                     return None;
                 };
@@ -159,6 +179,90 @@ pub fn evidence_dependencies(conn: &Connection, refs: &[&str], query: &str) -> R
         }
     }
     Ok(output)
+}
+
+/// A constant or callee declaration referenced from an evidence source.
+#[derive(Debug, Clone)]
+pub struct Definition {
+    /// Index of the referring ref in the supplied list.
+    pub from: usize,
+    /// Exact declaration ref.
+    pub reference: String,
+    /// Declared identifier without its path or kind suffix.
+    pub name: String,
+    /// `references` for a constant or `calls` for a callee.
+    pub edge: String,
+    /// Referring line recorded by the graph edge, when the edge carries coordinates.
+    pub site: Option<Lines>,
+}
+
+/// List the non-test constants and functions that each ref verifiably references or calls,
+/// with the referring site, so a caller can attach the definitions its evidence relies on.
+pub fn evidence_definitions(conn: &Connection, refs: &[&str]) -> Result<Vec<Definition>> {
+    let mut output = Vec::new();
+    for (from, reference) in refs.iter().enumerate().take(8) {
+        let Some(node) = locate(conn, reference)? else {
+            continue;
+        };
+        let file = file_of(reference);
+        for row in neighbors(None, conn, node, reference, 96)? {
+            let item = &row.item;
+            let title = semantic_title(&item.reference, &item.title);
+            let constant = item.edge == "references" && title.ends_with("(constant)");
+            let callee = item.edge == "calls"
+                && (title.ends_with("(function)") || title.ends_with("(method)"));
+            if !(constant || callee) || row.test || FileRef::parse(&item.reference).is_err() {
+                continue;
+            }
+            let declared = title.rsplit_once(" (").map_or(title, |(name, _)| name);
+            let name = declared
+                .rsplit(['.', ':', ' '])
+                .next()
+                .unwrap_or(declared)
+                .trim();
+            if name.is_empty() {
+                continue;
+            }
+            output.push(Definition {
+                from,
+                reference: item.reference.clone(),
+                name: name.to_owned(),
+                edge: item.edge.clone(),
+                site: evidence_site(&item.evidence, &file),
+            });
+        }
+    }
+    Ok(output)
+}
+
+/// Resolve an identifier used in a source ref to the constant declared under that name in
+/// the same file, or to the only such constant in the same repository snapshot.
+pub fn constant_declaration(
+    conn: &Connection,
+    reference: &str,
+    name: &str,
+) -> Result<Option<String>> {
+    let Ok(file) = FileRef::parse(reference) else {
+        return Ok(None);
+    };
+    let rows = conn
+        .prepare_cached(
+            // The unary plus keeps the planner on the selective symbol-name index.
+            "SELECT ref,path FROM nodes WHERE symbol_key=?1 AND +kind='symbol' AND repo=?2 AND rev=?3
+             AND title LIKE '%(constant)' ORDER BY ref LIMIT 8",
+        )?
+        .query_map(params![name, file.repo, file.rev], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if let Some((found, _)) = rows.iter().find(|(_, path)| path == file.path) {
+        return Ok(Some(found.clone()));
+    }
+    Ok(if rows.len() == 1 {
+        rows.into_iter().next().map(|(found, _)| found)
+    } else {
+        None
+    })
 }
 
 /// Resolve caller-selected graph roots for evidence diagnostics.
@@ -433,6 +537,7 @@ fn hop_weight(kind: &str) -> Option<f64> {
         "serves" => 5.5,
         "translates" => 5.2,
         "calls" => 3.4,
+        "produced_by" | "discussed_in" | "authored_by" | "changes" => 2.4,
         "implements" | "expands" => 2.8,
         "reads" | "writes" => 3.0,
         "part_of" | "references" | "configures" | "declared_in" | "serializes" | "deserializes"
@@ -596,8 +701,12 @@ fn rank(paths: &mut [Walk]) {
 fn walk_target(node: &Candidate) -> bool {
     !matches!(
         node.item.kind.as_str(),
-        "repo" | "external package/module" | "commit" | "package"
-    )
+        "repo" | "external package/module" | "package"
+    ) && (node.item.kind != "commit"
+        || matches!(
+            edge_kind(&node.item.edge),
+            "produced_by" | "discussed_in" | "changes"
+        ))
 }
 
 /// Parse the actual relation, independently of target direction and protocol name.
@@ -625,7 +734,7 @@ fn evidence_site(evidence: &str, file: &str) -> Option<Lines> {
 pub fn proof_sites(evidence: &str) -> impl Iterator<Item = &str> {
     static SITE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r"[A-Za-z0-9_.-]+@(?:origin/main|[0-9a-f]{7,64}):[^\s:<>⟨⟩\[\]|]+:[0-9]+(?:-[0-9]+)?",
+            r"[A-Za-z0-9_.-]+@(?:HEAD|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+|[0-9a-f]{7,64}):[^\s:<>⟨⟩\[\]|]+:[0-9]+(?:-[0-9]+)?",
         )
         .unwrap_or_else(|error| panic!("checked evidence-site pattern: {error}"))
     });

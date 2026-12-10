@@ -1,0 +1,31 @@
+{{ head }}
+{% if merged_labels %}
+Merged new labels or links into note-{{ id }}
+{% endif %}
+{% if detail %}
+{% for link in links %}
+- {{ link }}
+{% endfor %}
+{% if labels %}
+Labels: {{ labels }}
+{% endif %}
+{% if redacted %}
+Redacted: {{ redacted }} secret span{{ "s" if redacted != 1 else "" }}
+{% endif %}
+{% if quota %}
+Quota: {{ quota }}
+{% endif %}
+{% endif %}
+{% for warning in warnings %}
+Warning: {{ warning }}
+{% endfor %}
+{% if similar %}
+Similar, not merged:
+{% for note in similar %}
+- note-{{ note.id }} {{ note.title }} ({{ note.score }})
+{% endfor %}
+Next: memory_note_supersede id=note-{{ similar[0].id }} if note-{{ id }} replaces it, or memory_note_forget id=note-{{ id }}
+{% endif %}
+{% if batch %}
+Batch: {{ batch }} (memory_note_undo reverts it)
+{% endif %}

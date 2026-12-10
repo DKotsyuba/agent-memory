@@ -2,6 +2,131 @@
 
 ## Unreleased
 
+## 0.8.8
+
+- The notes status line (`memory_status`, read by Agent Hub) adds ` · N backlog tasks` after `open tasks` when any task is in backlog; `open tasks` keeps counting only open, in-progress and blocked tasks.
+
+## 0.8.7
+
+- Task notes have a new status, `backlog`: a recorded idea or owner wish that is not decided yet. `open` now means decided and waiting in the queue; `in_progress`, `blocked`, `done` and `cancelled` are unchanged. `backlog` is accepted wherever statuses are validated (`memory_note_add`/`update`, CLI), listable with `status=backlog`, and moves freely to and from the other statuses. Backlog tasks are not listed in the brief and no longer count as open work; the full brief shows one `Backlog: N tasks` pointer (on the `Review:` line) and the counts line adds `/ N backlog` after `blocked` when there are any (`Memory · ws: tasks 8 open / 3 in progress / 2 blocked / 20 backlog · …`). No storage migration: `status` has no CHECK constraint, so existing notes stay valid.
+- Tool descriptions: `memory_note_add`/`update` explain backlog versus open, and the `todo` category is for tech debt only; owner wishes go to task/backlog.
+
+## 0.8.6
+
+- MCP server instructions and tool descriptions now say when and why to use each tool: memory_search first for any project question before grep or reading files (all repositories, docs, commits, work history and agent notes), memory_pack and memory_show instead of opening files, memory_trace for callers, callees and cross-repository links, memory_brief after a context reset, and memory_note_add for findings before finishing a task.
+
+## 0.8.5
+
+- The MCP server sends text only by default: no `structuredContent` for any tool. Claude Code shows `structuredContent` to the model instead of the text block, so 0.8.4's templated replies still reached the model as raw JSON. Errors carry their code in the text (`note_invalid: category: …`). `agent-memory mcp --structured` restores the structured payload (same data as before, `next_arguments` included) for tools and tests that parse it. Pagination works from the text: the reply ends in `Next cursor <value>`; pass it as the tool's `cursor` with the same arguments. Tool descriptions no longer mention structured results.
+- A working directory above the served workspaces (an orchestrator in `~/projects`) now gets an overview instead of nothing. `agent-memory brief` (also `--counts`) and `memory_brief` without a workspace print one counts line per workspace that has notes, in name order, then `More: memory_brief(workspace=<name>)`; naming a workspace or being inside one gives the usual brief. `hook context` shows the overview at `SessionStart` and at `UserPromptSubmit` only when the combined digest changed. The resident answers it from its served list, so without a running resident there is no output.
+
+## 0.8.4
+
+- MCP replies are compact templated text for every tool, and JSON appears only in `structuredContent` (kept as before, so clients that read it are unaffected). Note writes (`memory_note_add`, `update`, `supersede`, `forget`, `review`, and the vacuum profile's `merge` and `triage`) answer with one headline (`Added note-72 · decision · active · rev 1`, `Updated …`, `Superseded note-1 with note-5 · …`, `Forgot …`, `Confirmed …`, `Duplicate: note-1 already records this · nothing added`, `Unchanged note-4 · rev 2`) and then only what the author must act on: labels, anchors, redactions, quota (non-owners), warnings, similar notes with the next call, and the batch to undo for review and merge outcomes. `memory_note_list` prints numbered lines `1. note-63 task · in_progress · p1 · <title> (updated 2026-12-10)` (list items gain a `priority` field in the structured result) and the family `Next cursor` line. `memory_note_undo` prints `Undo <batch> · restored note-…`.
+- `memory_status` no longer prints the JSON report. The text is the summary the CLI `status` shows: state, last build, contents, members, warnings and the notes counts; the structured result carries the report, `service` and `notes`. The CLI `status` through a resident now also shows the notes row (a trailing notes line no longer hides the report).
+- Replies are rendered from embedded MiniJinja templates (`src/templates/`) through one shared environment (strict undefined values, JSON-style booleans, fuel limit), with the search page; text stays within the family 8 KB cap.
+- Brief tuning from a real 79-note workspace, where twelve convention titles used up the budget and left tasks and decisions as `(+9 more)`: every section has a cap (conventions 6, gotchas 3, tasks in progress 4, urgent open 3, decisions 3, facts 3) and a floor (its top two items), `(+K more)` comes after the shown items and counts every unshown note, and a tight budget cuts titles from about 100 to 80 characters first, then drops the review line, then shrinks the bottom sections toward their floors. Conventions are `must` first, then the working directory's repository (or a label of its name), then newest; rules scoped to another repository come last. Gotchas prefer the repository too.
+
+## 0.8.3
+
+- Project memory brief: `agent-memory brief [--cwd DIR] [--workspace NAME] [--budget BYTES] [--json]`, socket method `brief` and MCP tool `memory_brief` (`cwd`, `workspace`, `budget`). A compact, deterministic plain-text digest of the notes an agent loses after a context compaction or in a fresh session: all active conventions (`must` first), the top five gotchas (high severity first, with their workaround; for the repo of the cwd plus workspace-wide ones), tasks in progress, open `p0`/`p1` tasks, decisions accepted in the last seven days, owner-confirmed facts or facts anchored in the cwd's repo (at most five), and a `Review:` line with the unverified and stale counts. The default budget is 1,800 bytes; over budget, sections are trimmed from the bottom and each trimmed section ends in `(+K more)`. The header carries a 16-hex `digest` of the included note ids and revisions, so a deliverer can skip a brief it already showed. Pure SQLite reads of `notes.sqlite` (no embedding calls); a private index is read through the resident like search. It prints nothing and exits 0 when there is no workspace, no notes, or notes are disabled, so hooks can run it blindly. `--json` adds `workspace`, `repo`, `digest`, `bytes` and the included notes per section.
+- `agent-memory brief --counts` (also `counts: true` on the socket method and MCP tool) prints one line for orchestrator sessions: `Memory · <workspace>: tasks <open> open / <in progress> in progress / <blocked> blocked · todo <n> open · unverified <n> · stale <n> · digest <16 hex>`, with zero segments omitted except tasks. Its digest covers the counts alone.
+- `agent-memory hook context --host claude|codex` delivers the brief as host hook context, in the `hookSpecificOutput.additionalContext` envelope that `agent-quota hook context` emits. It reads the hook JSON from stdin: `SessionStart` (startup, resume, compact or clear) emits the full brief, `UserPromptSubmit` emits the counts line only when its digest differs from the last one shown in that session, kept in a private file under `$XDG_STATE_HOME` (or `~/.local/state`) `/agent-memory/hooks/<session_id>` (mode 0600, pruned after seven days). A session start clears that record, so the counts line returns at the next prompt. The hook never fails: any error prints nothing, exit 0, within two seconds.
+
+## 0.8.2
+
+- Agent notes phase 3, memory side: vacuum, review and notify. `agent-memory notes vacuum plan|apply|close` (socket method `note_vacuum`) decides whether a vacuum is due (`[notes.vacuum]`: `enabled`, `min_work`, `model`, `effort`, `max_actions`, `max_minutes`, `forget_after_days`, launcher-side `schedule`/`interval_hours`), opens one batch at a time with a bounded work list (stale, near-duplicate, new and changed notes since the last vacuum, then forget candidates; at most 3 × `max_actions`), and returns the versioned agent brief, model, effort, deadline and `mcp_args`. `close` writes a per-action summary and binds the Run execution; batches past their deadline close on the next plan or digest.
+- `agent-memory mcp --notes-profile vacuum --batch <id>` offers the read tools plus `memory_note_update`, `memory_note_supersede` and the new `memory_note_merge` and `memory_note_triage` (`move_unverified`, `reanchor`, `unstale`, `forget`). The resident enforces the rules of design §10.4 with `note_forbidden`: budget and deadline per batch (refused calls use no budget), a reason on every change, confirmed notes only re-anchored, merges within one category into a live survivor, and `forget` only for exact duplicates, old superseded notes, old done todos or notes rejected by a review. Every vacuum change joins the batch, so one undo reverts the run. Vacuum changes are attributed to author kind `vacuum` and exempt from hourly quotas.
+- New tools for every client: `memory_note_review` (`confirm`, `fix`, `reject`, `delete`; one batch per 30-minute session; confirmed notes record `confirmed_at/by`) and `memory_note_undo` (`batch` or `journal_id`; owner review batches are owner-only). Undoing a vacuum batch also closes it.
+- `agent-memory notes review-digest [--ack DIGEST]` (socket method `review_digest`) returns the unverified queue for the Agent Run maintenance notice: count, oldest, three samples, the latest vacuum batch, `sha256` digest, the `next` call, a notice of at most six lines and `notify`. A notice is due once per vacuum batch that queued notes, otherwise at most once a day unless the queue grew by 10, never for an unchanged digest and not within 12 hours of a review. `--ack` records the delivered notice.
+- The Run executions bound to vacuum batches join the workspace's excluded runs, so vacuum reports never enter memory. `[notes.vacuum]` layers key by key from the service to the workspace config.
+- `notes.sqlite` schema version 2 adds `vacuum_batches` and `review_notices`; version 1 stores migrate on open.
+
+## 0.8.1
+
+- Agent notes phase 2: staleness. Every refresh that rebuilds the index checks each code, file and symbol anchor of a live note against the new snapshot. Unchanged text advances the anchor to the new revision. Text that moved (once) or a declaration that moved is re-pointed (`moved`). A changed declaration is `stale: symbol-changed`, missing or duplicated text `stale: lines-changed` and a removed file `gone: path-removed`. Worktree anchors follow their checkout by name, are promoted once their text is in the base and become `gone: branch-gone` when the worktree leaves the config. Commits no longer reachable from an indexed revision are `gone: commit-unreachable`, path globs that match nothing `stale: scope-empty`, a `todo` whose touched code changed `stale: code-changed-maybe-done`, and a `howto` verified longer ago than `howto_reverify_days` (default 90) gets the soft flag `unverified-age`.
+- Statuses are written to `notes.sqlite` after the index commits and recomputed on every rebuild. Flag changes and re-pointed anchors are journaled in a `refresh` batch; plain revision advances are not. Staleness never changes a note's state or `updated_at`.
+- Stale notes are labelled `STALE <reason>` and ranked lower in search (not for `unverified-age`), marked in `memory_note_list` (with a `stale` field in the structured result) and explained in `memory_show note-N` with the date and the status of each link.
+- Re-anchoring: `memory_note_update` `add_links` with the current ref replaces a `stale`, `gone` or `moved` link of the same kind on the same file or symbol, and an update clears the flag once no link is broken. Undo ignores anchor positions and flags maintained by refreshes, so an author's change stays undoable after the base moves.
+- `agent-memory unregister --delete-index` keeps `.agent-memory/notes.sqlite`; `--include-notes` deletes the notes too.
+- Code and file links appear in the searchable note text as `repo:path`, without revision and lines, so re-anchoring does not change the embedded text. The notes fast path embeds only notes whose text changed.
+
+## 0.8.0
+
+- Agent notes (phase 1 of `docs/agent-notes-design.md`). Agents record durable findings in seven categories (`fact`, `decision`, `convention`, `gotcha`, `howto`, `todo`, `task`) with five new MCP tools: `memory_note_add`, `memory_note_update`, `memory_note_supersede`, `memory_note_list` and `memory_note_forget`. Notes live in a private `.agent-memory/notes.sqlite` (WAL, mode 0600) next to the index and are never exported to Git. The category set is one registry (`agent_memory_core::notes::CATEGORIES`); adding a category is one entry plus its `note_<name>` extension table.
+- `task` is an actionable work item with a status lifecycle (`open`, `in_progress`, `blocked`, `done`, `cancelled`), optional priority `p0`–`p3`, assignee and parent task; `todo` is a follow-up with `open`/`done` only. `memory_note_list` filters by category, state, status, assignee, parent, label, author, repo, anchored ref, text and date.
+- Writes are validated and redacted. They enforce size limits, exact-duplicate merge and lexical near-duplicate hints, per-author hourly quotas (20 adds by default) and a workspace cap (5,000 live notes); the `[notes]` table in the service or workspace config changes them. Code, file and symbol links are anchored to the served revision with a fingerprint of the linked lines. Every mutation is journaled with full before and after snapshots; `agent-memory notes undo <batch|j-N>` reverts it, and the undo is itself undoable. `agent-memory notes list` and `notes journal` read the store locally.
+- Attribution: the MCP front end attaches `AGENT_RUN_LAUNCH_ID`, a Run agent id or a Bridge/Claude session id from its environment plus `clientInfo`; arguments named `author` are dropped. The resident adds the kernel peer UID and, when the workspace's Run source is enabled, verifies the launch read-only against Run's `state.db` to record the agent lineage and model. The service owner without a Run launch is exempt from quotas.
+- Notes are searchable like any other source: each live note is projected into `index.sqlite` as a `note-N` chunk, a `note:<category>` node and typed `note_<kind>` edges to its links, embedded like docs in hybrid workspaces. A write never waits for the index: the resident projects dirty notes in one short transaction after each write and at every source check, full builds include them, and until then a fresh lane matches unprojected notes lexically so an agent reads its own writes. Unverified notes rank below every code and document seed; decisions and conventions rank higher for "why" questions; at most two note seeds appear per page unless the query is about notes; closed todos and tasks are left out.
+- `memory_show note-N` (and `show note-N`) prints fields, anchored links with excerpts, revisions and the journal. Search pages show a `Notes on shown code` footer naming up to two gotchas, conventions or accepted decisions linked to the shown files, and `memory_status` adds a `Notes:` line with live, unverified, stale, open-task and pending-projection counts.
+- Index schema v10 widens the chunk source and role checks for notes; the migration rewrites the chunk table in place (about 4 s for a 1.1 GB index).
+- Without a running resident, the in-process fallback lists notes but refuses writes with `notes_unavailable`.
+- Includes 0.7.2 to 0.7.5 (periodic fetch, Pool history fixes, vanished worktrees and config reload). The resident refresh loop wakes on fetched refs, refresh signals and note projections alike.
+
+## 0.7.5
+
+- Combines 0.7.1 (progress, readable CLI, resident read routing), 0.7.2 (periodic fetch), 0.7.3 (Pool history fixes) and 0.7.4 (vanished worktrees, config reload).
+
+## 0.7.4
+
+- A refresh no longer fails because a configured linked worktree was removed or pruned, or because its `HEAD` or blobs no longer resolve (`resolve Git revision: exit status: 128` left the previous index in place for days). The build skips each such worktree, retires its unmerged files and commits from the snapshot, and records a warning that names the repository, the path and the failing revision. Warnings are in the build report (`warnings`) and show as a `Warnings` row in `status`. A worktree that belongs to another repository is still a configuration error.
+- A vanished worktree changes the source stamp, so the next refresh rebuilds and retires its content. Run directories (`run.workdirs` and configured checkouts) that do not exist or cannot be normalized no longer abort the Run source; reports under a removed worktree still match by path prefix and an unusable entry becomes a warning.
+- The resident reads the workspace config again at every source check, so removing a worktree from `worktrees = [...]` takes effect without restarting the service. A config that cannot be read fails the refresh with `reload config of workspace NAME` and keeps the previous index.
+- Git errors name the repository path and revision, for example `resolve HEAD in /path: git rev-parse: exit status: 128`.
+
+## 0.7.3
+
+- Fix Pool chat seats never linking to workspace Run lineages. Run records a chat seat's Pool store as `store_` plus the UUID's 32 hex digits, while the observer spells the same store as a UUID, so the store check dropped every chat seat admission. Closed chat pools expose no roster on the observer, so those admissions are their only link. Store IDs now compare by identity.
+- Fix Pool collection failing under normal Pool activity. The observer's source revision advances more than once a second even when no pool changes, yet one revision fence was held across slow per-pool history reads and re-checked at the end, so any longer read ended in `stale` or "records changed mid-read". The inventory is now read first under one fence, per-pool reads follow with each pool's own revision, and a `stale` answer repeats the read up to three times. The unchanged-refresh stamp now covers per-pool revisions instead of the global revision, so it no longer changes on every check.
+- Keep Run seat admissions for a lineage the index already holds a window for after Run prunes its agent row, so a link first observed after pruning still resolves.
+- `status`, `--json` and `memory_status` report Pool source health: `Pool source  reachable, 48 pools seen, 2 in scope, 1 linked; Run attests 5 seats, 3 for another Pool store, 1 pools no longer retained`. The report carries `pool_health` with `reachable`, `pools_seen`, `pools_in_scope`, `pools_linked`, `seats_linked`, `run_attestations`, `run_attestations_other_store` and `run_attestations_missing_pool`, so an empty link set explains itself.
+- Observer refusals name the operation and the observer's error code, for example `request inventory_snapshot could not be completed (stale)`.
+
+## 0.7.1
+
+- `agent-memory init` follows the first background build: one redrawn progress line on a terminal (`[#########......] 63%  embed  2 711/4 214 files  61 202/97 324 inputs  2m10s  ETA 1m15s`), plain lines at phase changes and every 15 s otherwise, then a summary with chunks, files, duration, embedding tokens and approximate cost, or the failure cause with exit status 1. Ctrl-C stops following only and prints how to resume. `init --no-follow` returns right after registration. New `agent-memory status --follow` (`-f`) follows a running build and `status --socket` overrides the socket.
+- The build reports structured progress: phase (check, scan, parse, graph, embed, link, publish), files processed of total per file phase, chunks, embedding inputs done of total, elapsed time and an ETA while embedding. The weighted percent (documented in the README) never decreases. The socket status page keeps its 0.7.0 lines and adds one `Progress {json}` line; reports record the file count.
+- CLI output is human-readable by default: `status` (workspace, state, last build time and age, contents, index size, embedding model and approximate cost, members with bases and revisions, last refresh), `build`, `graph-stats` and `eval` print aligned blocks and tables with KB/MB/GB sizes, durations, local times, thousands separators and `$0.34` amounts. The global `--json` flag prints the JSON that these commands printed in 0.7.0. `search --stdin` and MCP responses are unchanged, and plain `search` output ends in a newline.
+- `search`, `show`, `trace` and `pack` run by a user who cannot read the project's `.agent-memory` now ask the resident over its socket instead of failing.
+- `serve` logs its socket, version, workspace counts, refresh interval and registration roots at startup.
+- `AGENT_MEMORY_HERMETIC=1` (always on in unit tests, set by the integration tests) ignores `/etc/agent-memory/config.toml` and the default socket so tests and demos cannot reach an installed service. Tests that previously ran `init` without a service config now pass one.
+- `chrono` (already built through `rmcp`) is a direct dependency for local timestamps; `rustix` gains its `termios` feature for the terminal width.
+
+## 0.7.2
+
+- The resident periodically runs `git fetch` for each workspace member whose base is a remote-tracking branch, so memory no longer lags behind the remote. `service.fetch_seconds` sets the interval (default 300, `0` disables) and a workspace's `.agent-memory/config.toml` can override it with `fetch_seconds`. Only the base branch, and the remote's default branch when it differs, is fetched into its `refs/remotes/` ref; working trees, the index and local branches are never touched.
+- Fetches are non-interactive (no terminal or askpass prompts, SSH `BatchMode`), time out after 60 s, disable hooks and maintenance, run one per repository at a time with bounded parallelism and jitter, and wake an ordinary refresh when a ref moved. A repository the service user cannot fetch records an error and does not fail the refresh.
+- `status` and `memory_status` list each repository's last fetch result and age.
+
+## 0.7.0
+
+- `agent-memory init` registers a project under a configured `register_roots` prefix with the resident over its socket. The service validates the caller and the canonical root, creates and owns `.agent-memory/`, persists the registration in its own state directory, starts the first build in the background and serves the project without a restart. `agent-memory unregister [--delete-index]` stops serving it.
+- Detect members on `init`: the root repository, or the Git repositories directly under the root, skipping hidden, scratch, dependency and build directories, symlinks and linked worktrees. Running `init` again adds new members.
+- Pin each member to a configurable `base`: the `origin/HEAD` target, `origin/main`, `origin/master`, or the local `HEAD`. Refs display the member's base alias. Members without the key keep `origin/main`.
+- `init --embeddings off` records a lexical-only workspace. `init` states which provider receives redacted text.
+- `status` and `memory_status` report the running build's phase, chunk and embedding counts, and the last error. Reads before the first completed build return an index-building error.
+
+## 0.6.0
+
+- Retrieve up to three search facets in the same call and reserve a seed for each. Collapse overlapping spans and older revisions of one declaration into the current copy.
+- Make the first search answer-ready: numbered lines for the best distinct refs and facets, the constants and guard callees they use, a bridging path with its call site, and a footer naming shown and missing evidence with the smallest follow-up.
+- Keep show links compact in every mode, with full ranges as numbered pages and all links on request. Packs skip already-seen spans, separate substantive from lexical-only coverage, prefer declarations, guards and constants to comments, and start single-ref pages at 3 KiB.
+- Evaluate the answer page's line coverage, size and fresh latency.
+
+## 0.5.0
+
+- Lead MCP search with numbered evidence and suggest one copyable multi-ref pack.
+- Accept decorated and pack-heading refs, and keep focused show and navigation compact.
+- Give explicit pack refs first-page evidence, flag uncovered refs, and return continuation arguments with the original options.
+
+## 0.4.0
+
+- Archive redacted Run briefs, orchestrator messages, agent prose and verified final answers. Resume from published transcript cursors.
+- Discover Pool work from observer-confirmed workspace lineages and retain chat, votes, decisions and completions.
+- Link commits and changed symbols to work conversations, with evidence from Git worktree reflogs and topical matches.
+- Rank orchestrator decisions more prominently in rationale searches and report archive coverage in build and status output.
+- Clamp oversized MCP pack budgets and continue large evidence windows. Combine full and query-focused show options, honor explicit ranges, and return actionable request errors.
+
 ## 0.3.0
 
 - Expand typed walks from reachable evidence and support multiple trace starts.

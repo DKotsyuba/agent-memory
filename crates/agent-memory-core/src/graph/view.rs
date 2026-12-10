@@ -224,6 +224,13 @@ pub(crate) fn related_cached(
                     || !incoming && cand.item.edge == "imports")
             {
                 0.35
+            } else if crate::search::rationale_query(query)
+                && matches!(
+                    edge,
+                    "produced_by" | "discussed_in" | "changes" | "authored_by"
+                )
+            {
+                0.36
             } else if matches!(edge, "calls" | "imports" | "styles" | "references") {
                 0.12
             } else if edge == "defines" {

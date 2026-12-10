@@ -48,11 +48,20 @@ pub(crate) fn sources(_workspace: &Workspace) -> Result<Vec<Box<dyn SourcePlugin
         #[cfg(feature = "source-run")]
         run(_workspace)?,
         #[cfg(feature = "source-pool")]
-        (!_workspace.pool.ids.is_empty()).then(|| {
+        (_workspace
+            .pool
+            .auto
+            .unwrap_or(_workspace.run.enabled && _workspace.run.broker_socket.is_some())
+            || !_workspace.pool.ids.is_empty())
+        .then(|| {
             Box::new(agent_memory_source_pool::PoolSource {
                 socket: _workspace.pool.endpoint(),
                 peer_uid: _workspace.pool.peer_uid,
                 pool_ids: &_workspace.pool.ids,
+                auto: _workspace
+                    .pool
+                    .auto
+                    .unwrap_or(_workspace.run.enabled && _workspace.run.broker_socket.is_some()),
                 excluded_ids: &_workspace.pool.excluded_ids,
             }) as Box<dyn SourcePlugin>
         }),
@@ -77,16 +86,24 @@ fn git(workspace: &Workspace) -> agent_memory_source_git::GitSource<'_> {
 #[cfg(feature = "source-run")]
 fn run(workspace: &Workspace) -> Result<Option<Box<dyn SourcePlugin + '_>>> {
     Ok(if workspace.run.enabled {
+        #[allow(unused_mut)]
+        let mut checkout_dirs: Vec<_> = std::iter::once(workspace.root.clone())
+            .chain(workspace.repos.iter().flat_map(|repo| {
+                std::iter::once(repo.path.clone()).chain(repo.worktrees.iter().cloned())
+            }))
+            .collect();
+        #[cfg(feature = "source-git")]
+        if workspace.run.broker_socket.is_some() {
+            for repo in &workspace.repos {
+                checkout_dirs.extend(agent_memory_source_git::checkout_roots(&repo.path)?);
+            }
+        }
         Some(Box::new(agent_memory_source_run::RunSource {
             home: &workspace.run.home,
             binary: &workspace.run.binary,
             broker_socket: workspace.run.broker_socket.as_deref(),
             workdirs: &workspace.run.workdirs,
-            checkout_dirs: std::iter::once(workspace.root.clone())
-                .chain(workspace.repos.iter().flat_map(|repo| {
-                    std::iter::once(repo.path.clone()).chain(repo.worktrees.iter().cloned())
-                }))
-                .collect(),
+            checkout_dirs,
             member_repos: &workspace.repos,
             excluded: workspace.excluded_runs()?,
         }))

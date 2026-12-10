@@ -1,0 +1,760 @@
+//! Anchor staleness (design §7). After a full refresh stages its new snapshot, every
+//! code, file, symbol, commit and path-glob link of a live note is checked against it:
+//! anchors that still match advance to the new revision, anchors whose text moved are
+//! re-pointed, and the others are flagged `stale` or `gone` with a reason.
+//!
+//! The check is recomputed from scratch on every refresh, so a status written to
+//! `notes.sqlite` after the index commit can be lost in a crash without being wrong.
+
+use std::collections::BTreeMap;
+
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
+
+use super::{
+    Limits, TargetType,
+    project::{Projection, render},
+    write::{self, LinkRow, Snapshot},
+};
+use crate::reference::{FileRef, Labels, Lines};
+
+/// The anchored lines are no longer in the file.
+pub const LINES_CHANGED: &str = "lines-changed";
+/// The anchored declaration still exists but its text changed.
+pub const SYMBOL_CHANGED: &str = "symbol-changed";
+/// The anchored file is absent from the new base.
+pub const PATH_REMOVED: &str = "path-removed";
+/// The member repository left the workspace.
+pub const REPO_REMOVED: &str = "repo-removed";
+/// A worktree anchor whose worktree left the config and whose text is not in the base.
+pub const BRANCH_GONE: &str = "branch-gone";
+/// A linked commit is no longer reachable from any indexed revision.
+pub const COMMIT_UNREACHABLE: &str = "commit-unreachable";
+/// A path glob matches no file of the member.
+pub const SCOPE_EMPTY: &str = "scope-empty";
+/// A todo whose touched code changed: the work may be done.
+pub const MAYBE_DONE: &str = "code-changed-maybe-done";
+/// A howto verified longer ago than `howto_reverify_days`. Soft: listed, not a search label.
+pub const UNVERIFIED_AGE: &str = "unverified-age";
+
+const DAY: i64 = 86_400_000;
+
+/// The stale reason that search shows; the soft howto age flag stays in lists.
+pub fn visible(reason: Option<&str>) -> Option<String> {
+    reason.filter(|r| *r != UNVERIFIED_AGE).map(str::to_owned)
+}
+
+/// Revisions of the snapshot being published and worktree names of the previous one.
+#[derive(Debug, Default)]
+pub struct Revisions {
+    /// Member → pinned base revision.
+    pub primary: BTreeMap<String, String>,
+    /// Member → worktree revision → configured checkout name.
+    pub worktrees: BTreeMap<String, BTreeMap<String, String>>,
+    /// Labels of the previous snapshot, to follow a worktree anchor by checkout name.
+    pub previous: Labels,
+}
+
+impl Revisions {
+    /// Build from a snapshot's `revisions` (base first) and `worktrees` maps.
+    pub fn new(
+        revisions: &BTreeMap<String, Vec<String>>,
+        worktrees: &BTreeMap<String, BTreeMap<String, String>>,
+        previous: Labels,
+    ) -> Self {
+        Self {
+            primary: revisions
+                .iter()
+                .filter_map(|(repo, revs)| Some((repo.clone(), revs.first()?.clone())))
+                .collect(),
+            worktrees: worktrees.clone(),
+            previous,
+        }
+    }
+}
+
+/// Read access to the snapshot being published.
+pub trait Sources {
+    /// Redacted text of a file at a revision.
+    fn file(&self, repo: &str, rev: &str, path: &str) -> Result<Option<String>>;
+    /// Path and line span of a declaration, preferring `path`.
+    fn symbol(
+        &self,
+        key: &str,
+        repo: &str,
+        rev: &str,
+        path: &str,
+    ) -> Result<Option<(String, usize, usize)>>;
+    /// Every file path of a member at a revision.
+    fn paths(&self, repo: &str, rev: &str) -> Result<Vec<String>>;
+    /// Whether a commit ref is reachable from an indexed revision; `None` when unknown.
+    fn commit(&self, repo: &str, target: &str) -> Result<Option<bool>>;
+}
+
+/// [`Sources`] over the main index inside a refresh transaction: the new `source_files`
+/// and the staged (or live) graph.
+pub struct IndexSources<'a> {
+    /// The refresh transaction.
+    pub conn: &'a Connection,
+    /// Git reachability of `(repo, commit sha)` for commits missing from the graph.
+    pub reachable: &'a dyn Fn(&str, &str) -> Option<bool>,
+}
+
+impl Sources for IndexSources<'_> {
+    fn file(&self, repo: &str, rev: &str, path: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT b.body FROM source_files f JOIN source_blobs b ON f.digest=b.digest
+                 WHERE f.repo=? AND f.rev=? AND f.path=?",
+            )?
+            .query_row(params![repo, rev, path], |r| r.get(0))
+            .optional()?)
+    }
+
+    fn symbol(
+        &self,
+        key: &str,
+        repo: &str,
+        rev: &str,
+        path: &str,
+    ) -> Result<Option<(String, usize, usize)>> {
+        let row: Option<(String, i64, i64)> = self
+            .conn
+            .prepare_cached(
+                "SELECT n.path,min(s.first_line),max(s.last_line) FROM nodes n
+                 JOIN spans s ON s.node_id=n.id
+                 WHERE n.symbol_key=?1 AND n.repo=?2 AND n.rev=?3 AND n.kind='symbol' AND n.path IS NOT NULL
+                 GROUP BY n.id ORDER BY n.path IS NOT ?4, n.id LIMIT 1",
+            )?
+            .query_row(params![key, repo, rev, path], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        Ok(row.and_then(|(path, first, last)| {
+            Some((
+                path,
+                usize::try_from(first).ok()?,
+                usize::try_from(last).ok()?,
+            ))
+        }))
+    }
+
+    fn paths(&self, repo: &str, rev: &str) -> Result<Vec<String>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT path FROM source_files WHERE repo=? AND rev=?")?
+            .query_map(params![repo, rev], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn commit(&self, repo: &str, target: &str) -> Result<Option<bool>> {
+        let indexed: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nodes WHERE ref=? AND kind='commit')",
+            [target],
+            |r| r.get(0),
+        )?;
+        if indexed {
+            return Ok(Some(true));
+        }
+        let sha = target.split_once('@').map_or(target, |(_, sha)| sha);
+        Ok((self.reachable)(repo, sha))
+    }
+}
+
+/// The result of checking one note.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Checked {
+    /// Note id.
+    pub id: i64,
+    /// Links as read for the check.
+    pub before: Vec<LinkRow>,
+    /// Links with new revisions, positions and statuses.
+    pub after: Vec<LinkRow>,
+    /// First stale reason, or `None` when the note is fresh.
+    pub stale: Option<String>,
+}
+
+/// Outcome of one anchor check at one revision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Verdict {
+    /// The anchored text is where it was.
+    Same(String),
+    /// The anchored text occurs once elsewhere.
+    Moved {
+        rev: String,
+        path: String,
+        first: usize,
+        last: usize,
+    },
+    Stale(&'static str),
+    Gone(&'static str),
+}
+
+impl Verdict {
+    fn found(&self) -> bool {
+        matches!(self, Self::Same(_) | Self::Moved { .. })
+    }
+}
+
+/// Digest of whitespace-normalized lines, identical to the writer's anchor digest.
+fn window_digest(lines: &[String]) -> String {
+    let mut hash = Sha256::new();
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0 {
+            hash.update(b"\n");
+        }
+        hash.update(line.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+fn normalize(body: &str) -> Vec<String> {
+    body.lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// One-based starts of every window of `count` lines whose digest matches.
+fn occurrences(lines: &[String], count: usize, digest: &str) -> Vec<usize> {
+    if count == 0 || count > lines.len() {
+        return Vec::new();
+    }
+    (0..=lines.len() - count)
+        .filter(|start| window_digest(&lines[*start..start + count]) == digest)
+        .map(|start| start + 1)
+        .collect()
+}
+
+fn span_digest(lines: &[String], first: usize, last: usize) -> Option<String> {
+    (first >= 1 && first <= last && last <= lines.len())
+        .then(|| window_digest(&lines[first - 1..last]))
+}
+
+/// Check one code, file or symbol anchor at revision `rev`.
+fn check_anchor(link: &LinkRow, rev: &str, sources: &dyn Sources) -> Result<Option<Verdict>> {
+    let (Some(repo), Some(path), Some(digest)) = (&link.repo, &link.path, &link.anchor_digest)
+    else {
+        return Ok(None);
+    };
+    let symbol = || -> Result<Option<(String, usize, usize)>> {
+        match &link.symbol_key {
+            Some(key) => sources.symbol(key, repo, rev, path),
+            None => Ok(None),
+        }
+    };
+    let Some(body) = sources.file(repo, rev, path)? else {
+        // A declaration may have moved to another file.
+        if link.target_type == TargetType::Symbol
+            && let Some((other, first, last)) = symbol()?
+        {
+            let lines = normalize(&sources.file(repo, rev, &other)?.unwrap_or_default());
+            return Ok(Some(
+                if span_digest(&lines, first, last).as_deref() == Some(digest) {
+                    Verdict::Moved {
+                        rev: rev.to_owned(),
+                        path: other,
+                        first,
+                        last,
+                    }
+                } else {
+                    Verdict::Stale(SYMBOL_CHANGED)
+                },
+            ));
+        }
+        return Ok(Some(Verdict::Gone(PATH_REMOVED)));
+    };
+    let lines = normalize(&body);
+    let (Some(first), Some(last)) = (link.first_line, link.last_line) else {
+        // A whole-file anchor.
+        return Ok(Some(if window_digest(&lines) == *digest {
+            Verdict::Same(rev.to_owned())
+        } else {
+            Verdict::Stale(LINES_CHANGED)
+        }));
+    };
+    let (Ok(first), Ok(last)) = (usize::try_from(first), usize::try_from(last)) else {
+        return Ok(None);
+    };
+    if span_digest(&lines, first, last).as_deref() == Some(digest) {
+        return Ok(Some(Verdict::Same(rev.to_owned())));
+    }
+    let count = last.saturating_sub(first) + 1;
+    let mut starts = occurrences(&lines, count, digest);
+    let declared = if starts.len() == 1 { None } else { symbol()? };
+    if starts.len() > 1 {
+        // Duplicated text: the enclosing declaration disambiguates, otherwise it is stale.
+        starts.retain(|start| {
+            declared
+                .as_ref()
+                .is_some_and(|(at, a, b)| at == path && *a <= *start && start + count - 1 <= *b)
+        });
+    }
+    if let [start] = starts[..] {
+        return Ok(Some(Verdict::Moved {
+            rev: rev.to_owned(),
+            path: path.clone(),
+            first: start,
+            last: start + count - 1,
+        }));
+    }
+    Ok(Some(match declared {
+        Some((other, first, last)) if link.target_type == TargetType::Symbol && other != *path => {
+            let lines = normalize(&sources.file(repo, rev, &other)?.unwrap_or_default());
+            if span_digest(&lines, first, last).as_deref() == Some(digest) {
+                Verdict::Moved {
+                    rev: rev.to_owned(),
+                    path: other,
+                    first,
+                    last,
+                }
+            } else {
+                Verdict::Stale(SYMBOL_CHANGED)
+            }
+        }
+        Some(_) => Verdict::Stale(SYMBOL_CHANGED),
+        None => Verdict::Stale(LINES_CHANGED),
+    }))
+}
+
+/// Re-render a code or file target at a new revision and position.
+fn target(link: &LinkRow, rev: &str) -> String {
+    let (Some(repo), Some(path)) = (&link.repo, &link.path) else {
+        return link.target.clone();
+    };
+    let lines = match (link.first_line, link.last_line) {
+        (Some(first), Some(last)) => Some(Lines {
+            first: usize::try_from(first).unwrap_or(1),
+            last: usize::try_from(last).unwrap_or(1),
+        }),
+        _ => None,
+    };
+    let full = FileRef {
+        repo,
+        rev,
+        path,
+        lines,
+        part: None,
+    }
+    .to_string();
+    Labels::default().canonical(&full)
+}
+
+fn apply(link: &LinkRow, verdict: Verdict, base: bool) -> (LinkRow, Option<&'static str>) {
+    let mut row = link.clone();
+    let rev = match verdict {
+        Verdict::Same(rev) => {
+            row.status = if link.status == "moved" && link.anchor_base == base {
+                "moved".into()
+            } else {
+                "fresh".into()
+            };
+            rev
+        }
+        Verdict::Moved {
+            rev,
+            path,
+            first,
+            last,
+        } => {
+            row.status = "moved".into();
+            row.path = Some(path);
+            if row.first_line.is_some() {
+                row.first_line = Some(first as i64);
+                row.last_line = Some(last as i64);
+            }
+            rev
+        }
+        Verdict::Stale(reason) => {
+            row.status = "stale".into();
+            return (row, Some(reason));
+        }
+        Verdict::Gone(reason) => {
+            row.status = "gone".into();
+            return (row, Some(reason));
+        }
+    };
+    row.anchor_base = base;
+    if matches!(row.target_type, TargetType::Code | TargetType::File) {
+        row.target = target(&row, &rev);
+    }
+    row.rev = Some(rev);
+    (row, None)
+}
+
+/// Check one link; returns the updated row and its stale reason.
+fn check_link(
+    link: &LinkRow,
+    revisions: &Revisions,
+    sources: &dyn Sources,
+) -> Result<(LinkRow, Option<&'static str>)> {
+    let unchanged = |reason| Ok((link.clone(), reason));
+    match link.target_type {
+        TargetType::Code | TargetType::File | TargetType::Symbol => {
+            let (Some(repo), Some(_)) = (&link.repo, &link.anchor_digest) else {
+                return unchanged(None);
+            };
+            let primary = revisions.primary.get(repo);
+            if link.anchor_base {
+                let Some(primary) = primary else {
+                    return Ok(apply(link, Verdict::Gone(REPO_REMOVED), true));
+                };
+                return Ok(match check_anchor(link, primary, sources)? {
+                    Some(verdict) => apply(link, verdict, true),
+                    None => (link.clone(), None),
+                });
+            }
+            // A worktree anchor is promoted once its text is in the base.
+            if let Some(primary) = primary
+                && let Some(verdict) = check_anchor(link, primary, sources)?
+                && verdict.found()
+            {
+                return Ok(apply(link, verdict, true));
+            }
+            let current = revisions.worktrees.get(repo);
+            let rev = link.rev.as_deref().unwrap_or_default();
+            let name = revisions
+                .previous
+                .worktree_name(repo, rev)
+                .or_else(|| current.and_then(|names| names.get(rev)).map(String::as_str));
+            let candidates: Vec<&String> = current
+                .into_iter()
+                .flatten()
+                .filter(|(_, checkout)| match name {
+                    Some(name) => checkout.as_str() == name,
+                    None => true,
+                })
+                .map(|(candidate, _)| candidate)
+                .collect();
+            if name.is_some() {
+                let Some(candidate) = candidates.first() else {
+                    return Ok(apply(link, Verdict::Gone(BRANCH_GONE), false));
+                };
+                return Ok(match check_anchor(link, candidate, sources)? {
+                    Some(verdict) => apply(link, verdict, false),
+                    None => (link.clone(), None),
+                });
+            }
+            for candidate in candidates {
+                if let Some(verdict) = check_anchor(link, candidate, sources)?
+                    && verdict.found()
+                {
+                    return Ok(apply(link, verdict, false));
+                }
+            }
+            Ok(apply(link, Verdict::Gone(BRANCH_GONE), false))
+        }
+        TargetType::Commit => {
+            let Some(repo) = &link.repo else {
+                return unchanged(None);
+            };
+            let mut row = link.clone();
+            match sources.commit(repo, &link.target)? {
+                Some(true) => {
+                    row.status = "fresh".into();
+                    Ok((row, None))
+                }
+                Some(false) => {
+                    row.status = "gone".into();
+                    Ok((row, Some(COMMIT_UNREACHABLE)))
+                }
+                None if link.status == "gone" => unchanged(Some(COMMIT_UNREACHABLE)),
+                None => unchanged(None),
+            }
+        }
+        TargetType::PathGlob => {
+            let (Some(repo), Some(glob)) = (&link.repo, &link.path) else {
+                return unchanged(None);
+            };
+            let matcher = globset::Glob::new(glob).map(|glob| glob.compile_matcher());
+            let matched = match (revisions.primary.get(repo), &matcher) {
+                (Some(rev), Ok(matcher)) => sources
+                    .paths(repo, rev)?
+                    .iter()
+                    .any(|path| matcher.is_match(path)),
+                _ => false,
+            };
+            let mut row = link.clone();
+            if matched {
+                row.status = "fresh".into();
+                Ok((row, None))
+            } else {
+                row.status = "stale".into();
+                Ok((row, Some(SCOPE_EMPTY)))
+            }
+        }
+        TargetType::Report | TargetType::Pool | TargetType::Note => unchanged(None),
+    }
+}
+
+/// Whether a howto's `verified_at` (`YYYY-MM-DD…`) is older than the re-verify age.
+fn howto_aged(verified_at: Option<&str>, limits: &Limits, now: i64) -> bool {
+    let Some(at) = verified_at
+        .and_then(|text| text.get(..10))
+        .and_then(super::parse_date)
+    else {
+        return false;
+    };
+    now - at > i64::from(limits.howto_reverify_days) * DAY
+}
+
+/// Check every link of one live note.
+pub fn check_note(
+    note: &Projection,
+    revisions: &Revisions,
+    sources: &dyn Sources,
+    limits: &Limits,
+    now: i64,
+) -> Result<Checked> {
+    let mut after = Vec::with_capacity(note.links.len());
+    let mut stale = None;
+    for link in &note.links {
+        let (row, mut reason) = check_link(link, revisions, sources)?;
+        if note.meta.category == "todo" && row.kind == "touches" && row.status == "stale" {
+            reason = Some(MAYBE_DONE);
+        }
+        if stale.is_none() {
+            stale = reason.map(str::to_owned);
+        }
+        after.push(row);
+    }
+    if stale.is_none()
+        && note.meta.category == "howto"
+        && howto_aged(note.verified_at.as_deref(), limits, now)
+    {
+        stale = Some(UNVERIFIED_AGE.to_owned());
+    }
+    Ok(Checked {
+        id: note.id,
+        before: note.links.clone(),
+        after,
+        stale,
+    })
+}
+
+/// Check all live notes of a refresh.
+pub fn check(
+    notes: &[Projection],
+    revisions: &Revisions,
+    sources: &dyn Sources,
+    limits: &Limits,
+    now: i64,
+) -> Result<Vec<Checked>> {
+    notes
+        .iter()
+        .map(|note| check_note(note, revisions, sources, limits, now))
+        .collect()
+}
+
+/// Carry a check into the projection staged by the same refresh.
+pub fn apply_to(note: &mut Projection, checked: &Checked) {
+    note.links.clone_from(&checked.after);
+    note.meta.stale = visible(checked.stale.as_deref());
+}
+
+/// Recompute the note flag after an author edit: re-anchored links clear it.
+pub(crate) fn after_edit(before: &Snapshot, after: &mut Snapshot, limits: &Limits, now: i64) {
+    let broken = after
+        .links
+        .iter()
+        .any(|link| link.status == "stale" || link.status == "gone");
+    let reason = if broken {
+        before
+            .stale_reason
+            .clone()
+            .filter(|reason| reason != UNVERIFIED_AGE)
+            .or_else(|| Some(LINES_CHANGED.to_owned()))
+    } else if after.category == "howto"
+        && howto_aged(
+            after
+                .fields
+                .get("verified_at")
+                .and_then(serde_json::Value::as_str),
+            limits,
+            now,
+        )
+    {
+        Some(UNVERIFIED_AGE.to_owned())
+    } else {
+        None
+    };
+    after.stale_since = reason.as_ref().map(|_| before.stale_since.unwrap_or(now));
+    after.stale_reason = reason;
+}
+
+/// A snapshot without the fields that refreshes maintain (anchor positions, link status
+/// and the stale flag), so an author's undo survives later re-anchoring.
+pub(crate) fn untracked(snap: &Snapshot) -> Snapshot {
+    let mut out = snap.clone();
+    out.stale_since = None;
+    out.stale_reason = None;
+    for link in &mut out.links {
+        link.status = String::new();
+        if matches!(
+            link.target_type,
+            TargetType::Code | TargetType::File | TargetType::Symbol
+        ) {
+            link.rev = None;
+            link.path = None;
+            link.first_line = None;
+            link.last_line = None;
+            link.anchor_base = true;
+            if link.target_type != TargetType::Symbol {
+                link.target = String::new();
+            }
+        }
+    }
+    out
+}
+
+/// Position of an anchor: a change is journaled, a bare revision advance is not.
+fn position(link: &LinkRow) -> (&str, Option<&str>, Option<i64>, Option<i64>, bool) {
+    (
+        &link.status,
+        link.path.as_deref(),
+        link.first_line,
+        link.last_line,
+        link.anchor_base,
+    )
+}
+
+/// Counts of one write-back.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Summary {
+    /// Notes newly flagged stale (or with a new reason).
+    pub flagged: usize,
+    /// Notes whose flag was cleared.
+    pub cleared: usize,
+    /// Notes with re-pointed or promoted anchors and no flag change.
+    pub reanchored: usize,
+    /// Notes whose anchors only advanced to the new revision (not journaled).
+    pub advanced: usize,
+    /// Notes skipped because they changed after the check read them.
+    pub skipped: usize,
+}
+
+impl Summary {
+    /// Whether anything was journaled.
+    pub fn journaled(&self) -> usize {
+        self.flagged + self.cleared + self.reanchored
+    }
+}
+
+/// Write link statuses and note flags after the main index committed. Flag changes and
+/// re-anchoring are journaled in one `refresh` batch; notes edited since the check are
+/// left for the next refresh. A note whose staged projection already shows the result
+/// stays projected.
+pub fn write_back(
+    notes: &mut Connection,
+    results: &[Checked],
+    staged: &[Projection],
+    now: i64,
+) -> Result<Summary> {
+    let mut summary = Summary::default();
+    let tx = write::begin(notes)?;
+    let mut batch: Option<String> = None;
+    for result in results {
+        let Some(current) = write::snapshot(&tx, result.id)? else {
+            continue;
+        };
+        if !current.state().live() || current.links != result.before {
+            summary.skipped += 1;
+            continue;
+        }
+        let mut next = current.clone();
+        next.links.clone_from(&result.after);
+        next.stale_since = result
+            .stale
+            .as_ref()
+            .map(|_| current.stale_since.unwrap_or(now));
+        next.stale_reason.clone_from(&result.stale);
+        if next == current {
+            continue;
+        }
+        let moved = current
+            .links
+            .iter()
+            .zip(&next.links)
+            .filter(|(a, b)| position(a) != position(b))
+            .count();
+        if moved == 0 && current.stale_reason == next.stale_reason {
+            write::write_parts(&tx, &next)?;
+            summary.advanced += 1;
+            continue;
+        }
+        let (projected, seq): (i64, i64) = tx.query_row(
+            "SELECT projected_seq,seq FROM notes WHERE id=?",
+            [result.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        write::store(&tx, &next)?;
+        let (op, reason) = match (&current.stale_reason, &next.stale_reason) {
+            (old, Some(reason)) if old.as_ref() != Some(reason) => {
+                summary.flagged += 1;
+                let link = next
+                    .links
+                    .iter()
+                    .find(|link| link.status == "stale" || link.status == "gone")
+                    .map(|link| format!(" at {}", link.target))
+                    .unwrap_or_default();
+                ("stale", format!("{reason}{link}"))
+            }
+            (Some(_), None) => {
+                summary.cleared += 1;
+                ("unstale", "anchors match the new snapshot".to_owned())
+            }
+            _ => {
+                summary.reanchored += 1;
+                ("reanchor", format!("re-pointed {moved} links"))
+            }
+        };
+        let id = match &batch {
+            Some(id) => id.clone(),
+            None => {
+                let id: String =
+                    tx.query_row("SELECT 'b-'||lower(hex(randomblob(8)))", [], |r| r.get(0))?;
+                tx.execute(
+                    "INSERT INTO note_batches(id,actor_kind,actor_id,kind,started_at,finished_at)
+                     VALUES(?1,'refresh',NULL,'refresh',?2,?2)",
+                    params![id, now],
+                )?;
+                batch = Some(id.clone());
+                id
+            }
+        };
+        write::journal(
+            &tx,
+            (&id, now),
+            op,
+            result.id,
+            Some(&reason),
+            Some(&current),
+            Some(&next),
+        )?;
+        let shown = staged.iter().find(|note| note.id == result.id);
+        if projected == seq && shown.is_some_and(|note| same_projection(note, &next)) {
+            tx.execute("UPDATE notes SET projected_seq=seq WHERE id=?", [result.id])?;
+        }
+    }
+    if let Some(id) = &batch {
+        tx.execute(
+            "UPDATE note_batches SET summary=? WHERE id=?",
+            params![
+                format!(
+                    "refresh: {} stale, {} cleared, {} re-anchored",
+                    summary.flagged, summary.cleared, summary.reanchored
+                ),
+                id
+            ],
+        )?;
+    }
+    tx.commit()?;
+    Ok(summary)
+}
+
+/// Whether the projection staged by the refresh already shows this snapshot.
+fn same_projection(staged: &Projection, snap: &Snapshot) -> bool {
+    let rendered = render(snap, staged.meta.seq);
+    rendered.body == staged.body && rendered.meta == staged.meta && rendered.title == staged.title
+}

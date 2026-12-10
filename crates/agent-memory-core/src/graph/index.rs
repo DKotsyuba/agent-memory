@@ -34,6 +34,11 @@ impl ChunkLinks {
         self.1.iter().copied()
     }
 
+    /// Add bindings produced outside the source graph passes, such as projected notes.
+    pub fn extend(&mut self, bindings: impl IntoIterator<Item = (String, i64)>) {
+        self.0.extend(bindings);
+    }
+
     /// Reconcile chunk associations after a candidate graph has been published.
     pub fn reconcile(self, tx: &Transaction<'_>) -> Result<()> {
         super::publication::reconcile_bindings(tx, &self.0)
@@ -300,6 +305,29 @@ pub fn index_with_ready_chunks(
     redactor: &Redactor,
     ready: impl FnOnce(&[Chunk]) -> Result<Vec<Change>>,
 ) -> Result<ChunkLinks> {
+    index_with_progress(tx, batch, languages, protocols, redactor, &|_, _| {}, ready)
+}
+
+/// A per-file stage of indexing that reports how many files it has finished.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexStage {
+    /// Parsing source files in parallel. The count is completions, in any order.
+    Parse,
+    /// Declaring each file's nodes, symbols and chunks in file order.
+    Declare,
+}
+
+/// Like [`index_with_ready_chunks`], reporting `progress(stage, files_finished)` as each
+/// file completes a per-file stage. Parse completions arrive from worker threads.
+pub fn index_with_progress(
+    tx: &Transaction<'_>,
+    batch: &mut SourceBatch,
+    languages: &[&dyn LanguagePlugin],
+    protocols: &[&dyn crate::protocol::ProtocolPlugin],
+    redactor: &Redactor,
+    progress: &(dyn Fn(IndexStage, usize) + Sync),
+    ready: impl FnOnce(&[Chunk]) -> Result<Vec<Change>>,
+) -> Result<ChunkLinks> {
     let mut writer = Writer {
         tx,
         bindings: ChunkLinks::default(),
@@ -313,9 +341,15 @@ pub fn index_with_ready_chunks(
     let mut graph = Index::default();
     let files = &batch.files;
     let started = Instant::now();
+    let parsed = std::sync::atomic::AtomicUsize::new(0);
     let prepared: Vec<_> = files
         .par_iter()
-        .map(|file| analyze(file, languages))
+        .map(|file| {
+            let analysis = analyze(file, languages);
+            let done = parsed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            progress(IndexStage::Parse, done);
+            analysis
+        })
         .collect::<Result<_>>()?;
     writer
         .bindings
@@ -359,6 +393,7 @@ pub fn index_with_ready_chunks(
 
     for i in 0..graph.files.len() {
         graph.declare_file(i, &mut writer, &mut batch.chunks)?;
+        progress(IndexStage::Declare, i + 1);
     }
     graph.bind_prose(&mut writer, &batch.chunks)?;
     writer

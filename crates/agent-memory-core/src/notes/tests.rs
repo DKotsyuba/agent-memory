@@ -1,0 +1,751 @@
+//! Writer, journal, projection and ranking tests over private temporary stores.
+
+use anyhow::Result;
+use rusqlite::Connection;
+use serde_json::json;
+
+use super::{
+    Author, Limits, NoteError,
+    project::fast_path,
+    read::{ListQuery, fresh, list, show, status_line},
+    write::{self, Change, Context, Draft, LinkInput, UndoTarget},
+};
+use crate::redact::Redactor;
+
+const NOW: i64 = 1_796_000_000_000;
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    notes: Connection,
+    index: Connection,
+    redactor: Redactor,
+    limits: Limits,
+}
+
+impl Fixture {
+    fn new() -> Result<Self> {
+        let dir = tempfile::tempdir()?;
+        let notes = super::open_writable(&dir.path().join("notes.sqlite"))?;
+        let index = crate::store::writable(&dir.path().join("index.sqlite"))?;
+        Ok(Self {
+            _dir: dir,
+            notes,
+            index,
+            redactor: Redactor::with_key(None)?,
+            limits: Limits::default(),
+        })
+    }
+
+    fn forget(&mut self, id: i64, now: i64) -> Result<write::Outcome> {
+        let tx = write::begin(&mut self.notes)?;
+        let ctx = Context {
+            redactor: &self.redactor,
+            index: Some(&self.index),
+            limits: &self.limits,
+            now,
+            workspace: "ws",
+            batch: None,
+        };
+        let outcome = write::forget(&tx, &ctx, &agent(), id, "obsolete")?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    fn add(&mut self, author: &Author, draft: &Draft, now: i64) -> Result<write::Outcome> {
+        let tx = write::begin(&mut self.notes)?;
+        let ctx = Context {
+            redactor: &self.redactor,
+            index: Some(&self.index),
+            limits: &self.limits,
+            now,
+            workspace: "ws",
+            batch: None,
+        };
+        let outcome = write::add(&tx, &ctx, author, draft)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    fn update(&mut self, id: i64, change: &Change, now: i64) -> Result<write::Outcome> {
+        let tx = write::begin(&mut self.notes)?;
+        let ctx = Context {
+            redactor: &self.redactor,
+            index: Some(&self.index),
+            limits: &self.limits,
+            now,
+            workspace: "ws",
+            batch: None,
+        };
+        let outcome = write::update(&tx, &ctx, &agent(), id, change)?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+}
+
+fn agent() -> Author {
+    Author {
+        kind: "run".into(),
+        id: Some("ag-20261209-000000-abcdef0123".into()),
+        launch: Some("00000000-0000-0000-0000-000000000001".into()),
+        model: Some("claude-sonnet-5-5".into()),
+        uid: 1000,
+        verified: false,
+        client: Some("test/1".into()),
+        exempt: false,
+    }
+}
+
+fn draft(category: &str, title: &str, body: &str) -> Draft {
+    Draft {
+        category: category.into(),
+        title: title.into(),
+        body: body.into(),
+        ..Draft::default()
+    }
+}
+
+/// The error of a call expected to fail.
+trait Fails {
+    fn failure(self) -> anyhow::Error;
+}
+
+impl<T: std::fmt::Debug> Fails for Result<T> {
+    fn failure(self) -> anyhow::Error {
+        match self {
+            Ok(value) => panic!("expected an error, got {value:?}"),
+            Err(error) => error,
+        }
+    }
+}
+
+fn code(error: &anyhow::Error) -> &'static str {
+    error
+        .downcast_ref::<NoteError>()
+        .map_or("other", |e| e.code)
+}
+
+/// Categories, sizes, labels, fields and the link-kind matrix are validated, and secrets
+/// never reach any stored column or the journal.
+#[test]
+fn validation_and_redaction() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let a = agent();
+    assert_eq!(super::CATEGORIES.len(), 7);
+    let bad = f.add(&a, &draft("rumor", "t", "b"), NOW).failure();
+    assert_eq!(code(&bad), "note_invalid");
+    assert!(bad.to_string().contains("task"));
+    let long = f
+        .add(&a, &draft("fact", &"x".repeat(121), "b"), NOW)
+        .failure();
+    assert_eq!(code(&long), "note_too_large");
+    let big = f
+        .add(&a, &draft("fact", "t", &"y".repeat(4001)), NOW)
+        .failure();
+    assert_eq!(code(&big), "note_too_large");
+    let secret = f
+        .add(&a, &draft("fact", "t", "token = abcdefghijklmnop"), NOW)
+        .failure();
+    assert!(secret.to_string().contains("mostly secret"), "{secret}");
+    let mut labels = draft("fact", "t", "b");
+    labels.labels = vec!["Has Space".into()];
+    assert_eq!(code(&f.add(&a, &labels, NOW).failure()), "note_invalid");
+    let mut link = draft("fact", "t", "b");
+    link.links = vec![LinkInput {
+        kind: "triggered_by".into(),
+        target: "note-1".into(),
+    }];
+    let wrong = f.add(&a, &link, NOW).failure();
+    assert!(
+        wrong.to_string().contains("not allowed for fact"),
+        "{wrong}"
+    );
+    let mut task = draft("task", "Ship notes", "Phase one");
+    task.fields = json!({"status": "someday"})
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(code(&f.add(&a, &task, NOW).failure()), "note_invalid");
+
+    let mut redacted = draft(
+        "gotcha",
+        "Socket refresh is owner-only",
+        "Calls fail for other users.\nAuthorization: Bearer abcdefghijklmnopqrstuvwxyz\nUse the owner UID.",
+    );
+    redacted.fields =
+        json!({"workaround": "export API_TOKEN=supersecretvalue123", "severity": "HIGH"})
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+    let added = f.add(&a, &redacted, NOW)?;
+    assert_eq!(added.action, "added");
+    assert_eq!(added.redacted, 2);
+    let dump: String = f.notes.query_row(
+        "SELECT group_concat(coalesce(before,'')||coalesce(after,'')) FROM note_journal",
+        [],
+        |r| r.get(0),
+    )?;
+    let stored: String = f.notes.query_row(
+        "SELECT n.body||e.workaround FROM notes n JOIN note_gotcha e ON e.note_id=n.id",
+        [],
+        |r| r.get(0),
+    )?;
+    for text in [&dump, &stored] {
+        assert!(!text.contains("abcdefghijklmnopqrstuvwxyz"));
+        assert!(!text.contains("supersecretvalue123"));
+    }
+    assert!(show(&f.notes, added.id, None)?.contains("severity: high"));
+    Ok(())
+}
+
+/// An exact duplicate merges labels; a near duplicate is written and reported.
+#[test]
+fn exact_and_near_duplicates() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let a = agent();
+    let first = f.add(
+        &a,
+        &draft("gotcha", "Refresh holds one write transaction", "The refresh holds one IMMEDIATE write transaction for the whole build, embedding included."),
+        NOW,
+    )?;
+    let mut again = draft(
+        "gotcha",
+        "refresh  holds one WRITE transaction",
+        "The refresh holds one IMMEDIATE write transaction for the whole build, embedding included.",
+    );
+    again.labels = vec!["sqlite".into()];
+    let dup = f.add(&a, &again, NOW + 1)?;
+    assert_eq!((dup.action, dup.id), ("duplicate", first.id));
+    assert_eq!(dup.labels, vec!["sqlite".to_owned()]);
+    let near = f.add(
+        &a,
+        &draft("gotcha", "Refresh holds one write transaction during build", "The refresh holds one IMMEDIATE write transaction for the whole build, embedding included too."),
+        NOW + 2,
+    )?;
+    assert_eq!(near.action, "added");
+    assert_eq!(near.similar.first().map(|s| s.id), Some(first.id));
+    Ok(())
+}
+
+/// Update bumps revisions with optimistic concurrency; accepted decisions must be
+/// superseded; supersede and forget leave the live set; tasks validate parents and filter
+/// by status.
+#[test]
+fn update_supersede_forget_and_tasks() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let a = agent();
+    let fact = f.add(
+        &a,
+        &draft(
+            "fact",
+            "Pack clamps budgets",
+            "Budgets above 8 KiB are clamped.",
+        ),
+        NOW,
+    )?;
+    let updated = f.update(
+        fact.id,
+        &Change {
+            body: Some("Budgets above 8192 bytes are clamped and continued.".into()),
+            add_labels: vec!["pack".into()],
+            expect_revision: Some(1),
+            ..Change::default()
+        },
+        NOW + 10,
+    )?;
+    assert_eq!(updated.revision, 2);
+    let stale = f
+        .update(
+            fact.id,
+            &Change {
+                title: Some("x".into()),
+                expect_revision: Some(1),
+                ..Change::default()
+            },
+            NOW + 11,
+        )
+        .failure();
+    assert_eq!(code(&stale), "note_conflict");
+
+    let decision = f.add(
+        &a,
+        &draft(
+            "decision",
+            "Notes live in notes.sqlite",
+            "A separate store keeps writes fast.",
+        ),
+        NOW,
+    )?;
+    let reword = f
+        .update(
+            decision.id,
+            &Change {
+                body: Some("Changed.".into()),
+                ..Change::default()
+            },
+            NOW + 12,
+        )
+        .failure();
+    assert!(reword.to_string().contains("memory_note_supersede"));
+    let tx = write::begin(&mut f.notes)?;
+    let ctx = Context {
+        redactor: &f.redactor,
+        index: Some(&f.index),
+        limits: &f.limits,
+        now: NOW + 13,
+        workspace: "ws",
+        batch: None,
+    };
+    let replaced = write::supersede(
+        &tx,
+        &ctx,
+        &a,
+        decision.id,
+        &draft(
+            "",
+            "Notes live in notes.sqlite with WAL",
+            "A separate WAL store keeps writes fast.",
+        ),
+        Some("WAL added"),
+    )?;
+    assert_eq!(replaced.replaced, Some(decision.id));
+    assert_eq!(replaced.category, "decision");
+    let forgotten = write::forget(&tx, &ctx, &a, fact.id, "obsolete")?;
+    assert_eq!(forgotten.state, "forgotten");
+    tx.commit()?;
+    let active = list(&f.notes, &ListQuery::default(), None, "ws")?;
+    assert_eq!(active.total, 1);
+    assert!(
+        show(&f.notes, decision.id, None)?.contains(&format!("Superseded by note-{}", replaced.id))
+    );
+
+    let parent = f.add(
+        &a,
+        &draft(
+            "task",
+            "Ship notes phase one",
+            "Deliver write, list and search.",
+        ),
+        NOW,
+    )?;
+    let mut child = draft("task", "Write the fast path", "Project dirty notes.");
+    child.fields = json!({"status": "in_progress", "priority": "p1", "parent": format!("note-{}", parent.id), "assignee": "ag-worker"})
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let child = f.add(&a, &child, NOW)?;
+    let mut orphan = draft("task", "Bad parent", "Parent is a fact.");
+    orphan.fields = json!({"parent": format!("note-{}", decision.id)})
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(code(&f.add(&a, &orphan, NOW).failure()), "note_invalid");
+    let cycle = f
+        .update(
+            parent.id,
+            &Change {
+                fields: json!({"parent": format!("note-{}", child.id)})
+                    .as_object()
+                    .cloned(),
+                ..Change::default()
+            },
+            NOW + 20,
+        )
+        .failure();
+    assert!(cycle.to_string().contains("cycle"));
+    let doing = list(
+        &f.notes,
+        &ListQuery {
+            category: Some("task".into()),
+            status: Some("in_progress".into()),
+            ..ListQuery::default()
+        },
+        None,
+        "ws",
+    )?;
+    assert_eq!(doing.items.len(), 1);
+    assert_eq!(doing.items[0].status.as_deref(), Some("in_progress"));
+    let children = list(
+        &f.notes,
+        &ListQuery {
+            parent: Some(format!("note-{}", parent.id)),
+            ..ListQuery::default()
+        },
+        None,
+        "ws",
+    )?;
+    assert_eq!(children.items[0].id, format!("note-{}", child.id));
+    assert!(status_line(&f.notes)?.contains("2 open tasks"));
+    Ok(())
+}
+
+/// `backlog` is a valid task status: stored, moved to and from every other status
+/// (statuses have no transition table), listed by filter, and left out of the open-task count.
+#[test]
+fn backlog_status_is_stored_listed_and_not_open_work() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let a = agent();
+    let fields = |status: &str| json!({"status": status}).as_object().cloned();
+    let mut wish = draft("task", "Maybe add dark mode", "An owner wish, not decided.");
+    wish.fields = fields("backlog").unwrap_or_default();
+    let wish = f.add(&a, &wish, NOW)?;
+    let mut queued = draft("task", "Fix the parser", "Decided and queued.");
+    queued.fields = fields("open").unwrap_or_default();
+    f.add(&a, &queued, NOW)?;
+    let listed = |f: &Fixture, status: &str| -> Result<Vec<String>> {
+        Ok(list(
+            &f.notes,
+            &ListQuery {
+                category: Some("task".into()),
+                status: Some(status.into()),
+                ..ListQuery::default()
+            },
+            None,
+            "ws",
+        )?
+        .items
+        .into_iter()
+        .map(|item| item.id)
+        .collect())
+    };
+    let id = format!("note-{}", wish.id);
+    assert_eq!(listed(&f, "backlog")?, vec![id.clone()]);
+    assert_eq!(listed(&f, "open")?.len(), 1);
+    assert!(status_line(&f.notes)?.contains("1 open tasks · 1 backlog tasks"));
+    // Every move to and from backlog is allowed.
+    let mut now = NOW + 10;
+    for status in [
+        "open",
+        "backlog",
+        "in_progress",
+        "backlog",
+        "cancelled",
+        "backlog",
+        "done",
+    ] {
+        now += 10;
+        f.update(
+            wish.id,
+            &Change {
+                fields: fields(status),
+                ..Change::default()
+            },
+            now,
+        )?;
+        assert!(listed(&f, status)?.contains(&id), "{status}");
+    }
+    assert!(listed(&f, "backlog")?.is_empty());
+    Ok(())
+}
+
+/// Undo restores the before snapshot, skips entries changed later and is itself undoable.
+#[test]
+fn journal_undo_and_redo() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let a = agent();
+    let note = f.add(
+        &a,
+        &draft("howto", "Run the gate", "cargo xtask check"),
+        NOW,
+    )?;
+    let gone = f.forget(note.id, NOW + 1)?;
+    let tx = write::begin(&mut f.notes)?;
+    let undo = write::undo(
+        &tx,
+        &Author::cli(0),
+        &UndoTarget::Batch(gone.batch.clone()),
+        NOW + 2,
+    )?;
+    tx.commit()?;
+    assert_eq!(undo.restored, vec![note.id]);
+    assert!(write::snapshot(&f.notes, note.id)?.is_some_and(|s| s.state == "active"));
+    let tx = write::begin(&mut f.notes)?;
+    let again = write::undo(
+        &tx,
+        &Author::cli(0),
+        &UndoTarget::Batch(gone.batch.clone()),
+        NOW + 3,
+    );
+    assert_eq!(code(&again.failure()), "note_conflict");
+    let redo = write::undo(
+        &tx,
+        &Author::cli(0),
+        &UndoTarget::Batch(undo.batch.clone()),
+        NOW + 3,
+    )?;
+    tx.commit()?;
+    assert_eq!(redo.restored, vec![note.id]);
+    assert!(write::snapshot(&f.notes, note.id)?.is_some_and(|s| s.state == "forgotten"));
+
+    // Undoing the add after a later change is a conflict and changes nothing.
+    let other = f.add(
+        &a,
+        &draft("fact", "Gate is offline", "Checks run with --offline."),
+        NOW,
+    )?;
+    f.update(
+        other.id,
+        &Change {
+            add_labels: vec!["gate".into()],
+            ..Change::default()
+        },
+        NOW + 5,
+    )?;
+    let tx = write::begin(&mut f.notes)?;
+    let conflict = write::undo(
+        &tx,
+        &Author::cli(0),
+        &UndoTarget::Batch(other.batch.clone()),
+        NOW + 6,
+    )?;
+    tx.commit()?;
+    assert!(conflict.restored.is_empty());
+    assert!(
+        conflict.conflicts[0].contains("changed after this entry by update"),
+        "{conflict:?}"
+    );
+    let log = super::read::journal(&f.notes, None, Some(note.id), 10)?;
+    assert!(log.contains("undo") && log.contains("forget"), "{log}");
+    Ok(())
+}
+
+/// Hourly add quotas come from the journal with an injected clock; exempt authors pass.
+#[test]
+fn quotas_use_a_sliding_window() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.limits.adds_per_hour = 2;
+    let a = agent();
+    let one = f.add(&a, &draft("fact", "one", "first fact"), NOW)?;
+    assert_eq!(one.quota.map(|q| (q.used, q.limit)), Some((1, 2)));
+    f.add(&a, &draft("fact", "two", "second fact"), NOW + 1)?;
+    let third = f
+        .add(&a, &draft("fact", "three", "third fact"), NOW + 2)
+        .failure();
+    assert_eq!(code(&third), "note_quota");
+    assert!(third.to_string().contains("memory_note_update"));
+    let mut owner = agent();
+    owner.exempt = true;
+    assert!(
+        f.add(&owner, &draft("fact", "owner", "owner fact"), NOW + 3)?
+            .quota
+            .is_none()
+    );
+    f.add(
+        &a,
+        &draft("fact", "later", "an hour later"),
+        NOW + 3_600_001,
+    )?;
+    Ok(())
+}
+
+/// The fast path projects chunk, node and edges once, is idempotent, hides dirty rows
+/// through the fresh lane, and removes forgotten notes.
+#[test]
+fn projection_fast_path_and_fresh_lane() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let a = agent();
+    let first = f.add(
+        &a,
+        &draft(
+            "gotcha",
+            "Ledger sync stalls",
+            "The ledgerproof sync stalls when the outbox is full.",
+        ),
+        NOW,
+    )?;
+    let mut second = draft(
+        "convention",
+        "Name ledger tables in singular",
+        "Ledgerproof tables use singular names.",
+    );
+    second.links = vec![LinkInput {
+        kind: "see".into(),
+        target: format!("note-{}", first.id),
+    }];
+    second.links.push(LinkInput {
+        kind: "applies_to".into(),
+        target: "repo:src/**/*.sql".into(),
+    });
+    let second = f.add(&a, &second, NOW)?;
+    let lane = fresh(&f.notes, "\"ledgerproof\"")?;
+    assert_eq!(lane.hits.len(), 2);
+    assert_eq!(lane.hidden.len(), 2);
+    let report = fast_path(&mut f.index, &f.notes, None)?;
+    assert_eq!(report.projected, 2);
+    let generation = crate::store::meta(&f.index, "generation")?;
+    assert_eq!(fast_path(&mut f.index, &f.notes, None)?, Default::default());
+    assert_eq!(crate::store::meta(&f.index, "generation")?, generation);
+    assert!(fresh(&f.notes, "\"ledgerproof\"")?.hits.is_empty());
+    assert_eq!(
+        crate::store::lexical(&f.index, "\"ledgerproof\"", 5)?.len(),
+        2
+    );
+    let edge: String = f.index.query_row(
+        "SELECT e.type FROM edges e JOIN nodes s ON s.id=e.src JOIN nodes d ON d.id=e.dst WHERE s.ref=? AND d.ref=?",
+        [format!("note-{}", second.id), format!("note-{}", first.id)],
+        |r| r.get(0),
+    )?;
+    assert_eq!(edge, "note_see");
+    let footer = super::project::attached(
+        &f.index,
+        &["repo@0123456789012345678901234567890123456789:src/db/ledger.sql:1-3".into()],
+        &Default::default(),
+    )?;
+    assert!(footer.is_some_and(|text| text.contains("convention (should)")));
+    f.forget(first.id, NOW + 5)?;
+    assert!(
+        fresh(&f.notes, "\"ledgerproof\"")?
+            .hidden
+            .contains(&format!("note-{}", first.id))
+    );
+    assert_eq!(fast_path(&mut f.index, &f.notes, None)?.removed, 1);
+    assert_eq!(
+        crate::store::lexical(&f.index, "\"ledgerproof\"", 5)?.len(),
+        1
+    );
+    // The see edge into the forgotten note went with its node; the other note survives.
+    let edges: i64 = f
+        .index
+        .query_row("SELECT count(*) FROM edges", [], |r| r.get(0))?;
+    assert_eq!(edges, 0);
+    Ok(())
+}
+
+/// Unverified notes always rank below documentation; at most two note seeds per page;
+/// closed todos leave search unless the query asks for todos.
+#[test]
+fn ranking_tiers_and_seed_cap() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let a = agent();
+    let rows = crate::chunk::chunks(
+        crate::chunk::Origin::GitFile {
+            repo: "repo",
+            rev: "0123456789012345678901234567890123456789",
+            path: "guide.md",
+            kind: crate::classify::FileKind::Doc,
+        },
+        None,
+        "guide",
+        "The zephyr outbox drains every minute.",
+    );
+    let tx = f.index.transaction()?;
+    crate::store::insert(&tx, &rows, None)?;
+    tx.commit()?;
+    let mut doubt = draft(
+        "gotcha",
+        "Zephyr outbox drains zephyr zephyr",
+        "Zephyr outbox zephyr drains zephyr every zephyr minute zephyr.",
+    );
+    doubt.state = Some("unverified".into());
+    f.add(&a, &doubt, NOW)?;
+    for i in 0..3 {
+        f.add(
+            &a,
+            &draft(
+                "fact",
+                &format!("Zephyr outbox fact {i}"),
+                &format!("Zephyr outbox detail {i}."),
+            ),
+            NOW,
+        )?;
+    }
+    let mut done = draft(
+        "todo",
+        "Zephyr outbox cleanup",
+        "Zephyr outbox cleanup is finished.",
+    );
+    done.fields = json!({"status": "done"})
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    f.add(&a, &done, NOW)?;
+    fast_path(&mut f.index, &f.notes, None)?;
+    let mut search = crate::search::Search::new(&f.index, None, &f.redactor)?;
+    let hits = search.query("zephyr outbox drains", 10)?;
+    let refs: Vec<_> = hits
+        .iter()
+        .map(|h| (h.role.as_str(), h.tag.clone()))
+        .collect();
+    assert_eq!(hits[0].role, "doc", "{refs:?}");
+    assert_eq!(
+        hits.iter().filter(|h| h.role == "note").count(),
+        2,
+        "{refs:?}"
+    );
+    assert!(
+        hits.iter().all(|h| h.tag.as_deref() != Some("UNVERIFIED")),
+        "{refs:?}"
+    );
+    assert!(!hits.iter().any(|h| h.hit.title.contains("cleanup")));
+    let about = search.query("zephyr outbox todo notes", 10)?;
+    assert!(about.iter().any(|h| h.hit.title.contains("cleanup")));
+    let last = about.last().map(|h| h.tag.clone());
+    assert_eq!(last, Some(Some("UNVERIFIED".into())));
+    Ok(())
+}
+
+/// A v9 index migrates to v10 with unchanged chunk ids, vectors and FTS, and then admits
+/// note chunks.
+#[test]
+fn index_v9_migrates_in_place() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("index.sqlite");
+    {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let mut permissions = file.metadata()?.permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o600);
+        file.set_permissions(permissions)?;
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(include_str!("../schema.sql"))?;
+        for sql in [
+            include_str!("../graph/v2.sql"),
+            include_str!("../graph/v3.sql"),
+            include_str!("../graph/v4.sql"),
+            include_str!("../graph/v5.sql"),
+            include_str!("../graph/v6.sql"),
+        ] {
+            conn.execute_batch(sql)?;
+        }
+        conn.execute_batch("DROP TABLE embeddings_v5;")?;
+        for sql in [
+            include_str!("../graph/v7.sql"),
+            include_str!("../graph/v8.sql"),
+            include_str!("../graph/v9.sql"),
+        ] {
+            conn.execute_batch(sql)?;
+        }
+        conn.pragma_update(None, "application_id", 0x414D454D)?;
+        conn.pragma_update(None, "user_version", 9)?;
+        conn.execute_batch(
+            "INSERT INTO chunks(id,ref,source,role,first_line,last_line,title,body)
+               VALUES(41,'doc-ref','doc','doc',1,1,'Guide','quasarword lives here');
+             INSERT INTO embeddings VALUES(41,'m',2,x'0000803F00000000');
+             INSERT INTO nodes(id,ref,kind,title) VALUES(7,'doc-ref','file','Guide');
+             INSERT INTO chunk_nodes VALUES(41,7);",
+        )?;
+        let note = conn.execute(
+            "INSERT INTO chunks(ref,source,role,first_line,last_line,title,body) VALUES('note-1','note','note',1,1,'t','b')",
+            [],
+        );
+        assert!(note.is_err());
+    }
+    let conn = crate::store::writable(&path)?;
+    assert_eq!(crate::store::lexical(&conn, "\"quasarword\"", 5)?, vec![41]);
+    let kept: (i64, i64) = conn.query_row(
+        "SELECT (SELECT count(*) FROM embeddings WHERE chunk_id=41),(SELECT count(*) FROM chunk_nodes WHERE chunk_id=41)",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(kept, (1, 1));
+    conn.execute(
+        "INSERT INTO chunks(ref,source,role,first_line,last_line,title,body) VALUES('note-1','note','note',1,1,'t','b')",
+        [],
+    )?;
+    conn.execute("DELETE FROM chunks WHERE id=41", [])?;
+    let cascade: i64 = conn.query_row("SELECT count(*) FROM embeddings", [], |r| r.get(0))?;
+    assert_eq!(cascade, 0);
+    assert!(crate::store::lexical(&conn, "\"quasarword\"", 5)?.is_empty());
+    Ok(())
+}

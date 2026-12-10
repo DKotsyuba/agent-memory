@@ -1,17 +1,24 @@
 //! Local project memory CLI.
 
+mod brief;
 mod build;
 mod config;
 mod eval;
+mod follow;
 mod history_cache;
+mod human;
+mod notes;
 mod presentation;
+mod progress;
+mod registration;
 mod registry;
+mod reply;
 mod resident;
 
 use std::{
     fs,
     io::{self, BufRead, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     time::Instant,
 };
@@ -44,15 +51,161 @@ struct Cli {
     /// Service-level TOML defaults. Overrides AGENT_MEMORY_CONFIG.
     #[arg(long, global = true)]
     service_config: Option<PathBuf>,
+    /// Print machine-readable JSON instead of text, for `build`, `status`, `graph-stats` and
+    /// `eval`. The JSON is the stable interface for scripts; the text may change between versions.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Operation,
+}
+
+/// Whether a workspace may send redacted text to the embedding provider.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum Embeddings {
+    /// Use the service's embedding provider (the default when the service allows it).
+    On,
+    /// Keep the workspace lexical: BM25 and graph only, no provider requests.
+    Off,
+}
+
+/// Agent-notes maintenance on the local private store.
+#[derive(Subcommand)]
+pub(crate) enum NotesCommand {
+    /// List notes, newest change first.
+    List {
+        /// One category (fact, decision, convention, gotcha, howto, todo, task).
+        #[arg(long)]
+        category: Option<String>,
+        /// active (default), unverified, stale, superseded, forgotten or all.
+        #[arg(long)]
+        state: Option<String>,
+        /// Status field of decisions, todos and tasks (tasks: backlog, open, in_progress, blocked, done, cancelled).
+        #[arg(long)]
+        status: Option<String>,
+        /// One label.
+        #[arg(long)]
+        label: Option<String>,
+        /// Full-text query within notes.
+        #[arg(long)]
+        query: Option<String>,
+        /// Page size, 1 through 20.
+        #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=20))]
+        limit: u32,
+        /// Continue from the cursor printed by an earlier page.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Show journal entries, newest first.
+    Journal {
+        /// Only this batch (b-…).
+        #[arg(long)]
+        batch: Option<String>,
+        /// Only this note (note-N).
+        #[arg(long)]
+        note: Option<String>,
+        /// Maximum entries.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Revert a batch (b-…) or one journal entry (j-N). The undo is itself undoable.
+    Undo {
+        /// Batch id or journal entry.
+        target: String,
+    },
+    /// Vacuum batches for the launcher, through the resident: `plan` reports whether a
+    /// vacuum is due, `apply` also opens the batch and returns the agent brief and MCP args,
+    /// `close` ends a batch and binds its Run execution.
+    Vacuum {
+        #[command(subcommand)]
+        action: VacuumAction,
+        /// Override the configured socket path.
+        #[arg(long, global = true)]
+        socket: Option<PathBuf>,
+    },
+    /// The unverified review queue as the notice contract for Agent Run, through the
+    /// resident. `notify` says whether a notice is due; `--ack DIGEST` records its delivery.
+    ReviewDigest {
+        /// Record that the notice for this digest was delivered.
+        #[arg(long)]
+        ack: Option<String>,
+        /// Override the configured socket path.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+}
+
+/// `notes vacuum` actions.
+#[derive(Subcommand, Clone)]
+pub(crate) enum VacuumAction {
+    /// Report whether a vacuum is due and the work list, without opening a batch.
+    Plan {
+        /// Ignore `enabled` and `min_work`.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Open a batch when due; prints the brief, model, budget and `mcp_args`.
+    Apply {
+        /// Ignore `enabled` and `min_work`.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Close a batch and write its summary.
+    Close {
+        /// The batch (b-…).
+        batch: String,
+        /// The Run execution that ran it; its report is excluded from the Run source.
+        #[arg(long)]
+        execution: Option<String>,
+        /// Why it closed (default `finished`).
+        #[arg(long)]
+        reason: Option<String>,
+    },
+}
+
+/// Note tools offered by `agent-memory mcp`.
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum NotesProfile {
+    /// Read tools, note writes, review and undo.
+    Default,
+    /// A vacuum agent: read tools plus update, supersede, merge and triage in one batch.
+    Vacuum,
 }
 
 /// Local workspace actions.
 #[derive(Subcommand)]
 enum Operation {
-    /// Create a private .agent-memory directory and default workspace config.
-    Init,
+    /// Detect member repositories and their bases, then register the project with the
+    /// resident service when it lies under a configured register root; otherwise create a
+    /// private local .agent-memory directory and config. Running it again adds new members.
+    Init {
+        /// `off` records a lexical-only workspace (BM25 and graph, no embedding requests).
+        /// Omit to follow the service config.
+        #[arg(long, value_enum)]
+        embeddings: Option<Embeddings>,
+        /// Create local state owned by the caller even under a register root.
+        #[arg(long)]
+        local: bool,
+        /// Override the configured socket path.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Return as soon as the project is registered instead of following the first build
+        /// (a progress bar on a terminal, plain lines otherwise) until it finishes.
+        #[arg(long)]
+        no_follow: bool,
+    },
+    /// Stop the resident service from serving a registered project.
+    Unregister {
+        /// Also delete the project's .agent-memory index once its workers stop. Agent notes
+        /// (notes.sqlite) are kept unless --include-notes is given.
+        #[arg(long)]
+        delete_index: bool,
+        /// With --delete-index, delete the agent notes too.
+        #[arg(long, requires = "delete_index")]
+        include_notes: bool,
+        /// Override the configured socket path.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Rebuild the index from the configured sources.
     Build {
         /// Skip OpenAI requests and build a lexical-only index.
@@ -79,6 +232,12 @@ enum Operation {
         /// Return flat seeds without a related block.
         #[arg(long)]
         no_graph: bool,
+        /// Distinct subquery retrieved in the same call and reserved one seed (up to 3).
+        #[arg(long = "facet", conflicts_with = "stdin")]
+        facets: Vec<String>,
+        /// Print the answer-ready evidence page that MCP search returns.
+        #[arg(long, conflicts_with = "stdin")]
+        evidence: bool,
     },
     /// Show full committed source or the indexed prose for a search reference.
     Show {
@@ -134,6 +293,34 @@ enum Operation {
         #[arg(long)]
         pool: bool,
     },
+    /// List agent notes, read their journal, or undo a journal batch or entry.
+    Notes {
+        #[command(subcommand)]
+        command: NotesCommand,
+    },
+    /// Print the project memory brief for a session: conventions, top gotchas, tasks in
+    /// progress, recent decisions and confirmed facts, within a byte budget. Prints nothing
+    /// and exits 0 when there is no workspace or no notes. Reads the notes store only (no
+    /// embedding calls), through the resident when the index is private. `--json` adds the
+    /// digest and the included notes per section.
+    Brief {
+        /// Directory whose repository scopes gotchas and facts (default: the working
+        /// directory, or `--root`).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Maximum text size in bytes.
+        #[arg(long, default_value_t = brief::DEFAULT, value_parser = clap::value_parser!(u32).range(256..=16384))]
+        budget: u32,
+        /// Print only the one-line task and review counts; its digest covers the counts
+        /// alone, so a hook can show it when it changes.
+        #[arg(long)]
+        counts: bool,
+    },
+    /// Host hook entry points for Claude Code and Codex. They never fail the hook.
+    Hook {
+        #[command(subcommand)]
+        command: brief::HookCommand,
+    },
     /// Serve configured workspaces over the local Unix socket.
     Serve {
         /// Override the configured socket path.
@@ -151,6 +338,16 @@ enum Operation {
         /// Override the configured socket path.
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Note tools to offer; `vacuum` needs `--batch` from `notes vacuum apply`.
+        #[arg(long, value_enum, default_value_t = NotesProfile::Default)]
+        notes_profile: NotesProfile,
+        /// The open vacuum batch the vacuum profile joins.
+        #[arg(long, required_if_eq("notes_profile", "vacuum"))]
+        batch: Option<String>,
+        /// Also send structured JSON results as MCP `structuredContent`. Off by default:
+        /// Claude Code shows it to the model instead of the text.
+        #[arg(long)]
+        structured: bool,
     },
     /// Queue a refresh in the resident service.
     Refresh {
@@ -166,8 +363,19 @@ enum Operation {
         #[arg(long)]
         bm25: bool,
     },
-    /// Show workspace coverage, snapshot revisions and on-disk index size.
-    Status,
+    /// Show workspace coverage, snapshot revisions and on-disk index size. A workspace whose
+    /// state only the resident service can read reports through the resident, including the
+    /// progress of a running build. With `--follow`, a running build is followed until it
+    /// finishes: one redrawn progress bar on a terminal, plain lines otherwise. Ctrl-C stops
+    /// following only; the build continues in the resident.
+    Status {
+        /// Follow the running build to completion. Exits 1 when the build fails.
+        #[arg(short = 'f', long)]
+        follow: bool,
+        /// Override the configured socket path when asking the resident.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
 }
 
 /// Timed response for one input line, excluding stdout and session initialization.
@@ -181,14 +389,33 @@ struct QueryResult {
     related: Vec<graph::Related>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     chains: Vec<graph::Chain>,
+    /// Index into `hits` of each requested facet's reserved seed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    facets: Vec<Option<usize>>,
 }
 
 /// Dispatch the CLI and handle errors at the terminal boundary.
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // Hooks run blindly: every outcome exits successfully.
+    if let Operation::Hook {
+        command: brief::HookCommand::Context { host },
+    } = &cli.command
+    {
+        brief::hook(&cli, *host);
+        return ExitCode::SUCCESS;
+    }
     let result = if matches!(
         cli.command,
-        Operation::Serve { .. } | Operation::Mcp { .. } | Operation::Refresh { .. }
+        Operation::Serve { .. }
+            | Operation::Mcp { .. }
+            | Operation::Refresh { .. }
+            | Operation::Init { .. }
+            | Operation::Unregister { .. }
+            | Operation::Status { follow: true, .. }
+            | Operation::Notes {
+                command: NotesCommand::Vacuum { .. } | NotesCommand::ReviewDigest { .. }
+            }
     ) {
         resident::run(cli)
     } else {
@@ -199,10 +426,18 @@ fn main() -> ExitCode {
         Err(error)
             if error
                 .downcast_ref::<io::Error>()
-                .is_some_and(|error| error.kind() == io::ErrorKind::BrokenPipe) =>
+                .map(io::Error::kind)
+                .or_else(|| {
+                    error
+                        .downcast_ref::<serde_json::Error>()
+                        .and_then(serde_json::Error::io_error_kind)
+                })
+                == Some(io::ErrorKind::BrokenPipe) =>
         {
             ExitCode::SUCCESS
         }
+        // Following was stopped with Ctrl-C; the resume hint is already printed.
+        Err(error) if error.downcast_ref::<follow::Interrupted>().is_some() => ExitCode::from(130),
         Err(error) => {
             eprintln!("{error:#}");
             ExitCode::FAILURE
@@ -215,26 +450,87 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
     let root = cli.root.as_deref();
     let index = cli.index_dir.as_deref();
     let name = cli.workspace.as_deref();
-    if matches!(cli.command, Operation::Init) {
-        let config = config::init(root, index, name)?;
-        writeln!(out, "Workspace config: {}", config.display())?;
+    if let Operation::Brief {
+        cwd,
+        budget,
+        counts,
+    } = &cli.command
+    {
+        return brief::cli(&cli, out, cwd.as_deref(), *budget, *counts);
+    }
+    if matches!(cli.command, Operation::Status { .. }) {
+        let local = (|| -> Result<_> {
+            let workspace = config::discover(root, index, name)?;
+            let conn = store::readable(&workspace.db)?;
+            let report = store::meta(&conn, "last_build")?.context("no completed build")?;
+            Ok((report, fs::metadata(&workspace.db)?.len()))
+        })();
+        match local {
+            Ok((report, size)) if cli.json => {
+                write_report(out, serde_json::from_str(&report)?, size)?
+            }
+            Ok((report, size)) => {
+                let report: serde_json::Value = serde_json::from_str(&report)?;
+                let name = report["workspace"]
+                    .as_str()
+                    .unwrap_or("workspace")
+                    .to_owned();
+                out.write_all(
+                    human::status(
+                        &name,
+                        Some((&report, size)),
+                        &human::Service {
+                            line: None,
+                            progress: None,
+                            notes: None,
+                        },
+                        now_unix(),
+                        &chrono::Local,
+                    )
+                    .as_bytes(),
+                )?;
+            }
+            Err(error) if index.is_none() => match resident::status(&cli)
+                .with_context(|| format!("{error:#}; resident status failed"))?
+            {
+                Some(page) if cli.json => out.write_all(progress::strip(&page).as_bytes())?,
+                Some(page) => {
+                    out.write_all(human::status_page(&page, now_unix(), &chrono::Local).as_bytes())?
+                }
+                None => return Err(error),
+            },
+            Err(error) => return Err(error),
+        }
         return Ok(());
     }
-    let workspace = config::discover(root, index, name)?;
-    if matches!(cli.command, Operation::Status) {
-        let conn = store::readable(&workspace.db)?;
-        let report = store::meta(&conn, "last_build")?.context("no completed build")?;
-        write_report(
-            out,
-            serde_json::from_str(&report)?,
-            fs::metadata(&workspace.db)?.len(),
-        )?;
-        return Ok(());
+    let workspace = match config::discover(root, index, name) {
+        Ok(workspace) => workspace,
+        Err(error)
+            if index.is_none()
+                && error.downcast_ref::<config::PrivateState>().is_some()
+                && resident_read(&cli.command) =>
+        {
+            return resident::read(&cli, out);
+        }
+        Err(error) => return Err(error),
+    };
+    // A readable config over an index only the service can read is served by the resident.
+    if index.is_none()
+        && resident_read(&cli.command)
+        && fs::File::open(&workspace.db)
+            .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+    {
+        return resident::read(&cli, out);
     }
     if matches!(cli.command, Operation::GraphStats) {
         let conn = store::readable(&workspace.db)?;
-        serde_json::to_writer_pretty(&mut *out, &graph::stats(&conn)?)?;
-        writeln!(out)?;
+        let stats = graph::stats(&conn)?;
+        if cli.json {
+            serde_json::to_writer_pretty(&mut *out, &stats)?;
+            writeln!(out)?;
+        } else {
+            out.write_all(human::graph_stats(&stats).as_bytes())?;
+        }
         return Ok(());
     }
     if let Operation::Forget { id, pool } = &cli.command {
@@ -252,6 +548,9 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
         tx.commit()?;
         writeln!(out, "Forgot {removed} archived records for {id}")?;
         return Ok(());
+    }
+    if let Operation::Notes { command } = &cli.command {
+        return notes::cli(out, &workspace, command, cli.json);
     }
     let state_dir = workspace
         .db
@@ -274,20 +573,31 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
     );
     match cli.command {
         Operation::Build { bm25 } => {
-            let client = registry::embedder(&embedding.provider, &redactor, bm25);
+            let client = registry::embedder(
+                &embedding.provider,
+                &redactor,
+                bm25 || !workspace.embeddings,
+            );
             let report = build::build(
                 &workspace,
                 &redactor,
                 &embedding.provider,
                 client.as_deref(),
                 &registry::sources(&workspace)?,
-                false,
+                build::Options {
+                    preserve_vectors: false,
+                    progress: None,
+                    notes: &config::notes_limits(&workspace, cli.service_config.as_deref())?,
+                },
             )?;
-            write_report(
-                out,
-                serde_json::to_value(report)?,
-                fs::metadata(&workspace.db)?.len(),
-            )?;
+            let size = fs::metadata(&workspace.db)?.len();
+            if cli.json {
+                write_report(out, serde_json::to_value(report)?, size)?;
+            } else {
+                out.write_all(
+                    human::build(&serde_json::to_value(report)?, size, &chrono::Local).as_bytes(),
+                )?;
+            }
         }
         Operation::Search {
             query,
@@ -296,8 +606,19 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             bm25,
             graph: _,
             no_graph,
+            facets,
+            evidence,
         } => {
-            let client = registry::embedder(&embedding.provider, &redactor, bm25);
+            ensure!(
+                facets.len() <= agent_memory_mcp::MAX_FACETS,
+                "use at most {} facets",
+                agent_memory_mcp::MAX_FACETS
+            );
+            let client = registry::embedder(
+                &embedding.provider,
+                &redactor,
+                bm25 || !workspace.embeddings,
+            );
             let mut conn = store::readable(&workspace.db)?;
             let db_snapshot = conn.transaction()?;
             let mut search = search::Search::new(&db_snapshot, client.as_deref(), &redactor)?;
@@ -314,18 +635,64 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                     out.flush()?;
                 }
             } else {
-                let result = run_query(
-                    &mut search,
-                    query.as_deref().context("missing search query")?,
-                    limit as usize,
-                    !no_graph,
-                )?;
-                out.write_all(presentation::search(&result, false)?.as_bytes())?;
+                let query = query.as_deref().context("missing search query")?;
+                let facets: Vec<_> = facets
+                    .into_iter()
+                    .map(|query| search::Facet {
+                        query,
+                        ..search::Facet::default()
+                    })
+                    .collect();
+                let result =
+                    run_faceted_query(&mut search, query, &facets, limit as usize, !no_graph)?;
+                if evidence {
+                    let redacted: Vec<_> = facets
+                        .iter()
+                        .map(|facet| redactor.text(&facet.query))
+                        .collect();
+                    let views: Vec<_> = redacted
+                        .iter()
+                        .map(|query| presentation::FacetView {
+                            query,
+                            repo: None,
+                            symbol: None,
+                        })
+                        .collect();
+                    let mut blobs = SourceCache::default();
+                    let page = presentation::evidence_search(
+                        &db_snapshot,
+                        &result,
+                        &views,
+                        &redactor.text(query),
+                        search.labels(),
+                        &mut |refs| {
+                            load_sources(&workspace, &db_snapshot, &redactor, refs, &mut blobs)
+                        },
+                    )?;
+                    out.write_all(page.as_bytes())?;
+                } else {
+                    let page = presentation::search(&result, false)?;
+                    out.write_all(page.as_bytes())?;
+                    if !page.is_empty() && !page.ends_with('\n') {
+                        writeln!(out)?;
+                    }
+                }
             }
         }
         Operation::Eval { dataset, bm25 } => {
-            let client = registry::embedder(&embedding.provider, &redactor, bm25);
-            eval::run(out, &workspace, &redactor, client.as_deref(), &dataset)?;
+            let client = registry::embedder(
+                &embedding.provider,
+                &redactor,
+                bm25 || !workspace.embeddings,
+            );
+            eval::run(
+                out,
+                &workspace,
+                &redactor,
+                client.as_deref(),
+                &dataset,
+                cli.json,
+            )?;
         }
         Operation::ImportPrototype { database } => {
             let count = registry::import_prototype(&workspace, &database, &redactor)?;
@@ -348,7 +715,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             let refs = pack_reference_order(&refs);
             ensure!(!refs.is_empty(), "no usable evidence references");
             let conn = store::readable(&workspace.db)?;
-            let refs = pack_sources(&conn, refs, &redactor.text(&query))?;
+            let refs = pack_sources(&conn, refs, &redactor.text(&query), false)?;
             let sources = evidence_sources(&workspace, &conn, &redactor, &refs)?;
             let page = graph::evidence_pack(
                 &conn,
@@ -375,15 +742,23 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 index.as_ref(),
                 |r| SourceCache::default().load(&workspace, index.as_ref(), &redactor, r),
                 &reference,
-                query.as_deref(),
-                full,
-                range,
+                ShowOptions {
+                    query: query.as_deref(),
+                    full,
+                    range,
+                    compact: false,
+                    links: LinkMode::Verbose,
+                },
             )?;
         }
-        Operation::Init
-        | Operation::Status
+        Operation::Init { .. }
+        | Operation::Unregister { .. }
+        | Operation::Status { .. }
         | Operation::GraphStats
         | Operation::Forget { .. }
+        | Operation::Notes { .. }
+        | Operation::Brief { .. }
+        | Operation::Hook { .. }
         | Operation::Serve { .. }
         | Operation::Mcp { .. }
         | Operation::Refresh { .. } => {
@@ -394,20 +769,67 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
 }
 
 /// Render one exact source or archive reference for both CLI and MCP.
+#[derive(Clone, Copy)]
+struct ShowOptions<'a> {
+    query: Option<&'a str>,
+    full: bool,
+    range: Option<Lines>,
+    compact: bool,
+    links: LinkMode,
+}
+
+/// Graph navigation printed after shown source.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LinkMode {
+    /// Every link with its proof, the CLI default.
+    Verbose,
+    /// At most three navigable links, the MCP default in every mode.
+    Compact,
+    /// One line per link grouped by edge, requested with MCP `links`.
+    Listed,
+}
+
 fn render_show(
     out: &mut impl Write,
     index: Option<&rusqlite::Connection>,
     load: impl FnOnce(&str) -> Result<std::sync::Arc<str>>,
     reference: &str,
-    query: Option<&str>,
-    full: bool,
-    range: Option<Lines>,
+    options: ShowOptions<'_>,
 ) -> Result<()> {
+    let ShowOptions {
+        query,
+        full,
+        range,
+        compact,
+        links: mode,
+    } = options;
+    // MCP numbers full file reads so every line stays citable across pages.
+    let numbered = mode != LinkMode::Verbose;
+    let copied = agent_memory_core::reference::normalize_copy(reference);
+    let reference = copied.as_ref();
     ensure!(reference.len() <= 8192, "reference exceeds size limit");
     let labels = index
         .map(Labels::from_snapshot)
         .transpose()?
         .unwrap_or_default();
+    // Notes live in the private store next to the index, not in the archive.
+    if let Some(id) = agent_memory_core::notes::parse_ref(reference) {
+        let conn = index.context("index unavailable")?;
+        let path = conn
+            .path()
+            .filter(|path| !path.is_empty())
+            .context("index path unknown")?;
+        let notes = agent_memory_core::notes::open_readable(&agent_memory_core::notes::path_for(
+            Path::new(path),
+        ))?
+        .with_context(|| format!("unknown note {reference}"))?;
+        let text = agent_memory_core::notes::read::show(&notes, id, Some(&labels))?;
+        out.write_all(text.as_bytes())?;
+        if !text.ends_with('\n') {
+            writeln!(out)?;
+        }
+        return Ok(());
+    }
     let reference = labels.pin(reference);
     let mut location = None;
     if !reference.contains(':') {
@@ -421,19 +843,19 @@ fn render_show(
             if let Some(completed) = record.completed_at {
                 writeln!(out, "Completion Unix seconds {completed}")?;
             }
-            write_source(out, &record.body, query, range, full)?;
+            write_show_source(out, &record.body, query, range, full, compact)?;
         } else {
             let hit = store::by_ref(conn, &reference)?.context("reference is not indexed")?;
             writeln!(out, "{}", hit.title)?;
-            write_source(out, &hit.body, query, range, false)?;
+            write_show_source(out, &hit.body, query, range, false, compact)?;
         }
     } else {
         let parsed = FileRef::parse(&reference)?;
         let body = load(&reference)?;
-        let bounds = if full {
-            None
-        } else {
-            range.or_else(|| {
+        let bounds = range.or_else(|| {
+            if full {
+                None
+            } else {
                 parsed.lines.map(|lines| {
                     // Very small indexed fragments need surrounding source context.
                     if query.is_some() && lines.last - lines.first < 3 {
@@ -445,8 +867,8 @@ fn render_show(
                         lines
                     }
                 })
-            })
-        };
+            }
+        });
         let bounds = if range.is_none() && query.is_some() && !full {
             index
                 .map(|conn| graph::evidence_scope(conn, &reference, parsed.lines))
@@ -462,9 +884,18 @@ fn render_show(
             } else {
                 query
             };
-        write_source(out, &body, focused_query, bounds, full)?;
+        if compact || numbered {
+            writeln!(out, "{}", labels.canonical(&reference))?;
+        }
+        if numbered && !compact && full && bounds.is_none() && focused_query.is_none() {
+            for (i, line) in body.lines().enumerate() {
+                writeln!(out, "{:>5}  {line}", i + 1)?;
+            }
+        } else {
+            write_show_source(out, &body, focused_query, bounds, full, compact)?;
+        }
         if let Some(conn) = index {
-            let rev: Option<String> = if parsed.rev == "origin/main" {
+            let rev: Option<String> = if agent_memory_core::reference::valid_base(parsed.rev) {
                 conn.query_row("SELECT rev FROM nodes WHERE repo=? AND path=? AND kind='file' ORDER BY id LIMIT 1",
                             [parsed.repo,parsed.path],|row|row.get(0)).ok()
             } else {
@@ -481,6 +912,9 @@ fn render_show(
                 .as_ref()
                 .map(|(repo, rev, path)| (*repo, rev.as_str(), *path)),
         )?;
+        if mode == LinkMode::Compact || (compact && mode == LinkMode::Verbose) {
+            return presentation::show_navigation(out, &labels, links.links, links.unresolved);
+        }
         if let Some(parent) = links.parent {
             writeln!(out, "\nParent {}", labels.display(&parent))?;
         }
@@ -489,7 +923,7 @@ fn render_show(
         }
         if !links.links.is_empty() {
             writeln!(out, "\nLinks")?;
-            if query.is_some() {
+            if query.is_some() || mode == LinkMode::Listed {
                 write_query_links(out, &links.links)?;
             } else {
                 for link in &links.links {
@@ -527,6 +961,7 @@ fn render_trace(
     let roots: Vec<_> = pinned.iter().map(String::as_str).collect();
     let paths = graph::trace(conn, &roots, &redactor.text(query), depth as usize)?;
     if paths.is_empty() {
+        let reference = explicit.first().map_or(reference, String::as_str);
         let source = evidence_source(workspace, conn, redactor, reference)?;
         let result = graph::Chain {
             root: labels.display(&source.reference),
@@ -549,8 +984,20 @@ fn run_query(
     limit: usize,
     expand: bool,
 ) -> Result<QueryResult> {
+    run_faceted_query(search, query, &[], limit, expand)
+}
+
+/// Time faceted seeds and optional graph expansion over all of them as one operation.
+fn run_faceted_query(
+    search: &mut search::Search<'_>,
+    query: &str,
+    facets: &[search::Facet],
+    limit: usize,
+    expand: bool,
+) -> Result<QueryResult> {
     let started = Instant::now();
-    let mut hits = search.query_with_graph(query, limit, expand)?;
+    let search::FacetedHits { mut hits, facets } =
+        search.query_faceted(query, facets, limit, expand)?;
     let mut related = if expand {
         search.related(query, &hits, limit.min(10))?
     } else {
@@ -581,6 +1028,7 @@ fn run_query(
         hits,
         related,
         chains,
+        facets,
     })
 }
 
@@ -620,6 +1068,7 @@ fn pack_sources(
     conn: &rusqlite::Connection,
     refs: Vec<String>,
     query: &str,
+    include_predicates: bool,
 ) -> Result<Vec<String>> {
     if refs.len() >= 8 {
         return Ok(refs);
@@ -627,7 +1076,7 @@ fn pack_sources(
     let labels = Labels::from_snapshot(conn)?;
     let pinned: Vec<_> = refs.iter().map(|reference| labels.pin(reference)).collect();
     let borrowed: Vec<_> = pinned.iter().map(String::as_str).collect();
-    let dependencies = graph::evidence_dependencies(conn, &borrowed, query)?;
+    let dependencies = graph::evidence_dependencies(conn, &borrowed, query, include_predicates)?;
     let mut result = refs;
     for reference in dependencies {
         let shown = labels.display(&reference);
@@ -639,6 +1088,34 @@ fn pack_sources(
         }
     }
     Ok(result)
+}
+
+/// Load answer-page sources in one batch, falling back to one read per ref so a single
+/// unreadable ref cannot fail the whole page.
+fn load_sources(
+    workspace: &config::Workspace,
+    conn: &rusqlite::Connection,
+    redactor: &Redactor,
+    references: &[String],
+    blobs: &mut SourceCache,
+) -> Result<Vec<Option<graph::EvidenceSource>>> {
+    if let Ok(sources) = evidence_sources_cached(workspace, conn, redactor, references, blobs) {
+        return Ok(sources.into_iter().map(Some).collect());
+    }
+    Ok(references
+        .iter()
+        .map(|reference| {
+            evidence_sources_cached(
+                workspace,
+                conn,
+                redactor,
+                std::slice::from_ref(reference),
+                blobs,
+            )
+            .ok()
+            .and_then(|mut sources| sources.pop())
+        })
+        .collect())
 }
 
 /// Load committed or archived text for a pack ref without reading a worktree file.
@@ -877,6 +1354,57 @@ fn write_query_links(out: &mut impl Write, links: &[graph::Related]) -> Result<(
     Ok(())
 }
 
+/// Preserve exact line numbers and disclose gaps in compact MCP evidence.
+fn write_show_source(
+    out: &mut impl Write,
+    body: &str,
+    query: Option<&str>,
+    range: Option<Lines>,
+    full: bool,
+    compact: bool,
+) -> Result<()> {
+    if !compact {
+        return write_source(out, body, query, range, full);
+    }
+    let count = body.lines().count();
+    let first = range.map_or(1, |r| r.first);
+    let last = range.map_or(count, |r| r.last.min(count));
+    let selected = match query {
+        Some(query) => graph::evidence_windows(body, query, range),
+        None => body
+            .lines()
+            .enumerate()
+            .skip(first.saturating_sub(1))
+            .take(last.saturating_sub(first) + usize::from(last >= first))
+            .map(|(i, line)| (i + 1, line.to_owned()))
+            .collect(),
+    };
+    let mut buffer = String::new();
+    let mut next = first;
+    use std::fmt::Write as _;
+    for (number, source) in selected {
+        let snippet = agent_memory_core::chunk::prefix(&source, 180);
+        if buffer.len() + snippet.len() + 80 > 2050 {
+            break;
+        }
+        if number > next {
+            writeln!(buffer, "      … lines {next}–{} omitted", number - 1)?;
+        }
+        let truncated = if snippet.len() < source.len() {
+            " …"
+        } else {
+            ""
+        };
+        writeln!(buffer, "{number:>5}  {snippet}{truncated}")?;
+        next = number + 1;
+    }
+    if next <= last {
+        writeln!(buffer, "      … lines {next}–{last} omitted")?;
+    }
+    out.write_all(buffer.as_bytes())?;
+    Ok(())
+}
+
 /// Render full text or bounded one-based source evidence.
 fn write_source(
     out: &mut impl Write,
@@ -917,6 +1445,24 @@ fn json_line(out: &mut impl Write, payload: &impl Serialize) -> Result<()> {
 }
 
 /// Print the committed build summary and actual database size.
+/// Commands the resident can answer when the index is not readable by the caller.
+fn resident_read(command: &Operation) -> bool {
+    matches!(
+        command,
+        Operation::Search { stdin: false, .. }
+            | Operation::Show { .. }
+            | Operation::Trace { .. }
+            | Operation::Pack { .. }
+    )
+}
+
+/// Seconds since the Unix epoch.
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
 fn write_report(out: &mut impl Write, mut report: serde_json::Value, size: u64) -> Result<()> {
     report["database_bytes"] = serde_json::Value::from(size);
     serde_json::to_writer_pretty(&mut *out, &report)?;

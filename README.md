@@ -2,23 +2,58 @@
 
 Local project memory for code, docs, commits, and verified Run and Pool records. Hybrid FTS5 and vector search connects evidence across the repositories in a project. Search locally or use the resident service through MCP.
 
-## Initialize and use
+## Add a project
 
-Run the following command on dobi. It generates an `agent-mcp` workspace with the nine family repositories.
+Run one command in the project root. No config edits or service restart are needed.
 
 ```sh
-agent-memory init --root /home/pluto/projects/agent-mcp
-agent-memory build --root /home/pluto/projects/agent-mcp
-cd /home/pluto/projects/agent-mcp/agent-run
+cd /home/pluto/projects/analytix
+agent-memory init                    # or: agent-memory init --embeddings off
+```
+
+`init` registers the project and then follows its first build until it finishes. On a terminal it redraws one progress line:
+
+```text
+[#########......] 63%  embed  2 711/4 214 files  61 202/97 324 inputs  2m10s  ETA 1m15s
+```
+
+When the build ends the line is replaced by a summary (`Done: 97 324 chunks from 4 214 files in 4m12s (full build); 97 324 embedded, ~38 112 044 tokens, ~$0.76`), or by the failure and its cause, with exit status 1. Ctrl-C stops following only; the build keeps running in the resident, and the message says how to resume: `agent-memory status --follow`. `init --no-follow` returns as soon as the project is registered. Without a terminal (pipes, CI) `init` prints a plain line at each phase change and every 15 seconds, then the same summary. `agent-memory status --follow` (`-f`) does the same for a build that is already running, and prints the normal status when none is.
+
+The percent is weighted by phase and never goes down. With embeddings: check 0-2, scan 2-10, parse (files parsed of total) 10-25, graph (files declared of total) 25-35, embed (inputs done of total) 35-90, link 90-95, publish 95-100. Lexical-only builds use check 0-3, scan 3-15, parse 15-45, graph 45-65, link 65-95, publish 95-100. A running build never shows more than 99%. The ETA appears while embedding, from the measured input rate. The summary shows embedding tokens and an approximate dollar cost when the provider prices its tokens.
+
+`init` detects the members. The root is the only member when it is a Git repository. Otherwise each Git repository directly under the root is a member. It skips hidden directories, symlinks, linked worktrees, `worktrees/`, `tmp/` and dependency or build directories, and it prints what it found and skipped. Each member gets a snapshot base: the target of `origin/HEAD`, else `origin/main`, else `origin/master`, else the local `HEAD` of a repository without those remote refs.
+
+When the root lies under a `register_roots` prefix of the service config, `init` asks the resident service over its socket to register the project. The service validates the request, creates `.agent-memory/` as the service user, records the registration in its own state directory, and starts the first build in the background. Agents whose working directory is inside the project get it through the MCP tools right away. `agent-memory status` and `memory_status` report the build phase, chunk and embedding counts, and the last error. The socket status page also carries one `Progress {json}` line (phase, weighted percent, files, chunks, embedding inputs, ETA, outcome counter and failure flag); fields are only ever added. The caller's `init` adds `/.agent-memory/` to the root and member repositories' Git `info/exclude` files.
+
+The first build sends redacted code, documentation and commit text to the configured embedding provider, and `init` says so. `init --embeddings off` records `embeddings = false` in the workspace config, which keeps the project local with BM25 and graph search only. Without the flag the workspace follows the service config, and a lexical-only service (`bm25 = true`) always wins.
+
+Run `init` again after adding repositories. It adds the new members and never removes existing ones. `agent-memory unregister` stops serving the project and keeps its index for a later `init`. `agent-memory unregister --delete-index` also deletes `.agent-memory/` once its workers stop, except the agent notes in `notes.sqlite`; add `--include-notes` to delete them too. If `.agent-memory/` already exists and belongs to another user, the service refuses to use it and asks you to remove it. It never changes the permissions of another user's files.
+
+Outside a register root, or with `init --local`, `init` creates caller-owned local state as before. Run `agent-memory build` and then the read commands. On dobi the curated `agent-mcp` root gets the nine family repositories:
+
+```sh
+agent-memory init --root /path/to/project --local
+agent-memory build --root /path/to/project
+cd /path/to/project/agent-run
 agent-memory search "How does Agent Run verify a final answer?"
 agent-memory show 'agent-run@origin/main:README.md' --full
 agent-memory graph-stats
 agent-memory status
 ```
 
-Discovery starts at the current directory or `--root` and uses the nearest ancestor with `.agent-memory/config.toml`. Use `--root` to select a workspace from a linked worktree outside that tree. `--workspace NAME` verifies the discovered name. With `init` it sets the new workspace's name. Each workspace owns its config, SQLite index, snapshot metadata, and graph. A future resident process can open several workspaces independently. Graph links stay within one workspace and its database.
+## CLI output
 
-`init` creates the state directory and config with Unix modes 0700 and 0600. It adds `/.agent-memory/` to the root and member repositories' Git `info/exclude` files when they are checkouts. Run `init` again after adding members to apply the local exclusion to them. To try the CLI against an existing project without writing to that project or its Git metadata, supply both `--root PROJECT` and `--index-dir NEW_DIRECTORY` to `init` and subsequent commands. This puts the config and index in the specified directory while paths still resolve against the logical project root.
+Every command prints text for people by default: aligned key/value blocks and small tables with sizes in KB/MB/GB, durations, local times, thousands separators and money as `$0.34`. `status` shows the workspace, its state (ready, building with the live progress line, or failed), the last build time and age, contents, index size, the embedding model with approximate cost, members with their bases and snapshot revisions, and the last refresh result. `build`, `graph-stats` and `eval` print summaries and tables too.
+
+`--json` (a global flag, for example `agent-memory --json status`) prints the machine-readable JSON that 0.7.0 printed by default for `build`, `status`, `graph-stats` and `eval`. Scripts should pass it; the text may change between versions. `search --stdin` keeps printing one JSON object per line. MCP tool responses are unchanged.
+
+`search`, `show`, `trace` and `pack` read the index in process. When `.agent-memory` belongs to another user (the memory service), they ask the running resident over its socket instead, like the MCP tools, and print its evidence pages (a continuation prints `Next cursor`; `pack --cursor` resumes it). `search --stdin`, `build`, `eval` and `graph-stats` need the index itself and report that.
+
+`AGENT_MEMORY_HERMETIC=1` isolates a process from the installed service: it does not read `/etc/agent-memory/config.toml` and its default socket is unreachable, so only an explicit `--service-config`, `AGENT_MEMORY_CONFIG` or `--socket` can reach a resident. The test suite sets it for every command it runs; use it for demos too.
+
+Discovery starts at the current directory or `--root` and uses the nearest ancestor with `.agent-memory/config.toml`. Use `--root` to select a workspace from a linked worktree outside that tree. `--workspace NAME` verifies the discovered name. With `init` it sets the new workspace's name. Without `--root`, `init` revisits the nearest ancestor that already has `.agent-memory/`. Each workspace owns its config, SQLite index, snapshot metadata, and graph. Graph links stay within one workspace and its database.
+
+Local `init` creates the state directory and config with Unix modes 0700 and 0600. To try the CLI against an existing project without writing to that project or its Git metadata, supply both `--root PROJECT` and `--index-dir NEW_DIRECTORY` to `init` and subsequent commands. This puts the config and index in the specified directory while paths still resolve against the logical project root.
 
 ## Workspace sources
 
@@ -34,6 +69,7 @@ excluded_run_ids = []
 [[repos]]
 name = "agent-run"
 path = "agent-run"
+# base = "origin/master"   # or "HEAD"; omitted means origin/main
 # worktrees = ["../worktrees/agent-run/storage-design"]
 
 [files]
@@ -47,15 +83,15 @@ binary = "/home/agent-mcp/.local/bin/agent-run"
 workdirs = ["../worktrees/agent-run"]
 ```
 
-Member paths and optional `docs_roots` are relative to the project root. `build` reads tracked Git objects at each member's local `origin/main`, plus changed files and reachable commits from listed unmerged worktree HEADs. Docs follow the same committed snapshots. A nonempty `docs_roots` limits documentation to those directories.
+Member paths and optional `docs_roots` are relative to the project root. `build` reads tracked Git objects at each member's local base, plus changed files and reachable commits from listed worktree HEADs not merged into it. A member's `base` is `HEAD` or a remote-tracking branch such as `origin/master`. Without the key it is `origin/main`. Docs follow the same committed snapshots. A nonempty `docs_roots` limits documentation to those directories. `embeddings = false` makes the workspace lexical-only.
 
 The `[files]` glob lists independently select `docs`, `code`, `config`, `migrations`, `schemas`, and `skip`. They match case-insensitive repository-relative paths. A skip match wins, followed by schemas, migrations, docs, config, and code. Defaults include JavaScript and Go, SQL migrations, and TOML, JSON, and YAML. They skip generated trees, fixtures, vendor directories, and lockfiles. Credential paths and held-out material are filtered before classification.
 
 ### Graph search and source evidence
 
-`search` keeps hybrid seeds in their flat ranking and adds a bounded **Related** block with edge direction, confidence, and source evidence. `--graph` explicitly enables expansion and `--no-graph` returns the same seeds alone. Implementation queries favor production declarations and deduplicate paired code and doc-comment hits. Syntax spans retain their parent reference.
+`search` keeps hybrid seeds in their flat ranking and adds a bounded **Related** block with edge direction, confidence, and source evidence. `--graph` explicitly enables expansion and `--no-graph` returns the same seeds alone. Implementation queries favor production declarations and deduplicate paired code and doc-comment hits. Syntax spans retain their parent reference. `--facet TEXT` adds up to three facets, and `--evidence` prints the answer page that MCP search returns.
 
-Use `show REF --query QUESTION` for line-numbered evidence windows, `show REF FIRST-LAST` for an explicit range, and `show REF --full` for full committed source or an archived report. Code refs use `repo@sha:path:FIRST-LAST`. Full file refs also accept `repo@origin/main:path`. Show includes incoming and outgoing links and unresolved observations. `graph-stats` reports node, edge and role counts and cross-repository coverage. `search --stdin` keeps a pinned snapshot and emits one timed JSON result per line.
+Use `show REF --query QUESTION` for line-numbered evidence windows, `show REF FIRST-LAST` for an explicit range, and `show REF --full` for full committed source or an archived report. Code refs use `repo@sha:path:FIRST-LAST`. Full file refs also accept the member's base alias, such as `repo@origin/main:path`, `repo@origin/master:path` or `repo@HEAD:path`. The `origin/main` alias opens any member's pinned base snapshot. Show includes incoming and outgoing links and unresolved observations. `graph-stats` reports node, edge and role counts and cross-repository coverage. `search --stdin` keeps a pinned snapshot and emits one timed JSON result per line.
 
 ### Durable reports
 
@@ -117,7 +153,7 @@ Pack also accepts an entire quoted chain line. Windows are ordered by relevance 
 
 Build checks Git revisions, Run report metadata, configuration, and the embedding fingerprint before refreshing an unchanged index. Changed snapshots retain matching chunk rows and vectors, including chunks readdressed under a new Git revision. The graph is rebuilt against the new snapshot and only new or changed embedding inputs are sent to the provider.
 
-Search consolidates identical excerpts across indexed snapshots and labels matching worktrees. It gives each symbol one seed slot shared with its doc comments and evidence spans. Displayed refs use the index's pinned origin/main revision or a 12-character commit prefix. Existing full refs still work.
+Search consolidates identical excerpts across indexed snapshots and labels matching worktrees. It gives each symbol one seed slot shared with its doc comments and evidence spans. Displayed refs use the member's base alias for the index's pinned base revision, or a 12-character commit prefix. Existing full refs still work.
 
 Run build once on an older index to migrate its stored search vectors to normalized int8. The provider fingerprint probe remains f32 and is checked against a fresh f32 embedding. Migration keeps the original chunk and model identities and compacts the SQLite file when there are enough free pages to reclaim. An unmigrated read-only index continues to use its original f32 vectors.
 
@@ -125,16 +161,59 @@ Chain expansion follows indexed calls, references, and contracts. A file-only en
 
 ## Resident service and MCP
 
-Register the project roots in the service TOML. Each project keeps its own
-config, SQLite index, and archive in its private `.agent-memory/` directory.
-The resident keeps vector data warm for concurrent reads and serializes
-refreshes within each workspace.
+The resident serves the project roots listed in the service TOML together with
+the projects registered by `init`. Each project keeps its own config, SQLite
+index, and archive in its private `.agent-memory/` directory. The resident
+keeps vector data warm for concurrent reads and serializes refreshes within
+each workspace.
 
 ```toml
 [service]
 workspaces = ["/home/pluto/projects/agent-mcp"]
+register_roots = ["/home/pluto/projects"]
 refresh_seconds = 30
+fetch_seconds = 300
 # socket = "/run/agent-memory/memory.sock"
+# state_dir = "/var/lib/agent-memory"
+```
+
+`register_roots` enables registration. It is empty by default, which disables
+registration. A registered root must be an existing directory strictly inside
+one of these prefixes, both canonicalized, and the request must name its
+canonical path, so a symlink cannot lead outside. The caller's UID must be on
+`allowed_uids` or be the service UID, and the caller must own the root or be
+able to write it through its group or other permission bits. Registered and
+listed roots must not contain each other. The resident persists registrations
+in `registrations.json` (mode 0600) in its state directory. That is
+`state_dir`, then `$STATE_DIRECTORY` from systemd, then
+`$XDG_STATE_HOME/agent-memory`. It loads them at startup with the static
+`workspaces`. A registration outside the current `register_roots` is kept but
+not served. The socket methods `register` and `unregister` take a `root` and
+are not exposed through MCP.
+
+Each refresh reads only refs that are already fetched. `fetch_seconds` (default
+300, `0` disables) makes the resident run `git fetch` for every member whose
+`base` is a remote-tracking branch such as `origin/main`; a member on `HEAD` is
+never fetched. A workspace can override the interval with `fetch_seconds` in its
+`.agent-memory/config.toml`. A fetch updates only that member's
+`refs/remotes/<remote>/<base>` ref, plus the remote's default branch when it
+differs, and never touches a working tree, the index or a local branch. It runs
+as the service user, so that user needs read access to the remote (for SSH, an
+unencrypted key or agent in its environment; for HTTPS, a credential helper) and
+write access to the repository's Git directory. Fetches never prompt: terminal
+and askpass prompts are off and SSH runs with `BatchMode=yes`. Hooks and
+maintenance are disabled, the repository's own `core.sshCommand` is ignored, a
+fetch times out after 60 s, and only the `file`, `git`, `http`, `https` and `ssh`
+protocols are allowed. At most four fetches run at once across workspaces, one
+per repository, with a random delay of up to a tenth of the interval. A fetch
+that moves a ref wakes an ordinary refresh. A repository the service user cannot
+fetch (owned by another user, no usable key, unreachable remote) shows its error
+in `status` and `memory_status` while refreshes continue from the refs it has:
+
+```text
+Fetch every 300s
+  agent-run origin/main: updated 2m ago
+  agent-mcp origin/main: failed 2m ago: fetch origin/main: exit status: 128: ...
 ```
 
 ```sh
@@ -148,11 +227,49 @@ Configure `agent-memory mcp` as a stdio MCP server. The five read tools are
 `memory_status`. Each accepts an optional `workspace`, `cwd`, or continuation
 `cursor`. Workspace selection uses an explicit name first, then an unambiguous
 MCP root or the caller's working directory. Supply the returned cursor with the
-same arguments to continue. A changed result can invalidate a cursor.
-`memory_show` defaults to focused evidence and grouped links. Supply `query`
-to select relevant lines, or `full: true` to page through the full source.
-Default search prints the best chain first and keeps ordinary five-hit responses
-within 3 KiB. Every MCP text response is capped at 8 KiB.
+same arguments to continue (the reply ends in `Next cursor <value>`; pass it as the
+tool's `cursor`). A changed result can invalidate a cursor.
+Every reply is compact templated text, errors included (`note_invalid: category: …`).
+No `structuredContent` is sent: Claude Code shows it to the model instead of the text.
+`agent-memory mcp --structured` adds it (the same data as before) for tools and tests
+that parse it. A note write answers with one headline such as
+`Added note-72 · decision · active · rev 1` and then only what the author must
+act on (labels, anchors, warnings, similar notes). `memory_note_list` answers with
+numbered lines like `1. note-63 task · in_progress · p1 · Title (updated 2026-12-10)`
+and the continuation line. `memory_status` summarizes the state, last build,
+contents, members, warnings and note counts.
+Text replies stay within 8 KB.
+`memory_show` defaults to focused evidence. Supply `query` to select relevant
+lines. `full: true` shows the complete requested range as numbered lines page
+by page, or searches all of it when `query` is present. An explicit reference
+range always limits a full MCP show. Every mode lists at most three navigable
+links, and `links: true` lists all links grouped by edge.
+`memory_pack` defaults to 6 KiB, or 3 KiB for a single ref, and clamps larger
+requests to the 8 KiB MCP ceiling. Explicit refs get first-page slots before
+the remaining windows fill the page. `seen` takes refs with line ranges that
+were already displayed and skips those lines. Coverage separates substantive
+evidence (code, guards, declarations and constants) from a comment- or
+import-only lexical match, and names refs already shown or lacking query
+evidence. A short ref without evidence gets an exact read as the next step.
+Window ranking prefers declarations, guards and constants to nearby comments.
+Default packs excerpt unusually long lines. A budget above 6 KiB can continue
+the full lines, and every window carries a ref for an exact read.
+Copy decorated or bare refs from any tool. Pack headings include the exact
+line range and work in show and trace.
+
+MCP search answers in one page of about 3.5–4.5 KiB. Pass the whole question
+and up to three `facets`, each a short subquery string or a
+`{query, repo, symbol}` object. Facets are retrieved lexically in the same
+snapshot while the question's embedding is in flight, and each reserves one
+seed. Overlapping spans of one declaration and its older revisions collapse
+into the current copy. The page reuses the pack window selector to show
+numbered source lines for the best three to five distinct refs and facets. It
+attaches the constants and guard callees those lines verifiably use, and shows
+a typed path with its call site only when the path connects two relevant
+facets. Otherwise a verified cross-layer boundary remains as navigation. The
+footer lists the evidence already shown, names a weak facet with a targeted
+search, and suggests one pack of outstanding refs with the shown spans as
+`seen`.
 
 The socket defaults to `$XDG_RUNTIME_DIR/agent-memory/memory.sock`. With no
 runtime directory it uses the user's state directory. By default, the socket
@@ -162,7 +279,7 @@ newline-delimited JSON request and reply per connection. For example,
 returns a result page or a safe error code.
 
 For shared access on dobi, add these settings to the existing `[service]` section
-and keep `workspaces` set to the registered project roots.
+and keep `workspaces` and `register_roots` set.
 
 ```toml
 socket_gid = 986
@@ -178,47 +295,274 @@ The kernel peer UID must also be on the allowlist. The service UID always has
 access and retains exclusive access to refresh. The service config must be
 readable by clients. Keep the embedding key and all workspace state private.
 MCP authenticates the resident using `socket_uid` when supplied or the owner
-of a protected shared runtime directory. Shared callers select only registered
-workspaces and receive an unavailable error when the resident is down. The
+of a protected shared runtime directory. Shared callers select only listed or
+registered workspaces and receive an unavailable error when the resident is down. The
 service UID can fall back to in-process read-only access.
 
-Periodic refresh reads local `origin/main` and configured worktree HEADs. It
+Periodic refresh reads each member's local base and configured worktree HEADs. It
 reads already-fetched refs and relies on the operator or stack to update them. The
 `refresh` command queues an immediate check, and `memory_status` reports its
 latest result. A failed refresh preserves the earlier committed index. An
 existing hybrid index requires the configured embedding credential to refresh.
 
+### Agent notes
+
+Agents record durable findings with the MCP note tools: `memory_note_add`,
+`memory_note_update`, `memory_note_supersede`, `memory_note_list` and
+`memory_note_forget`. A note has a category, a one-line title, a body, labels,
+category fields and links to code, files, symbols, commits, Run reports, Pool records
+or other notes (`note-N`). The categories are:
+
+| Category | Use | Fields |
+| --- | --- | --- |
+| `fact` | a verified statement about the system | `source_hint` |
+| `decision` | a choice and its rationale | `status` (accepted, rejected, proposed), `decided_by`, `rationale`, `alternatives` |
+| `convention` | a rule code should follow | `strength` (must, should) |
+| `gotcha` | a trap and its workaround | `symptom`, `trigger`, `workaround`, `severity` |
+| `howto` | a verified procedure | `command`, `prereqs`, `verified_at` |
+| `todo` | tech debt or a follow-up noticed while working (wishes and ideas are `task`/`backlog`) | `status` (open, done) |
+| `task` | an actionable work item | `status` (backlog, open, in_progress, blocked, done, cancelled), `priority` (p0–p3), `assignee`, `parent` |
+
+`backlog` is a recorded idea or owner wish that is not decided yet; `open` is decided and waiting in the queue. File wishes as `backlog`, move them to `open` when the work is accepted. Backlog tasks are not listed in the brief and do not count as open work.
+
+
+Notes are private to the memory service: they live in `.agent-memory/notes.sqlite`
+and are never exported to Git. Every write goes through the resident, which
+redacts credentials, merges exact duplicates, reports near duplicates and applies
+quotas. A write returns before the note is projected into the index; search finds
+it at once through a fresh lane and through the index after the next projection.
+Unverified notes rank below code and documentation. `memory_show note-N` shows the
+full note, and `memory_status` reports note counts.
+
+```toml
+# Service or workspace config; workspace keys override service keys.
+[notes]
+# enabled = true
+# adds_per_hour = 20        # per author
+# mutations_per_hour = 60
+# max_live = 5000           # live notes per workspace
+# max_unverified = 300
+# body_max_bytes = 4000
+# max_note_seeds = 2        # note seeds per search page
+# howto_reverify_days = 90  # older howto verifications are flagged
+```
+
+Links to code, files and symbols are anchored to the indexed revision with a
+fingerprint of the linked lines. Every refresh that rebuilds the index checks them
+against the new snapshot:
+
+| Change | Result |
+| --- | --- |
+| same text at the same lines | fresh; the anchor advances to the new revision |
+| same text elsewhere in the file (once), or the same declaration elsewhere | `moved`; lines (and path) are re-pointed |
+| the anchored declaration changed | stale, `symbol-changed` |
+| the text is gone or appears more than once | stale, `lines-changed` |
+| the file is gone from the base | gone, `path-removed` |
+| a worktree anchor whose text reached the base | promoted to the base |
+| a worktree anchor whose worktree left the config | gone, `branch-gone` |
+| a linked commit no longer reachable from an indexed revision | gone, `commit-unreachable` |
+| a path glob that matches no file | stale, `scope-empty` |
+| a `todo` whose touched code changed | stale, `code-changed-maybe-done` |
+| a `howto` verified longer ago than `howto_reverify_days` | `unverified-age` (lists only) |
+
+A stale note keeps its state. Search ranks it lower and labels it `STALE <reason>`;
+`memory_note_list` marks it and `state: "stale"` lists only stale notes;
+`memory_show note-N` names the reason and the status of each link. Flag changes and
+re-pointed anchors are journaled in a `refresh` batch. To re-anchor, pass the current
+ref in `memory_note_update` `add_links`: it replaces the broken link of the same kind
+on that file or symbol and clears the flag when no link is broken.
+
+Every mutation is journaled. The service owner can review and revert changes on the
+store directly:
+
+```sh
+agent-memory notes list --category task --status open
+agent-memory notes journal --note note-12
+agent-memory notes undo b-1a2b3c4d5e6f7a8b   # a whole batch; j-42 reverts one entry
+```
+
+When `[run]` is enabled, the resident verifies an agent's `AGENT_RUN_LAUNCH_ID`
+read-only against Run's `state.db` and records the agent lineage and model.
+
+#### Review, undo and the vacuum
+
+`memory_note_review` records the owner's decision on a note, usually one from the
+unverified queue (`memory_note_list {"state":"unverified"}`): `confirm` makes it active
+and protects it from vacuum changes, `fix` edits and confirms it, `reject` keeps it
+unverified with the reason (the vacuum may then forget it) and `delete` forgets it. The
+calls of one review session (30 minutes idle) share one batch. `memory_note_undo
+{"batch":"b-…"}` or `{"journal_id":N}` reverts a batch or one entry; entries changed later
+are skipped and reported. Only the owner, without a Run launch, may undo an owner review
+batch.
+
+The vacuum is an agent that tidies notes: it merges near duplicates, rewrites verbose
+notes, re-anchors or unflags stale notes and moves doubtful notes to the unverified queue.
+Memory decides whether a vacuum is due and what it may touch; Agent Run launches the
+agent. The launcher calls
+
+```sh
+agent-memory --json notes vacuum plan            # due?, reason, work list; changes nothing
+agent-memory --json notes vacuum apply           # opens a batch when due: brief, model, mcp_args
+agent-memory --json notes vacuum close b-… --execution <run id>
+agent-memory --json notes review-digest          # unverified queue and whether to notify
+agent-memory --json notes review-digest --ack sha256:…
+```
+
+and starts the agent with the brief, model and effort from `apply`, and with the memory
+MCP server run as `agent-memory <mcp_args>` (`mcp --notes-profile vacuum --batch b-…`).
+That profile offers only the read tools, `memory_note_list`, `memory_note_update`,
+`memory_note_supersede`, `memory_note_merge` and `memory_note_triage`
+(`move_unverified`, `reanchor`, `unstale`, `forget`). The resident enforces the batch:
+every change needs a reason and counts against `max_actions`, the batch refuses changes
+after `max_minutes`, confirmed notes may only be re-anchored, merges stay within one
+category, and `forget` is allowed only for an exact duplicate, a note superseded or a
+`todo` done more than `forget_after_days` ago, or a note rejected by a review. One
+`agent-memory notes undo b-…` reverts the whole run. The Run executions bound to vacuum
+batches are excluded from the Run source.
+
+```toml
+[notes.vacuum]
+# enabled = true
+# min_work = 10              # skip when fewer notes need a look
+# model = "claude-haiku-5-5"
+# effort = "low"
+# max_actions = 60           # per batch, enforced by the resident
+# max_minutes = 20
+# forget_after_days = 30
+# schedule = "daily 03:30"   # read by the launcher; or interval_hours = 24
+```
+
+#### Memory brief for sessions
+
+Agents lose project rules after a context compaction or in a fresh session.
+`agent-memory brief` prints a compact, deterministic digest of the notes worth keeping in
+context. It reads `notes.sqlite` only (no embedding calls, well under 50 ms) and prints
+nothing, exit 0, when there is no workspace, no notes, or `[notes] enabled = false`, so a
+hook can run it blindly. A private index is read through the resident, like `search`.
+
+```bash
+agent-memory brief [--cwd DIR] [--workspace NAME] [--budget BYTES] [--json]
+agent-memory brief --counts          # one line for orchestrator sessions
+```
+
+```text
+Project memory brief — atlas (all repos) · 11 notes · digest 4ccdace0c1a9e9ac
+Conventions:
+- Run cargo xtask check before every commit [note-1]
+- Prefer small modules over long files [note-2]
+Gotchas:
+- The notes store is WAL: never copy notes.sqlite alone [note-3] → copy the -wal and -shm files too, or stop the resident first
+Tasks in progress:
+- note-4 Wire the brief into the Crew session hook (in_progress, ag-crew)
+Urgent open tasks:
+- note-5 Fix the stalled outbox on restart (open)
+Recent decisions:
+- Brief text is capped by bytes, not tokens [note-8]
+Facts:
+- The resident answers brief without embeddings [note-9]
+Review: 1 unverified
+More: memory_note_list(category=…) / memory_search.
+```
+
+Sections appear in this order and are omitted when empty, and each has a cap so a long
+list cannot starve the others. Conventions (up to 6): `must` first, then the working
+directory's repository (or a label of its name), then newest; rules scoped to another
+repository come last. Gotchas (3): that repository's and workspace-wide ones, high severity
+first, with their workaround. Tasks in progress (4) and open `p0`/`p1` tasks (3), most urgent
+first. Decisions accepted in the last seven days (3). Facts (3): owner-confirmed ones or ones
+anchored in the working directory's repository. `Review:` counts unverified and stale notes.
+`(+K more)` follows the shown items and counts every note a section does not show. The
+default budget is 1,800 bytes. Over budget, titles are first cut from about 100 to 80
+characters, then the review line goes, then the bottom sections shrink toward their top two
+items (and only below that, further). The `digest` is a hash of the included note ids and
+revisions, so a deliverer can skip a brief it already showed. `--json` adds `workspace`,
+`repo`, `digest`, `bytes` and the included notes per section next to `text`.
+
+The same text is the socket method `brief` and the MCP tool `memory_brief` (`cwd`,
+`workspace`, `budget`, `counts`). `--counts` prints
+`Memory · <workspace>: tasks <open> open / <in progress> in progress / <blocked> blocked / <n> backlog · todo <n> open · unverified <n> · stale <n> · digest <16 hex>`
+with zero segments omitted except tasks (the `/ <n> backlog` segment appears only when there is a backlog); its digest covers the counts only, so a hook can
+print the line when it changes.
+
+An orchestrator whose working directory lies above the served workspaces (for example
+`~/projects` over `~/projects/agent-mcp` and `~/projects/analytix`) gets an overview
+instead of nothing: `brief` (and `--counts`, and `memory_brief` without a workspace) prints
+one counts line per workspace that has notes, then `More: memory_brief(workspace=<name>)`.
+The hook shows it at `SessionStart` and again at a prompt only when the combined digest of
+the lines changed. The resident supplies the list of served workspaces; without a running
+resident the command prints nothing.
+
+`agent-memory hook context --host claude|codex` wires this into a host without shell glue.
+It reads the hook JSON from stdin (`cwd`, `session_id`, `hook_event_name`) and prints the
+`hookSpecificOutput.additionalContext` envelope that `agent-quota hook context` uses:
+`SessionStart` (startup, resume, compact or clear) delivers the full brief, and
+`UserPromptSubmit` the counts line only when its digest differs from the last one shown in
+the session. That record is a private file (mode 0600) at
+`$XDG_STATE_HOME` or `~/.local/state`, `/agent-memory/hooks/<session_id>`, pruned after seven
+days. The hook never fails: any error prints nothing and exits 0, within two seconds.
+
+```json
+{"hooks":{
+  "SessionStart":[{"hooks":[{"type":"command","command":"agent-memory hook context --host claude"}]}],
+  "UserPromptSubmit":[{"hooks":[{"type":"command","command":"agent-memory hook context --host claude"}]}]
+}}
+```
+
 ### Run and Pool archives
 
-For a Run operator socket, set `broker_socket` under `[run]`. The source polls
-finished answers through the authenticated listing and verifies exact executions
-through the answer API. The service account needs read access to Run's local
-metadata and to verified artifacts larger than the answer API's inline limit.
+Set `broker_socket` under `[run]` to enable conversation ingestion through
+Run's read-only operator transcript API. The service account needs read access
+to Run metadata and large verified answer artifacts. Memory archives the start brief,
+orchestrator messages, agent prose, and digest-verified final answers.
+It excludes tool traffic, runtime receipt wrappers, and benchmark runs.
+Messages pass through credential redaction before SQLite or embedding.
+Previously archived text remains available after Run retention expires.
+Run's observer can return incomplete historical transcript rows. Memory
+labels those excerpts as retained fragments and reports the coverage gap.
 
-Agent Pool ingestion is opt-in. The service account must have an existing
-read grant on Pool's observer socket. Set `peer_uid` when the observer has a
-different UID, and list only the Pool IDs assigned to this workspace.
+Agent Pool ingestion discovers pools when the observer can prove a seat
+belongs to a Run lineage in the workspace. It uses public Run IDs, frozen
+managed completion facts, previously verified seat bindings, and Run admission
+metadata for the same Pool store. Opaque seats without any of that evidence
+remain unlinked. The observer exposes a seat's Run agent only for pools that
+are still open, and Run prunes old agent rows, so a pool that closed before
+memory first saw its Run lineage cannot be linked automatically; list its ID
+under `ids` to archive its records without lineage links. `status` shows the
+Pool source line (reachable, pools seen, in scope, linked, and Run seat
+admissions that did not match) so an empty link set is explained. The service
+account needs a read grant on the observer socket. Set `peer_uid` when the
+observer runs under a different UID.
 
 ```toml
 [pool]
+auto = true
 socket = "/run/agent-pool/observer.sock"
-ids = ["replace-with-a-pool-id"]
 excluded_ids = []
-# peer_uid = 1000
+# peer_uid = 1003
 ```
 
-The source archives accepted decisions, digest-verified completion text, and
-chat summaries of Pool's purpose and lifecycle metadata. Bridge messages remain
-outside the source set. Pool supplies the completion digest but has no
-historical timestamp in this observer projection. If a record disappears after
-a successful collection, its archived text and digest remain accessible with
-`show` and the state becomes `retired`. Use `forget RECORD_ID` for one record
-or `forget --pool POOL_ID` for all records from a pool. `excluded_ids` accepts
-either kind of ID.
+With a Run broker configured, automatic Pool discovery is on by default.
+Existing `ids` entries still allow explicit Pool selection. Memory archives
+leader and member posts, proposals, votes, decisions and frozen completions.
+Bridge messages are outside the source set. Run and Pool records and committed
+read positions share the index transaction. `forget ID` and
+`forget --pool ID` remove excluded archival text and prevent subsequent
+collection. A source may retire conversation text without removing it.
+
+Commits recorded in an indexed member's worktree reflog get `produced_by`
+links when a unique Run work window matches the reflog time, including
+commits made within 45 minutes after a worker finishes. The evidence includes
+the observed worktree and branch, exact execution, commit author and time.
+Topic and path matches can attach `discussed_in` edges to decision excerpts
+from the same conversation. Attribution omits ambiguous windows and missing
+reflogs. Use `search "Why was the shared memory socket opened to allowlisted UIDs?"`
+to find a decision, then `show` its reference for linked commits and code.
+Add `agent-memory` as a member repository and its historical worktree
+prefix to `run.workdirs` in older family configs to cover this product's work.
 
 ### Release bundle
 
-`cargo xtask package --out NEW_DIRECTORY` builds version 0.3.0 and verifies the
+`cargo xtask package --out NEW_DIRECTORY` builds version 0.7.5 and verifies the
 family bundle under `NEW_DIRECTORY/release/`. The outer directory contains the
 user and system unit templates, service configuration, README, and changelog.
 A package from a modified worktree carries a `LOCAL-BUILD.txt` marker. Its
@@ -265,6 +609,8 @@ An optional `hops` list names `from` and `to` as zero-based positions in
 typed hops, the report uses adjacent gold spans in dataset order as a proxy.
 
 The JSON report includes file and span hit rates and MRR up to ten seeds.
+`answer` covers the MCP first-search page, measured with a fresh query
+embedding for each question, and reports its lines, bytes and latency.
 Chain measures the compact paths available in search output. Show uses the first seed, pack
 uses the visible chains and the first five seeds, and trace starts from the first
 seed. A direct trace call can take comma-separated refs or a copied chain.

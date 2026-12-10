@@ -12,7 +12,7 @@ use agent_memory_core::{
     embedding::Embedder,
     graph::{self, Chain},
     redact::Redactor,
-    reference::{FileRef, Labels, Lines},
+    reference::{FileRef, Labels, Lines, valid_base},
     search::Search,
     store,
 };
@@ -62,7 +62,11 @@ impl Gold {
         if let Some(path) = &self.path {
             FileRef {
                 repo: &self.repo,
-                rev: self.commit.as_deref().unwrap_or("origin/main"),
+                // The default alias pins to each member's base snapshot, whatever its base.
+                rev: self
+                    .commit
+                    .as_deref()
+                    .unwrap_or(agent_memory_core::source::DEFAULT_BASE),
                 path,
                 lines: self.lines(),
                 part: None,
@@ -114,10 +118,17 @@ impl Gold {
         Ok(conn
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM chunks WHERE repo=?1 AND path=?2
-             AND (?3='origin/main' OR rev LIKE ?3||'%') AND first_line<=?4 AND last_line>=?5)",
+             AND (?6 OR rev LIKE ?3||'%') AND first_line<=?4 AND last_line>=?5)",
             )?
             .query_row(
-                params![file.repo, file.path, file.rev, last, first],
+                params![
+                    file.repo,
+                    file.path,
+                    file.rev,
+                    last,
+                    first,
+                    valid_base(file.rev)
+                ],
                 |row| row.get(0),
             )?)
     }
@@ -135,9 +146,9 @@ impl Gold {
             .map_or((1, i64::MAX), |line| (line.first as i64, line.last as i64));
         conn.prepare_cached(
             "SELECT DISTINCT n.id FROM nodes n LEFT JOIN spans s ON n.id=s.node_id
-             WHERE n.repo=?1 AND n.path=?2 AND (?3='origin/main' OR n.rev LIKE ?3||'%')
+             WHERE n.repo=?1 AND n.path=?2 AND (?6 OR n.rev LIKE ?3||'%')
              AND ((s.first_line<=?4 AND s.last_line>=?5) OR (s.node_id IS NULL AND ?4=9223372036854775807))"
-        )?.query_map(params![file.repo,file.path,file.rev,last,first], |row| row.get(0))?
+        )?.query_map(params![file.repo,file.path,file.rev,last,first,valid_base(file.rev)], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>().map_err(Into::into)
     }
 }
@@ -230,9 +241,12 @@ struct Case {
     trace_files: Coverage,
     show: Coverage,
     pack: Coverage,
+    /// Lines on the answer-ready MCP search page.
+    answer: Coverage,
     seed_refs: Vec<String>,
     show_bytes: usize,
     pack_bytes: usize,
+    answer_bytes: usize,
     failures: Vec<Failure>,
 }
 
@@ -251,6 +265,7 @@ struct Report {
     chain_files: Coverage,
     show: Coverage,
     pack: Coverage,
+    answer: Coverage,
     trace: Coverage,
     trace_files: Coverage,
     latency_ms: BTreeMap<&'static str, Latency>,
@@ -264,6 +279,7 @@ pub(super) fn run(
     redactor: &Redactor,
     client: Option<&dyn Embedder>,
     dataset: &Path,
+    json: bool,
 ) -> Result<()> {
     let inputs: Vec<Question> =
         serde_json::from_slice(&fs::read(dataset)?).context("invalid evaluation set")?;
@@ -305,6 +321,8 @@ pub(super) fn run(
     let conn = store::readable(&workspace.db)?;
     let snapshot = conn.unchecked_transaction()?;
     let mut search = Search::new(&snapshot, client, redactor)?;
+    // A separate session keeps the answer page's query embedding uncached, as for a new MCP question.
+    let mut answer = Search::new(&snapshot, client, redactor)?;
     let labels = Labels::from_snapshot(&snapshot)?;
     let mut blobs = SourceCache::default();
     let mut times = BTreeMap::new();
@@ -322,7 +340,7 @@ pub(super) fn run(
             blobs: &mut blobs,
         };
         let case = engine
-            .question(&mut search, question)
+            .question(&mut search, &mut answer, question)
             .with_context(|| format!("evaluate {}", question.id))?;
         report.search.files.add(case.file_rank);
         report.search.spans.add(case.span_rank);
@@ -333,6 +351,7 @@ pub(super) fn run(
         report.trace_files.observe(case.trace_files);
         report.show.observe(case.show);
         report.pack.observe(case.pack);
+        report.answer.observe(case.answer);
         report.questions.push(case);
     }
     report.search.files.finish();
@@ -350,8 +369,12 @@ pub(super) fn run(
             },
         );
     }
-    serde_json::to_writer_pretty(&mut *output, &report)?;
-    writeln!(output)?;
+    if json {
+        serde_json::to_writer_pretty(&mut *output, &report)?;
+        writeln!(output)?;
+    } else {
+        output.write_all(crate::human::eval(&serde_json::to_value(&report)?).as_bytes())?;
+    }
     Ok(())
 }
 
@@ -372,7 +395,12 @@ impl Evaluation<'_> {
             .push(start.elapsed().as_secs_f64() * 1000.0);
     }
 
-    fn question(&mut self, search: &mut Search<'_>, row: &Question) -> Result<Case> {
+    fn question(
+        &mut self,
+        search: &mut Search<'_>,
+        answer: &mut Search<'_>,
+        row: &Question,
+    ) -> Result<Case> {
         let started = Instant::now();
         let hits = search.query_with_graph(&row.question, 10, true)?;
         let default_hits = &hits[..hits.len().min(5)];
@@ -402,14 +430,32 @@ impl Evaluation<'_> {
             seed_refs: refs,
             show_bytes: 0,
             pack_bytes: 0,
+            answer_bytes: 0,
             chain: Coverage::default(),
             chain_files: Coverage::default(),
             trace: Coverage::default(),
             trace_files: Coverage::default(),
             show: line_coverage("", None, row),
             pack: line_coverage("", None, row),
+            answer: line_coverage("", None, row),
             failures: Vec::new(),
         };
+        // The MCP first search: fresh default retrieval and the answer-ready page.
+        let started = Instant::now();
+        let result = crate::run_query(answer, &row.question, 5, true)?;
+        let page = crate::presentation::evidence_search(
+            self.conn,
+            &result,
+            &[],
+            &self.redactor.text(&row.question),
+            answer.labels(),
+            &mut |refs| {
+                crate::load_sources(self.workspace, self.conn, self.redactor, refs, self.blobs)
+            },
+        )?;
+        self.record("answer", started);
+        case.answer_bytes = page.len();
+        case.answer = line_coverage(&page, None, row);
         let missing: Vec<_> = row
             .gold
             .iter()
@@ -480,9 +526,13 @@ impl Evaluation<'_> {
                         .load(self.workspace, Some(self.conn), self.redactor, r)
                 },
                 seed,
-                Some(&row.question),
-                false,
-                None,
+                crate::ShowOptions {
+                    query: Some(&row.question),
+                    full: false,
+                    range: None,
+                    compact: false,
+                    links: crate::LinkMode::Verbose,
+                },
             )?;
             let shown = crate::resident::paginate(String::from_utf8(text)?, None)?.text;
             self.record("show", started);
@@ -496,6 +546,7 @@ impl Evaluation<'_> {
                 self.conn,
                 crate::pack_reference_order(&inputs),
                 &self.redactor.text(&row.question),
+                false,
             )?;
             let sources = crate::evidence_sources_cached(
                 self.workspace,
@@ -765,10 +816,15 @@ fn line_coverage(text: &str, first_ref: Option<&str>, row: &Question) -> Coverag
             file = FileRef::parse(path).ok();
             continue;
         }
-        let Some((number, _)) = line.trim_start().split_once("  ") else {
-            continue;
-        };
-        let Ok(number) = number.parse::<usize>() else {
+        let number = line
+            .trim_start()
+            .split_once("  ")
+            .and_then(|(number, _)| number.parse::<usize>().ok());
+        let Some(number) = number else {
+            // Answer pages name the source of following lines in a seed line or a ⟨ref⟩ heading.
+            if let Some(heading) = answer_heading(line) {
+                file = FileRef::parse(heading).ok();
+            }
             continue;
         };
         result.shown += 1;
@@ -783,6 +839,21 @@ fn line_coverage(text: &str, first_ref: Option<&str>, row: &Question) -> Coverag
     result.covered = got.len();
     result.finish();
     result
+}
+
+/// The ref introduced by an answer-page seed line (`N. [role] ref …`) or the last `⟨ref⟩`
+/// on a heading line.
+fn answer_heading(line: &str) -> Option<&str> {
+    if let Some(start) = line.rfind('⟨') {
+        return line[start + '⟨'.len_utf8()..]
+            .split_once('⟩')
+            .map(|(r, _)| r);
+    }
+    let (rank, rest) = line.split_once(". [")?;
+    if rank.is_empty() || !rank.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.split_once("] ")?.1.split_whitespace().next()
 }
 
 #[cfg(test)]

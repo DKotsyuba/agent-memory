@@ -11,7 +11,46 @@ use std::{
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
 
+mod brief;
+mod notes;
+mod overview;
+mod reply;
+
 const BIN: &str = env!("CARGO_BIN_EXE_agent-memory");
+
+/// The binary under test, isolated from the installed service: it reads no system config
+/// and its default socket is unreachable, so a test can only reach a resident it started.
+fn memory_bin() -> Command {
+    let mut command = Command::new(BIN);
+    command
+        .env("AGENT_MEMORY_HERMETIC", "1")
+        .env_remove("AGENT_MEMORY_CONFIG");
+    command
+}
+
+/// Without a socket or service config the CLI reaches nothing outside the test: `init`
+/// stays local and resident commands report that no resident runs.
+#[test]
+fn tests_cannot_reach_the_installed_service() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("project");
+    fs::create_dir(&root)?;
+    git(&root, &["init", "-q", "-b", "main"])?;
+    let init = execute(memory_bin().current_dir(&root).arg("init"))?;
+    let text = String::from_utf8_lossy(&init.stdout);
+    assert!(text.contains("Workspace config:"), "{text}");
+    assert!(!text.contains("Registered"), "{text}");
+    let refresh = memory_bin().current_dir(&root).arg("refresh").output()?;
+    assert!(!refresh.status.success());
+    let message = String::from_utf8_lossy(&refresh.stderr);
+    assert!(
+        message.contains("/nonexistent/agent-memory-hermetic/memory.sock")
+            || message.contains("resident"),
+        "{message}"
+    );
+    assert!(!message.contains("/run/agent-memory"), "{message}");
+    Ok(())
+}
 
 /// Capture the output of one command and return useful diagnostics for fixture failures.
 fn execute(command: &mut Command) -> Result<Output> {
@@ -74,7 +113,13 @@ fn cli_uses_committed_workspace_sources() -> Result<()> {
     git(&linked, &["commit", "-m", "Add worktree fixture"])?;
     fs::write(root.join("docs/usage.md"), "dirtyreplacement")?;
 
-    execute(Command::new(BIN).current_dir(&root).arg("init"))?;
+    execute(
+        memory_bin()
+            .current_dir(&root)
+            .arg("--service-config")
+            .arg(&service)
+            .arg("init"),
+    )?;
     git(&root, &["check-ignore", "-q", ".agent-memory/config.toml"])?;
     assert!(!root.join(".gitignore").exists());
     let state = root.join(".agent-memory");
@@ -83,22 +128,64 @@ fn cli_uses_committed_workspace_sources() -> Result<()> {
         .replace("path = \".\"", "path = \".\"\nworktrees = [\"../linked\"]");
     fs::write(&file, config)?;
     let memory = || {
-        let mut command = Command::new(BIN);
+        let mut command = memory_bin();
         command
             .current_dir(root.join("docs"))
             .args(["--workspace", "family", "--service-config"])
             .arg(&service);
         command
     };
-    let output = execute(memory().args(["build", "--bm25"]))?;
+    // Text is the default; `--json` is the stable machine format.
+    let human = String::from_utf8(execute(memory().args(["build", "--bm25"]))?.stdout)?;
+    let squashed = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        squashed(&human).starts_with("Workspace family Result Built full index in "),
+        "{human}"
+    );
+    assert!(!human.contains('{'), "{human}");
+    let output = execute(memory().args(["--json", "build", "--bm25"]))?;
     let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
     let unchanged: serde_json::Value =
-        serde_json::from_slice(&execute(memory().args(["build", "--bm25"]))?.stdout)?;
+        serde_json::from_slice(&execute(memory().args(["--json", "build", "--bm25"]))?.stdout)?;
     assert_eq!(unchanged["mode"], "unchanged");
     assert_eq!(
         report["revisions"]["family"].as_array().map(Vec::len),
         Some(2)
     );
+    // `status` and `status --json` describe the same build.
+    let status_json: serde_json::Value =
+        serde_json::from_slice(&execute(memory().args(["--json", "status"]))?.stdout)?;
+    assert_eq!(status_json["chunks"], report["chunks"]);
+    assert!(
+        status_json["database_bytes"]
+            .as_u64()
+            .is_some_and(|size| size > 0)
+    );
+    let status_text = String::from_utf8(execute(memory().arg("status"))?.stdout)?;
+    let chunks = status_json["chunks"].as_u64().unwrap_or(0).to_string();
+    let status_squashed = squashed(&status_text);
+    assert!(
+        status_squashed.starts_with("Workspace family State ready Last build "),
+        "{status_text}"
+    );
+    assert!(
+        status_squashed.contains("Embeddings off (lexical search only)"),
+        "{status_text}"
+    );
+    assert!(
+        status_squashed.contains(&format!("Contents {chunks} chunks")),
+        "{status_text}"
+    );
+    assert!(!status_text.contains('{'), "{status_text}");
+    let stats_json: serde_json::Value =
+        serde_json::from_slice(&execute(memory().args(["--json", "graph-stats"]))?.stdout)?;
+    let stats_text = String::from_utf8(execute(memory().arg("graph-stats"))?.stdout)?;
+    assert!(stats_json["nodes"]["file"].as_u64().is_some_and(|n| n > 0));
+    assert!(
+        stats_text.starts_with("Nodes by kind\n  name"),
+        "{stats_text}"
+    );
+    assert!(!stats_text.contains('{'), "{stats_text}");
     let db = Connection::open_with_flags(
         state.join("index.sqlite"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -125,6 +212,146 @@ fn cli_uses_committed_workspace_sources() -> Result<()> {
         String::from_utf8(execute(memory().args(["search", "--bm25", "worktreeexample"]))?.stdout)?
             .contains("new.go")
     );
+    Ok(())
+}
+
+/// Removing a configured linked worktree (with or without pruning) must not fail the
+/// refresh: the build skips it with a warning naming the path, retires its content and
+/// reports the warning in `status`.
+#[test]
+fn build_skips_removed_worktrees_and_reports_a_warning() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("family");
+    let linked = temp.path().join("linked");
+    let service = temp.path().join("service.toml");
+    fs::create_dir_all(&root)?;
+    fs::write(&service, "")?;
+    fs::write(root.join("README.md"), "# Base\nbasecontent")?;
+    git(&root, &["init", "-b", "main"])?;
+    git(&root, &["add", "."])?;
+    git(&root, &["commit", "-m", "Establish base"])?;
+    git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    let linked_text = linked
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("non-UTF-8 test path"))?;
+    git(&root, &["worktree", "add", "-b", "task", linked_text])?;
+    fs::write(linked.join("extra.md"), "# Extra\nvanishingmarker")?;
+    git(&linked, &["add", "extra.md"])?;
+    git(&linked, &["commit", "-m", "Worktree only change"])?;
+    execute(
+        memory_bin()
+            .current_dir(&root)
+            .arg("--service-config")
+            .arg(&service)
+            .arg("init"),
+    )?;
+    let file = root.join(".agent-memory/config.toml");
+    let config = fs::read_to_string(&file)?
+        .replace("path = \".\"", "path = \".\"\nworktrees = [\"../linked\"]");
+    fs::write(&file, config)?;
+    let memory = || {
+        let mut command = memory_bin();
+        command
+            .current_dir(&root)
+            .args(["--workspace", "family", "--service-config"])
+            .arg(&service);
+        command
+    };
+    let found = |term: &str| -> Result<bool> {
+        Ok(!execute(memory().args(["search", "--bm25", term]))?
+            .stdout
+            .is_empty())
+    };
+    let report: serde_json::Value =
+        serde_json::from_slice(&execute(memory().args(["--json", "build", "--bm25"]))?.stdout)?;
+    assert!(report.get("warnings").is_none(), "{report}");
+    assert!(found("vanishingmarker")?);
+
+    fs::remove_dir_all(&linked)?;
+    git(&root, &["worktree", "prune"])?;
+    let report: serde_json::Value =
+        serde_json::from_slice(&execute(memory().args(["--json", "build", "--bm25"]))?.stdout)?;
+    assert_ne!(
+        report["mode"], "unchanged",
+        "the vanished worktree must be noticed"
+    );
+    assert_eq!(
+        report["revisions"]["family"].as_array().map(Vec::len),
+        Some(1)
+    );
+    let warnings = report["warnings"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("warnings not recorded: {report}"))?;
+    assert_eq!(warnings.len(), 1, "{report}");
+    let warning = warnings[0].as_str().unwrap_or_default();
+    assert!(warning.contains("family"), "{warning}");
+    assert!(warning.contains("../linked"), "{warning}");
+    assert!(!found("vanishingmarker")?, "retired content stays indexed");
+    assert!(found("basecontent")?);
+    let status = String::from_utf8(execute(memory().arg("status"))?.stdout)?;
+    assert!(status.contains("Warnings"), "{status}");
+    assert!(status.contains("../linked"), "{status}");
+    // The next refresh finds nothing changed and keeps reporting the warning.
+    let again: serde_json::Value =
+        serde_json::from_slice(&execute(memory().args(["--json", "build", "--bm25"]))?.stdout)?;
+    assert_eq!(again["mode"], "unchanged");
+    assert_eq!(again["warnings"], report["warnings"]);
+    Ok(())
+}
+
+/// The answer page shows numbered evidence, the constant its guard uses, a reserved facet
+/// seed and the shown-evidence summary within the page budget.
+#[cfg(feature = "lang-rust")]
+#[test]
+fn answer_page_attaches_definitions_and_facets() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("watch");
+    let service = temp.path().join("service.toml");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(&service, "")?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='watch'\nversion='0.1.0'\n",
+    )?;
+    fs::write(root.join("src/lib.rs"), "pub mod notice;\npub mod stall;\n")?;
+    fs::write(
+        root.join("src/stall.rs"),
+        "/// Idle seconds before a chat counts as stalled.\nconst STALL_LIMIT: u64 = 1200;\n\n/// Reports whether an idle chat has stalled.\npub fn chat_stalled(idle: u64) -> bool {\n    if idle > STALL_LIMIT {\n        return true;\n    }\n    false\n}\n",
+    )?;
+    fs::write(
+        root.join("src/notice.rs"),
+        "/// Formats the automatic notice posted for a stalled chat.\npub fn notice_body(pool: &str, idle: u64) -> String {\n    format!(\"Automatic notice. {pool} idle for {idle} seconds.\")\n}\n",
+    )?;
+    git(&root, &["init", "-b", "main"])?;
+    git(&root, &["add", "."])?;
+    git(&root, &["commit", "-m", "Add stall fixture"])?;
+    git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    let memory = || {
+        let mut command = memory_bin();
+        command
+            .current_dir(&root)
+            .arg("--service-config")
+            .arg(&service);
+        command
+    };
+    execute(memory().arg("init"))?;
+    execute(memory().args(["build", "--bm25"]))?;
+    let page = String::from_utf8(
+        execute(memory().args([
+            "search",
+            "--bm25",
+            "--evidence",
+            "when does a chat count as stalled",
+            "--facet",
+            "automatic notice body",
+        ]))?
+        .stdout,
+    )?;
+    assert!(page.contains("if idle > STALL_LIMIT"), "{page}");
+    assert!(page.contains("const STALL_LIMIT: u64 = 1200;"), "{page}");
+    assert!(page.contains("[facet 1]"), "{page}");
+    assert!(page.contains("Already shown:"), "{page}");
+    assert!(page.len() <= 4608, "{page}");
     Ok(())
 }
 
@@ -591,5 +818,973 @@ fn search_collapses_snapshot_and_symbol_families() -> Result<()> {
             .map(|seed| &seed.hit.reference)
             .collect::<Vec<_>>()
     );
+    Ok(())
+}
+
+/// Exercise the tool wire contract against a real scratch index and resident.
+#[test]
+fn mcp_evidence_honors_budgets_ranges_and_typed_errors() -> Result<()> {
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::fs::PermissionsExt,
+        process::{Child, Stdio},
+        time::{Duration, Instant},
+    };
+
+    struct Process(Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("evidence");
+    fs::create_dir(&root)?;
+    let socket_dir = temp.path().join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    let service = temp.path().join("config.toml");
+    fs::write(&service, "")?;
+    let mut body = (1..=149)
+        .map(|i| format!("intro {i}\n"))
+        .collect::<String>();
+    body.push_str("explicit start\nother evidence\nother evidence\nrelevant marker\nother evidence\nexplicit end\n");
+    body.push_str(&format!("pagination marker {}\n", "é".repeat(6100)));
+    body.push_str("trailing evidence\n");
+    fs::write(root.join("guide.md"), body)?;
+    git(&root, &["init", "-b", "main"])?;
+    git(&root, &["add", "guide.md"])?;
+    git(&root, &["commit", "-m", "Build evidence fixture"])?;
+    git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+
+    let memory = || {
+        let mut command = memory_bin();
+        command
+            .current_dir(&root)
+            .arg("--service-config")
+            .arg(&service);
+        command
+    };
+    execute(memory().arg("init"))?;
+    execute(memory().args(["build", "--bm25"]))?;
+    let mut server = Process(memory().args(["serve", "--socket"]).arg(&socket).spawn()?);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !socket.exists() {
+        ensure!(
+            Instant::now() < deadline && server.0.try_wait()?.is_none(),
+            "evidence resident did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut client = Process(
+        memory()
+            .args(["mcp", "--socket"])
+            .arg(&socket)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
+    let mut input = client
+        .0
+        .stdin
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("missing stdin"))?;
+    let mut output = BufReader::new(
+        client
+            .0
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("missing stdout"))?,
+    );
+    let mut id = 0;
+    let mut request = |method: &str, params: Value, respond: bool| -> Result<Value> {
+        id += 1;
+        let mut value = json!({"jsonrpc":"2.0","method":method,"params":params});
+        if respond {
+            value["id"] = id.into();
+        }
+        writeln!(input, "{value}")?;
+        input.flush()?;
+        if respond {
+            let mut line = String::new();
+            output.read_line(&mut line)?;
+            let response: Value = serde_json::from_str(&line)?;
+            assert_eq!(response["id"], id);
+            Ok(response)
+        } else {
+            Ok(Value::Null)
+        }
+    };
+    request(
+        "initialize",
+        json!({
+            "protocolVersion":"2025-11-25","capabilities":{},
+            "clientInfo":{"name":"memory-evidence-test","version":"1"}
+        }),
+        true,
+    )?;
+    request("notifications/initialized", json!({}), false)?;
+    let mut tool = |name, arguments| {
+        request(
+            "tools/call",
+            json!({"name":name,"arguments":arguments}),
+            true,
+        )
+    };
+    let read = |response: Value| -> Result<String> {
+        ensure!(
+            response["result"]["isError"] != true,
+            "tool failed: {response}"
+        );
+        Ok(response["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("missing MCP result"))?
+            .to_owned())
+    };
+
+    let file = "evidence@origin/main:guide.md";
+    let shown = read(tool(
+        "memory_show",
+        json!({"reference":file,"query":"relevant marker","full":true}),
+    )?)?;
+    assert!(shown.contains("153  relevant marker"));
+    assert!(!shown.contains("intro 1\n"));
+    let ranged = read(tool(
+        "memory_show",
+        json!({"reference":format!("⟨{file}⟩ 150-155"),"full":true}),
+    )?)?;
+    assert!(ranged.contains("150  explicit start"));
+    assert!(ranged.contains("155  explicit end"));
+    assert!(!ranged.contains("149  intro 149"));
+    assert!(!ranged.contains("156  pagination"));
+    assert!(!ranged.contains("\nLinks"));
+    let whole = read(tool("memory_show", json!({"reference":file,"full":true}))?)?;
+    assert!(whole.contains("    1  intro 1\n"));
+    let faceted = read(tool(
+        "memory_search",
+        json!({"query":"relevant marker","facets":["explicit start",{"query":"trailing evidence","symbol":"trailing"}]}),
+    )?)?;
+    assert!(faceted.contains("[facet"), "{faceted}");
+    let skipped = read(tool(
+        "memory_pack",
+        json!({"refs":[file],"query":"explicit start","seen":[format!("{file}:150-155")]}),
+    )?)?;
+    assert!(!skipped.contains("150  explicit start"), "{skipped}");
+
+    let mut args = json!({"refs":[file],"query":"pagination","budget":12000});
+    let mut previous = String::new();
+    let mut collected = String::new();
+    let mut finished = false;
+    for i in 0..10 {
+        let response = tool("memory_pack", args.clone())?;
+        assert!(
+            response["result"]["structuredContent"].is_null(),
+            "the default server sends text only"
+        );
+        let page = read(response)?;
+        assert!(page.len() <= agent_memory_mcp::MAX_TEXT);
+        let Some((text, cursor)) = page.rsplit_once("\nNext cursor ") else {
+            assert!(i > 0, "oversized evidence did not paginate");
+            collected.push_str(&page);
+            finished = true;
+            break;
+        };
+        let cursor = cursor.trim();
+        assert_ne!(cursor, previous);
+        collected.push_str(text);
+        previous = cursor.to_owned();
+        // Pagination works from the text alone: the same call plus the cursor.
+        args["cursor"] = json!(cursor);
+    }
+    assert!(finished);
+    assert_eq!(collected.matches('é').count(), 6100);
+
+    for (name, args, expected) in [
+        (
+            "memory_pack",
+            json!({"refs":[file],"query":"pagination","budget":40}),
+            "Invalid budget",
+        ),
+        (
+            "memory_pack",
+            json!({"refs":[file],"query":"pagination","cursor":"wrong"}),
+            "Invalid or expired cursor",
+        ),
+        (
+            "memory_show",
+            json!({"reference":"nonexistent"}),
+            "Invalid or unavailable reference",
+        ),
+        (
+            "memory_status",
+            json!({"workspace":"does-not-exist"}),
+            "Unknown workspace",
+        ),
+        (
+            "memory_search",
+            json!({"query":"marker","facets":[" "]}),
+            "Invalid facets",
+        ),
+    ] {
+        let failure = tool(name, args)?;
+        assert_eq!(failure["result"]["isError"], true, "{failure}");
+        assert!(
+            failure["result"]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(expected)),
+            "{failure}"
+        );
+    }
+    let malformed = tool(
+        "memory_pack",
+        json!({"refs":[file],"query":"pagination","budget":"large"}),
+    )?;
+    assert!(
+        malformed["error"]["message"]
+            .as_str()
+            .is_some_and(|text| text.contains("Invalid budget")),
+        "{malformed}"
+    );
+    Ok(())
+}
+
+/// Register a project through `init` with a private resident, follow its background build,
+/// search it with its own base alias, add a member, survive a restart and unregister it.
+#[test]
+fn init_registers_projects_with_the_resident() -> Result<()> {
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::{fs::PermissionsExt, net::UnixStream},
+        process::Child,
+        time::{Duration, Instant},
+    };
+
+    struct Process(Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let projects = base.join("projects");
+    let app = projects.join("app");
+    let platform = app.join("platform");
+    let docs = app.join("docs");
+    for (repo, branch, text) in [
+        (&platform, "master", "masteronlyplatform guide"),
+        (&docs, "main", "localdocsnotes guide"),
+    ] {
+        fs::create_dir_all(repo)?;
+        fs::write(repo.join("README.md"), format!("# Guide\n{text}\n"))?;
+        git(repo, &["init", "-q", "-b", branch])?;
+        git(repo, &["add", "."])?;
+        git(repo, &["commit", "-q", "-m", "Add fixture"])?;
+    }
+    git(
+        &platform,
+        &["update-ref", "refs/remotes/origin/master", "HEAD"],
+    )?;
+    fs::create_dir_all(app.join("tmp"))?;
+    let socket_dir = base.join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    let service = base.join("service.toml");
+    fs::write(
+        &service,
+        format!(
+            "[service]\nregister_roots = [{:?}]\nstate_dir = {:?}\nbm25 = true\nrefresh_seconds = 3600\n",
+            projects.to_str().unwrap_or_default(),
+            base.join("state").to_str().unwrap_or_default()
+        ),
+    )?;
+    let memory = |cwd: &Path| {
+        let mut command = memory_bin();
+        command
+            .current_dir(cwd)
+            .arg("--service-config")
+            .arg(&service);
+        command
+    };
+    let serve = || -> Result<Process> {
+        let server = Process(
+            memory(&base)
+                .args(["serve", "--socket"])
+                .arg(&socket)
+                .spawn()?,
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut server = server;
+        while UnixStream::connect(&socket).is_err() {
+            ensure!(
+                Instant::now() < deadline && server.0.try_wait()?.is_none(),
+                "registration resident did not start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(server)
+    };
+    let ask = |request: Value| -> Result<Value> {
+        let mut stream = UnixStream::connect(&socket)?;
+        writeln!(stream, "{request}")?;
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line)?;
+        Ok(serde_json::from_str(&line)?)
+    };
+    let status = |cwd: &Path| ask(json!({"version":1,"selection":{"cwd":cwd},"method":"status"}));
+    let built = |needle: &str| -> Result<String> {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let response = status(&platform)?;
+            let text = response["result"]["text"].as_str().unwrap_or_default();
+            if text.contains(needle) && text.contains("\"chunks\"") {
+                return Ok(text.to_owned());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "build did not finish: {response}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let text = |output: Output| String::from_utf8_lossy(&output.stdout).into_owned();
+
+    let server = serve()?;
+    let registered = text(execute(
+        memory(&app).args(["init", "--socket"]).arg(&socket),
+    )?);
+    assert!(
+        registered.contains("Registered workspace app"),
+        "{registered}"
+    );
+    assert!(
+        registered.contains("platform  platform  base origin/master"),
+        "{registered}"
+    );
+    assert!(registered.contains("docs  docs  base HEAD"), "{registered}");
+    assert!(
+        registered.contains("tmp (scratch directory)"),
+        "{registered}"
+    );
+    assert!(registered.contains("Embeddings: off"), "{registered}");
+    // Without a terminal, `init` follows the first build with plain lines and a summary.
+    assert!(
+        registered.contains("Follow it with `agent-memory status --follow`"),
+        "{registered}"
+    );
+    assert!(
+        !registered.contains('\x1b') && !registered.contains('\r'),
+        "{registered:?}"
+    );
+    let progress_lines: Vec<_> = registered.lines().filter(|l| l.contains("%  ")).collect();
+    assert!(
+        progress_lines.iter().all(|l| l
+            .split('%')
+            .next()
+            .is_some_and(|n| n.trim().parse::<u8>().is_ok())),
+        "{registered}"
+    );
+    let summary = registered
+        .lines()
+        .find(|line| line.starts_with("Done: "))
+        .unwrap_or_default();
+    assert!(
+        summary.contains(" chunks from ") && summary.contains(" files in "),
+        "{registered}"
+    );
+    let page = built("refresh")?;
+    // The socket page carries one structured line next to the 0.7.0 text.
+    let line = page
+        .lines()
+        .find_map(|line| line.strip_prefix("Progress "))
+        .unwrap_or_default();
+    let reading: Value = serde_json::from_str(line)?;
+    assert_eq!(reading["v"], 1, "{page}");
+    assert_eq!(reading["running"], false, "{page}");
+    assert_eq!(reading["failed"], false, "{page}");
+    assert_eq!(reading["settled"], 1, "{page}");
+    assert!(page.contains("Service "), "{page}");
+    assert!(page.starts_with("Workspace app\n"), "{page}");
+    git(&platform, &["check-ignore", "-q", ".agent-memory/x"])?;
+    git(&docs, &["check-ignore", "-q", ".agent-memory/x"])?;
+
+    let search = ask(json!({
+        "version":1,"selection":{"cwd":docs},"method":"search",
+        "arguments":{"query":"masteronlyplatform guide"}
+    }))?;
+    let found = search["result"]["text"].as_str().unwrap_or_default();
+    assert!(found.contains("2  masteronlyplatform guide"), "{search}");
+    // Each member's base alias opens its pinned snapshot.
+    for (reference, marker) in [
+        ("platform@origin/master:README.md", "masteronlyplatform"),
+        ("docs@HEAD:README.md", "localdocsnotes"),
+    ] {
+        let shown = ask(json!({
+            "version":1,"selection":{"cwd":app},"method":"show",
+            "arguments":{"reference":reference,"full":true}
+        }))?;
+        assert!(
+            shown["result"]["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(marker)),
+            "{shown}"
+        );
+    }
+    let cli = text(execute(
+        memory(&platform)
+            .args(["search", "--bm25", "masteronlyplatform"])
+            .env("AGENT_MEMORY_CONFIG", &service),
+    )?);
+    assert!(cli.contains("platform@origin/master:README.md"), "{cli}");
+    let again = text(execute(
+        memory(&platform).args(["init", "--socket"]).arg(&socket),
+    )?);
+    assert!(again.contains("Already registered"), "{again}");
+    let nested = memory(&platform)
+        .args(["init", "--root"])
+        .arg(&platform)
+        .arg("--socket")
+        .arg(&socket)
+        .output()?;
+    assert!(
+        String::from_utf8_lossy(&nested.stderr).contains("lies inside a workspace"),
+        "{nested:?}"
+    );
+
+    // `--no-follow` registers and returns without waiting for the build.
+    let lazy = projects.join("lazy");
+    fs::create_dir_all(&lazy)?;
+    fs::write(lazy.join("README.md"), "# Lazy\nlazynotes\n")?;
+    git(&lazy, &["init", "-q", "-b", "main"])?;
+    git(&lazy, &["add", "."])?;
+    git(&lazy, &["commit", "-q", "-m", "Add lazy"])?;
+    let quick = text(execute(
+        memory(&lazy)
+            .args(["init", "--no-follow", "--socket"])
+            .arg(&socket),
+    )?);
+    assert!(quick.contains("Registered workspace lazy"), "{quick}");
+    assert!(
+        !quick.contains("Done: ") && !quick.contains("%  "),
+        "{quick}"
+    );
+    // `status --follow` on a settled workspace prints the usual status page.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let idle = loop {
+        let page = text(execute(
+            memory(&lazy)
+                .args(["status", "--follow", "--socket"])
+                .arg(&socket),
+        )?);
+        if page.contains("\"chunks\"") {
+            break page;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "lazy build did not finish: {page}"
+        );
+    };
+    assert!(!idle.contains("Progress {"), "{idle}");
+    // A failing first build is reported with its cause and leaves reads unavailable.
+    let broken = projects.join("broken");
+    let member = broken.join("member");
+    fs::create_dir_all(&member)?;
+    fs::write(member.join("a.md"), "broken\n")?;
+    git(&member, &["init", "-q", "-b", "main"])?;
+    git(&member, &["add", "."])?;
+    git(&member, &["commit", "-q", "-m", "Add broken"])?;
+    fs::create_dir(broken.join(".agent-memory"))?;
+    fs::set_permissions(
+        broken.join(".agent-memory"),
+        fs::Permissions::from_mode(0o700),
+    )?;
+    fs::write(
+        broken.join(".agent-memory/config.toml"),
+        "name = \"broken\"\n[[repos]]\nname = \"member\"\npath = \"member\"\nbase = \"origin/gone\"\n",
+    )?;
+    fs::set_permissions(
+        broken.join(".agent-memory/config.toml"),
+        fs::Permissions::from_mode(0o600),
+    )?;
+    let failed = memory(&broken)
+        .args(["init", "--socket"])
+        .arg(&socket)
+        .output()?;
+    assert!(!failed.status.success(), "{failed:?}");
+    let message = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        message.contains("build failed: first build failed"),
+        "{message}"
+    );
+    assert!(message.contains("resolve base origin/gone"), "{message}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let page = status(&member)?["result"]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if page.contains("first build failed") {
+            assert!(page.contains("resolve base origin/gone"), "{page}");
+            assert!(page.contains("No completed build yet."), "{page}");
+            break;
+        }
+        ensure!(Instant::now() < deadline, "failure not reported: {page}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let unavailable = ask(json!({
+        "version":1,"selection":{"workspace":"broken"},"method":"search",
+        "arguments":{"query":"broken"}
+    }))?;
+    assert_eq!(unavailable["error"], "index_not_ready", "{unavailable}");
+    execute(
+        memory(&broken)
+            .args(["unregister", "--delete-index", "--socket"])
+            .arg(&socket),
+    )?;
+
+    let later = app.join("later");
+    fs::create_dir_all(&later)?;
+    fs::write(later.join("notes.md"), "laterrepositorymarker\n")?;
+    git(&later, &["init", "-q", "-b", "main"])?;
+    git(&later, &["add", "."])?;
+    git(&later, &["commit", "-q", "-m", "Add later"])?;
+    let updated = text(execute(
+        memory(&app).args(["init", "--socket"]).arg(&socket),
+    )?);
+    assert!(updated.contains("Updated workspace app"), "{updated}");
+    assert!(updated.contains("Added: later"), "{updated}");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let response = ask(json!({
+            "version":1,"selection":{"workspace":"app"},"method":"search",
+            "arguments":{"query":"laterrepositorymarker"}
+        }))?;
+        if response["result"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("1  laterrepositorymarker"))
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "added member not indexed: {response}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    drop(server);
+    let server = serve()?;
+    let restarted = status(&app)?;
+    assert!(
+        restarted["result"]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Workspace app\n")),
+        "{restarted}"
+    );
+    let state: Value = serde_json::from_slice(&fs::read(base.join("state/registrations.json"))?)?;
+    assert_eq!(state["workspaces"][0]["root"], json!(app));
+
+    let removed = text(execute(
+        memory(&docs)
+            .args(["unregister", "--delete-index", "--socket"])
+            .arg(&socket),
+    )?);
+    assert!(removed.contains("Stopped serving"), "{removed}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while app.join(".agent-memory").exists() {
+        ensure!(
+            Instant::now() < deadline,
+            "unregistered index was not deleted"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(status(&app)?["error"], "invalid_cwd");
+    let missing = memory(&app)
+        .args(["unregister", "--socket"])
+        .arg(&socket)
+        .output()?;
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("no registered workspace"));
+
+    let local = text(execute(
+        memory(&base)
+            .args(["init", "--embeddings", "off", "--socket"])
+            .arg(&socket),
+    )?);
+    assert!(local.contains("Workspace config:"), "{local}");
+    assert!(
+        fs::read_to_string(base.join(".agent-memory/config.toml"))?.contains("embeddings = false")
+    );
+    drop(server);
+    Ok(())
+}
+
+/// `search`, `show`, `trace` and `pack` run by a caller who cannot read `.agent-memory`
+/// (another user's private index) go through the resident socket, with the caller's
+/// options carried in the request and every page printed.
+#[test]
+fn read_commands_route_through_the_resident_when_the_index_is_private() -> Result<()> {
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+    };
+
+    /// Restores the project's state directory so the temp dir can be removed.
+    struct Unlock(std::path::PathBuf);
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let project = base.join("project");
+    fs::create_dir(&project)?;
+    git(&project, &["init", "-q", "-b", "main"])?;
+    let socket_dir = base.join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    let service = base.join("service.toml");
+    fs::write(
+        &service,
+        format!(
+            "[service]\nsocket = {:?}\n",
+            socket.to_str().unwrap_or_default()
+        ),
+    )?;
+    let memory = || {
+        let mut command = memory_bin();
+        command
+            .current_dir(&project)
+            .arg("--service-config")
+            .arg(&service);
+        command
+    };
+    execute(memory().arg("init"))?;
+    // The index is private: the caller cannot even look inside the state directory.
+    let state = project.join(".agent-memory");
+    let _unlock = Unlock(state.clone());
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o000))?;
+    let direct = memory().args(["build", "--bm25"]).output()?;
+    assert!(!direct.status.success());
+    assert!(
+        String::from_utf8_lossy(&direct.stderr).contains("private to another user"),
+        "{direct:?}"
+    );
+
+    let listener = UnixListener::bind(&socket)?;
+    let resident = std::thread::spawn(move || -> Result<Vec<Value>> {
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            let (stream, _) = listener.accept()?;
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line)?;
+            let request: Value = serde_json::from_str(&line)?;
+            let (text, cursor) = match (request["method"].as_str(), request["cursor"].as_str()) {
+                (Some("show"), None) => ("shown page one\n", Some("p2")),
+                (Some("show"), Some(_)) => ("shown page two\n", None),
+                (Some("pack"), _) => ("packed evidence\n", Some("c2")),
+                (Some(method), _) => (
+                    if method == "search" {
+                        "found evidence\n"
+                    } else {
+                        "traced path\n"
+                    },
+                    None,
+                ),
+                _ => ("?", None),
+            };
+            seen.push(request);
+            let mut stream = stream;
+            writeln!(
+                stream,
+                "{}",
+                json!({"version":1,"result":{"text":text,"cursor":cursor}})
+            )?;
+        }
+        Ok(seen)
+    });
+    let run = |args: &[&str]| -> Result<String> {
+        Ok(String::from_utf8(execute(memory().args(args))?.stdout)?)
+    };
+    assert_eq!(
+        run(&[
+            "search",
+            "-k",
+            "3",
+            "ledger proof",
+            "--facet",
+            "notice body"
+        ])?,
+        "found evidence\n"
+    );
+    assert_eq!(
+        run(&["show", "--full", "app@main:a.rs:1-3"])?,
+        "shown page one\nshown page two\n"
+    );
+    assert_eq!(
+        run(&["trace", "--depth", "2", "app@main:a.rs:1-3"])?,
+        "traced path\n"
+    );
+    let packed = run(&[
+        "pack",
+        "--query",
+        "q",
+        "--budget",
+        "4096",
+        "app@main:a.rs:1-3",
+    ])?;
+    assert_eq!(packed, "packed evidence\n\nNext cursor c2\n");
+    let seen = resident
+        .join()
+        .map_err(|_| anyhow::anyhow!("fake resident panicked"))??;
+    assert_eq!(seen[0]["method"], "search");
+    assert_eq!(seen[0]["arguments"]["query"], "ledger proof");
+    assert_eq!(seen[0]["arguments"]["k"], 3);
+    assert_eq!(seen[0]["arguments"]["graph"], true);
+    assert_eq!(seen[0]["arguments"]["facets"][0]["query"], "notice body");
+    assert_eq!(seen[1]["arguments"]["reference"], "app@main:a.rs:1-3");
+    assert_eq!(seen[1]["arguments"]["full"], true);
+    assert_eq!(seen[3]["arguments"]["depth"], 2);
+    assert_eq!(seen[2]["cursor"], "p2");
+    assert_eq!(seen[4]["arguments"]["budget"], 4096);
+    assert_eq!(
+        seen[4]["selection"]["cwd"],
+        project.to_str().unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// Golden text of a plain CLI search: ranked refs with previews and a next step, ending in a
+/// newline. Graph output is excluded because it names commit hashes.
+#[test]
+fn search_text_matches_the_golden_page() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("ledger");
+    fs::create_dir_all(root.join("docs"))?;
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(
+        root.join("docs/ledger.md"),
+        "# Ledger guide\n\nThe ledgerproof sentinel explains how a ledger entry is verified.\n",
+    )?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "/// Verifies a ledger entry against its ledgerproof.\npub fn verify_ledger(entry: u32) -> bool {\n    entry > 0\n}\n",
+    )?;
+    git(&root, &["init", "-q", "-b", "main"])?;
+    git(&root, &["add", "."])?;
+    git(&root, &["commit", "-q", "-m", "Add ledger fixture"])?;
+    git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    let service = temp.path().join("service.toml");
+    fs::write(&service, "")?;
+    let memory = || {
+        let mut command = memory_bin();
+        command
+            .current_dir(&root)
+            .arg("--service-config")
+            .arg(&service);
+        command
+    };
+    execute(memory().arg("init"))?;
+    execute(memory().args(["build", "--bm25"]))?;
+    let page = String::from_utf8(
+        execute(memory().args(["search", "--bm25", "--no-graph", "ledgerproof"]))?.stdout,
+    )?;
+    let golden = "\
+1. [production] ledger@origin/main:src/lib.rs:1-1
+   /// Verifies a ledger entry against its ledgerproof.
+2. [doc] ledger@origin/main:docs/ledger.md:1-3
+   # Ledger guide
+   The ledgerproof sentinel explains how a ledger entry is verified.
+3. [production] ledger@origin/main:src/lib.rs:1-4
+   /// Verifies a ledger entry against its ledgerproof.
+   pub fn verify_ledger(entry: u32) -> bool {
+Next: show ⟨ledger@origin/main:src/lib.rs:1-1⟩ --query QUESTION
+";
+    assert_eq!(page, golden);
+    Ok(())
+}
+
+/// A private resident with `fetch_seconds` fetches each remote-based member's base from a local
+/// bare remote, refreshes its index when the base moves, reports per-repository results and
+/// leaves checkouts and local branches alone. A member whose remote is unreachable shows an
+/// error without breaking the others.
+#[test]
+fn resident_fetches_remote_bases_and_reports_them() -> Result<()> {
+    use serde_json::{Value, json};
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::{fs::PermissionsExt, net::UnixStream},
+        process::Child,
+        time::{Duration, Instant},
+    };
+
+    struct Process(Child);
+    impl Drop for Process {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let rev = |path: &Path, name: &str| -> Result<String> {
+        Ok(String::from_utf8(git(path, &["rev-parse", name])?.stdout)?
+            .trim()
+            .to_owned())
+    };
+
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let projects = base.join("projects");
+    let app = projects.join("app");
+    let (remote, publisher) = (base.join("remote.git"), base.join("publisher"));
+    let (platform, offline, local) = (app.join("platform"), app.join("offline"), app.join("local"));
+    fs::create_dir_all(&app)?;
+    fs::create_dir(&remote)?;
+    git(&remote, &["init", "-q", "--bare", "-b", "main"])?;
+    git(&base, &["clone", "-q", "remote.git", "publisher"])?;
+    git(&publisher, &["checkout", "-q", "-B", "main"])?;
+    fs::write(publisher.join("README.md"), "# Guide\nfirstremotetext\n")?;
+    git(&publisher, &["add", "."])?;
+    git(&publisher, &["commit", "-q", "-m", "First"])?;
+    git(&publisher, &["push", "-q", "origin", "main"])?;
+    let remote_path = remote.to_str().unwrap_or_default();
+    git(&app, &["clone", "-q", remote_path, "platform"])?;
+    for repo in [&offline, &local] {
+        fs::create_dir_all(repo)?;
+        fs::write(repo.join("README.md"), "# Other\nplainlocaltext\n")?;
+        git(repo, &["init", "-q", "-b", "main"])?;
+        git(repo, &["add", "."])?;
+        git(repo, &["commit", "-q", "-m", "Add fixture"])?;
+    }
+    let missing = base.join("missing.git");
+    git(
+        &offline,
+        &[
+            "remote",
+            "add",
+            "origin",
+            missing.to_str().unwrap_or_default(),
+        ],
+    )?;
+    git(
+        &offline,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    )?;
+    let head = rev(&platform, "HEAD")?;
+
+    let socket_dir = base.join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    let service = base.join("service.toml");
+    fs::write(
+        &service,
+        format!(
+            "[service]\nregister_roots = [{:?}]\nstate_dir = {:?}\nbm25 = true\nrefresh_seconds = 3600\nfetch_seconds = 1\n",
+            projects.to_str().unwrap_or_default(),
+            base.join("state").to_str().unwrap_or_default()
+        ),
+    )?;
+    let memory = || {
+        let mut command = Command::new(BIN);
+        command
+            .current_dir(&base)
+            .arg("--service-config")
+            .arg(&service);
+        command
+    };
+    let mut server = Process(memory().args(["serve", "--socket"]).arg(&socket).spawn()?);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while UnixStream::connect(&socket).is_err() {
+        ensure!(
+            Instant::now() < deadline && server.0.try_wait()?.is_none(),
+            "resident did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let ask = |request: Value| -> Result<String> {
+        let mut stream = UnixStream::connect(&socket)?;
+        writeln!(stream, "{request}")?;
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line)?;
+        let response: Value = serde_json::from_str(&line)?;
+        Ok(response["result"]["text"]
+            .as_str()
+            .unwrap_or(&line)
+            .to_owned())
+    };
+    let until = |what: &str, mut ready: Box<dyn FnMut() -> Result<Option<String>> + '_>| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(text) = ready()? {
+                return Ok::<_, anyhow::Error>(text);
+            }
+            ensure!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    execute(
+        memory()
+            .current_dir(&app)
+            .args(["init", "--socket"])
+            .arg(&socket),
+    )?;
+    let status = until(
+        "fetch results",
+        Box::new(|| {
+            let text = ask(json!({"version":1,"selection":{"cwd":&platform},"method":"status"}))?;
+            Ok((text.contains("platform origin/main: unchanged")
+                && text.contains("offline origin/main: failed")
+                && text.contains("\"chunks\""))
+            .then_some(text))
+        }),
+    )?;
+    assert!(status.contains("Fetch every 1s"), "{status}");
+    assert!(!status.contains("local origin"), "{status}");
+    assert!(!status.contains("local HEAD"), "{status}");
+
+    // Publish a commit; the next fetch moves origin/main and wakes an ordinary refresh,
+    // although refresh_seconds is an hour.
+    fs::write(publisher.join("README.md"), "# Guide\nfreshremotetext\n")?;
+    git(&publisher, &["commit", "-q", "-a", "-m", "Second"])?;
+    git(&publisher, &["push", "-q", "origin", "main"])?;
+    let published = rev(&publisher, "HEAD")?;
+    let found = until(
+        "refresh after the fetch",
+        Box::new(|| {
+            let text = ask(json!({
+                "version":1,"selection":{"cwd":&platform},"method":"search",
+                "arguments":{"query":"freshremotetext"}
+            }))?;
+            Ok(text.contains("freshremotetext").then_some(text))
+        }),
+    )?;
+    assert!(found.contains("platform@"), "{found}");
+    assert_eq!(rev(&platform, "refs/remotes/origin/main")?, published);
+    assert_eq!(rev(&platform, "HEAD")?, head);
+    assert_eq!(rev(&platform, "main")?, head);
+    assert!(
+        fs::read_to_string(platform.join("README.md"))?.contains("firstremotetext"),
+        "the working tree must not change"
+    );
+    let status = ask(json!({"version":1,"selection":{"cwd":&platform},"method":"status"}))?;
+    assert!(
+        status.contains("platform origin/main: updated")
+            || status.contains("platform origin/main: unchanged"),
+        "{status}"
+    );
+    assert!(status.contains("offline origin/main: failed"), "{status}");
+    drop(server);
     Ok(())
 }
