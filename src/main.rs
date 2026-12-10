@@ -8,6 +8,7 @@ mod follow;
 mod history_cache;
 mod human;
 mod notes;
+mod nudge;
 mod presentation;
 mod progress;
 mod registration;
@@ -398,12 +399,20 @@ struct QueryResult {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     // Hooks run blindly: every outcome exits successfully.
-    if let Operation::Hook {
-        command: brief::HookCommand::Context { host },
-    } = &cli.command
-    {
-        brief::hook(&cli, *host);
-        return ExitCode::SUCCESS;
+    match &cli.command {
+        Operation::Hook {
+            command: brief::HookCommand::Context { host },
+        } => {
+            brief::hook(&cli, *host);
+            return ExitCode::SUCCESS;
+        }
+        Operation::Hook {
+            command: brief::HookCommand::Search { host },
+        } => {
+            nudge::hook(&cli, *host);
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
     }
     let result = if matches!(
         cli.command,

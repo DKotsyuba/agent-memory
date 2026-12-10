@@ -541,6 +541,28 @@ seconds.
 }}
 ```
 
+`agent-memory hook search --host claude|codex` handles tool events. When a
+`PreToolUse` or `PostToolUse` event shows a grep (the `Grep` tool, or a `grep`/`rg`
+command of a shell tool) over files inside an indexed repository, it prints one line
+suggesting `memory_search` (and `memory_show` for nearby lines): at most once per
+session and workspace, as context only, never blocking the tool. Paths outside every
+indexed repository, a workspace without an index, a plain `grep` of standard input and
+a session without an id stay silent. The same events feed a local miss log,
+`.agent-memory/misses.jsonl` (mode 0600, at most 256 KiB, oldest half dropped) in the
+workspace's memory data directory: one JSON record per nudge, and per grep that
+follows a `memory_search`, `memory_show` or `memory_pack` call of the same session
+(`kind` `nudge` or `fallback`, timestamp, workspace, repository, `indexed`, tool,
+pattern, paths and the preceding memory call; patterns and queries are redacted and
+cut to 200 characters). Nothing leaves the machine. The per-session state is a private
+file next to the context hook's, pruned the same way.
+
+```json
+{"hooks":{
+  "PreToolUse":[{"hooks":[{"type":"command","command":"agent-memory hook search --host claude"}]}],
+  "PostToolUse":[{"hooks":[{"type":"command","command":"agent-memory hook search --host claude"}]}]
+}}
+```
+
 ### Run and Pool archives
 
 Set `broker_socket` under `[run]` to enable conversation ingestion through

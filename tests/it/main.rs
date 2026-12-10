@@ -13,6 +13,7 @@ use rusqlite::Connection;
 
 mod brief;
 mod notes;
+mod nudge;
 mod overview;
 mod reply;
 

@@ -123,13 +123,7 @@ fn a_directory_above_the_workspaces_gets_one_counts_line_per_workspace() -> Resu
             overview.trim_end(),
             "{host}"
         );
-        let first = hook(
-            &alpha,
-            host,
-            &input(&cwd, "UserPromptSubmit", &session),
-            &state,
-        )?;
-        assert_eq!(envelope(&first, "UserPromptSubmit")?, overview.trim_end());
+        // The overview is made of the counts lines, so the prompt after it repeats none.
         assert_eq!(
             hook(
                 &alpha,
@@ -137,7 +131,18 @@ fn a_directory_above_the_workspaces_gets_one_counts_line_per_workspace() -> Resu
                 &input(&cwd, "UserPromptSubmit", &session),
                 &state
             )?,
-            ""
+            "",
+            "{host}: the overview was just shown"
+        );
+        assert_eq!(
+            hook(
+                &alpha,
+                host,
+                &input(&inside, "UserPromptSubmit", &session),
+                &state
+            )?,
+            "",
+            "{host}: nor inside a workspace it listed"
         );
         // A count in one workspace prints only that workspace's line.
         beta.add(&[(
@@ -171,17 +176,7 @@ fn a_directory_above_the_workspaces_gets_one_counts_line_per_workspace() -> Resu
             )?,
             ""
         );
-        // Moving into a workspace whose line was just shown stays quiet, and its own change
-        // prints its own line.
-        assert_eq!(
-            hook(
-                &alpha,
-                host,
-                &input(&inside, "UserPromptSubmit", &session),
-                &state
-            )?,
-            ""
-        );
+        // Its own change prints its own line.
         alpha.add(&[(
             "task",
             &format!("Atlas {host} open"),
