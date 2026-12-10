@@ -13,6 +13,7 @@ use rusqlite::Connection;
 
 mod brief;
 mod notes;
+mod reply;
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-memory");
 

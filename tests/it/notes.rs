@@ -25,7 +25,7 @@ impl Drop for Process {
 }
 
 /// Identity variables of the agent running the tests must not leak into the fixture.
-const IDENTITY: &[&str] = &[
+pub(super) const IDENTITY: &[&str] = &[
     "AGENT_RUN_LAUNCH_ID",
     "AGENT_RUN_AGENT_ID",
     "AGENT_RUN_EXECUTION_ID",
@@ -310,7 +310,7 @@ fn notes_are_written_found_listed_superseded_forgotten_and_undone() -> Result<()
         "fresh lane missed {fact_ref}: {page}"
     );
     let (status, _) = owner.call("memory_status", json!({}))?;
-    ensure!(status.contains("Notes: 5 live"), "{status}");
+    ensure!(status.contains("5 live"), "{status}");
     ensure!(status.contains("pending projection"), "{status}");
     held.rollback()?;
     drop(lock);

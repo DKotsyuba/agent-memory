@@ -213,8 +213,8 @@ fn selection_and_ordering() -> Result<()> {
     assert_eq!(
         body,
         "Conventions:\n\
-         - Must rule [note-2]\n\
          - Second must [note-3]\n\
+         - Must rule [note-2]\n\
          - Should rule [note-1]\n\
          Gotchas:\n\
          - High severity trap [note-5] → Run it twice\n\
@@ -309,14 +309,31 @@ fn long_titles_and_workarounds_are_cut_to_one_line() -> Result<()> {
     Ok(())
 }
 
+/// Lines of one section: the items and the marker, without the heading.
+fn section<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
+    let heading = format!("{name}:");
+    text.lines()
+        .skip_while(|line| *line != heading)
+        .skip(1)
+        .take_while(|line| line.starts_with("- ") || line.starts_with("(+"))
+        .collect()
+}
+
+fn items<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
+    section(text, name)
+        .into_iter()
+        .filter(|line| line.starts_with("- "))
+        .collect()
+}
+
 #[test]
-fn budget_trims_from_the_bottom_and_marks_each_trimmed_section() -> Result<()> {
+fn sections_have_caps_and_markers_count_what_is_not_shown() -> Result<()> {
     let mut f = Fixture::new()?;
-    for n in 0..6 {
+    for n in 0..8 {
         f.add(
             "convention",
             &format!("Convention number {n}"),
-            json!({"strength": "must"}),
+            json!({"strength": "should"}),
             None,
         )?;
     }
@@ -331,47 +348,241 @@ fn budget_trims_from_the_bottom_and_marks_each_trimmed_section() -> Result<()> {
     f.add("fact", "A confirmed fact", json!({}), None)?;
     f.sql("UPDATE notes SET confirmed_at=1 WHERE title='A confirmed fact'")?;
     f.sql("UPDATE notes SET state='unverified' WHERE title='Working on 5'")?;
-    let full = brief::build(&f.notes, &options(None, 16_384))?.context("brief")?;
-    assert!(full.text.contains("Facts:") && full.text.contains("Review:"));
-    for budget in [full.bytes - 1, 400, 330, 300, 256] {
+    let brief = brief::build(&f.notes, &options(None, 16_384))?.context("brief")?;
+    // Conventions cap at 6 (newest first), tasks at 4; the markers count the rest.
+    assert_eq!(items(&brief.text, "Conventions").len(), 6, "{}", brief.text);
+    assert_eq!(
+        section(&brief.text, "Conventions").last(),
+        Some(&"(+2 more)")
+    );
+    assert!(items(&brief.text, "Conventions")[0].contains("Convention number 7"));
+    assert_eq!(items(&brief.text, "Tasks in progress").len(), 4);
+    assert_eq!(
+        section(&brief.text, "Tasks in progress").last(),
+        Some(&"(+1 more)")
+    );
+    assert_eq!(
+        section(&brief.text, "Facts"),
+        ["- A confirmed fact [note-15]"]
+    );
+    assert!(brief.text.contains("Review: 1 unverified"));
+    // Tighter and tighter: the text always fits, ends in the pointer, and the bottom goes
+    // first, down to each section's top two.
+    for budget in (256..brief.bytes).step_by(37) {
         let trimmed = brief::build(&f.notes, &options(None, budget))?.context("brief")?;
         assert!(trimmed.bytes <= budget, "{} > {budget}", trimmed.bytes);
         assert_eq!(trimmed.bytes, trimmed.text.len());
         assert!(trimmed.text.ends_with("memory_search.\n"));
-        assert_ne!(trimmed.digest, full.digest);
+        assert_ne!(trimmed.digest, brief.digest);
+        for name in ["Conventions", "Tasks in progress"] {
+            let lines = section(&trimmed.text, name);
+            if let Some(marker) = lines.iter().position(|l| l.starts_with("(+")) {
+                assert_eq!(
+                    marker,
+                    lines.len() - 1,
+                    "marker comes after the items: {lines:?}"
+                );
+            }
+        }
     }
-    // Just under the full size only the bottom goes: Review first, then Facts.
-    let slim = brief::build(&f.notes, &options(None, full.bytes - 1))?.context("brief")?;
-    assert!(!slim.text.contains("Review:"), "{}", slim.text);
-    assert!(slim.text.contains("Conventions:") && slim.text.contains("Convention number 5"));
-    let tighter = brief::build(&f.notes, &options(None, 330))?.context("brief")?;
+    let roomy = brief::build(&f.notes, &options(None, brief.bytes - 1))?.context("brief")?;
     assert!(
-        tighter.text.contains("Convention number 0"),
-        "top section survives: {}",
-        tighter.text
+        !roomy.text.contains("Review:"),
+        "the review line goes first: {}",
+        roomy.text
     );
-    assert!(!tighter.text.contains("Facts:\n- A confirmed fact"));
-    // A section cut in the middle says how much is missing.
-    let mid = (full.bytes - 120..full.bytes)
-        .rev()
-        .map(|budget| brief::build(&f.notes, &options(None, budget)))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .find(|b| b.text.contains("(+"))
-        .context("a trimmed brief")?;
-    assert!(
-        mid.text
-            .lines()
-            .any(|l| l.starts_with("(+") && l.ends_with(" more)")),
-        "{}",
-        mid.text
-    );
-    // The smallest budget keeps header and pointer.
+    assert_eq!(items(&roomy.text, "Conventions").len(), 6);
+    let tight = brief::build(&f.notes, &options(None, 420))?.context("brief")?;
+    for name in ["Conventions", "Tasks in progress"] {
+        assert!(
+            items(&tight.text, name).len() >= 2,
+            "{name} keeps its top two: {}",
+            tight.text
+        );
+    }
     let tiny = brief::build(&f.notes, &options(None, 256))?.context("brief")?;
     assert!(
         tiny.text
             .starts_with("Project memory brief — ws (all repos)")
+    );
+    Ok(())
+}
+
+/// The preview that prompted the tuning: twelve long convention titles used to eat the whole
+/// budget and leave tasks and decisions as `(+9 more)`.
+#[test]
+fn a_dense_workspace_keeps_every_section_visible_at_the_default_budget() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let long = |what: &str, n: usize| {
+        format!("{what} {n}: keep long agent-facing rule wording so titles use their full width")
+    };
+    for n in 0..12 {
+        let strength = if n % 2 == 0 { "must" } else { "should" };
+        f.add(
+            "convention",
+            &long("Convention", n),
+            json!({"strength": strength}),
+            None,
+        )?;
+    }
+    for n in 0..5 {
+        f.add(
+            "gotcha",
+            &long("Gotcha", n),
+            json!({"severity": "high", "workaround": "a workaround sentence that runs on for quite a while longer than it should"}),
+            None,
+        )?;
+    }
+    for n in 0..10 {
+        f.add(
+            "task",
+            &long("Task", n),
+            json!({"status": "in_progress", "assignee": "ag-worker"}),
+            None,
+        )?;
+    }
+    for n in 0..7 {
+        f.add(
+            "task",
+            &long("Urgent", n),
+            json!({"status": "open", "priority": "p1"}),
+            None,
+        )?;
+    }
+    for n in 0..14 {
+        f.add(
+            "decision",
+            &long("Decision", n),
+            json!({"status": "accepted"}),
+            None,
+        )?;
+    }
+    for n in 0..6 {
+        f.add("fact", &long("Fact", n), json!({}), None)?;
+    }
+    f.sql("UPDATE notes SET confirmed_at=1 WHERE category='fact'")?;
+    for n in 0..4 {
+        f.add("fact", &long("Unsure", n), json!({}), None)?;
+    }
+    f.sql("UPDATE notes SET state='unverified' WHERE title LIKE 'Unsure%'")?;
+    let brief = brief::build(&f.notes, &options(None, 1800))?.context("brief")?;
+    let text = &brief.text;
+    assert!(brief.bytes <= 1800, "{} bytes:\n{text}", brief.bytes);
+    let expected = [
+        ("Conventions", 12),
+        ("Gotchas", 5),
+        ("Tasks in progress", 10),
+        ("Urgent open tasks", 7),
+        ("Recent decisions", 14),
+        ("Facts", 6),
+    ];
+    for (name, total) in expected {
+        let shown = items(text, name).len();
+        assert!((2..=6).contains(&shown), "{name} shows {shown}:\n{text}");
+        let lines = section(text, name);
+        match lines.last().filter(|l| l.starts_with("(+")) {
+            Some(marker) => assert_eq!(
+                *marker,
+                format!("(+{} more)", total - shown),
+                "{name}: the marker counts what is not shown"
+            ),
+            None => assert_eq!(shown, total, "{name}: nothing hidden without a marker"),
+        }
+    }
+    // Rules are newest first with must before should; tasks keep their assignee.
+    assert!(
+        items(text, "Conventions")[0].contains("Convention 10"),
+        "{text}"
+    );
+    assert!(items(text, "Tasks in progress")[0].contains("(in_progress, ag-worker)"));
+    // Titles were shortened before items were dropped.
+    assert!(
+        items(text, "Conventions")
+            .iter()
+            .all(|line| line.contains('…') || line.len() < 100),
+        "{text}"
+    );
+    assert!(text.ends_with("memory_search.\n"));
+    Ok(())
+}
+
+#[test]
+fn the_callers_repo_comes_first_among_conventions_and_gotchas() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.add(
+        "convention",
+        "Elsewhere must",
+        json!({"strength": "must"}),
+        Some("lib"),
+    )?;
+    f.add(
+        "convention",
+        "Workspace should",
+        json!({"strength": "should"}),
+        None,
+    )?;
+    f.add(
+        "convention",
+        "App should",
+        json!({"strength": "should"}),
+        Some("app"),
+    )?;
+    f.add(
+        "convention",
+        "Labelled should",
+        json!({"strength": "should"}),
+        None,
+    )?;
+    f.add(
+        "convention",
+        "Workspace must",
+        json!({"strength": "must"}),
+        None,
+    )?;
+    f.add(
+        "convention",
+        "App must",
+        json!({"strength": "must"}),
+        Some("app"),
+    )?;
+    f.sql("INSERT INTO note_labels(note_id,label) SELECT id,'app' FROM notes WHERE title='Labelled should'")?;
+    f.add("gotcha", "Plain trap", json!({"severity": "high"}), None)?;
+    f.add(
+        "gotcha",
+        "App trap",
+        json!({"severity": "low"}),
+        Some("app"),
+    )?;
+    let app = brief::build(&f.notes, &options(Some("app"), 4000))?.context("brief")?;
+    let titles: Vec<&str> = items(&app.text, "Conventions")
+        .into_iter()
+        .map(|line| {
+            line.trim_start_matches("- ")
+                .split(" [")
+                .next()
+                .unwrap_or_default()
+        })
+        .collect();
+    assert_eq!(
+        titles,
+        [
+            "App must",
+            "Workspace must",
+            "Labelled should",
+            "App should",
+            "Workspace should",
+            "Elsewhere must"
+        ]
+    );
+    assert!(
+        items(&app.text, "Gotchas")[0].contains("App trap"),
+        "{}",
+        app.text
+    );
+    let all = brief::build(&f.notes, &options(None, 4000))?.context("brief")?;
+    assert!(
+        items(&all.text, "Conventions")[0].contains("App must"),
+        "newest must first"
     );
     Ok(())
 }

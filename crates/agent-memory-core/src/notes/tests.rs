@@ -215,7 +215,6 @@ fn exact_and_near_duplicates() -> Result<()> {
     again.labels = vec!["sqlite".into()];
     let dup = f.add(&a, &again, NOW + 1)?;
     assert_eq!((dup.action, dup.id), ("duplicate", first.id));
-    assert!(dup.text().contains("already records this"));
     assert_eq!(dup.labels, vec!["sqlite".to_owned()]);
     let near = f.add(
         &a,
@@ -224,7 +223,6 @@ fn exact_and_near_duplicates() -> Result<()> {
     )?;
     assert_eq!(near.action, "added");
     assert_eq!(near.similar.first().map(|s| s.id), Some(first.id));
-    assert!(near.text().contains("Similar (not merged)"));
     Ok(())
 }
 
@@ -365,7 +363,7 @@ fn update_supersede_forget_and_tasks() -> Result<()> {
         "ws",
     )?;
     assert_eq!(doing.items.len(), 1);
-    assert!(doing.text.contains("in_progress"), "{}", doing.text);
+    assert_eq!(doing.items[0].status.as_deref(), Some("in_progress"));
     let children = list(
         &f.notes,
         &ListQuery {

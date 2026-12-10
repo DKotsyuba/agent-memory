@@ -215,7 +215,7 @@ pub struct Quota {
     pub limit: u32,
 }
 
-/// Result of a mutation, rendered as compact text and structured JSON.
+/// Result of a mutation; the front end renders its text and passes this as structured data.
 #[derive(Debug, Clone, Serialize)]
 pub struct Outcome {
     /// `added`, `duplicate`, `updated`, `unchanged`, `superseded` or `forgotten`.
@@ -255,81 +255,6 @@ pub struct Outcome {
     /// Workspace name for display.
     #[serde(skip)]
     pub workspace: String,
-}
-
-impl Outcome {
-    /// Compact, line-oriented reply text.
-    pub fn text(&self) -> String {
-        use std::fmt::Write;
-        let mut out = String::new();
-        let id = self.id;
-        if self.action == "duplicate" {
-            let _ = writeln!(
-                out,
-                "note-{id} already records this (exact duplicate); nothing added"
-            );
-            if !self.batch.is_empty() {
-                let _ = writeln!(out, "merged new labels or links into note-{id}");
-            }
-            return out;
-        }
-        if self.action == "unchanged" {
-            let _ = writeln!(out, "note-{id} unchanged (revision {})", self.revision);
-            return out;
-        }
-        let _ = writeln!(
-            out,
-            "note-{id} {} · {} · {} · {} · rev {}",
-            self.action, self.category, self.state, self.workspace, self.revision
-        );
-        if let Some(old) = self.replaced {
-            let _ = writeln!(out, "supersedes: note-{old} (now superseded)");
-        }
-        if !self.merged.is_empty() {
-            let list: Vec<_> = self.merged.iter().map(|id| format!("note-{id}")).collect();
-            let _ = writeln!(out, "merged: {} (now superseded)", list.join(", "));
-        }
-        let _ = writeln!(out, "title: {}", self.title);
-        for link in &self.links {
-            let _ = writeln!(
-                out,
-                "{}: {} ({}, {})",
-                if link.target_type == TargetType::Code {
-                    "anchor"
-                } else {
-                    "link"
-                },
-                link.target,
-                link.kind,
-                link.status
-            );
-        }
-        if !self.labels.is_empty() {
-            let _ = writeln!(out, "labels: {}", self.labels.join(", "));
-        }
-        let quota = self.quota.map_or_else(
-            || "exempt".to_owned(),
-            |q| format!("{}/{} this hour", q.used, q.limit),
-        );
-        let _ = writeln!(out, "redacted: {} · quota: {quota}", self.redacted);
-        for warning in &self.warnings {
-            let _ = writeln!(out, "warning: {warning}");
-        }
-        if !self.similar.is_empty() {
-            let list: Vec<_> = self
-                .similar
-                .iter()
-                .map(|s| format!("note-{} \"{}\" {:.2}", s.id, s.title, s.score))
-                .collect();
-            let _ = writeln!(out, "Similar (not merged): {}", list.join(" · "));
-            let first = self.similar[0].id;
-            let _ = writeln!(
-                out,
-                "Next: memory_note_supersede {{\"id\":\"note-{first}\", ...}} if note-{id} replaces it, or memory_note_forget {{\"id\":\"note-{id}\"}}"
-            );
-        }
-        out
-    }
 }
 
 /// What an undo did.

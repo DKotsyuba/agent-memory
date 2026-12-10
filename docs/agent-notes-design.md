@@ -960,15 +960,19 @@ SessionStart hook, Agent Run through Bridge):
   method `brief {budget?, counts?}` (cwd and workspace travel in the request selection) and MCP
   tool `memory_brief`. Pure reads of `notes.sqlite`; the resident answers in its notes lane.
   Empty output (no data, exit 0) when no workspace, no live notes, or `[notes] enabled = false`.
-- **Selection.** Active notes only. Conventions: all, `must` first, then oldest. Gotchas: top 5
-  by severity then recency; with a repo of the cwd, that repo's and workspace-wide (no `repo`).
-  Tasks: `in_progress`, and `open` with p0/p1, by priority. Decisions: `accepted` (or no status)
-  created within seven days. Facts: `confirmed_at` set, or `repo` / a link in the cwd's repo, 5.
+- **Selection.** Active notes only. Per-section caps: conventions 6, gotchas 3, tasks in
+  progress 4, urgent open tasks 3, decisions 3, facts 3. Conventions: rules of other repos
+  last, then `must` first, then the cwd's repo (or a label of its name), then newest. Gotchas: the
+  cwd's repo first, then severity, then recency; with a repo of the cwd, that repo's and
+  workspace-wide (no `repo`). Tasks: `in_progress`, and `open` with p0/p1, by priority. Decisions:
+  `accepted` (or no status) created within seven days. Facts: `confirmed_at` set, or `repo` / a
+  link in the cwd's repo.
   `Review:` counts live `unverified` and live `stale` notes. The cwd's repo is the member whose
   checkout or configured worktree contains it (deepest wins).
-- **Budget.** Default 1,800 bytes, clamped to 256–16,384. Trim removes lines from the bottom
-  section upward (Review first), one at a time; a section with lines cut ends in `(+K more)`; a
-  section with every line cut keeps its heading and marker if that fits, else it is dropped.
+- **Budget.** Default 1,800 bytes, clamped to 256–16,384. `(+K more)` follows the shown items
+  and counts every note not shown (cap or budget). Over budget: titles 100 → 80 characters, then
+  the Review line, then items from the bottom section up to each section's floor of two, then
+  one, then none; only then whole sections drop.
 - **Digest.** First 16 hex of SHA-256 over workspace, scope, live count, and for each shown
   section its included `note-N@revision`, trimmed counts and the review counts: equal digest, equal
   text. `--counts` hashes only the six counts and the workspace.
@@ -978,3 +982,12 @@ SessionStart hook, Agent Run through Bridge):
   0600 file, symlinks refused, files older than seven days pruned; ids that are not plain
   identifiers are hashed into the file name). The envelope matches `agent-quota hook context`.
   The whole call is bounded at 1.8 s and every failure is silent with exit 0.
+
+## 23. Reply text (0.8.4)
+
+Every MCP reply is compact templated text (`src/templates/*.txt.j2`, `src/reply.rs`, one shared
+MiniJinja environment with strict undefined values and a fuel limit); the structured data
+(`Outcome`, `ListPage`, status report) travels only in `structuredContent`. Core returns data, not
+text, for outcomes, lists and the status counts; `show` keeps its core-built detail text. The
+resident's socket status page keeps its text form for the CLI follower and adds the structured
+status as `data`; the MCP front end turns it into the CLI's summary (`human::status_reply`).

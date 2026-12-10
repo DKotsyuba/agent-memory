@@ -389,7 +389,7 @@ fn mutate(
             }
             let report = write::undo(tx, author, &target, ctx.now)?;
             return Ok(Page {
-                text: undo_text(&report, false),
+                text: crate::reply::undo(&report, false)?,
                 cursor: None,
                 data: Some(serde_json::to_value(&report)?),
             });
@@ -397,7 +397,7 @@ fn mutate(
         _ => bail!("not a note method"),
     };
     Ok(Page {
-        text: outcome.text(),
+        text: crate::reply::outcome(&outcome)?,
         cursor: None,
         data: Some(serde_json::to_value(&outcome)?),
     })
@@ -413,33 +413,6 @@ fn undo_batch(conn: &Connection, target: &UndoTarget) -> Result<Option<String>> 
             })
             .optional()?,
     })
-}
-
-fn undo_text(report: &write::UndoReport, cli: bool) -> String {
-    let mut text = format!(
-        "Undo batch {}: restored {}",
-        report.batch,
-        if report.restored.is_empty() {
-            "nothing".to_owned()
-        } else {
-            report
-                .restored
-                .iter()
-                .map(|id| format!("note-{id}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        }
-    );
-    text.push('\n');
-    for conflict in &report.conflicts {
-        text.push_str(&format!("Skipped: {conflict}\n"));
-    }
-    if cli {
-        text.push_str(
-            "The resident projects the change at its next source check; `agent-memory notes undo` on the new batch reverts it.\n",
-        );
-    }
-    text
 }
 
 /// `note_vacuum`: plan, open (`apply`) or close a vacuum batch for the launcher.
@@ -578,7 +551,7 @@ fn list(path: &Path, query: &ListQuery, cursor: Option<&str>, workspace: &str) -
     };
     let page = read::list(&conn, query, cursor, workspace)?;
     Ok(Page {
-        text: page.text.clone(),
+        text: crate::reply::list(&page)?,
         cursor: page.cursor.clone(),
         data: Some(serde_json::to_value(&page)?),
     })
@@ -771,7 +744,11 @@ pub(crate) fn cli(
                     return Ok(());
                 }
             };
-            (page.text.clone(), serde_json::to_value(&page)?)
+            let mut text = crate::reply::list(&page)?;
+            if let Some(next) = &page.cursor {
+                text.push_str(&format!("\nNext cursor {next}\n"));
+            }
+            (text, serde_json::to_value(&page)?)
         }
         crate::NotesCommand::Journal { batch, note, limit } => {
             let note = note.as_deref().map(notes::note_id).transpose()?;
@@ -789,7 +766,7 @@ pub(crate) fn cli(
             let author = Author::cli(rustix::process::geteuid().as_raw());
             let report = write::undo(&tx, &author, &target, notes::now_ms())?;
             tx.commit()?;
-            let text = undo_text(&report, true);
+            let text = crate::reply::undo(&report, true)?;
             (text, serde_json::to_value(&report)?)
         }
         crate::NotesCommand::Vacuum { .. } | crate::NotesCommand::ReviewDigest { .. } => {

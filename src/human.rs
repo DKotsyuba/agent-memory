@@ -356,6 +356,8 @@ pub(crate) struct Service<'a> {
     pub line: Option<&'a str>,
     /// The structured reading, when the resident sent one.
     pub progress: Option<&'a progress::Snapshot>,
+    /// The notes summary line, when the workspace has notes.
+    pub notes: Option<&'a str>,
 }
 
 /// What `agent-memory status` prints. `now` is the current Unix time.
@@ -401,6 +403,9 @@ where
     } else if let Some(line) = service.line {
         block.row("Service", line);
     }
+    if let Some(notes) = service.notes {
+        block.row("Notes", notes.strip_prefix("Notes: ").unwrap_or(notes));
+    }
     block.render()
 }
 
@@ -417,9 +422,14 @@ where
         .unwrap_or("unknown");
     let line = lines.next().and_then(|line| line.strip_prefix("Service "));
     let snapshot = progress::Snapshot::find(page);
-    let report = page
-        .find("\n{\n")
-        .and_then(|at| serde_json::from_str::<Value>(&page[at + 1..]).ok());
+    // The report is the first JSON value after the header; a notes line may follow it.
+    let report = page.find("\n{\n").and_then(|at| {
+        serde_json::Deserializer::from_str(&page[at + 1..])
+            .into_iter::<Value>()
+            .next()
+            .and_then(Result::ok)
+    });
+    let notes = page.lines().find_map(|line| line.strip_prefix("Notes: "));
     let size = report
         .as_ref()
         .map_or(0, |report| number(report, "database_bytes"));
@@ -429,10 +439,44 @@ where
         &Service {
             line,
             progress: snapshot.as_ref(),
+            notes,
         },
         now,
         zone,
     )
+}
+
+/// The MCP reply to `memory_status`: the human summary as text, the structured status in
+/// `data`. A resident that sends no structured status (an older build) gets its text page
+/// summarized instead, as long as the page is complete.
+pub(crate) fn status_reply(mut page: agent_memory_mcp::Page) -> agent_memory_mcp::Page {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let Some(data) = page.data.take() else {
+        if page.cursor.is_none() {
+            page.text = status_page(&page.text, now, &chrono::Utc);
+        }
+        return page;
+    };
+    let snapshot = progress::Snapshot::find(&page.text);
+    let report = data.get("built_at_unix").map(|_| &data);
+    let text = status(
+        data["workspace"].as_str().unwrap_or("unknown"),
+        report.map(|report| (report, number(report, "database_bytes"))),
+        &Service {
+            line: data["service"].as_str(),
+            progress: snapshot.as_ref(),
+            notes: data["notes"].as_str(),
+        },
+        now,
+        &chrono::Utc,
+    );
+    agent_memory_mcp::Page {
+        text,
+        cursor: None,
+        data: Some(data),
+    }
 }
 
 /// What `agent-memory graph-stats` prints: one small table per tally.
@@ -732,6 +776,7 @@ Slowest steps  graph and stage 1m01s, sources 12s, embedding tail 3.4s
         let service = Service {
             line: Some("building: indexing, 130 s elapsed"),
             progress: Some(&running),
+            notes: None,
         };
         let now = 1_796_848_800 + 11_520;
         let text = status(
@@ -765,6 +810,7 @@ Last refresh  full refresh, 97324 chunks
         let service = Service {
             line: None,
             progress: Some(&idle),
+            notes: None,
         };
         let text = status("analytix", Some((&report, 0)), &service, now, &zone());
         assert!(
@@ -783,6 +829,7 @@ Last refresh  full refresh, 97324 chunks
             &Service {
                 line: None,
                 progress: None,
+                notes: None,
             },
             now,
             &zone(),
@@ -804,6 +851,7 @@ Last refresh  full refresh, 97324 chunks
             &Service {
                 line: None,
                 progress: None,
+                notes: None,
             },
             1_796_848_800,
             &zone(),

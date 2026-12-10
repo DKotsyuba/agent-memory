@@ -604,11 +604,7 @@ fn write_back_journals_flags_and_reanchor_via_update_clears_them() -> Result<()>
         "ws",
     )?;
     assert_eq!(listed.total, 1);
-    assert!(
-        listed.text.contains("STALE symbol-changed"),
-        "{}",
-        listed.text
-    );
+    assert_eq!(listed.items[0].stale.as_deref(), Some("symbol-changed"));
     let shown = super::read::show(&store.notes, id, None)?;
     assert!(shown.contains("STALE symbol-changed since"), "{shown}");
     assert_eq!(

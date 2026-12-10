@@ -22,15 +22,15 @@ use serde_json::{Value, json};
 use super::{execute, git, memory_bin};
 
 /// A hermetic project with an initialized workspace and notes written straight into its store.
-struct Project {
+pub(super) struct Project {
     _temp: tempfile::TempDir,
-    base: PathBuf,
-    root: PathBuf,
-    service: PathBuf,
+    pub(super) base: PathBuf,
+    pub(super) root: PathBuf,
+    pub(super) service: PathBuf,
 }
 
 impl Project {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         let temp = tempfile::tempdir()?;
         let base = temp.path().canonicalize()?;
         let root = base.join("atlas");
@@ -48,7 +48,7 @@ impl Project {
         Ok(project)
     }
 
-    fn memory(&self) -> Command {
+    pub(super) fn memory(&self) -> Command {
         let mut command = memory_bin();
         command
             .current_dir(&self.root)
@@ -402,7 +402,7 @@ fn brief_routes_through_the_resident_when_the_index_is_private() -> Result<()> {
     Ok(())
 }
 
-struct Server(std::process::Child);
+pub(super) struct Server(pub(super) std::process::Child);
 
 impl Drop for Server {
     fn drop(&mut self) {

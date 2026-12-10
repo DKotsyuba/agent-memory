@@ -16,14 +16,7 @@ const DEFAULT_BYTES: usize = 3 * 1024;
 
 /// Keep the ranked seeds, then spend the remaining output budget on evidence and links.
 pub(crate) fn search(result: &QueryResult, mcp: bool) -> Result<String> {
-    let mut env = minijinja::Environment::empty();
-    env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
-    env.set_formatter(agent_mcp_presentation::json_bool_formatter);
-    env.set_trim_blocks(true);
-    env.set_lstrip_blocks(true);
-    env.set_keep_trailing_newline(true);
-    env.set_fuel(Some(100_000));
-    env.add_template("search", include_str!("templates/search.txt.j2"))?;
+    let env = crate::reply::environment()?;
     let template = env.get_template("search")?;
     let mut hits: Vec<_> = result
         .hits

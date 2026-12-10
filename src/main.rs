@@ -12,6 +12,7 @@ mod presentation;
 mod progress;
 mod registration;
 mod registry;
+mod reply;
 mod resident;
 
 use std::{
@@ -477,6 +478,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                         &human::Service {
                             line: None,
                             progress: None,
+                            notes: None,
                         },
                         now_unix(),
                         &chrono::Local,

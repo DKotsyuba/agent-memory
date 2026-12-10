@@ -1276,7 +1276,7 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_status",
-                "Report workspace snapshot and index coverage.",
+                "Report the workspace state, last build (contents, members, warnings) and note counts as compact text. The structured result carries the full report.",
                 &[],
                 json!({}),
             ),

@@ -229,6 +229,14 @@ Configure `agent-memory mcp` as a stdio MCP server. The five read tools are
 MCP root or the caller's working directory. Supply the returned cursor with the
 same arguments to continue, or copy `structuredContent.next_arguments` directly
 into the same tool. A changed result can invalidate a cursor.
+Every reply is compact templated text; machine-readable JSON appears only in the
+MCP `structuredContent`. A note write answers with one headline such as
+`Added note-72 · decision · active · rev 1` and then only what the author must
+act on (labels, anchors, warnings, similar notes). `memory_note_list` answers with
+numbered lines like `1. note-63 task · in_progress · p1 · Title (updated 2026-12-10)`
+and the continuation line. `memory_status` summarizes the state, last build,
+contents, members, warnings and note counts; the full report is structured data.
+Text replies stay within 8 KB.
 `memory_show` defaults to focused evidence. Supply `query` to select relevant
 lines. `full: true` shows the complete requested range as numbered lines page
 by page, or searches all of it when `query` is present. An explicit reference
@@ -451,16 +459,19 @@ Review: 1 unverified
 More: memory_note_list(category=…) / memory_search.
 ```
 
-Sections appear in this order and are omitted when empty. Conventions: all active ones,
-`must` first. Gotchas: the top five (high severity first) for the repository of the working
-directory plus workspace-wide ones, or for the whole workspace outside a member. Tasks:
-`in_progress`, and `open` with priority `p0` or `p1`. Decisions: accepted in the last seven
-days. Facts: owner-confirmed ones or ones anchored in the working directory's repository,
-at most five. `Review:` counts unverified and stale notes. The default budget is 1,800
-bytes; over budget the bottom sections are trimmed first and each trimmed section ends in
-`(+K more)`; titles are cut to about 100 characters. The `digest` is a hash of the included
-note ids and revisions, so a deliverer can skip a brief it already showed. `--json` adds
-`workspace`, `repo`, `digest`, `bytes` and the included notes per section next to `text`.
+Sections appear in this order and are omitted when empty, and each has a cap so a long
+list cannot starve the others. Conventions (up to 6): `must` first, then the working
+directory's repository (or a label of its name), then newest; rules scoped to another
+repository come last. Gotchas (3): that repository's and workspace-wide ones, high severity
+first, with their workaround. Tasks in progress (4) and open `p0`/`p1` tasks (3), most urgent
+first. Decisions accepted in the last seven days (3). Facts (3): owner-confirmed ones or ones
+anchored in the working directory's repository. `Review:` counts unverified and stale notes.
+`(+K more)` follows the shown items and counts every note a section does not show. The
+default budget is 1,800 bytes. Over budget, titles are first cut from about 100 to 80
+characters, then the review line goes, then the bottom sections shrink toward their top two
+items (and only below that, further). The `digest` is a hash of the included note ids and
+revisions, so a deliverer can skip a brief it already showed. `--json` adds `workspace`,
+`repo`, `digest`, `bytes` and the included notes per section next to `text`.
 
 The same text is the socket method `brief` and the MCP tool `memory_brief` (`cwd`,
 `workspace`, `budget`, `counts`). `--counts` prints

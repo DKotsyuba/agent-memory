@@ -1010,79 +1010,89 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
             if request.selection.workspace.is_none() {
                 request.selection.workspace.clone_from(&cli.workspace);
             }
-            let owner = resident_uid(&settings, &socket)?;
-            match agent_memory_mcp::exchange(&socket, owner, &request).await {
-                Ok(page) => Ok(page),
-                Err(ExchangeError::Failed(error)) => Err(error),
-                Err(ExchangeError::Absent) if rustix::process::geteuid().as_raw() != owner => {
-                    Err(ResidentError::Unavailable.into())
-                }
-                // Note writes need the resident's projection lane and the owner's state.
-                Err(ExchangeError::Absent) if request.method.writes_notes() => {
-                    Err(ResidentError::NotesUnavailable.into())
-                }
-                Err(ExchangeError::Absent) => {
-                    let permit = capacity.try_acquire_owned().context(ResidentError::Busy)?;
-                    tokio::task::spawn_blocking(move || {
-                        let _permit = permit;
-                        let target = if configured {
-                            let mut entries = targets(&cli, &settings, &[])?;
-                            if let Ok(dir) = settings.state_dir() {
-                                let owner = rustix::process::geteuid().as_raw();
-                                let records = Registry::new(dir, owner).load().unwrap_or_default();
-                                let extra = registered_targets(
+            let status = matches!(request.method, Method::Status);
+            let page = async move {
+                let owner = resident_uid(&settings, &socket)?;
+                match agent_memory_mcp::exchange(&socket, owner, &request).await {
+                    Ok(page) => Ok(page),
+                    Err(ExchangeError::Failed(error)) => Err(error),
+                    Err(ExchangeError::Absent) if rustix::process::geteuid().as_raw() != owner => {
+                        Err(ResidentError::Unavailable.into())
+                    }
+                    // Note writes need the resident's projection lane and the owner's state.
+                    Err(ExchangeError::Absent) if request.method.writes_notes() => {
+                        Err(ResidentError::NotesUnavailable.into())
+                    }
+                    Err(ExchangeError::Absent) => {
+                        let permit = capacity.try_acquire_owned().context(ResidentError::Busy)?;
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            let target = if configured {
+                                let mut entries = targets(&cli, &settings, &[])?;
+                                if let Ok(dir) = settings.state_dir() {
+                                    let owner = rustix::process::geteuid().as_raw();
+                                    let records =
+                                        Registry::new(dir, owner).load().unwrap_or_default();
+                                    let extra = registered_targets(
+                                        &settings,
+                                        cli.service_config.as_deref(),
+                                        &records,
+                                        &entries,
+                                    );
+                                    entries.extend(extra);
+                                }
+                                let i = select(&entries, &request.selection, |entry| entry)?;
+                                Arc::clone(&entries[i])
+                            } else {
+                                let workspace = config::discover(
+                                    request.selection.cwd.as_deref(),
+                                    None,
+                                    request.selection.workspace.as_deref(),
+                                )
+                                .context(ResidentError::Selection)?;
+                                Arc::new(Target::new(
+                                    workspace,
                                     &settings,
-                                    cli.service_config.as_deref(),
-                                    &records,
-                                    &entries,
-                                );
-                                entries.extend(extra);
-                            }
-                            let i = select(&entries, &request.selection, |entry| entry)?;
-                            Arc::clone(&entries[i])
-                        } else {
-                            let workspace = config::discover(
-                                request.selection.cwd.as_deref(),
-                                None,
-                                request.selection.workspace.as_deref(),
+                                    cli.service_config.clone(),
+                                ))
+                            };
+                            let (embedding, redactor) = target.context(false)?;
+                            let conn = store::readable(&target.workspace.db)
+                                .context(ResidentError::NotReady)?;
+                            let tx = conn.unchecked_transaction()?;
+                            let client =
+                                registry::embedder(&embedding.provider, &redactor, target.bm25);
+                            let mut search = None;
+                            let notes = agent_memory_core::notes::open_readable(
+                                &agent_memory_core::notes::path_for(&target.workspace.db),
                             )
-                            .context(ResidentError::Selection)?;
-                            Arc::new(Target::new(
-                                workspace,
-                                &settings,
-                                cli.service_config.clone(),
-                            ))
-                        };
-                        let (embedding, redactor) = target.context(false)?;
-                        let conn = store::readable(&target.workspace.db)
-                            .context(ResidentError::NotReady)?;
-                        let tx = conn.unchecked_transaction()?;
-                        let client =
-                            registry::embedder(&embedding.provider, &redactor, target.bm25);
-                        let mut search = None;
-                        let notes = agent_memory_core::notes::open_readable(
-                            &agent_memory_core::notes::path_for(&target.workspace.db),
-                        )
-                        .ok()
-                        .flatten();
-                        render(
-                            &target,
-                            &tx,
-                            &redactor,
-                            ReadInputs {
-                                client: client.as_deref(),
-                                cache: None,
-                                blobs: &mut crate::SourceCache::default(),
-                                notes: notes.as_ref(),
-                            },
-                            &mut search,
-                            request,
-                            "in-process read-only",
-                        )
-                    })
-                    .await?
+                            .ok()
+                            .flatten();
+                            render(
+                                &target,
+                                &tx,
+                                &redactor,
+                                ReadInputs {
+                                    client: client.as_deref(),
+                                    cache: None,
+                                    blobs: &mut crate::SourceCache::default(),
+                                    notes: notes.as_ref(),
+                                },
+                                &mut search,
+                                request,
+                                "in-process read-only",
+                            )
+                        })
+                        .await?
+                    }
                 }
             }
+            .await?;
+            Ok(if status {
+                crate::human::status_reply(page)
+            } else {
+                page
+            })
         })
     });
     let categories = agent_memory_core::notes::CATEGORIES
@@ -1571,14 +1581,16 @@ fn read_worker(
 
 /// Status page for a workspace whose index has no completed build yet.
 fn unbuilt_status(target: &Target, state: &WorkspaceState) -> Result<Page> {
-    paginate(
+    let service = state.report();
+    let mut page = paginate(
         format!(
             "Workspace {}\nService {}\nNo completed build yet.\n",
-            target.workspace.name,
-            state.report()
+            target.workspace.name, service
         ),
         None,
-    )
+    )?;
+    page.data = Some(serde_json::json!({"workspace": target.workspace.name, "service": service}));
+    Ok(page)
 }
 
 /// Refresh on each queued signal and every `seconds`, recording outcomes and progress in
@@ -2807,21 +2819,35 @@ fn render<'a>(
         }
         Method::Status => {
             writeln!(text, "Workspace {}\nService {status}", workspace.name)?;
+            let mut data = serde_json::json!({"workspace": workspace.name, "service": status});
             match store::meta(conn, "last_build")? {
-                Some(report) => crate::write_report(
-                    &mut text,
-                    serde_json::from_str(&report)?,
-                    fs::metadata(&workspace.db)?.len(),
-                )?,
+                Some(report) => {
+                    let mut report: serde_json::Value = serde_json::from_str(&report)?;
+                    let size = fs::metadata(&workspace.db)?.len();
+                    report["database_bytes"] = serde_json::Value::from(size);
+                    serde_json::to_writer_pretty(&mut text, &report)?;
+                    writeln!(text)?;
+                    // The structured result is the report itself plus the live state.
+                    if let (Some(extra), Some(report)) = (data.as_object(), report.as_object_mut())
+                    {
+                        for (key, value) in extra {
+                            report.entry(key.clone()).or_insert_with(|| value.clone());
+                        }
+                    }
+                    data = report;
+                }
                 None => writeln!(text, "No completed build yet.")?,
             }
             if let Some(notes) = backend.notes {
-                writeln!(
-                    text,
-                    "{}",
-                    agent_memory_core::notes::read::status_line(notes)?.trim_end()
-                )?;
+                let line = agent_memory_core::notes::read::status_line(notes)?;
+                writeln!(text, "{}", line.trim_end())?;
+                data["notes"] = line.trim_end().into();
             }
+            let mut page = paginate(String::from_utf8(text)?, request.cursor.as_deref())?;
+            if request.cursor.is_none() {
+                page.data = Some(data);
+            }
+            return Ok(page);
         }
         Method::NoteList(args) => {
             return crate::notes::list_method(args, request.cursor.as_deref(), workspace);

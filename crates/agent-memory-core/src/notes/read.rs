@@ -78,17 +78,29 @@ pub struct ListItem {
     /// Status field, when the category has one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
+    /// Task priority.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
     /// Stale reason, when a refresh flagged the note.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale: Option<String>,
 }
 
-/// One list page.
+/// One list page. Presentation text is rendered by the front end from these fields.
 #[derive(Debug, Clone, Serialize)]
 pub struct ListPage {
-    /// Compact text.
+    /// Workspace name.
     #[serde(skip)]
-    pub text: String,
+    pub workspace: String,
+    /// The category filter, when one was given.
+    #[serde(skip)]
+    pub category: Option<String>,
+    /// The state filter in effect (`active` by default).
+    #[serde(skip)]
+    pub state: String,
+    /// Zero-based position of the first item.
+    #[serde(skip)]
+    pub offset: usize,
     /// Items on this page.
     pub items: Vec<ListItem>,
     /// Matching notes in total.
@@ -285,6 +297,11 @@ pub fn list(
                     .get("status")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                priority: snap
+                    .fields
+                    .get("priority")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
                 category: snap.category.clone(),
                 state: snap.state.clone(),
                 title: snap.title.clone(),
@@ -297,44 +314,11 @@ pub fn list(
     }
     let end = offset + items.len();
     let cursor = (end < total).then(|| format!("o{end}"));
-    let mut text = String::new();
-    let scope = [category_name.unwrap_or("all categories"), state].join(" · ");
-    if items.is_empty() {
-        let _ = writeln!(text, "Notes · {scope} · none · {workspace}");
-    } else {
-        let _ = writeln!(
-            text,
-            "Notes · {scope} · {}-{end} of {total} · {workspace}",
-            offset + 1
-        );
-    }
-    for (i, item) in items.iter().enumerate() {
-        let mut line = format!("{}. {} {}", offset + i + 1, item.id, item.title);
-        if category_name.is_none() {
-            line.push_str(&format!(" [{}]", item.category));
-        }
-        if let Some(status) = &item.status {
-            line.push_str(&format!(" · {status}"));
-        }
-        line.push_str(&format!(" · {} {}", item.updated, item.author));
-        if !item.labels.is_empty() {
-            line.push_str(&format!(" · {}", item.labels.join(",")));
-        }
-        if state == "all" && item.state != "active" {
-            line.push_str(&format!(" · {}", item.state.to_ascii_uppercase()));
-        }
-        if let Some(reason) = &item.stale {
-            line.push_str(&format!(" · STALE {reason}"));
-        }
-        let _ = writeln!(text, "{line}");
-    }
-    if let Some(next) = &cursor {
-        let mut args = serde_json::to_value(query)?;
-        args["cursor"] = next.clone().into();
-        let _ = writeln!(text, "Next page: memory_note_list {args}");
-    }
     Ok(ListPage {
-        text,
+        workspace: workspace.to_owned(),
+        category: category_name.map(str::to_owned),
+        state: state.to_owned(),
+        offset,
         items,
         total,
         cursor,
