@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.8.10
+
+- Agent feedback on the note tools (no protocol or schema change):
+  - `memory_note_add`, `memory_note_update` and `memory_note_supersede` descriptions state the limits once (title ≤120 chars, body ≤4000 bytes, labels ≤8, links ≤16) and, per category, the accepted fields and values and the accepted link kinds with their target types. The text is generated from the writer's validation tables (`agent_memory_core::notes::limits_help`, `shape_help`, `target_help`), so it cannot drift from the code. A refused write names what it accepts: an unknown field lists the allowed ones, a choice field lists its values (`decided_by: use one of owner, orchestrator, agent`), a wrong link kind lists the category's kinds, and a malformed target lists the accepted spellings.
+  - An MCP reply that has a next page ends in its own stable last line `Next cursor: <value>` (was `Next cursor <value>`). `memory_note_list`, `memory_pack` and the cursor error say to pass that value as `cursor`. The CLI keeps `Next cursor <value>`.
+  - The full `memory_brief` shows, once, a `Stale:` hint line under the `Review:` line when stale notes are counted: stale means live notes whose anchored code changed since they were written; triage with `memory_note_list(state=stale)`, then re-anchor with `memory_note_update add_links`, or supersede or forget. The one-line counts and the overview are unchanged.
+
 ## 0.8.8
 
 - The notes status line (`memory_status`, read by Agent Hub) adds ` · N backlog tasks` after `open tasks` when any task is in backlog; `open tasks` keeps counting only open, in-progress and blocked tasks.

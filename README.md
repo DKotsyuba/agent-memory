@@ -227,7 +227,8 @@ Configure `agent-memory mcp` as a stdio MCP server. The five read tools are
 `memory_status`. Each accepts an optional `workspace`, `cwd`, or continuation
 `cursor`. Workspace selection uses an explicit name first, then an unambiguous
 MCP root or the caller's working directory. Supply the returned cursor with the
-same arguments to continue (the reply ends in `Next cursor <value>`; pass it as the
+same arguments to continue (a reply with more pages ends in its own last line
+`Next cursor: <value>`; pass the value as the
 tool's `cursor`). A changed result can invalidate a cursor.
 Every reply is compact templated text, errors included (`note_invalid: category: …`).
 No `structuredContent` is sent: Claude Code shows it to the model instead of the text.

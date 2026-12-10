@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::{
     Author, Limits,
-    brief::{self, Options},
+    brief::{self, Options, STALE_HINT},
     write::{self, Context, Draft},
 };
 use crate::redact::Redactor;
@@ -277,10 +277,31 @@ fn old_decisions_and_non_active_notes_are_left_out_and_review_counts_show() -> R
     assert!(brief.text.contains(&format!("Fresh call [note-{fresh}]")));
     assert!(!brief.text.contains("Doubtful rule"));
     assert!(
-        brief.text.contains("Review: 1 unverified, 1 stale\nMore:"),
+        brief.text.contains(&format!(
+            "Review: 1 unverified, 1 stale\n{STALE_HINT}\nMore:"
+        )),
         "{}",
         brief.text
     );
+    assert_eq!(
+        brief.text.matches("Stale:").count(),
+        1,
+        "once: {}",
+        brief.text
+    );
+    let counts = brief::counts(&f.notes, "ws")?.context("counts")?;
+    assert!(counts.text.contains(" · stale 1 · "));
+    assert!(
+        !counts.text.contains("Stale:"),
+        "the one-line counts carry no hint: {}",
+        counts.text
+    );
+    // The hint leaves with the review line when the budget is tight, and the text still fits.
+    let tight = brief::build(&f.notes, &options(None, 1800))?.context("brief")?;
+    assert!(tight.bytes <= 1800, "{}", tight.bytes);
+    if !tight.text.contains("Review:") {
+        assert!(!tight.text.contains("Stale:"), "{}", tight.text);
+    }
     assert_eq!(brief.sections["Review"][0]["unverified"], 1);
     Ok(())
 }

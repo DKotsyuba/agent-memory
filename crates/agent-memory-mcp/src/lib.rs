@@ -11,6 +11,7 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -628,7 +629,9 @@ impl Page {
     pub fn render(self) -> Result<String> {
         let mut text = self.text;
         if let Some(cursor) = self.cursor {
-            text.push_str("\nNext cursor ");
+            // The stable last line: `Next cursor: <value>`, after a blank separator line.
+            text.push('\n');
+            text.push_str(NEXT_CURSOR);
             text.push_str(&cursor);
             text.push('\n');
         }
@@ -636,6 +639,9 @@ impl Page {
         Ok(text)
     }
 }
+
+/// Start of the last text line of a reply that has a next page; the cursor value follows.
+pub const NEXT_CURSOR: &str = "Next cursor: ";
 
 /// A response carries one result or one safe error.
 #[derive(Deserialize, Serialize)]
@@ -824,7 +830,7 @@ impl ResidentError {
             ),
             Self::Cursor => (
                 "invalid_cursor",
-                "Invalid or expired cursor. Start without cursor, then repeat the same request with the returned Next cursor.",
+                "Invalid or expired cursor. Start without cursor, then repeat the same request with the value of the reply's last line `Next cursor: <value>` as cursor.",
             ),
             Self::NotReady => (
                 "index_not_ready",
@@ -1190,7 +1196,7 @@ fn category_schema(categories: &[String]) -> serde_json::Value {
 
 fn link_schema() -> serde_json::Value {
     serde_json::json!({"type":"array","maxItems":16,"items":{"type":"object","properties":{
-        "kind":{"type":"string"},
+        "kind":{"type":"string","description":"A kind the note's category accepts; see the tool description."},
         "target":{"type":"string","description":"repo@rev:path:A-B, repo@rev:path, symbol:<key>, repo@<sha>, repo:<glob>, ag-…, pool-… or note-N"}
     },"required":["kind","target"]}})
 }
@@ -1215,10 +1221,22 @@ fn note_properties(categories: &[String], add: bool) -> serde_json::Value {
     properties
 }
 
+/// The size limits, category fields and link kinds of a note, derived from the writer's
+/// validation tables. One text for the add, update and supersede tools.
+fn note_shape() -> String {
+    format!(
+        "Limits: {}. Category fields and link kinds (link kind: accepted target types): {}. \
+         Target types: {}.",
+        agent_memory_core::notes::limits_help(),
+        agent_memory_core::notes::shape_help(),
+        agent_memory_core::notes::target_help()
+    )
+}
+
 /// Construct the common selection schema and method-specific properties.
 fn definition(
     name: &'static str,
-    description: &'static str,
+    description: impl Into<Cow<'static, str>>,
     required: &[&str],
     extra: serde_json::Value,
 ) -> Tool {
@@ -1237,12 +1255,9 @@ fn definition(
     Tool::new(name, description, Arc::new(schema))
 }
 
-impl ServerHandler for Memory {
-    async fn list_tools(
-        &self,
-        _: Option<PaginatedRequestParams>,
-        _: RequestContext<RoleServer>,
-    ) -> std::result::Result<ListToolsResult, ErrorData> {
+impl Memory {
+    /// Every tool of the profile with its description and schema.
+    fn tools(&self) -> Vec<Tool> {
         use serde_json::json;
         let tools = vec![
             definition(
@@ -1264,7 +1279,7 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_pack",
-                "Read several refs in ONE call instead of opening many files: pass every outstanding ref from search results with your query; it returns the decisive lines of each within a byte budget (default 6144, 3072 for one ref, max 8192). seen: ranges you already have are skipped. Continue with the reply's Next cursor.",
+                "Read several refs in ONE call instead of opening many files: pass every outstanding ref from search results with your query; it returns the decisive lines of each within a byte budget (default 6144, 3072 for one ref, max 8192). seen: ranges you already have are skipped. A reply with more pages ends in the line `Next cursor: <value>`: pass that value as cursor with the same arguments.",
                 &["refs", "query"],
                 json!({
                     "refs":{"type":"array","items":{"type":"string"}}, "query":{"type":"string"}, "budget":{"type":"integer","minimum":128,"default":DEFAULT_PACK_BYTES},
@@ -1296,13 +1311,19 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_note_add",
-                "Save what the next agent would otherwise rediscover. Call it when you find non-obvious behaviour or a trap (gotcha), learn a fact about the project, make or receive a decision, follow a project rule (convention), verify a procedure (howto), notice tech debt (todo), record an owner wish or idea as a task with status backlog, or take on a work item (task, status open once decided) — and before you finish a task. One atomic claim per note; link the code with refs copied from memory_search. Secrets are redacted; exact duplicates are merged. Use state unverified when unsure.",
+                format!(
+                    "Save what the next agent would otherwise rediscover. Call it when you find non-obvious behaviour or a trap (gotcha), learn a fact about the project, make or receive a decision, follow a project rule (convention), verify a procedure (howto), notice tech debt (todo), record an owner wish or idea as a task with status backlog, or take on a work item (task, status open once decided) — and before you finish a task. One atomic claim per note; link the code with refs copied from memory_search. Secrets are redacted; exact duplicates are merged. Use state unverified when unsure. {shape}",
+                    shape = note_shape()
+                ),
                 &["category", "title", "body"],
                 note_properties(&self.categories, true),
             ),
             definition(
                 "memory_note_update",
-                "Refine the same claim of a note (wording, fields, labels, links, task status) as a new revision. Re-anchor a STALE note by passing the current code ref in add_links: it replaces the broken link of the same kind on that file or symbol. Use memory_note_supersede when the claim itself changed; accepted decisions must be superseded.",
+                format!(
+                    "Refine the same claim of a note (wording, fields, labels, links, task status) as a new revision. Re-anchor a STALE note by passing the current code ref in add_links: it replaces the broken link of the same kind on that file or symbol. Use memory_note_supersede when the claim itself changed; accepted decisions must be superseded. {shape}",
+                    shape = note_shape()
+                ),
                 &["id"],
                 {
                     let mut properties = note_properties(&self.categories, false);
@@ -1327,7 +1348,10 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_note_supersede",
-                "Replace a note whose claim changed: creates a new note and marks the old one superseded (kept for history, out of search).",
+                format!(
+                    "Replace a note whose claim changed: creates a new note and marks the old one superseded (kept for history, out of search). {shape}",
+                    shape = note_shape()
+                ),
                 &["id", "title", "body"],
                 {
                     let mut properties = note_properties(&self.categories, false);
@@ -1343,7 +1367,7 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_note_list",
-                "List notes of one category or all: filter by state (active default, unverified, stale, superseded, forgotten, all), status (decision/todo/task), assignee, parent task, label, author, repo, ref (anchored in a file or span) or query; continue with the reply's Next cursor as cursor.",
+                "List notes of one category or all: filter by state (active default, unverified, stale, superseded, forgotten, all), status (decision/todo/task), assignee, parent task, label, author, repo, ref (anchored in a file or span) or query. A reply with more pages ends in the line `Next cursor: <value>`: pass that value as cursor with the same arguments.",
                 &[],
                 json!({
                     "category": category_schema(&self.categories),
@@ -1404,12 +1428,20 @@ impl ServerHandler for Memory {
                 }),
             ),
         ];
-        Ok(ListToolsResult::with_all_items(
-            tools
-                .into_iter()
-                .filter(|tool| self.profile.offers(&tool.name))
-                .collect(),
-        ))
+        tools
+            .into_iter()
+            .filter(|tool| self.profile.offers(&tool.name))
+            .collect()
+    }
+}
+
+impl ServerHandler for Memory {
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(self.tools()))
     }
 
     async fn call_tool(
@@ -1604,6 +1636,32 @@ pub async fn serve_with_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
+
+    /// The cursor line is separate, last and stable whatever the text ends with.
+    #[test]
+    fn next_cursor_line_is_separate_and_last() -> Result<()> {
+        for text in ["Notes · 1-2 of 3 · ws", "Notes · 1-2 of 3 · ws\n", ""] {
+            let page = Page {
+                text: text.into(),
+                cursor: Some("o2".into()),
+                data: None,
+            }
+            .render()?;
+            assert!(page.ends_with("\nNext cursor: o2\n"), "{page:?}");
+            let lines: Vec<&str> = page.lines().collect();
+            assert_eq!(lines.last(), Some(&"Next cursor: o2"));
+            assert_eq!(lines.iter().filter(|l| **l == "Next cursor: o2").count(), 1);
+        }
+        let last = Page {
+            text: "Notes · 3-3 of 3 · ws\n".into(),
+            cursor: None,
+            data: None,
+        }
+        .render()?;
+        assert_eq!(last, "Notes · 3-3 of 3 · ws\n");
+        Ok(())
+    }
 
     /// Facets accept a bare string or an object with hints, and reject other shapes.
     #[test]
@@ -1719,6 +1777,61 @@ mod tests {
             digest,
             Method::ReviewDigest(ReviewDigestArgs { ack: None })
         ));
+        Ok(())
+    }
+
+    /// The note tools derive their limits, fields and link kinds from the writer's tables,
+    /// state them once, and tell the model how to follow the cursor line.
+    #[test]
+    fn note_tool_descriptions_name_limits_fields_links_and_cursor() -> Result<()> {
+        let shape = note_shape();
+        for part in [
+            "Limits: title ≤120 chars, body ≤4000 bytes, labels ≤8, links ≤16.",
+            "decided_by=owner|orchestrator|agent",
+            "severity=low|med|high",
+            "priority=p0|p1|p2|p3",
+            "links triggered_by(code|symbol) fixed_by(commit) seen_in(report) see(note)",
+            "Target types: code repo@rev:path:A-B · file repo@rev:path",
+        ] {
+            assert!(shape.contains(part), "{part}\n{shape}");
+        }
+        let tools = Memory {
+            cwd: PathBuf::new(),
+            categories: Vec::new(),
+            profile: Profile::Default,
+            structured: false,
+            backend: Arc::new(|_| unreachable!()),
+        }
+        .tools();
+        let description = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .and_then(|tool| tool.description.as_deref().map(str::to_owned))
+        };
+        for name in [
+            "memory_note_add",
+            "memory_note_update",
+            "memory_note_supersede",
+        ] {
+            let text = description(name).context(name)?;
+            assert!(text.contains(&shape), "{name}: {text}");
+            assert_eq!(text.matches("Limits:").count(), 1, "{name}: {text}");
+            assert!(text.len() < 3000, "{name}: {} bytes", text.len());
+        }
+        assert!(
+            !description("memory_note_list")
+                .context("list")?
+                .contains("Limits:")
+        );
+        for name in ["memory_note_list", "memory_pack"] {
+            assert!(
+                description(name)
+                    .context(name)?
+                    .contains("ends in the line `Next cursor: <value>`: pass that value as cursor"),
+                "{name}"
+            );
+        }
         Ok(())
     }
 

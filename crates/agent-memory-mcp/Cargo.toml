@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+agent-memory-core = { path = "../agent-memory-core" }
 agent-mcp-presentation.workspace = true
 rmcp.workspace = true
 tokio = { workspace = true, features = ["net", "io-util", "sync"] }

@@ -303,6 +303,89 @@ pub fn category_names() -> String {
         .join(", ")
 }
 
+/// The default size limits of a note, as one help phrase.
+pub fn limits_help() -> String {
+    let limits = Limits::default();
+    format!(
+        "title ≤{} chars, body ≤{} bytes, labels ≤{}, links ≤{}",
+        limits.title_max_chars, limits.body_max_bytes, limits.max_labels, limits.max_links
+    )
+}
+
+/// Accepted link target spellings of each target family, in [`TargetType`] order.
+const TARGET_SPELLING: [(&str, &str); 8] = [
+    ("code", "repo@rev:path:A-B"),
+    ("file", "repo@rev:path"),
+    ("symbol", "symbol:<key>"),
+    ("commit", "repo@<sha>"),
+    ("path_glob", "repo:<glob>"),
+    ("report", "ag-…"),
+    ("pool", "pool-…"),
+    ("note", "note-N"),
+];
+
+/// How to write each link target family: `code repo@rev:path:A-B · file repo@rev:path · …`.
+pub fn target_help() -> String {
+    TARGET_SPELLING
+        .iter()
+        .map(|(family, spelling)| format!("{family} {spelling}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn field_help(field: &FieldSpec) -> String {
+    match field.kind {
+        FieldKind::Text => field.name.to_owned(),
+        FieldKind::Choice(values) => match field.default {
+            Some(default) => format!(
+                "{name}={values} (default {default})",
+                name = field.name,
+                values = values.join("|")
+            ),
+            None => format!("{}={}", field.name, values.join("|")),
+        },
+        FieldKind::NoteRef(wanted) => {
+            format!("{name}=note-N of a {wanted} note", name = field.name)
+        }
+    }
+}
+
+/// The fields and link kinds every category accepts, derived from [`CATEGORIES`], as compact
+/// help for the note tools: `fact: source_hint; links about(code|file|…) source(…) see(note). …`.
+/// Target families are named as the writer stores them; [`target_help`] spells each out.
+pub fn shape_help() -> String {
+    CATEGORIES
+        .iter()
+        .map(|category| {
+            let fields = category
+                .fields
+                .iter()
+                .map(field_help)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let links = category
+                .links
+                .iter()
+                .map(|(kind, targets)| {
+                    let names: Vec<_> = targets.iter().map(|t| t.as_str()).collect();
+                    format!("{kind}({})", names.join("|"))
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "{name}: {fields}; links {links}.",
+                name = category.name,
+                fields = if fields.is_empty() {
+                    "no fields"
+                } else {
+                    &fields
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Lifecycle state of a note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

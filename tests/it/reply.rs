@@ -199,7 +199,7 @@ fn every_note_tool_replies_with_templated_text_and_structured_content_on_request
          1. note-5 decision · accepted · Uploads use exponential backoff (updated DATE)\n\
          2. note-4 task · blocked · p1 · Wire the brief into the session hook (updated DATE)\n\
          3. note-3 gotcha · Refresh holds one write transaction during build (updated DATE)\n\
-         \nNext cursor o3\n"
+         \nNext cursor: o3\n"
     );
     assert_eq!(data["total"], 4);
     assert_eq!(data["items"][1]["id"], "note-4");
@@ -285,7 +285,7 @@ fn every_note_tool_replies_with_templated_text_and_structured_content_on_request
     }
     let (text, data) = tools.call("memory_note_list", json!({"limit":20}))?;
     assert!(
-        text.len() <= 8 * 1024 && text.contains("\nNext cursor o20\n"),
+        text.len() <= 8 * 1024 && text.contains("\nNext cursor: o20\n"),
         "{} bytes",
         text.len()
     );
@@ -351,7 +351,7 @@ fn the_default_server_sends_text_only_and_paginates_from_the_text() -> Result<()
         "{text}"
     );
     let (_, cursor) = text
-        .rsplit_once("\nNext cursor ")
+        .rsplit_once("\nNext cursor: ")
         .ok_or_else(|| anyhow::anyhow!("no continuation line: {text}"))?;
     let cursor = cursor.trim();
     assert_eq!(cursor, "o2");

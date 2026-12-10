@@ -987,7 +987,7 @@ fn mcp_evidence_honors_budgets_ranges_and_typed_errors() -> Result<()> {
         );
         let page = read(response)?;
         assert!(page.len() <= agent_memory_mcp::MAX_TEXT);
-        let Some((text, cursor)) = page.rsplit_once("\nNext cursor ") else {
+        let Some((text, cursor)) = page.rsplit_once("\nNext cursor: ") else {
             assert!(i > 0, "oversized evidence did not paginate");
             collected.push_str(&page);
             finished = true;

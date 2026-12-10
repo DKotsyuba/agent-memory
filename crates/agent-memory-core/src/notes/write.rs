@@ -437,7 +437,12 @@ pub(crate) fn clean_fields(
                 let id = value
                     .as_i64()
                     .or_else(|| value.as_str().and_then(super::parse_ref))
-                    .ok_or_else(|| NoteError::invalid(&key, "expected note-N"))?;
+                    .ok_or_else(|| {
+                        NoteError::invalid(
+                            &key,
+                            format!("expected note-N of an existing {wanted} note"),
+                        )
+                    })?;
                 let found: Option<String> = tx
                     .query_row("SELECT category FROM notes WHERE id=?", [id], |row| {
                         row.get(0)
@@ -531,8 +536,13 @@ fn resolve_link(
         .into());
     };
     let target = crate::reference::normalize_copy(input.target.trim()).into_owned();
+    const TARGETS: &str = "repo@rev:path:A-B, repo@rev:path, symbol:<key>, repo@<sha>, repo:<glob>, ag-…, pool-… or note-N";
     if target.is_empty() || target.len() > 1024 || !safe_identifier(ctx.redactor, &target) {
-        return Err(NoteError::invalid("links", "invalid link target").into());
+        return Err(NoteError::invalid(
+            "links",
+            format!("a link target is 1-1024 bytes and holds no credential; use {TARGETS}"),
+        )
+        .into());
     }
     let mut row = LinkRow {
         kind: kind.to_owned(),
@@ -674,7 +684,11 @@ fn resolve_link(
             let (repo, sha) = target.split_once('@').unwrap_or_default();
             let sha = sha.split_once('#').map_or(sha, |(sha, _)| sha);
             if !valid_repo(repo) || !valid_oid(sha, 7) {
-                return Err(NoteError::invalid("links", "unrecognized link target").into());
+                return Err(NoteError::invalid(
+                    "links",
+                    format!("unrecognized commit target; a commit link is repo@<sha>; other targets: {TARGETS}"),
+                )
+                .into());
             }
             row.target_type = TargetType::Commit;
             let lower = format!("{repo}@{}", sha.to_ascii_lowercase());
@@ -706,7 +720,7 @@ fn resolve_link(
     } else {
         return Err(NoteError::invalid(
             "links",
-            "unrecognized link target; use repo@rev:path:A-B, repo@rev:path, symbol:<key>, repo@<sha>, repo:<glob>, ag-…, pool-… or note-N",
+            format!("unrecognized link target; use {TARGETS}"),
         )
         .into());
     }
@@ -1647,8 +1661,10 @@ pub(crate) fn update_as(
                 return Err(NoteError::invalid(
                     "links",
                     format!(
-                        "{} links are not allowed for {}; replace links when changing the category",
-                        link.kind, category.name
+                        "{} links are not allowed for {}; allowed kinds: {} (replace links when changing the category)",
+                        link.kind,
+                        category.name,
+                        category.links.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(", ")
                     ),
                 )
                 .into());

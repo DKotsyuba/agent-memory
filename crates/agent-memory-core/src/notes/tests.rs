@@ -5,7 +5,7 @@ use rusqlite::Connection;
 use serde_json::json;
 
 use super::{
-    Author, Limits, NoteError,
+    Author, FieldKind, Limits, NoteError,
     project::fast_path,
     read::{ListQuery, fresh, list, show, status_line},
     write::{self, Change, Context, Draft, LinkInput, UndoTarget},
@@ -165,6 +165,147 @@ fn validation_and_redaction() -> Result<()> {
         .cloned()
         .unwrap_or_default();
     assert_eq!(code(&f.add(&a, &task, NOW).failure()), "note_invalid");
+    // Every refusal names what it accepts.
+    let mut d = draft("decision", "t", "b");
+    d.fields = json!({"mood": "calm"})
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let who = f.add(&a, &d, NOW).failure();
+    assert!(
+        who.to_string().contains(
+            "note_invalid: fields.mood: unknown field for decision; allowed: status, decided_by, decided_at, rationale, alternatives"
+        ),
+        "{who}"
+    );
+    let mut d = draft("decision", "t", "b");
+    d.fields = json!({"decided_by": "committee"})
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    let who = f.add(&a, &d, NOW).failure();
+    assert!(
+        who.to_string()
+            .contains("note_invalid: fields.decided_by: use one of owner, orchestrator, agent"),
+        "{who}"
+    );
+    let mut d = draft("task", "t", "b");
+    d.fields = json!({"parent": "later"})
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        f.add(&a, &d, NOW)
+            .failure()
+            .to_string()
+            .contains("fields.parent: expected note-N of an existing task note")
+    );
+    f.add(
+        &a,
+        &draft("fact", "Anchor", "A note other notes can link to."),
+        NOW,
+    )?;
+    let mut link = draft("gotcha", "t", "b");
+    link.links = vec![
+        LinkInput {
+            kind: "triggered_by".into(),
+            target: "note-1".into(),
+        },
+        LinkInput {
+            kind: "applies_to".into(),
+            target: "note-1".into(),
+        },
+        LinkInput {
+            kind: "triggered_by".into(),
+            target: "notafile".into(),
+        },
+        LinkInput {
+            kind: "fixed_by".into(),
+            target: "app@nothex".into(),
+        },
+        LinkInput {
+            kind: "triggered_by".into(),
+            target: " ".into(),
+        },
+    ];
+    for needle in [
+        "note_invalid: links: triggered_by links accept code/symbol targets, not note",
+        "note_invalid: links: link kind is not allowed for gotcha; allowed: triggered_by, fixed_by, seen_in, see",
+        "note_invalid: links: unrecognized link target; use repo@rev:path:A-B, repo@rev:path, symbol:<key>, repo@<sha>, repo:<glob>, ag-…, pool-… or note-N",
+        "note_invalid: links: unrecognized commit target; a commit link is repo@<sha>",
+        "note_invalid: links: a link target is 1-1024 bytes and holds no credential; use repo@rev:path:A-B, repo@rev:path, symbol:<key>, repo@<sha>, repo:<glob>, ag-…, pool-… or note-N",
+    ] {
+        let text = f.add(&a, &link.clone(), NOW).failure().to_string();
+        assert!(text.contains(needle), "{needle}\n{text}");
+        link.links.remove(0);
+    }
+    let mut d = draft("fact", "t", "b");
+    d.labels = (0..9).map(|n| format!("label{n}")).collect();
+    assert!(
+        f.add(&a, &d, NOW)
+            .failure()
+            .to_string()
+            .contains("note_too_large: labels: at most 8 labels")
+    );
+    let mut d = draft("fact", "t", "b");
+    d.state = Some("draft".into());
+    assert!(
+        f.add(&a, &d, NOW)
+            .failure()
+            .to_string()
+            .contains("note_invalid: state: use active or unverified")
+    );
+    let bad = f.add(&a, &draft("rumor", "t", "b"), NOW).failure();
+    assert!(
+        bad.to_string()
+            .contains("note_invalid: category: use one of fact, decision, convention, gotcha, howto, todo, task"),
+        "{bad}"
+    );
+    // The help text follows the validation tables: every field, kind and choice is listed.
+    let help = super::shape_help();
+    assert_eq!(
+        help,
+        "fact: source_hint; links about(code|file|symbol|path_glob) source(report|pool|commit) see(note). \
+         decision: status=accepted|rejected|proposed (default accepted), decided_by=owner|orchestrator|agent, \
+         decided_at, rationale, alternatives; links affects(code|file|symbol|path_glob) decided_in(report|pool) \
+         implemented_by(commit) see(note). \
+         convention: strength=must|should (default should); links applies_to(path_glob|file|symbol) \
+         example(code) see(note). \
+         gotcha: symptom, trigger, workaround, severity=low|med|high; links triggered_by(code|symbol) \
+         fixed_by(commit) seen_in(report) see(note). \
+         howto: command, verified_at, verified_by, prereqs; links uses(code|file) verified_by(report) \
+         requires(note). \
+         todo: status=open|done (default open); links touches(code|file|symbol) from(report|pool) \
+         done_by(commit) see(note). \
+         task: status=backlog|open|in_progress|blocked|done|cancelled (default open), priority=p0|p1|p2|p3, \
+         assignee, parent=note-N of a task note; links touches(code|file|symbol) from(report|pool) \
+         done_by(commit) blocked_by(note) see(note)."
+    );
+    assert_eq!(
+        super::limits_help(),
+        "title ≤120 chars, body ≤4000 bytes, labels ≤8, links ≤16"
+    );
+    assert_eq!(
+        super::target_help(),
+        "code repo@rev:path:A-B · file repo@rev:path · symbol symbol:<key> · commit repo@<sha> · \
+         path_glob repo:<glob> · report ag-… · pool pool-… · note note-N"
+    );
+    for category in super::CATEGORIES {
+        for field in category.fields {
+            match field.kind {
+                FieldKind::Choice(values) => {
+                    let spelled = format!("{}={}", field.name, values.join("|"));
+                    assert!(help.contains(&spelled), "{spelled}");
+                }
+                FieldKind::NoteRef(_) | FieldKind::Text => {
+                    assert!(help.contains(&format!(" {}", field.name)), "{}", field.name);
+                }
+            }
+        }
+        for (kind, _) in category.links {
+            assert!(help.contains(&format!("{kind}(")), "{kind}");
+        }
+    }
 
     let mut redacted = draft(
         "gotcha",
