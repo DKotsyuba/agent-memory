@@ -393,6 +393,20 @@ label. Notes have no source lines, so the search page renders them as
 In code queries (`prefer_code`), production code keeps tier 0, so a note never displaces the code
 it describes. The note appears as related context instead, see §6.4.
 
+### 6.1.1 Status questions and archived documents (0.8.x)
+
+A **status question** carries an issue or merge request id (`!386`, `#123`, `AB-225`) or a status
+word (`status`, `progress`, `state`, `done`, `blocked`, `remaining`, "where are we") without
+naming code to find. Rationale questions are never status questions. For one, live `task`,
+`decision` and open `todo` notes get ×2.5, ×2.2 and ×1.6 and join tier 0, and Run/Pool report
+sections dated within 90 days of the newest indexed report get ×2.0 and join tier 0 too. Both
+therefore rank above documentation, which stays in tier 1. Unverified notes keep tier 4 and code
+keeps its tier. Every other question ranks as before.
+
+For every question, a documentation chunk whose path has an `archive`, `archives`, `archived` or
+`old` directory component gets ×0.6 and is held at tier 2 or below. Code under such a path is not
+affected.
+
 ### 6.3 Fresh lane
 
 See §4.2. Dirty notes get the score a projected note would get under these rules.
