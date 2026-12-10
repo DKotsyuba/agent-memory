@@ -783,6 +783,120 @@ fn contracts_trace_and_budgeted_pack() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A repeated staged refresh keeps node and span IDs and publishes nothing; after a change it
+/// publishes the graph a fresh index of the new snapshot builds.
+#[cfg(feature = "lang-rust")]
+#[test]
+fn staged_refresh_keeps_identities_and_matches_a_fresh_index() -> Result<()> {
+    use agent_memory_core::{
+        classify::FileKind,
+        graph::{self, GraphDelta},
+        language::LanguagePlugin,
+        redact::Redactor,
+        refresh,
+        source::{SnapshotFile, SourceBatch},
+        store,
+    };
+    let rev = "cccccccccccccccccccccccccccccccccccccccc";
+    let snapshot = |extra: &str| SourceBatch {
+        files: vec![
+            SnapshotFile {
+                repo: "ledger".into(),
+                rev: rev.into(),
+                path: "src/lib.rs".into(),
+                kind: FileKind::Code,
+                body: format!(
+                    "/// Loads the ledger.\npub fn load() {{ parse(); }}\n\n/// Parses entries.\nfn parse() {{}}\n{extra}"
+                ),
+            },
+            SnapshotFile {
+                repo: "ledger".into(),
+                rev: rev.into(),
+                path: "src/main.rs".into(),
+                kind: FileKind::Code,
+                body: "use crate::load;\nfn main() { load(); missing(); }\n".into(),
+            },
+        ],
+        revisions: [("ledger".into(), vec![rev.into()])].into_iter().collect(),
+        ..SourceBatch::default()
+    };
+    let langs: &[&dyn LanguagePlugin] = &[&agent_memory_lang_rust::Rust];
+    let redactor = Redactor::with_key(None)?;
+    let refresh_once = |conn: &mut Connection, mut batch: SourceBatch| -> Result<GraphDelta> {
+        let tx = refresh::begin(conn)?;
+        let mut bindings = graph::index(&tx, &mut batch, langs, &redactor)?;
+        refresh::stage(&tx, &batch.chunks, None)?;
+        let delta = refresh::finish(&tx, None, &mut bindings)?;
+        bindings.reconcile(&tx)?;
+        tx.commit()?;
+        Ok(delta)
+    };
+    let dump = |conn: &Connection, sql: &str| -> Result<Vec<String>> {
+        let mut query = conn.prepare(sql)?;
+        let columns = query.column_count();
+        let rows = query.query_map([], |row| {
+            (0..columns)
+                .map(|at| Ok(format!("{:?}", row.get::<_, rusqlite::types::Value>(at)?)))
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map(|values| values.join("|"))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    };
+    // Graph contents by ref, independent of row IDs.
+    let graph_rows = |conn: &Connection| -> Result<Vec<Vec<String>>> {
+        [
+            "SELECT ref,kind,repo,rev,path,language,symbol_key,title,body FROM nodes ORDER BY ref",
+            "SELECT n.ref,s.kind,s.first_line,s.last_line,s.first_byte,s.end_byte
+             FROM spans s JOIN nodes n ON n.id=s.node_id ORDER BY 1,2,3,4,5,6",
+            "SELECT n.ref,r.role FROM node_roles r JOIN nodes n ON n.id=r.node_id ORDER BY 1,2",
+            "SELECT a.ref,e.type,b.ref,e.evidence,e.confidence FROM edges e
+             JOIN nodes a ON a.id=e.src JOIN nodes b ON b.id=e.dst ORDER BY 1,2,3,4",
+            "SELECT n.ref,u.type,u.target,u.evidence,u.reason FROM unresolved_links u
+             JOIN nodes n ON n.id=u.owner ORDER BY 1,2,3,4",
+            "SELECT c.ref,n.ref FROM chunk_nodes b JOIN chunks c ON c.id=b.chunk_id
+             JOIN nodes n ON n.id=b.node_id ORDER BY 1,2",
+        ]
+        .into_iter()
+        .map(|sql| dump(conn, sql))
+        .collect()
+    };
+    let identities = |conn: &Connection| -> Result<Vec<String>> {
+        dump(
+            conn,
+            "SELECT n.ref,n.id,s.id FROM nodes n LEFT JOIN spans s ON s.node_id=n.id ORDER BY 1,2,3",
+        )
+    };
+    let temp = tempfile::tempdir()?;
+    let mut conn = store::writable(&temp.path().join("refresh.sqlite"))?;
+    assert_ne!(
+        refresh_once(&mut conn, snapshot(""))?,
+        GraphDelta::default()
+    );
+    let first = identities(&conn)?;
+    assert_eq!(
+        refresh_once(&mut conn, snapshot(""))?,
+        GraphDelta::default()
+    );
+    assert_eq!(identities(&conn)?, first);
+
+    let changed = "fn audit() { parse(); }";
+    assert_ne!(
+        refresh_once(&mut conn, snapshot(changed))?,
+        GraphDelta::default()
+    );
+    let main_file = |rows: &[String]| -> Vec<String> {
+        rows.iter()
+            .filter(|row| row.contains("src/main.rs"))
+            .cloned()
+            .collect()
+    };
+    assert_eq!(main_file(&identities(&conn)?), main_file(&first));
+    let mut fresh = store::writable(&temp.path().join("fresh.sqlite"))?;
+    refresh_once(&mut fresh, snapshot(changed))?;
+    assert_eq!(graph_rows(&conn)?, graph_rows(&fresh)?);
+    Ok(())
+}
+
 /// Rank one primary symbol ahead of test matches and expand through its production calls.
 #[cfg(feature = "lang-rust")]
 #[test]
@@ -832,10 +946,10 @@ fn search_collapses_snapshot_and_symbol_families() -> Result<()> {
     let redactor = Redactor::with_key(None)?;
     let tx = refresh::begin(&mut conn)?;
     let langs: &[&dyn LanguagePlugin] = &[&agent_memory_lang_rust::Rust];
-    let bindings = graph::index(&tx, &mut data, langs, &redactor)?;
+    let mut bindings = graph::index(&tx, &mut data, langs, &redactor)?;
     refresh::stage(&tx, &data.chunks, None)?;
     store::set_meta(&tx,"last_build",&serde_json::json!({"revisions":{"ledger":[main,work]},"worktrees":{"ledger":{work:"experiment"}}}).to_string())?;
-    refresh::finish(&tx, None)?;
+    refresh::finish(&tx, None, &mut bindings)?;
     bindings.reconcile(&tx)?;
     tx.commit()?;
     let query = "Where does the fetch_ledger function read ledgerproof?";

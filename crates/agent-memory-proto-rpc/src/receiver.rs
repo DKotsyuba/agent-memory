@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use agent_memory_core::{
     language::{text, walk},
-    protocol::{Definition, Definitions, Direction, Endpoint, Input},
+    protocol::{Definition, Definitions, Direction, Endpoint, Input, per_file},
 };
 use tree_sitter::{Node, Parser, Tree};
 
@@ -15,65 +15,78 @@ pub(super) type TaggedProviders = BTreeMap<(usize, String, String), String>;
 /// Publish a service-scoped provider only for a socket's proven request enum.
 pub(super) fn bind(
     files: &[Input<'_>],
-    definitions: &dyn Definitions,
+    definitions: &(dyn Definitions + Sync),
     providers: &TaggedProviders,
     out: &mut Vec<Endpoint>,
 ) {
-    for input in files.iter().copied().filter(|input| {
+    let keep = |input: Input<'_>| {
         input.file.path.ends_with(".rs")
             && input.file.body.contains("UnixListener::bind")
             && input.file.body.contains("serde_json::from_slice")
-    }) {
-        let source = &input.file.body;
-        let Some(tree) = rust_tree(source) else {
-            continue;
+    };
+    out.extend(per_file(files, keep, |input| {
+        dispatch_sites(input, files, definitions, providers)
+    }));
+}
+
+/// Typed dispatch providers for the request frames decoded in one listener file.
+fn dispatch_sites(
+    input: Input<'_>,
+    files: &[Input<'_>],
+    definitions: &(dyn Definitions + Sync),
+    providers: &TaggedProviders,
+) -> Vec<Endpoint> {
+    let mut out = Vec::new();
+    let source = &input.file.body;
+    let Some(tree) = rust_tree(source) else {
+        return out;
+    };
+    walk(tree.root_node(), |binding| {
+        let Some(selector) = from_frame(binding, input, files, definitions) else {
+            return;
         };
-        walk(tree.root_node(), |binding| {
-            let Some(selector) = from_frame(binding, input, files, definitions) else {
+        let Some(function) = ancestor(binding, "function_item") else {
+            return;
+        };
+        let selected = format!("{}.{}", selector.binding, selector.field);
+        walk(function, |dispatch| {
+            if dispatch.kind() != "match_expression"
+                || dispatch.start_byte() < binding.end_byte()
+                || dispatch
+                    .child_by_field_name("value")
+                    .is_none_or(|value| text(value, source) != selected)
+            {
                 return;
-            };
-            let Some(function) = ancestor(binding, "function_item") else {
-                return;
-            };
-            let selected = format!("{}.{}", selector.binding, selector.field);
-            walk(function, |dispatch| {
-                if dispatch.kind() != "match_expression"
-                    || dispatch.start_byte() < binding.end_byte()
-                    || dispatch
-                        .child_by_field_name("value")
-                        .is_none_or(|value| text(value, source) != selected)
-                {
-                    return;
+            }
+            let (explicit, fallback) = arms(dispatch, function, source, &selector.enum_name);
+            for ((file, namespace, key), wire) in providers {
+                if *file != selector.enum_file || namespace != &selector.namespace {
+                    continue;
                 }
-                let (explicit, fallback) = arms(dispatch, function, source, &selector.enum_name);
-                for ((file, namespace, key), wire) in providers {
-                    if *file != selector.enum_file || namespace != &selector.namespace {
-                        continue;
-                    }
-                    let Some((name, variant)) = key.split_once("::") else {
-                        continue;
-                    };
-                    if name != selector.enum_name {
-                        continue;
-                    }
-                    let Some(line) = explicit.get(variant).copied().or(fallback) else {
-                        continue;
-                    };
-                    let mut endpoint = Endpoint::new(
-                        input.index,
-                        "socket-op",
-                        Direction::Provider,
-                        line,
-                        Some(wire.clone()),
-                        format!("typed socket dispatch of {name}::{variant}"),
-                    )
-                    .scoped(&input.file.repo);
-                    endpoint.anchor = true;
-                    out.push(endpoint);
+                let Some((name, variant)) = key.split_once("::") else {
+                    continue;
+                };
+                if name != selector.enum_name {
+                    continue;
                 }
-            });
+                let Some(line) = explicit.get(variant).copied().or(fallback) else {
+                    continue;
+                };
+                let mut endpoint = Endpoint::new(
+                    input.index,
+                    "socket-op",
+                    Direction::Provider,
+                    line,
+                    Some(wire.clone()),
+                    format!("typed socket dispatch of {name}::{variant}"),
+                )
+                .scoped(&input.file.repo);
+                endpoint.anchor = true;
+                out.push(endpoint);
+            }
         });
-    }
+    });
+    out
 }
 
 struct Selector {
@@ -89,7 +102,7 @@ fn from_frame(
     binding: Node<'_>,
     input: Input<'_>,
     files: &[Input<'_>],
-    definitions: &dyn Definitions,
+    definitions: &(dyn Definitions + Sync),
 ) -> Option<Selector> {
     let source = &input.file.body;
     if binding.kind() != "let_declaration" {
@@ -130,7 +143,7 @@ fn from_frame(
 fn flattened(
     schema: Input<'_>,
     definition: &Definition,
-    definitions: &dyn Definitions,
+    definitions: &(dyn Definitions + Sync),
 ) -> Option<(String, Definition)> {
     let source = &schema.file.body;
     let tree = rust_tree(source)?;

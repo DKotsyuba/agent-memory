@@ -4,7 +4,7 @@ mod receiver;
 
 use agent_memory_core::{
     language::{literal, text, walk},
-    protocol::{Definitions, Direction, Endpoint, Input, ProtocolPlugin},
+    protocol::{Definitions, Direction, Endpoint, Input, ProtocolPlugin, per_file},
 };
 use regex::Regex;
 use std::{collections::BTreeMap, sync::LazyLock};
@@ -68,7 +68,12 @@ impl ProtocolPlugin for Rpc {
         });
     }
 
-    fn bind(&self, files: &[Input<'_>], definitions: &dyn Definitions, out: &mut Vec<Endpoint>) {
+    fn bind(
+        &self,
+        files: &[Input<'_>],
+        definitions: &(dyn Definitions + Sync),
+        out: &mut Vec<Endpoint>,
+    ) {
         let providers: BTreeMap<_, _> = out
             .iter()
             .filter(|e| e.protocol == "socket-op" && e.direction == Direction::Provider)
@@ -88,95 +93,120 @@ impl ProtocolPlugin for Rpc {
         if variants.is_empty() {
             return;
         }
-        for input in files
-            .iter()
-            .copied()
-            .filter(|i| i.file.path.ends_with(".rs") && i.file.body.contains("::"))
-        {
-            let src = &input.file.body;
-            let mut parser = Parser::new();
-            if parser
-                .set_language(&tree_sitter_rust::LANGUAGE.into())
-                .is_err()
-            {
-                continue;
-            }
-            let Some(tree) = parser.parse(src, None) else {
+        // Parse only files that spell a tagged variant after a path separator; the others
+        // cannot hold a scoped reference to one.
+        let mentioned = Regex::new(&format!(
+            r"::\s*(?:{})\b",
+            variants
+                .iter()
+                .map(|variant| regex::escape(variant))
+                .collect::<Vec<_>>()
+                .join("|")
+        ))
+        .ok();
+        let keep = |input: Input<'_>| {
+            input.file.path.ends_with(".rs")
+                && mentioned
+                    .as_ref()
+                    .map_or(input.file.body.contains("::"), |found| {
+                        found.is_match(&input.file.body)
+                    })
+        };
+        out.extend(per_file(files, keep, |input| {
+            variant_references(input, files, definitions, &providers, &variants)
+        }));
+    }
+}
+
+/// Consumers that name a tagged request variant through its resolved enum in one file.
+fn variant_references(
+    input: Input<'_>,
+    files: &[Input<'_>],
+    definitions: &(dyn Definitions + Sync),
+    providers: &receiver::TaggedProviders,
+    variants: &std::collections::BTreeSet<&str>,
+) -> Vec<Endpoint> {
+    let mut out = Vec::new();
+    let src = &input.file.body;
+    let mut parser = Parser::new();
+    if parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .is_err()
+    {
+        return out;
+    }
+    let Some(tree) = parser.parse(src, None) else {
+        return out;
+    };
+    walk(tree.root_node(), |node| {
+        if !matches!(node.kind(), "scoped_identifier" | "scoped_type_identifier") {
+            return;
+        }
+        let (Some(path), Some(name)) = (
+            node.child_by_field_name("path"),
+            node.child_by_field_name("name"),
+        ) else {
+            return;
+        };
+        let variant = text(name, src);
+        // The ancestor walk descends from the root each step; test the variant first.
+        if !variants.contains(variant) || ancestor(node, "use_declaration").is_some() {
+            return;
+        }
+        let path = text(path, src);
+        let path = if path == "Self" {
+            let Some(typ) = ancestor(node, "impl_item").and_then(|n| n.child_by_field_name("type"))
+            else {
+                return;
+            };
+            text(typ, src)
+        } else {
+            path
+        };
+        let line = node.start_position().row + 1;
+        let defs = definitions.resolve(input.index, node.start_byte(), line, "rust-symbol", path);
+        let mut candidates = Vec::new();
+        for def in &defs {
+            let Some(file) = files.get(def.file).copied() else {
                 continue;
             };
-            walk(tree.root_node(), |node| {
-                if !matches!(node.kind(), "scoped_identifier" | "scoped_type_identifier")
-                    || ancestor(node, "use_declaration").is_some()
-                {
-                    return;
-                }
-                let (Some(path), Some(name)) = (
-                    node.child_by_field_name("path"),
-                    node.child_by_field_name("name"),
-                ) else {
-                    return;
-                };
-                let variant = text(name, src);
-                if !variants.contains(variant) {
-                    return;
-                }
-                let path = text(path, src);
-                let path = if path == "Self" {
-                    let Some(typ) =
-                        ancestor(node, "impl_item").and_then(|n| n.child_by_field_name("type"))
-                    else {
-                        return;
-                    };
-                    text(typ, src)
-                } else {
-                    path
-                };
-                let line = node.start_position().row + 1;
-                let defs =
-                    definitions.resolve(input.index, node.start_byte(), line, "rust-symbol", path);
-                let mut candidates = Vec::new();
-                for def in &defs {
-                    let Some(file) = files.get(def.file).copied() else {
-                        continue;
-                    };
-                    let namespace = type_namespace(file, def.line);
-                    let binding = format!("{}::{variant}", def.name);
-                    if let Some(key) = providers.get(&(def.file, namespace.clone(), binding)) {
-                        candidates.push((namespace, key.clone()));
-                    }
-                }
-                let [candidate] = candidates.as_slice() else {
-                    if candidates.len() > 1 || defs.len() > 1 && !candidates.is_empty() {
-                        let mut e = Endpoint::new(
-                            input.index,
-                            "socket-op",
-                            Direction::Consumer,
-                            line,
-                            None,
-                            format!("typed variant {path}::{variant}"),
-                        );
-                        e.unresolved = "ambiguous tagged request declaration";
-                        out.push(e);
-                    }
-                    return;
-                };
-                if defs.len() != 1 {
-                    return;
-                }
-                out.push(
-                    Endpoint::new(
-                        input.index,
-                        "socket-op",
-                        Direction::Consumer,
-                        line,
-                        Some(candidate.1.clone()),
-                        format!("typed request variant reference {path}::{variant}"),
-                    )
-                    .scoped(&candidate.0),
-                );
-            });
+            let namespace = type_namespace(file, def.line);
+            let binding = format!("{}::{variant}", def.name);
+            if let Some(key) = providers.get(&(def.file, namespace.clone(), binding)) {
+                candidates.push((namespace, key.clone()));
+            }
         }
-    }
+        let [candidate] = candidates.as_slice() else {
+            if candidates.len() > 1 || defs.len() > 1 && !candidates.is_empty() {
+                let mut e = Endpoint::new(
+                    input.index,
+                    "socket-op",
+                    Direction::Consumer,
+                    line,
+                    None,
+                    format!("typed variant {path}::{variant}"),
+                );
+                e.unresolved = "ambiguous tagged request declaration";
+                out.push(e);
+            }
+            return;
+        };
+        if defs.len() != 1 {
+            return;
+        }
+        out.push(
+            Endpoint::new(
+                input.index,
+                "socket-op",
+                Direction::Consumer,
+                line,
+                Some(candidate.1.clone()),
+                format!("typed request variant reference {path}::{variant}"),
+            )
+            .scoped(&candidate.0),
+        );
+    });
+    out
 }
 
 re!(

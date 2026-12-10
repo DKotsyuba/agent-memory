@@ -147,7 +147,79 @@ pub trait ProtocolPlugin: Sync {
     fn extract(&self, input: Input<'_>, out: &mut Vec<Endpoint>);
     /// Resolve constructs whose source evidence spans several snapshot files.
     fn workspace(&self, _files: &[Input<'_>], _out: &mut Vec<Endpoint>) {}
-    /// Bind protocol observations that need source-language definition evidence.
-    fn bind(&self, _files: &[Input<'_>], _definitions: &dyn Definitions, _out: &mut Vec<Endpoint>) {
+    /// Bind protocol observations that need source-language definition evidence. The
+    /// definitions are shared, so per-file work may run in parallel with [`per_file`].
+    fn bind(
+        &self,
+        _files: &[Input<'_>],
+        _definitions: &(dyn Definitions + Sync),
+        _out: &mut Vec<Endpoint>,
+    ) {
+    }
+}
+
+/// Run `work` on every file that `keep` selects, in parallel, and return the observations
+/// in file order, as a sequential loop over the same files would.
+pub fn per_file<'a>(
+    files: &[Input<'a>],
+    keep: impl Fn(Input<'a>) -> bool,
+    work: impl Fn(Input<'a>) -> Vec<Endpoint> + Sync + Send,
+) -> Vec<Endpoint> {
+    use rayon::prelude::*;
+    let selected: Vec<_> = files.iter().copied().filter(|input| keep(*input)).collect();
+    selected
+        .into_par_iter()
+        .map(work)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{classify::FileKind, source::SnapshotFile};
+
+    /// Parallel per-file work returns the selected files' observations in file order.
+    #[test]
+    fn per_file_keeps_file_order() {
+        let files: Vec<_> = (0..40)
+            .map(|at| SnapshotFile {
+                repo: "repo".into(),
+                rev: "rev".into(),
+                path: format!("src/{at}.rs"),
+                kind: FileKind::Code,
+                body: "x".repeat(at * 97 % 13),
+            })
+            .collect();
+        let lines = [0];
+        let inputs: Vec<_> = files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| Input {
+                file,
+                index,
+                primary: true,
+                line_starts: &lines,
+            })
+            .collect();
+        let found = per_file(
+            &inputs,
+            |input| input.index % 3 != 0,
+            |input| {
+                (1..=2)
+                    .map(|line| {
+                        Endpoint::new(input.index, "test", Direction::Provider, line, None, "rule")
+                    })
+                    .collect()
+            },
+        );
+        let order: Vec<_> = found.iter().map(|e| (e.file, e.line)).collect();
+        let expected: Vec<_> = (0..40)
+            .filter(|at| at % 3 != 0)
+            .flat_map(|at| [(at, 1), (at, 2)])
+            .collect();
+        assert_eq!(order, expected);
     }
 }
