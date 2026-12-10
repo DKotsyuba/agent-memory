@@ -1,46 +1,37 @@
 ---
 name: agent-memory
-description: Agent Memory is indexed project memory: search over code, docs, commits and archived Run and Pool results across the family's repositories, plus durable notes. Use it first for any question about project code or history.
+description: Agent Memory is the shared memory of the project: it finds code, docs, commits and earlier agents' work across all repositories and keeps notes for the next agent. Use it first for any question about the project.
 ---
 
 # Agent Memory
 
-## What it is
+Agent Memory remembers the project for you. It has read every repository, the
+commit history and the results of earlier agents, and it keeps notes that
+agents leave for each other: decisions, conventions, pitfalls and open tasks.
 
-Local project memory for a workspace of repositories. It indexes code, docs and
-commits (from committed Git snapshots), archives verified Agent Run reports and
-Pool decisions, and links them in a graph. Search is hybrid full-text and vector,
-falling back to full-text alone when embeddings are unavailable.
+## Why use it
 
-## What it lets an agent do
+- You need to find where something is implemented, or why it was done that way.
+  One search spans every repository and shows the exact lines.
+- You lost context after a reset or compaction and need the current state.
+- An earlier agent may already have solved or documented your problem.
+- You learned something the next agent should not rediscover.
+- You need the open tasks and backlog of the project.
 
-- Ask a whole question and get the best-matching source lines with exact
-  coordinates (`memory_search`).
-- Read one reference as focused evidence or in full, many references in one
-  budgeted call, and follow how code connects across files and repositories:
-  callers, callees, routes, contracts (`memory_show`, `memory_pack`, `memory_trace`).
-- Check workspace and index state (`memory_status`).
-- Record and read durable notes — facts, decisions, conventions, gotchas,
-  how-tos, todos and tasks — which also form the family's backlog; the note tools
-  are `memory_note_*`.
+## What you get
 
-## Problems it solves
+- Ranked search results with exact file and line references.
+- Several references read in one call, and links between code across repositories.
+- A short brief: current decisions, conventions, open tasks.
+- Notes you can add, update or close; they become part of future searches.
 
-- Cross-repository questions are answered from evidence without grepping each
-  repository.
-- Findings of earlier agents persist across sessions instead of being rediscovered.
-- Results are bounded to a small text budget and carry stable references.
+## When not to use it
 
-## Boundaries
+- It shows committed code; for your own uncommitted changes read the files.
+- It does not run agents (Agent Run) or deliver messages (Agent Bridge).
 
-- It indexes committed snapshots (the default branch plus listed worktrees); uncommitted
-  work is not visible and refreshes depend on fetched refs.
-- It does not run agents (Agent Run), deliver messages (Agent Bridge — its messages
-  are not a source) or watch live state (Agent Hub).
-- Excluded or forgotten reports are removed; credential paths are filtered.
+## Start here
 
-## How to reach it
-
-MCP server `agent-memory`; start every project question with `memory_search`
-before grep or opening files. Live details live in the MCP instructions and tool
-descriptions, and in the notes themselves.
+Begin every project question with `memory_search`, before grep or opening files.
+After a reset read `memory_brief`. Before you finish, record what you learned
+with `memory_note_add`.
