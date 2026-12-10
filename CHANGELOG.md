@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Refresh speed (an incremental refresh of the agent-mcp workspace, 1721 files, 105k chunks, one changed repository): 27.5 s → 9.0 s build time (median of three paired release runs on a private copy of the live index; process wall time 28.1 → 9.4 s). Every graph table, chunk binding, vector, refresh stamp and `graph_delta` stays byte-identical to the previous build, so the published graph and its row identities do not change. Peak memory during a refresh rises from about 0.73 to 1.24 GB because the candidate and live child rows are held in memory.
+  - Staged graph nodes no longer upsert into the candidate table with a per-row lookup into the live indexes: the live node and span identities are read once (on a separate read-only connection while files parse) and each candidate row is a plain insert. Declaration fell 6.2 → 1.2 s and history materialization 5.6 → 0.8 s.
+  - Role, edge and unresolved rows stay in memory, deduplicated with the first observation kept; only commit `changes` edges are staged for work links. Publication merges them with rows later steps staged and compares them key-ordered with the live rows (read in the background), writing only the delta. Publication fell 2.1 → 0.9 s.
+  - Protocol detection: the RPC plug-in parses only Rust files that spell a tagged variant after `::`, checks the variant before the costly ancestor walk, and binds files in parallel (`protocol::per_file`, output in file order); per-file extraction runs beside declaration, and workspace binding beside link and history writes. Protocols fell 7.1 → 0.5 s on the writer thread. `ProtocolPlugin::bind` now receives `&(dyn Definitions + Sync)`.
+  - Run report answers are verified by up to six concurrent `agent-run answer` calls, with results taken in candidate order. Their verification fell from about 1.8 to 0.7 s.
+  - The embedding probe runs while sources are stamped, and the closing source stamp is taken beside the index once sources are collected. A later source change still leaves the recorded stamp stale, so the next check refreshes again.
+  - Vectors for duplicate embedding inputs are copied only to the rows sent for embedding, and chunk and model pruning use narrow indexes.
+  - `build --json` timings add `embedding_probe`, `protocol_extract`, `protocol_bind`, `graph_rows`, `work_links`, `notes_graph` and `chunk_bindings`. `refresh::finish` takes the index's `ChunkLinks`.
+- First search page (`memory_search`, `search --evidence`): numbered windows go to three refs (one more than the reserved facet seeds when there are more facets) and share at most 2400 bytes. On the 40-question development set the page fell 3419 → 2970 bytes on average with 149 instead of 144 gold lines shown (precision 0.081 → 0.107) and the same 15 questions with gold evidence; search, chain and pack metrics are unchanged.
+- A facet counts as answered when any substantive block on the page covers it, so the footer no longer asks for a `Missing evidence for facet …` search when another seed already shows that facet's symbol.
+- Related lines name a declaration target: ``calls `publish` agent-run@…:240-312``.
+
 ## 0.8.11
 
 - Agent feedback (analytix), MCP and resident:

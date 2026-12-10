@@ -258,19 +258,20 @@ the full lines, and every window carries a ref for an exact read.
 Copy decorated or bare refs from any tool. Pack headings include the exact
 line range and work in show and trace.
 
-MCP search answers in one page of about 3.5–4.5 KiB. Pass the whole question
+MCP search answers in one page of about 3–4.5 KiB. Pass the whole question
 and up to three `facets`, each a short subquery string or a
 `{query, repo, symbol}` object. Facets are retrieved lexically in the same
 snapshot while the question's embedding is in flight, and each reserves one
 seed. Overlapping spans of one declaration and its older revisions collapse
 into the current copy. The page reuses the pack window selector to show
-numbered source lines for the best three to five distinct refs and facets. It
-attaches the constants and guard callees those lines verifiably use, and shows
-a typed path with its call site only when the path connects two relevant
-facets. Otherwise a verified cross-layer boundary remains as navigation. The
-footer lists the evidence already shown, names a weak facet with a targeted
-search, and suggests one pack of outstanding refs with the shown spans as
-`seen`. When an excerpt was cut short, one line points at the nearby lines as
+numbered source lines for the best three distinct refs, or each facet's seed
+and one more ref, within about 2.4 KiB of windows. It attaches the constants
+and guard callees those lines verifiably use, and shows a typed path with its
+call site only when the path connects two relevant facets. Otherwise a verified
+cross-layer boundary remains as navigation. Related lines name a declaration
+target. The footer lists the evidence already shown, names a facet that no
+shown block covers with a targeted search, and suggests one pack of
+outstanding refs with the shown spans as `seen`. When an excerpt was cut short, one line points at the nearby lines as
 `memory_show <ref> full=true`. A facet `repo` that names no member repository
 of the workspace gets one line `<repo> is not indexed in workspace <name>`
 before the results.
@@ -617,7 +618,14 @@ provider latency. Build retains redacted first-parent syntax projections in
 `history-projections.sqlite` and reads Git patches only for missing commits.
 Both caches live alongside the workspace index. Refresh computes a candidate graph
 and reconciles the live rows by stable identity. This preserves existing rows for
-unchanged observations and keeps publication atomic. Complete redacted file
+unchanged observations and keeps publication atomic. The candidate's nodes and
+spans are staged beside the live graph; its roles, edges and unresolved
+observations stay in memory and are compared key-ordered with the live rows, which a
+separate read-only connection loads while files parse, so publication writes only
+the changed rows. Protocol detection and the closing source stamp run beside the
+single SQLite writer. `build --json` reports each phase in `timings`; the phases
+`history_read`, `protocol_extract`, `protocol_bind` and `embedding_worker` overlap
+the others. Complete redacted file
 bodies are deduplicated in the index so show and pack can skip Git reads for
 pinned snapshots. Missing bodies still resolve through Git.
 
