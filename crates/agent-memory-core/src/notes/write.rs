@@ -71,6 +71,8 @@ pub struct Draft {
     pub repo: Option<String>,
     /// Model reported by the author, overriding the identity hint.
     pub model: Option<String>,
+    /// Tracker id such as `AB-225` or `!386`; unique among the workspace's live notes.
+    pub external_id: Option<String>,
 }
 
 /// A refinement of an existing note.
@@ -104,6 +106,8 @@ pub struct Change {
     pub reason: Option<String>,
     /// Optimistic concurrency: the revision the author last read.
     pub expect_revision: Option<i64>,
+    /// Set the tracker id; an empty string clears it.
+    pub external_id: Option<String>,
 }
 
 /// One stored link with its anchor fingerprint.
@@ -160,6 +164,9 @@ pub struct Snapshot {
     pub body: String,
     /// Member repository.
     pub repo: Option<String>,
+    /// Tracker id such as `AB-225` (store v3; absent in older journal snapshots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
     /// Claim revision.
     pub revision: i64,
     /// Replacement note.
@@ -288,7 +295,79 @@ struct Prepared {
     fields: Map<String, Value>,
     state: State,
     repo: Option<String>,
+    external_id: Option<String>,
     redacted: usize,
+}
+
+/// Longest accepted tracker id in bytes.
+pub const EXTERNAL_ID_MAX_BYTES: usize = 64;
+
+/// Validate a tracker id: 1-64 bytes without whitespace or control characters that holds no
+/// credential. Blank input means no id.
+pub(crate) fn clean_external_id(ctx: &Context<'_>, text: &str) -> Result<Option<String>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if !valid_external_id(text) || !safe_identifier(ctx.redactor, text) {
+        return Err(NoteError::invalid(
+            "external_id",
+            format!(
+                "a tracker id such as AB-225 or !386: 1-{EXTERNAL_ID_MAX_BYTES} bytes without spaces"
+            ),
+        )
+        .into());
+    }
+    Ok(Some(text.to_owned()))
+}
+
+/// Whether text has the shape of a tracker id (no credential check).
+pub fn valid_external_id(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= EXTERNAL_ID_MAX_BYTES
+        && !text.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
+/// The live note of the workspace holding a tracker id (ASCII case-insensitive), other than
+/// `except`.
+pub(crate) fn external_owner(
+    tx: &Connection,
+    workspace: &str,
+    external_id: &str,
+    except: Option<i64>,
+) -> Result<Option<(i64, String)>> {
+    Ok(tx
+        .query_row(
+            "SELECT id,title FROM notes WHERE workspace=?1 AND external_id=?2 COLLATE NOCASE
+               AND state IN ('active','unverified') AND id<>?3 ORDER BY id LIMIT 1",
+            params![workspace, external_id, except.unwrap_or(0)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// Refuse a second live note with the same tracker id, naming the note that holds it.
+pub(crate) fn check_external(
+    tx: &Connection,
+    ctx: &Context<'_>,
+    external_id: Option<&str>,
+    except: Option<i64>,
+) -> Result<()> {
+    let Some(external_id) = external_id else {
+        return Ok(());
+    };
+    if let Some((id, title)) = external_owner(tx, ctx.workspace, external_id, except)? {
+        return Err(NoteError::new(
+            "note_conflict",
+            Some("external_id"),
+            format!(
+                "live note-{id} already has this external_id ({}); update note-{id} or supersede it instead of adding another note",
+                crate::chunk::prefix(&title, 80)
+            ),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 pub(crate) fn redact(ctx: &Context<'_>, text: &str, count: &mut usize) -> String {
@@ -818,6 +897,10 @@ fn prepare(ctx: &Context<'_>, tx: &Connection, draft: &Draft) -> Result<Prepared
     )?;
     let links = resolve_links(ctx, tx, category, &draft.links)?;
     let state = parse_state(draft.state.as_deref(), State::Active)?;
+    let external_id = match draft.external_id.as_deref() {
+        Some(text) => clean_external_id(ctx, text)?,
+        None => None,
+    };
     let repo = match draft
         .repo
         .as_deref()
@@ -844,6 +927,7 @@ fn prepare(ctx: &Context<'_>, tx: &Connection, draft: &Draft) -> Result<Prepared
         fields,
         state,
         repo,
+        external_id,
         redacted,
     })
 }
@@ -924,7 +1008,8 @@ pub fn snapshot(conn: &Connection, id: i64) -> Result<Option<Snapshot>> {
         .query_row(
             "SELECT category,state,title,body,repo,revision,superseded_by,created_at,updated_at,
                 author_kind,author_id,author_launch,author_model,author_uid,author_verified,client,
-                workspace,confirmed_at,confirmed_by,stale_since,stale_reason,unverified_reason
+                workspace,confirmed_at,confirmed_by,stale_since,stale_reason,unverified_reason,
+                external_id
              FROM notes WHERE id=?",
             [id],
             |r| {
@@ -935,6 +1020,7 @@ pub fn snapshot(conn: &Connection, id: i64) -> Result<Option<Snapshot>> {
                     title: r.get(2)?,
                     body: r.get(3)?,
                     repo: r.get(4)?,
+                    external_id: r.get(22)?,
                     revision: r.get(5)?,
                     superseded_by: r.get(6)?,
                     created_at: r.get(7)?,
@@ -1054,6 +1140,7 @@ fn extra_text(snap: &Snapshot) -> String {
         .iter()
         .filter(|f| f.searchable)
         .filter_map(|f| snap.fields.get(f.name).and_then(Value::as_str))
+        .chain(snap.external_id.as_deref())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1163,50 +1250,9 @@ fn insert(tx: &Connection, snap: &mut Snapshot) -> Result<i64> {
     let id: i64 = tx.query_row(
         "INSERT INTO notes(category,state,title,body,repo,revision,superseded_by,text_digest,created_at,
             updated_at,author_kind,author_id,author_launch,author_model,author_uid,author_verified,client,
-            workspace,confirmed_at,confirmed_by,stale_since,stale_reason,unverified_reason,seq)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
-        params![
-            snap.category,
-            snap.state,
-            snap.title,
-            snap.body,
-            snap.repo,
-            snap.revision,
-            snap.superseded_by,
-            text_digest(&snap.category, &snap.title, &snap.body),
-            snap.created_at,
-            snap.updated_at,
-            snap.author.kind,
-            snap.author.id,
-            snap.author.launch,
-            snap.author.model,
-            snap.author.uid,
-            snap.author.verified,
-            snap.author.client,
-            snap.workspace,
-            snap.confirmed_at,
-            snap.confirmed_by,
-            snap.stale_since,
-            snap.stale_reason,
-            snap.unverified_reason,
-            seq
-        ],
-        |r| r.get(0),
-    )?;
-    snap.id = id;
-    write_parts(tx, snap)?;
-    revision(tx, snap, &snap.author.kind)?;
-    Ok(id)
-}
-
-/// Replace the stored state of an existing note with a snapshot.
-pub(crate) fn store(tx: &Connection, snap: &Snapshot) -> Result<()> {
-    let seq = next_seq(tx)?;
-    tx.execute(
-        "UPDATE notes SET category=?,state=?,title=?,body=?,repo=?,revision=?,superseded_by=?,text_digest=?,
-            created_at=?,updated_at=?,author_kind=?,author_id=?,author_launch=?,author_model=?,author_uid=?,
-            author_verified=?,client=?,workspace=?,confirmed_at=?,confirmed_by=?,stale_since=?,stale_reason=?,
-            unverified_reason=?,seq=? WHERE id=?",
+            workspace,confirmed_at,confirmed_by,stale_since,stale_reason,unverified_reason,seq,
+            external_id)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
         params![
             snap.category,
             snap.state,
@@ -1232,6 +1278,50 @@ pub(crate) fn store(tx: &Connection, snap: &Snapshot) -> Result<()> {
             snap.stale_reason,
             snap.unverified_reason,
             seq,
+            snap.external_id
+        ],
+        |r| r.get(0),
+    )?;
+    snap.id = id;
+    write_parts(tx, snap)?;
+    revision(tx, snap, &snap.author.kind)?;
+    Ok(id)
+}
+
+/// Replace the stored state of an existing note with a snapshot.
+pub(crate) fn store(tx: &Connection, snap: &Snapshot) -> Result<()> {
+    let seq = next_seq(tx)?;
+    tx.execute(
+        "UPDATE notes SET category=?,state=?,title=?,body=?,repo=?,revision=?,superseded_by=?,text_digest=?,
+            created_at=?,updated_at=?,author_kind=?,author_id=?,author_launch=?,author_model=?,author_uid=?,
+            author_verified=?,client=?,workspace=?,confirmed_at=?,confirmed_by=?,stale_since=?,stale_reason=?,
+            unverified_reason=?,seq=?,external_id=? WHERE id=?",
+        params![
+            snap.category,
+            snap.state,
+            snap.title,
+            snap.body,
+            snap.repo,
+            snap.revision,
+            snap.superseded_by,
+            text_digest(&snap.category, &snap.title, &snap.body),
+            snap.created_at,
+            snap.updated_at,
+            snap.author.kind,
+            snap.author.id,
+            snap.author.launch,
+            snap.author.model,
+            snap.author.uid,
+            snap.author.verified,
+            snap.author.client,
+            snap.workspace,
+            snap.confirmed_at,
+            snap.confirmed_by,
+            snap.stale_since,
+            snap.stale_reason,
+            snap.unverified_reason,
+            seq,
+            snap.external_id,
             snap.id
         ],
     )?;
@@ -1440,6 +1530,20 @@ fn merge_duplicate(
 ) -> Result<Outcome> {
     let before = snapshot(tx, existing)?.context("duplicate note vanished")?;
     let mut after = before.clone();
+    match (&before.external_id, prepared.external_id) {
+        (None, Some(external_id)) => after.external_id = Some(external_id),
+        (Some(known), Some(external_id)) if !known.eq_ignore_ascii_case(&external_id) => {
+            return Err(NoteError::new(
+                "note_conflict",
+                Some("external_id"),
+                format!(
+                    "note-{existing} already records this text under another external_id; update note-{existing} instead"
+                ),
+            )
+            .into());
+        }
+        _ => {}
+    }
     for label in prepared.labels {
         if !after.labels.contains(&label) {
             after.labels.push(label);
@@ -1500,6 +1604,7 @@ fn new_snapshot(
         title: prepared.title.clone(),
         body: prepared.body.clone(),
         repo: prepared.repo.clone(),
+        external_id: prepared.external_id.clone(),
         revision: 1,
         superseded_by: None,
         created_at: ctx.now,
@@ -1525,9 +1630,9 @@ pub fn add(
     draft: &Draft,
 ) -> Result<Outcome> {
     let prepared = prepare(ctx, tx, draft)?;
-    if let Some(existing) =
-        duplicate_of(tx, prepared.category.name, &prepared.title, &prepared.body)?
-    {
+    let duplicate = duplicate_of(tx, prepared.category.name, &prepared.title, &prepared.body)?;
+    check_external(tx, ctx, prepared.external_id.as_deref(), duplicate)?;
+    if let Some(existing) = duplicate {
         check_quota(tx, ctx, author, false, &mut Vec::new())?;
         return merge_duplicate(tx, ctx, author, existing, prepared);
     }
@@ -1705,6 +1810,12 @@ pub(crate) fn update_as(
         .into());
     }
     after.links = links;
+    if let Some(text) = change.external_id.as_deref() {
+        after.external_id = clean_external_id(ctx, text)?;
+        if after.external_id != before.external_id {
+            check_external(tx, ctx, after.external_id.as_deref(), Some(id))?;
+        }
+    }
     super::stale::after_edit(&before, &mut after, ctx.limits, ctx.now);
     let state = parse_state(change.state.as_deref(), before.state())?;
     after.state = state.as_str().to_owned();
@@ -1765,7 +1876,7 @@ pub fn supersede(
     if draft.category.trim().is_empty() {
         draft.category = before.category.clone();
     }
-    let prepared = prepare(ctx, tx, &draft)?;
+    let mut prepared = prepare(ctx, tx, &draft)?;
     if let Some(other) = duplicate_of(tx, prepared.category.name, &prepared.title, &prepared.body)?
         && other != id
     {
@@ -1774,6 +1885,11 @@ pub fn supersede(
         ))
         .into());
     }
+    // The replacement keeps the tracker id unless it names its own.
+    if draft.external_id.is_none() {
+        prepared.external_id.clone_from(&before.external_id);
+    }
+    check_external(tx, ctx, prepared.external_id.as_deref(), Some(id))?;
     let mut warnings = Vec::new();
     let quota = check_quota(tx, ctx, author, true, &mut warnings)?;
     let batch = batch_for(tx, ctx, author)?;
@@ -1919,71 +2035,87 @@ pub fn undo(
         batch: batch.clone(),
         ..UndoReport::default()
     };
-    for (entry, note, _op, before, after) in entries {
-        let current = snapshot(tx, note)?;
-        let expected: Option<Snapshot> = after.as_deref().map(serde_json::from_str).transpose()?;
-        // Anchor positions and the stale flag belong to refreshes, not to the entry.
-        let unchanged = match (&current, &expected) {
-            (Some(current), Some(expected)) => {
-                super::stale::untracked(current) == super::stale::untracked(expected)
-            }
-            _ => false,
+    // An entry whose restored state would collide with a still-live note (same text or
+    // tracker id) is retried once after the others, so undoing a supersede brings the old
+    // note back after its replacement left the live set.
+    let mut deferred = Vec::new();
+    for (pass, list) in [entries, Vec::new()].into_iter().enumerate() {
+        let list = if pass == 0 {
+            list
+        } else {
+            std::mem::take(&mut deferred)
         };
-        if !unchanged {
-            let later: Option<(String, i64)> = tx
-                .query_row(
-                    "SELECT op,at FROM note_journal WHERE note_id=? AND id>? ORDER BY id DESC LIMIT 1",
-                    params![note, entry],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+        for (entry, note, op, before, after) in list {
+            let current = snapshot(tx, note)?;
+            let expected: Option<Snapshot> =
+                after.as_deref().map(serde_json::from_str).transpose()?;
+            // Anchor positions and the stale flag belong to refreshes, not to the entry.
+            let unchanged = match (&current, &expected) {
+                (Some(current), Some(expected)) => {
+                    super::stale::untracked(current) == super::stale::untracked(expected)
+                }
+                _ => false,
+            };
+            if !unchanged {
+                let later: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT op,at FROM note_journal WHERE note_id=? AND id>? ORDER BY id DESC LIMIT 1",
+                        params![note, entry],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                report.conflicts.push(match later {
+                    Some((op, at)) => format!(
+                        "note-{note}: changed after this entry by {op} at {}",
+                        super::date(at)
+                    ),
+                    None => format!("note-{note}: current state differs from the journal"),
+                });
+                continue;
+            }
+            let Some(current) = current else { continue };
+            let restored = match before.as_deref() {
+                Some(json) => serde_json::from_str::<Snapshot>(json)?,
+                None => {
+                    let mut gone = current.clone();
+                    gone.state = State::Forgotten.as_str().to_owned();
+                    gone.updated_at = now;
+                    gone
+                }
+            };
+            tx.execute_batch("SAVEPOINT undo_entry")?;
+            let applied = store(tx, &restored).and_then(|()| {
+                journal(
+                    tx,
+                    (&batch, now),
+                    "undo",
+                    note,
+                    Some(&format!("undo {label}")),
+                    Some(&current),
+                    Some(&restored),
                 )
-                .optional()?;
-            report.conflicts.push(match later {
-                Some((op, at)) => format!(
-                    "note-{note}: changed after this entry by {op} at {}",
-                    super::date(at)
-                ),
-                None => format!("note-{note}: current state differs from the journal"),
             });
-            continue;
-        }
-        let Some(current) = current else { continue };
-        let restored = match before.as_deref() {
-            Some(json) => serde_json::from_str::<Snapshot>(json)?,
-            None => {
-                let mut gone = current.clone();
-                gone.state = State::Forgotten.as_str().to_owned();
-                gone.updated_at = now;
-                gone
+            match applied {
+                Ok(()) => {
+                    tx.execute_batch("RELEASE undo_entry")?;
+                    report.restored.push(note);
+                }
+                Err(error)
+                    if error.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
+                        e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+                    }) =>
+                {
+                    tx.execute_batch("ROLLBACK TO undo_entry; RELEASE undo_entry")?;
+                    if pass == 0 {
+                        deferred.push((entry, note, op, before, after));
+                    } else {
+                        report.conflicts.push(format!(
+                            "note-{note}: restoring it would duplicate a live note"
+                        ));
+                    }
+                }
+                Err(error) => return Err(error),
             }
-        };
-        tx.execute_batch("SAVEPOINT undo_entry")?;
-        let applied = store(tx, &restored).and_then(|()| {
-            journal(
-                tx,
-                (&batch, now),
-                "undo",
-                note,
-                Some(&format!("undo {label}")),
-                Some(&current),
-                Some(&restored),
-            )
-        });
-        match applied {
-            Ok(()) => {
-                tx.execute_batch("RELEASE undo_entry")?;
-                report.restored.push(note);
-            }
-            Err(error)
-                if error.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
-                    e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
-                }) =>
-            {
-                tx.execute_batch("ROLLBACK TO undo_entry; RELEASE undo_entry")?;
-                report.conflicts.push(format!(
-                    "note-{note}: restoring it would duplicate a live note"
-                ));
-            }
-            Err(error) => return Err(error),
         }
     }
     tx.execute(

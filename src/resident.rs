@@ -18,8 +18,9 @@ use std::{
 
 use agent_memory_core::{graph, query_cache::QueryCache, redact::Redactor, search::Search, store};
 use agent_memory_mcp::{
-    ExchangeError, MAX_FRAME, MAX_TEXT, Method, NoteVacuumArgs, Page, Profile, RegisterArgs,
-    Request, ResidentError, Response, ReviewDigestArgs, Selection, UnregisterArgs, VERSION,
+    ExchangeError, MAX_FRAME, MAX_TEXT, Method, Mismatch, NoteVacuumArgs, Notice, PACKAGE_VERSION,
+    Page, Profile, RegisterArgs, Request, ResidentError, Response, ReviewDigestArgs, Selection,
+    UnregisterArgs, VERSION,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::OptionalExtension;
@@ -114,6 +115,7 @@ pub(super) fn run(cli: Cli) -> Result<()> {
                                 workspace: cli.workspace.clone(),
                                 cwd: Some(cli.cwd()?),
                             },
+                            client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
                             cursor: None,
                             method: Method::Refresh,
                         },
@@ -185,6 +187,7 @@ async fn notes_call(
                 workspace: cli.workspace.clone(),
                 cwd: Some(cli.cwd()?),
             },
+            client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
             cursor: None,
             method,
         },
@@ -313,6 +316,7 @@ async fn init(
     let request = Request {
         version: VERSION,
         selection: Selection::default(),
+        client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
         cursor: None,
         method: Method::Register(RegisterArgs {
             root: root.clone(),
@@ -469,6 +473,7 @@ async fn unregister(
     let request = Request {
         version: VERSION,
         selection: Selection::default(),
+        client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
         cursor: None,
         method: Method::Unregister(UnregisterArgs {
             root: root.clone(),
@@ -595,6 +600,7 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
                 let request = Request {
                     version: VERSION,
                     selection: selection.clone(),
+                    client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
                     cursor: cursor.take(),
                     method: method.clone(),
                 };
@@ -641,6 +647,7 @@ pub(super) fn brief(
             workspace: select.workspace.clone(),
             cwd: Some(cwd.to_path_buf()),
         },
+        client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
         cursor: None,
         method: Method::Brief(args.clone()),
     };
@@ -689,6 +696,7 @@ impl Poller {
             let request = Request {
                 version: VERSION,
                 selection: self.selection.clone(),
+                client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
                 cursor: cursor.take(),
                 method: Method::Status,
             };
@@ -1008,97 +1016,105 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
     // named workspace even when its startup cwd has no project.
     let cli = Arc::new(cli);
     let fallback_capacity = Arc::new(Semaphore::new(READERS));
+    // The resident's package version from its latest reply: `None` until known, `Some(None)`
+    // for a resident older than the version handshake.
+    let service: Arc<Mutex<Option<Option<String>>>> = Arc::default();
     let backend: agent_memory_mcp::Backend = Arc::new(move |mut request| {
         let socket = socket.clone();
         let cli = Arc::clone(&cli);
         let settings = settings.clone();
         let capacity = Arc::clone(&fallback_capacity);
+        let service = Arc::clone(&service);
         Box::pin(async move {
             if request.selection.workspace.is_none() {
                 request.selection.workspace.clone_from(&cli.workspace);
             }
             let status = matches!(request.method, Method::Status);
-            let page = async move {
+            let remember = |version: Option<Option<String>>| {
+                if let Ok(mut known) = service.lock() {
+                    *known = version;
+                }
+            };
+            let (page, notice) = async {
                 let owner = resident_uid(&settings, &socket)?;
-                match agent_memory_mcp::exchange(&socket, owner, &request).await {
-                    Ok(page) => Ok(page),
-                    Err(ExchangeError::Failed(error)) => Err(error),
-                    Err(ExchangeError::Absent) if rustix::process::geteuid().as_raw() != owner => {
-                        Err(ResidentError::Unavailable.into())
+                let local = rustix::process::geteuid().as_raw() == owner;
+                match agent_memory_mcp::exchange_page(&socket, owner, &request).await {
+                    Ok(result) => {
+                        let mismatch = Mismatch::check(PACKAGE_VERSION, result.service.as_deref());
+                        remember(Some(result.service));
+                        Ok((result.page, mismatch.map(|m| m.to_string())))
                     }
+                    Err(ExchangeError::Failed(error)) => {
+                        if let Some(mismatch) = error.downcast_ref::<Mismatch>().cloned() {
+                            // Another socket protocol: reads may still use the local index,
+                            // saying why; writes are refused with the mismatch.
+                            if local && !request.method.writes_notes() {
+                                let page =
+                                    fallback(&cli, &settings, configured, &capacity, request)
+                                        .await?;
+                                return Ok((page, Some(format!("Read-only fallback: {mismatch}"))));
+                            }
+                            return Err(error);
+                        }
+                        let busy = matches!(
+                            error.downcast_ref::<ResidentError>(),
+                            Some(ResidentError::Busy)
+                        );
+                        let known = service.lock().ok().and_then(|known| known.clone());
+                        let known = match known {
+                            Some(known) => Some(known),
+                            None if !busy => {
+                                // Learn the version once with a status call, so a refused
+                                // first call still names a mismatch.
+                                let probe = Request {
+                                    cursor: None,
+                                    method: Method::Status,
+                                    ..request.clone()
+                                };
+                                let learned =
+                                    agent_memory_mcp::exchange_page(&socket, owner, &probe)
+                                        .await
+                                        .ok()
+                                        .map(|result| result.service);
+                                if learned.is_some() {
+                                    remember(learned.clone());
+                                }
+                                learned
+                            }
+                            None => None,
+                        };
+                        Err(
+                            match known.and_then(|v| Mismatch::check(PACKAGE_VERSION, v.as_deref()))
+                            {
+                                Some(mismatch) => error.context(mismatch),
+                                None => error,
+                            },
+                        )
+                    }
+                    Err(ExchangeError::Absent) if !local => Err(ResidentError::Unavailable.into()),
                     // Note writes need the resident's projection lane and the owner's state.
                     Err(ExchangeError::Absent) if request.method.writes_notes() => {
-                        Err(ResidentError::NotesUnavailable.into())
+                        remember(None);
+                        Err(anyhow::Error::from(ResidentError::NotesUnavailable)
+                            .context(Notice(unreachable_notice(&socket))))
                     }
                     Err(ExchangeError::Absent) => {
-                        let permit = capacity.try_acquire_owned().context(ResidentError::Busy)?;
-                        tokio::task::spawn_blocking(move || {
-                            let _permit = permit;
-                            let target = if configured {
-                                let mut entries = targets(&cli, &settings, &[])?;
-                                if let Ok(dir) = settings.state_dir() {
-                                    let owner = rustix::process::geteuid().as_raw();
-                                    let records =
-                                        Registry::new(dir, owner).load().unwrap_or_default();
-                                    let extra = registered_targets(
-                                        &settings,
-                                        cli.service_config.as_deref(),
-                                        &records,
-                                        &entries,
-                                    );
-                                    entries.extend(extra);
-                                }
-                                let i = select(&entries, &request.selection, |entry| entry)?;
-                                Arc::clone(&entries[i])
-                            } else {
-                                let workspace = config::discover(
-                                    request.selection.cwd.as_deref(),
-                                    None,
-                                    request.selection.workspace.as_deref(),
-                                )
-                                .context(ResidentError::Selection)?;
-                                Arc::new(Target::new(
-                                    workspace,
-                                    &settings,
-                                    cli.service_config.clone(),
-                                ))
-                            };
-                            let (embedding, redactor) = target.context(false)?;
-                            let conn = store::readable(&target.workspace.db)
-                                .context(ResidentError::NotReady)?;
-                            let tx = conn.unchecked_transaction()?;
-                            let client =
-                                registry::embedder(&embedding.provider, &redactor, target.bm25);
-                            let mut search = None;
-                            let notes = agent_memory_core::notes::open_readable(
-                                &agent_memory_core::notes::path_for(&target.workspace.db),
-                            )
-                            .ok()
-                            .flatten();
-                            render(
-                                &target,
-                                &tx,
-                                &redactor,
-                                ReadInputs {
-                                    client: client.as_deref(),
-                                    cache: None,
-                                    blobs: &mut crate::SourceCache::default(),
-                                    notes: notes.as_ref(),
-                                },
-                                &mut search,
-                                request,
-                                "in-process read-only",
-                            )
-                        })
-                        .await?
+                        remember(None);
+                        let page =
+                            fallback(&cli, &settings, configured, &capacity, request).await?;
+                        Ok((page, Some(unreachable_notice(&socket))))
                     }
                 }
             }
             .await?;
-            Ok(if status {
+            let page = if status {
                 crate::human::status_reply(page)
             } else {
                 page
+            };
+            Ok(match notice {
+                Some(notice) => page.with_notice(&notice),
+                None => page,
             })
         })
     });
@@ -1107,6 +1123,85 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
         .map(|category| category.name.to_owned())
         .collect();
     agent_memory_mcp::serve_with_profile(backend, cwd, categories, profile, structured).await
+}
+
+/// Why a reply comes from the in-process read-only fallback: no resident listens.
+fn unreachable_notice(socket: &Path) -> String {
+    format!(
+        "Read-only fallback: no agent-memory resident listens at {}; this reply comes from the local index and note writes are refused. Start the resident; if it is running, restart the MCP server or the session.",
+        socket.display()
+    )
+}
+
+/// Answer a read in-process from the owner's index, as the resident would.
+async fn fallback(
+    cli: &Arc<Cli>,
+    settings: &config::ResidentSettings,
+    configured: bool,
+    capacity: &Arc<Semaphore>,
+    request: Request,
+) -> Result<Page> {
+    let permit = Arc::clone(capacity)
+        .try_acquire_owned()
+        .context(ResidentError::Busy)?;
+    let cli = Arc::clone(cli);
+    let settings = settings.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let target = if configured {
+            let mut entries = targets(&cli, &settings, &[])?;
+            if let Ok(dir) = settings.state_dir() {
+                let owner = rustix::process::geteuid().as_raw();
+                let records = Registry::new(dir, owner).load().unwrap_or_default();
+                let extra = registered_targets(
+                    &settings,
+                    cli.service_config.as_deref(),
+                    &records,
+                    &entries,
+                );
+                entries.extend(extra);
+            }
+            let i = select(&entries, &request.selection, |entry| entry)?;
+            Arc::clone(&entries[i])
+        } else {
+            let workspace = config::discover(
+                request.selection.cwd.as_deref(),
+                None,
+                request.selection.workspace.as_deref(),
+            )
+            .context(ResidentError::Selection)?;
+            Arc::new(Target::new(
+                workspace,
+                &settings,
+                cli.service_config.clone(),
+            ))
+        };
+        let (embedding, redactor) = target.context(false)?;
+        let conn = store::readable(&target.workspace.db).context(ResidentError::NotReady)?;
+        let tx = conn.unchecked_transaction()?;
+        let client = registry::embedder(&embedding.provider, &redactor, target.bm25);
+        let mut search = None;
+        let notes = agent_memory_core::notes::open_readable(&agent_memory_core::notes::path_for(
+            &target.workspace.db,
+        ))
+        .ok()
+        .flatten();
+        render(
+            &target,
+            &tx,
+            &redactor,
+            ReadInputs {
+                client: client.as_deref(),
+                cache: None,
+                blobs: &mut crate::SourceCache::default(),
+                notes: notes.as_ref(),
+            },
+            &mut search,
+            request,
+            "in-process read-only",
+        )
+    })
+    .await?
 }
 
 type Reply = oneshot::Sender<Result<Page>>;
@@ -2419,6 +2514,7 @@ async fn handle(
     if uid != access.owner && matches!(request.method, Method::Refresh) {
         return reply(&mut stream, None, Some("unauthorized")).await;
     }
+    let outdated = outdated_mcp(&request);
     let result = async {
         ensure!(request.version == VERSION, "unsupported resident protocol");
         if request.method.is_note_method() {
@@ -2450,7 +2546,13 @@ async fn handle(
     }
     .await;
     let (result, error) = match result {
-        Ok(page) => (Some(page), None),
+        Ok(page) => (
+            Some(match outdated {
+                Some(notice) => page.with_notice(&notice),
+                None => page,
+            }),
+            None,
+        ),
         Err(error) => {
             eprintln!("resident method failed: {error:#}");
             (
@@ -2468,10 +2570,36 @@ async fn handle(
     reply(&mut stream, result, error).await
 }
 
+/// The notice for an MCP front end older than the version handshake (0.8.10 and before),
+/// which cannot compare versions itself: it sends no `client` version but attaches an author
+/// hint to note writes. Released clients print page text as is, so the notice reaches the
+/// agent; error replies have no room for it.
+fn outdated_mcp(request: &Request) -> Option<String> {
+    let mcp_write = match &request.method {
+        Method::NoteAdd(args) => args.author.is_some(),
+        Method::NoteUpdate(args) => args.author.is_some(),
+        Method::NoteSupersede(args) => args.note.author.is_some(),
+        Method::NoteForget(args) => args.author.is_some(),
+        Method::NoteReview(args) => args.author.is_some(),
+        Method::NoteUndo(args) => args.author.is_some(),
+        _ => false,
+    };
+    (request.client.is_none() && mcp_write).then(|| {
+        format!(
+            "agent-memory MCP is outdated (client older than 0.8.11, service {}): restart the MCP server or the session",
+            agent_memory_mcp::PACKAGE_VERSION
+        )
+    })
+}
+
+/// Write the single response; a result page carries this resident's package version.
 async fn reply(stream: &mut UnixStream, result: Option<Page>, error: Option<&str>) -> Result<()> {
     let mut output = serde_json::to_vec(&Response {
         version: VERSION,
-        result,
+        result: result.map(|page| agent_memory_mcp::ResultPage {
+            page,
+            service: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
+        }),
         error: error.map(str::to_owned),
     })?;
     ensure!(
@@ -2700,6 +2828,29 @@ fn render<'a>(
                     redactor.text(repo),
                     workspace.name
                 )?;
+            }
+            // A query that is exactly a tracker id names the live notes holding it first.
+            if let Some(notes) = backend.notes {
+                for item in agent_memory_core::notes::read::by_external_id(
+                    notes,
+                    &workspace.name,
+                    &args.query,
+                )? {
+                    let status = item
+                        .status
+                        .as_deref()
+                        .map(|status| format!(" · {status}"))
+                        .unwrap_or_default();
+                    writeln!(
+                        text,
+                        "External id {}: {} {}{status} · {} (memory_show {})",
+                        redactor.text(args.query.trim()),
+                        item.id,
+                        item.category,
+                        item.title,
+                        item.id
+                    )?;
+                }
             }
             if search.is_none() {
                 let mut session =
@@ -3141,6 +3292,7 @@ mod tests {
                     workspace: Some("absent-project".into()),
                     cwd: None,
                 },
+                client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
                 cursor: None,
                 method,
             })?;

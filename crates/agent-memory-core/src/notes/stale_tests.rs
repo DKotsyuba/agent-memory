@@ -708,3 +708,72 @@ fn write_back_skips_notes_edited_after_the_check() -> Result<()> {
     assert_eq!((snap.state(), snap.stale_reason), (State::Active, None));
     Ok(())
 }
+
+/// A decision links to its ADR file (`decided_in`) and a span of a report (`see`); both are
+/// anchored like code and flagged when the file changes.
+#[test]
+fn decision_file_links_are_anchored_and_go_stale() -> Result<()> {
+    let index = Index::new()?;
+    index.publish(OLD, json!({}))?;
+    index.file(
+        OLD,
+        "docs/adr/0001-format.md",
+        "# ADR 1\nUse CSV.\nBecause tools read it.\n",
+    )?;
+    index.file(
+        OLD,
+        "reports/review.md",
+        "Intro\nFinding: CSV wins.\nOutro\n",
+    )?;
+    let mut store = Store::new()?;
+    let mut draft = Draft {
+        category: "decision".into(),
+        title: "Export as CSV".into(),
+        body: "The export format is CSV.".into(),
+        ..Draft::default()
+    };
+    draft.links = vec![
+        LinkInput {
+            kind: "decided_in".into(),
+            target: format!("repo@{OLD}:docs/adr/0001-format.md"),
+        },
+        LinkInput {
+            kind: "see".into(),
+            target: format!("repo@{OLD}:reports/review.md:2-2"),
+        },
+    ];
+    let id = store.add(&index, &draft)?;
+    let snap = store.snapshot(id)?;
+    let kinds: Vec<_> = snap
+        .links
+        .iter()
+        .map(|link| (link.kind.as_str(), link.target_type, link.status.as_str()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("decided_in", TargetType::File, "fresh"),
+            ("see", TargetType::Code, "fresh")
+        ]
+    );
+    assert!(snap.links.iter().all(|link| link.anchor_digest.is_some()));
+
+    // The ADR changes: the decision is flagged by the next refresh.
+    index.file(
+        NEW,
+        "docs/adr/0001-format.md",
+        "# ADR 1\nUse Parquet.\nBecause tools read it.\n",
+    )?;
+    index.file(
+        NEW,
+        "reports/review.md",
+        "Intro\nFinding: CSV wins.\nOutro\n",
+    )?;
+    let summary = store.refresh(&index, id, NEW, NOW + 1000)?;
+    assert_eq!(summary.flagged, 1, "{summary:?}");
+    let snap = store.snapshot(id)?;
+    assert!(snap.stale_reason.is_some());
+    assert_eq!(snap.links[0].status, "stale");
+    assert_eq!(snap.links[1].status, "fresh");
+    Ok(())
+}

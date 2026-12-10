@@ -47,6 +47,9 @@ pub struct ListQuery {
     /// Full-text query within notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
+    /// Tracker id, matched exactly (ASCII case-insensitive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
     /// Changed on or after `YYYY-MM-DD`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
@@ -81,6 +84,9 @@ pub struct ListItem {
     /// Task priority.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub priority: Option<String>,
+    /// Tracker id such as `AB-225`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
     /// Stale reason, when a refresh flagged the note.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale: Option<String>,
@@ -226,6 +232,17 @@ pub fn list(
         clause.push(')');
         clauses.push(clause);
     }
+    if let Some(external_id) = query
+        .external_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        clauses.push(format!(
+            "n.external_id={} COLLATE NOCASE",
+            bind(external_id.to_owned().into())
+        ));
+    }
     if let Some(since) = query.since.as_deref() {
         let at = super::parse_date(since.trim())
             .ok_or_else(|| NoteError::invalid("since", "expected YYYY-MM-DD"))?;
@@ -290,26 +307,7 @@ pub fn list(
     let mut items = Vec::new();
     for id in ids {
         if let Some(snap) = snapshot(conn, id)? {
-            items.push(ListItem {
-                id: format!("note-{id}"),
-                status: snap
-                    .fields
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                priority: snap
-                    .fields
-                    .get("priority")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                category: snap.category.clone(),
-                state: snap.state.clone(),
-                title: snap.title.clone(),
-                updated: super::date(snap.updated_at),
-                author: snap.author.display(),
-                labels: snap.labels.clone(),
-                stale: snap.stale_reason.clone(),
-            });
+            items.push(item(snap));
         }
     }
     let end = offset + items.len();
@@ -323,6 +321,52 @@ pub fn list(
         total,
         cursor,
     })
+}
+
+/// The list entry of a note.
+fn item(snap: super::write::Snapshot) -> ListItem {
+    let field = |name: &str| {
+        snap.fields
+            .get(name)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    ListItem {
+        id: format!("note-{}", snap.id),
+        status: field("status"),
+        priority: field("priority"),
+        external_id: snap.external_id.clone(),
+        updated: super::date(snap.updated_at),
+        author: snap.author.display(),
+        category: snap.category,
+        state: snap.state,
+        title: snap.title,
+        labels: snap.labels,
+        stale: snap.stale_reason,
+    }
+}
+
+/// Live notes of the workspace whose tracker id is exactly `text` (ASCII case-insensitive),
+/// for search to name first. Empty unless `text` has the shape of a tracker id.
+pub fn by_external_id(conn: &Connection, workspace: &str, text: &str) -> Result<Vec<ListItem>> {
+    let text = text.trim();
+    if !super::write::valid_external_id(text) {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<i64> = conn
+        .prepare_cached(
+            "SELECT id FROM notes WHERE workspace=?1 AND external_id=?2 COLLATE NOCASE
+               AND state IN ('active','unverified') ORDER BY id LIMIT 3",
+        )?
+        .query_map(params![workspace, text], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut out = Vec::new();
+    for id in ids {
+        if let Some(snap) = snapshot(conn, id)? {
+            out.push(item(snap));
+        }
+    }
+    Ok(out)
 }
 
 /// Full detail of one note: fields, links with status, revisions and supersede chain.
@@ -360,6 +404,9 @@ pub fn show(
     );
     if let Some(repo) = &snap.repo {
         let _ = writeln!(out, "repo: {repo}");
+    }
+    if let Some(external_id) = &snap.external_id {
+        let _ = writeln!(out, "external_id: {external_id}");
     }
     if let Some(reason) = &snap.unverified_reason {
         let _ = writeln!(out, "unverified: {reason}");

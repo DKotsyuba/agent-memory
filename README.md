@@ -301,7 +301,18 @@ readable by clients. Keep the embedding key and all workspace state private.
 MCP authenticates the resident using `socket_uid` when supplied or the owner
 of a protected shared runtime directory. Shared callers select only listed or
 registered workspaces and receive an unavailable error when the resident is down. The
-service UID can fall back to in-process read-only access.
+service UID can fall back to in-process read-only access; every fallback reply starts with
+`Read-only fallback: no agent-memory resident listens at <socket>; …`, and a note write
+fails with the same reason instead of a bare refusal.
+
+The MCP front end and the resident exchange their package versions (0.8.11 and later).
+When they differ, every MCP reply, errors included, starts with one line naming the
+outdated side, for example `agent-memory MCP is outdated (client 0.8.11, service 0.8.12):
+restart the MCP server or the session`. A long-lived MCP process started before an
+upgrade therefore says so instead of failing quietly. An MCP older than 0.8.11 cannot
+compare versions; the resident adds the line to its note write replies. Within socket
+protocol version 1, fields are only added where the receiver ignores unknown fields
+(requests, method arguments and result pages); the response envelope never changes.
 
 Periodic refresh reads each member's local base and configured worktree HEADs. It
 reads already-fetched refs and relies on the operator or stack to update them. The
@@ -315,7 +326,10 @@ Agents record durable findings with the MCP note tools: `memory_note_add`,
 `memory_note_update`, `memory_note_supersede`, `memory_note_list` and
 `memory_note_forget`. A note has a category, a one-line title, a body, labels,
 category fields and links to code, files, symbols, commits, Run reports, Pool records
-or other notes (`note-N`). The categories are:
+or other notes (`note-N`). A decision can name the repository document it was decided in
+(`decided_in` an ADR or report file, `repo@rev:path` or a span `repo@rev:path:A-B`), and
+`see` on every category but howto accepts files and spans besides notes; these anchors
+are tracked for staleness like code links. The categories are:
 
 | Category | Use | Fields |
 | --- | --- | --- |
@@ -326,6 +340,15 @@ or other notes (`note-N`). The categories are:
 | `howto` | a verified procedure | `command`, `prereqs`, `verified_at` |
 | `todo` | tech debt or a follow-up noticed while working (wishes and ideas are `task`/`backlog`) | `status` (open, done) |
 | `task` | an actionable work item | `status` (backlog, open, in_progress, blocked, done, cancelled), `priority` (p0–p3), `assignee`, `parent` |
+
+Any note can carry an `external_id`: the tracker id of the issue or merge request it
+records, such as `AB-225` or `!386` (at most 64 bytes, no spaces). At most one live note of
+a workspace holds an id, compared without ASCII case: a second `memory_note_add` with the
+same id is refused with `note_conflict: external_id: live note-N already has this
+external_id (…)`. `memory_note_list` filters on it exactly (`external_id`), a
+`memory_search` query that is exactly an id starts with `External id AB-225: note-N …`,
+supersede keeps the id unless the replacement names another, and `memory_note_update`
+with an empty `external_id` clears it.
 
 `backlog` is a recorded idea or owner wish that is not decided yet; `open` is decided and waiting in the queue. File wishes as `backlog`, move them to `open` when the work is accepted. Backlog tasks are not listed in the brief and do not count as open work.
 

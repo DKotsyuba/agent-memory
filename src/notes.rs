@@ -274,6 +274,7 @@ fn mutate(
                 state: args.state,
                 repo: args.repo,
                 model: args.model,
+                external_id: args.external_id,
             };
             write::add(tx, ctx, author, &draft)?
         }
@@ -293,6 +294,7 @@ fn mutate(
                 state: args.state,
                 reason: args.reason,
                 expect_revision: args.expect_revision,
+                external_id: args.external_id,
             };
             write::update(tx, ctx, author, id, &change)?
         }
@@ -309,6 +311,7 @@ fn mutate(
                 state: note.state,
                 repo: note.repo,
                 model: note.model,
+                external_id: note.external_id,
             };
             write::supersede(tx, ctx, author, id, &draft, args.reason.as_deref())?
         }
@@ -530,6 +533,7 @@ pub(crate) fn list_method(
         repo: args.repo,
         reference: args.reference,
         query: args.query,
+        external_id: args.external_id,
         since: args.since,
         sort: args.sort,
         limit: args.limit,

@@ -265,21 +265,22 @@ fn validation_and_redaction() -> Result<()> {
     let help = super::shape_help();
     assert_eq!(
         help,
-        "fact: source_hint; links about(code|file|symbol|path_glob) source(report|pool|commit) see(note). \
+        "fact: source_hint; links about(code|file|symbol|path_glob) source(report|pool|commit|code|file) \
+         see(note|code|file). \
          decision: status=accepted|rejected|proposed (default accepted), decided_by=owner|orchestrator|agent, \
-         decided_at, rationale, alternatives; links affects(code|file|symbol|path_glob) decided_in(report|pool) \
-         implemented_by(commit) see(note). \
+         decided_at, rationale, alternatives; links affects(code|file|symbol|path_glob) \
+         decided_in(report|pool|code|file) implemented_by(commit) see(note|code|file). \
          convention: strength=must|should (default should); links applies_to(path_glob|file|symbol) \
-         example(code) see(note). \
+         example(code) see(note|code|file). \
          gotcha: symptom, trigger, workaround, severity=low|med|high; links triggered_by(code|symbol) \
-         fixed_by(commit) seen_in(report) see(note). \
+         fixed_by(commit) seen_in(report) see(note|code|file). \
          howto: command, verified_at, verified_by, prereqs; links uses(code|file) verified_by(report) \
          requires(note). \
-         todo: status=open|done (default open); links touches(code|file|symbol) from(report|pool) \
-         done_by(commit) see(note). \
+         todo: status=open|done (default open); links touches(code|file|symbol) from(report|pool|code|file) \
+         done_by(commit) see(note|code|file). \
          task: status=backlog|open|in_progress|blocked|done|cancelled (default open), priority=p0|p1|p2|p3, \
-         assignee, parent=note-N of a task note; links touches(code|file|symbol) from(report|pool) \
-         done_by(commit) blocked_by(note) see(note)."
+         assignee, parent=note-N of a task note; links touches(code|file|symbol) from(report|pool|code|file) \
+         done_by(commit) blocked_by(note) see(note|code|file)."
     );
     assert_eq!(
         super::limits_help(),
@@ -960,5 +961,240 @@ fn index_v9_migrates_in_place() -> Result<()> {
     let cascade: i64 = conn.query_row("SELECT count(*) FROM embeddings", [], |r| r.get(0))?;
     assert_eq!(cascade, 0);
     assert!(crate::store::lexical(&conn, "\"quasarword\"", 5)?.is_empty());
+    Ok(())
+}
+
+impl Fixture {
+    fn supersede(&mut self, id: i64, draft: &Draft, now: i64) -> Result<write::Outcome> {
+        let tx = write::begin(&mut self.notes)?;
+        let ctx = Context {
+            redactor: &self.redactor,
+            index: Some(&self.index),
+            limits: &self.limits,
+            now,
+            workspace: "ws",
+            batch: None,
+        };
+        let outcome = write::supersede(&tx, &ctx, &agent(), id, draft, Some("changed"))?;
+        tx.commit()?;
+        Ok(outcome)
+    }
+
+    fn undo(&mut self, batch: &str, now: i64) -> Result<write::UndoReport> {
+        let tx = write::begin(&mut self.notes)?;
+        let report = write::undo(&tx, &Author::cli(0), &UndoTarget::Batch(batch.into()), now)?;
+        tx.commit()?;
+        Ok(report)
+    }
+}
+
+fn external(category: &str, title: &str, external_id: &str) -> Draft {
+    Draft {
+        external_id: Some(external_id.into()),
+        ..draft(category, title, &format!("Body of {title}."))
+    }
+}
+
+/// A tracker id is stored, listed exactly, found by lookup, kept unique among live notes
+/// (ASCII case-insensitive) with a refusal naming the holder, carried over by supersede and
+/// freed by forget; undoing a supersede restores the old holder.
+#[test]
+fn external_ids_are_unique_listed_and_follow_supersede() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let a = agent();
+    let task = f.add(&a, &external("task", "Ship the export", " AB-225 "), NOW)?;
+    let snap = write::snapshot(&f.notes, task.id)?.ok_or_else(|| anyhow::anyhow!("stored"))?;
+    assert_eq!(snap.external_id.as_deref(), Some("AB-225"));
+    assert!(show(&f.notes, task.id, None)?.contains("external_id: AB-225"));
+    f.add(&a, &external("task", "Review MR", "!386"), NOW)?;
+    f.add(&a, &draft("task", "No tracker", "Plain task."), NOW)?;
+
+    // Exact list filter, case-insensitive, no substring matches.
+    let by = |f: &Fixture, id: &str| -> Result<Vec<String>> {
+        Ok(list(
+            &f.notes,
+            &ListQuery {
+                external_id: Some(id.into()),
+                ..ListQuery::default()
+            },
+            None,
+            "ws",
+        )?
+        .items
+        .into_iter()
+        .map(|item| item.id)
+        .collect())
+    };
+    assert_eq!(by(&f, "ab-225")?, vec![format!("note-{}", task.id)]);
+    assert!(by(&f, "AB-22")?.is_empty());
+    assert_eq!(by(&f, "!386")?.len(), 1);
+    let found = super::read::by_external_id(&f.notes, "ws", "AB-225")?;
+    assert_eq!(found[0].id, format!("note-{}", task.id));
+    assert_eq!(found[0].external_id.as_deref(), Some("AB-225"));
+    assert!(super::read::by_external_id(&f.notes, "ws", "AB 225")?.is_empty());
+    assert!(super::read::by_external_id(&f.notes, "other", "AB-225")?.is_empty());
+
+    // A second live note with the same id is refused, naming the holder.
+    let twice = f
+        .add(&a, &external("decision", "Export format", "ab-225"), NOW)
+        .failure();
+    assert_eq!(code(&twice), "note_conflict");
+    let text = twice.to_string();
+    assert!(
+        text.contains(&format!(
+            "external_id: live note-{} already has this external_id (Ship the export)",
+            task.id
+        )),
+        "{text}"
+    );
+    // Invalid ids are refused with the accepted shape.
+    let bad = f
+        .add(&a, &external("task", "Spaced", "AB 225"), NOW)
+        .failure();
+    assert!(
+        bad.to_string()
+            .contains("note_invalid: external_id: a tracker id such as AB-225 or !386"),
+        "{bad}"
+    );
+    // An exact duplicate text adopts the id instead of adding a note.
+    let plain = f.add(&a, &draft("fact", "Gate", "Runs offline."), NOW)?;
+    let same = f.add(
+        &a,
+        &Draft {
+            external_id: Some("GH-7".into()),
+            ..draft("fact", "Gate", "Runs offline.")
+        },
+        NOW,
+    )?;
+    assert_eq!((same.action, same.id), ("duplicate", plain.id));
+    assert_eq!(by(&f, "gh-7")?, vec![format!("note-{}", plain.id)]);
+
+    // Update: taking a held id is refused; setting a free one and clearing work.
+    let refused = f
+        .update(
+            plain.id,
+            &Change {
+                external_id: Some("AB-225".into()),
+                ..Change::default()
+            },
+            NOW + 1,
+        )
+        .failure();
+    assert_eq!(code(&refused), "note_conflict");
+    f.update(
+        plain.id,
+        &Change {
+            external_id: Some(String::new()),
+            ..Change::default()
+        },
+        NOW + 1,
+    )?;
+    assert!(by(&f, "GH-7")?.is_empty());
+
+    // Supersede keeps the id on the replacement; undo brings the old holder back.
+    let replaced = f.supersede(
+        task.id,
+        &draft("task", "Ship the CSV export", "Scope narrowed to CSV."),
+        NOW + 2,
+    )?;
+    assert_eq!(by(&f, "AB-225")?, vec![format!("note-{}", replaced.id)]);
+    let all = list(
+        &f.notes,
+        &ListQuery {
+            external_id: Some("AB-225".into()),
+            state: Some("all".into()),
+            ..ListQuery::default()
+        },
+        None,
+        "ws",
+    )?;
+    assert_eq!(all.total, 2, "the superseded note keeps its id on record");
+    let undone = f.undo(&replaced.batch, NOW + 3)?;
+    assert!(undone.conflicts.is_empty(), "{:?}", undone.conflicts);
+    assert_eq!(by(&f, "AB-225")?, vec![format!("note-{}", task.id)]);
+
+    // A forgotten holder frees the id.
+    f.forget(task.id, NOW + 4)?;
+    let again = f.add(
+        &a,
+        &external("task", "Ship the export again", "AB-225"),
+        NOW + 5,
+    )?;
+    assert_eq!(by(&f, "AB-225")?, vec![format!("note-{}", again.id)]);
+    let fts: i64 = f.notes.query_row(
+        "SELECT count(*) FROM notes_fts WHERE notes_fts MATCH '\"225\"'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert!(fts >= 1, "the id is full-text searchable");
+    Ok(())
+}
+
+/// A version 2 store (before `external_id`) upgrades in place: a read-only open migrates it
+/// once and existing notes read unchanged; writes then use the new column.
+#[test]
+fn notes_store_v2_upgrades_in_place() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("notes.sqlite");
+    {
+        let mut options = std::fs::OpenOptions::new();
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.write(true).create_new(true).open(&path)?;
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(include_str!("schema.sql"))?;
+        conn.execute_batch(include_str!("v2.sql"))?;
+        conn.execute_batch(
+            "PRAGMA application_id=1095585364; PRAGMA user_version=2;
+             INSERT INTO notes(category,title,body,text_digest,created_at,updated_at,author_kind,
+                 author_uid,workspace,seq)
+             VALUES('fact','Old fact','Written by 0.8.10.',x'00',1,1,'cli',0,'ws',1);
+             INSERT INTO note_fact(note_id) VALUES(1);",
+        )?;
+    }
+    let conn = super::open_readable(&path)?.ok_or_else(|| anyhow::anyhow!("store exists"))?;
+    let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    assert_eq!(version, 3);
+    let old = write::snapshot(&conn, 1)?.ok_or_else(|| anyhow::anyhow!("old note"))?;
+    assert_eq!((old.title.as_str(), old.external_id), ("Old fact", None));
+    drop(conn);
+    let mut notes = super::open_writable(&path)?;
+    let index_dir = tempfile::tempdir()?;
+    let index = crate::store::writable(&index_dir.path().join("index.sqlite"))?;
+    let redactor = Redactor::with_key(None)?;
+    let limits = Limits::default();
+    let ctx = Context {
+        redactor: &redactor,
+        index: Some(&index),
+        limits: &limits,
+        now: NOW,
+        workspace: "ws",
+        batch: None,
+    };
+    let tx = write::begin(&mut notes)?;
+    write::update(
+        &tx,
+        &ctx,
+        &Author::cli(0),
+        1,
+        &Change {
+            external_id: Some("AB-1".into()),
+            ..Change::default()
+        },
+    )?;
+    let twice = write::add(&tx, &ctx, &agent(), &external("fact", "Other", "ab-1")).failure();
+    assert_eq!(code(&twice), "note_conflict");
+    tx.commit()?;
+    let indexes: i64 = notes.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE name='note_live_external'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(indexes, 1);
+    assert_eq!(
+        write::snapshot(&notes, 1)?
+            .and_then(|s| s.external_id)
+            .as_deref(),
+        Some("AB-1")
+    );
     Ok(())
 }

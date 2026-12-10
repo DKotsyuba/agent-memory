@@ -165,8 +165,13 @@ impl Category {
 }
 
 const ABOUT: &[TargetType] = &[Code, File, Symbol, PathGlob];
-const RECORD: &[TargetType] = &[Report, Pool];
+/// Where something was decided or came from: an archived Run report or Pool record, or a
+/// repository document such as an ADR or a report file (`repo@rev:path[:A-B]`).
+const RECORD: &[TargetType] = &[Report, Pool, Code, File];
 const NOTE: &[TargetType] = &[Note];
+/// Related reading: another note or a repository file or span. File and span targets are
+/// anchored and checked for staleness like code anchors.
+const SEE: &[TargetType] = &[Note, Code, File];
 
 /// The category set. Adding a category is one entry here plus its `note_<name>` extension
 /// table in the schema migration.
@@ -176,8 +181,8 @@ pub const CATEGORIES: &[Category] = &[
         fields: &[text("source_hint", false)],
         links: &[
             ("about", ABOUT),
-            ("source", &[Report, Pool, Commit]),
-            ("see", NOTE),
+            ("source", &[Report, Pool, Commit, Code, File]),
+            ("see", SEE),
         ],
         rationale: 1.30,
     },
@@ -198,7 +203,7 @@ pub const CATEGORIES: &[Category] = &[
             ("affects", ABOUT),
             ("decided_in", RECORD),
             ("implemented_by", &[Commit]),
-            ("see", NOTE),
+            ("see", SEE),
         ],
         rationale: 1.65,
     },
@@ -208,7 +213,7 @@ pub const CATEGORIES: &[Category] = &[
         links: &[
             ("applies_to", &[PathGlob, File, Symbol]),
             ("example", &[Code]),
-            ("see", NOTE),
+            ("see", SEE),
         ],
         rationale: 1.65,
     },
@@ -224,7 +229,7 @@ pub const CATEGORIES: &[Category] = &[
             ("triggered_by", &[Code, Symbol]),
             ("fixed_by", &[Commit]),
             ("seen_in", &[Report]),
-            ("see", NOTE),
+            ("see", SEE),
         ],
         rationale: 1.30,
     },
@@ -250,7 +255,7 @@ pub const CATEGORIES: &[Category] = &[
             ("touches", &[Code, File, Symbol]),
             ("from", RECORD),
             ("done_by", &[Commit]),
-            ("see", NOTE),
+            ("see", SEE),
         ],
         rationale: 1.0,
     },
@@ -283,7 +288,7 @@ pub const CATEGORIES: &[Category] = &[
             ("from", RECORD),
             ("done_by", &[Commit]),
             ("blocked_by", NOTE),
-            ("see", NOTE),
+            ("see", SEE),
         ],
         rationale: 1.0,
     },

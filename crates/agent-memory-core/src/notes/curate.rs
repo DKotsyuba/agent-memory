@@ -114,6 +114,10 @@ pub fn merge(
         )
         .into());
     }
+    // A survivor without a tracker id adopts the first merged note's id.
+    if after.external_id.is_none() {
+        after.external_id = merged.iter().find_map(|snap| snap.external_id.clone());
+    }
     super::stale::after_edit(&before, &mut after, ctx.limits, ctx.now);
     after.revision += 1;
     after.updated_at = ctx.now;

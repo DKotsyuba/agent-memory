@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 0.8.11
+
+- Agent feedback (analytix), MCP and resident:
+  - Version handshake. Requests carry the client's package version (`client`) and result pages the resident's (`service`); both are optional fields where released peers ignore unknown fields, so 0.8.x clients and residents keep working together. When the versions differ, every MCP reply, errors and note write refusals included, starts with one line such as `agent-memory MCP is outdated (client 0.8.11, service 0.8.12): restart the MCP server or the session` (or `agent-memory service is outdated (…): restart the agent-memory service, then retry` when the resident is the older side). After an error reply, which has no page, the MCP uses the last version it saw or asks once with `status`. An MCP older than 0.8.11 sends no version; the resident starts its note write replies to it with `agent-memory MCP is outdated (client older than 0.8.11, service 0.8.11): …`. The wire compatibility rules are documented on `agent_memory_mcp::VERSION`.
+  - The read-only fallback is never silent: it runs only when no resident listens on the socket (or, for reads, when the resident speaks another socket protocol), and every fallback reply starts with `Read-only fallback: no agent-memory resident listens at <socket>; this reply comes from the local index and note writes are refused. …`. A note write then fails with that line plus `Note writes need the agent-memory resident, and this MCP could not reach it, …` (was `Notes need a running agent-memory resident of version 0.8.0 or newer`).
+- Agent notes:
+  - Decisions link to repository documents: `decided_in` accepts files and spans (`repo@rev:path`, `repo@rev:path:A-B`) besides Run reports and Pool records, so an ADR or report file can be the record of a decision. `see` on every category except howto, `from` on todos and tasks and `source` on facts accept files and spans too. These anchors are fingerprinted and checked on every refresh like code anchors (stale, moved, gone). Tool descriptions and refusals follow the validation table.
+  - Optional `external_id` on any note (`memory_note_add`, `update`, `supersede`): a tracker id such as `AB-225` or `!386`, at most 64 bytes without spaces. A second live note of the workspace with the same id (ASCII case-insensitive) is refused with `note_conflict: external_id: live note-N already has this external_id (<title>); update note-N or supersede it …`; an exact duplicate text adopts the id. `memory_note_list external_id=…` filters exactly; a `memory_search` query that is exactly an id starts with `External id AB-225: note-N task · open · <title> (memory_show note-N)`; list lines and `memory_show` print the id; supersede keeps it unless the replacement names another, a vacuum merge survivor adopts a merged note's id, and update with an empty string clears it.
+  - Undo retries an entry that would collide with a still-live note after the batch's other entries, so undoing a supersede restores the old note even when the replacement kept its text or tracker id.
+- Storage: `notes.sqlite` schema version 3 adds `notes.external_id` and the partial unique index `note_live_external`. Version 1 and 2 stores upgrade in place on the first open by the new binary (a read-only open runs the migration first); existing notes keep their values with no external id. An older binary refuses a version 3 store (`notes store schema is unsupported`), so downgrade only with a backup.
+- `memory_note_add`/`update`/`supersede` descriptions no longer end the link table with a doubled period.
+
 ## 0.8.10
 
 - Agent feedback on the note tools (no protocol or schema change):

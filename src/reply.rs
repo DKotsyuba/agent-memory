@@ -162,6 +162,7 @@ pub(crate) fn list(page: &ListPage) -> Result<String> {
                 category => &item.category,
                 status => &item.status,
                 priority => &item.priority,
+                external_id => &item.external_id,
                 title => &item.title,
                 updated => &item.updated,
                 state => (page.state == "all" && item.state != "active").then(|| item.state.to_ascii_uppercase()),
