@@ -1,4 +1,4 @@
-//! Owner-authenticated Unix service and MCP client dispatch.
+//! Owner-authenticated Unix service, project registration, and MCP client dispatch.
 
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -10,16 +10,16 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, RwLock,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use agent_memory_core::{graph, query_cache::QueryCache, redact::Redactor, search::Search, store};
 use agent_memory_mcp::{
-    ExchangeError, MAX_FRAME, MAX_TEXT, Method, Page, Request, ResidentError, Response, Selection,
-    VERSION,
+    ExchangeError, MAX_FRAME, MAX_TEXT, Method, NoteVacuumArgs, Page, Profile, RegisterArgs,
+    Request, ResidentError, Response, ReviewDigestArgs, Selection, UnregisterArgs, VERSION,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::OptionalExtension;
@@ -28,20 +28,25 @@ use tokio::{
     io::AsyncWriteExt,
     net::{UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
-    sync::{Semaphore, mpsc, oneshot, watch},
+    sync::{Semaphore, mpsc, oneshot},
     task::JoinSet,
 };
 
 use crate::{
-    Cli, Operation, build,
+    Cli, Embeddings, NotesCommand, NotesProfile, Operation, VacuumAction, build,
     config::{self, EmbeddingConfig, Workspace},
+    follow, progress,
+    registration::{self, Peer, Registration, Registry},
     registry,
 };
+
+mod fetch;
 
 const READERS: usize = 2;
 const PAGE_BYTES: usize = MAX_TEXT - 160;
 
-/// Launch transport modes without holding the terminal stdout lock across MCP stdio.
+/// Launch transport modes and resident client commands without holding the terminal stdout
+/// lock across MCP stdio.
 pub(super) fn run(cli: Cli) -> Result<()> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -50,8 +55,15 @@ pub(super) fn run(cli: Cli) -> Result<()> {
             let settings = config::resident_settings(cli.service_config.as_deref())?;
             let socket = match &cli.command {
                 Operation::Serve { socket, .. }
-                | Operation::Mcp { socket }
-                | Operation::Refresh { socket } => socket
+                | Operation::Mcp { socket, .. }
+                | Operation::Refresh { socket }
+                | Operation::Notes {
+                    command:
+                        NotesCommand::Vacuum { socket, .. } | NotesCommand::ReviewDigest { socket, .. },
+                }
+                | Operation::Init { socket, .. }
+                | Operation::Status { socket, .. }
+                | Operation::Unregister { socket, .. } => socket
                     .clone()
                     .or(settings.socket.clone())
                     .unwrap_or_else(default_socket),
@@ -63,6 +75,21 @@ pub(super) fn run(cli: Cli) -> Result<()> {
                 "resident socket must be an absolute path without parent traversal"
             );
             match &cli.command {
+                Operation::Init {
+                    embeddings,
+                    local,
+                    no_follow,
+                    ..
+                } => {
+                    let embeddings = embeddings.map(|choice| matches!(choice, Embeddings::On));
+                    init(&cli, &settings, &socket, embeddings, *local, !*no_follow).await
+                }
+                Operation::Status { .. } => follow_status(&cli, &settings, &socket).await,
+                Operation::Unregister {
+                    delete_index,
+                    include_notes,
+                    ..
+                } => unregister(&cli, &settings, &socket, *delete_index, *include_notes).await,
                 Operation::Serve {
                     workspace_root,
                     refresh_seconds,
@@ -102,9 +129,87 @@ pub(super) fn run(cli: Cli) -> Result<()> {
                     Ok(())
                 }
                 Operation::Mcp { .. } => mcp(cli, settings, socket).await,
+                Operation::Notes { command } => {
+                    let method = match command {
+                        NotesCommand::Vacuum { action, .. } => {
+                            Method::NoteVacuum(match action {
+                                VacuumAction::Plan { force } => NoteVacuumArgs {
+                                    action: "plan".into(),
+                                    force: *force,
+                                    ..NoteVacuumArgs::default()
+                                },
+                                VacuumAction::Apply { force } => NoteVacuumArgs {
+                                    action: "apply".into(),
+                                    force: *force,
+                                    ..NoteVacuumArgs::default()
+                                },
+                                VacuumAction::Close {
+                                    batch,
+                                    execution,
+                                    reason,
+                                } => NoteVacuumArgs {
+                                    action: "close".into(),
+                                    batch: Some(batch.clone()),
+                                    execution: execution.clone(),
+                                    reason: reason.clone(),
+                                    ..NoteVacuumArgs::default()
+                                },
+                            })
+                        }
+                        NotesCommand::ReviewDigest { ack, .. } => {
+                            Method::ReviewDigest(ReviewDigestArgs { ack: ack.clone() })
+                        }
+                        _ => unreachable!(),
+                    };
+                    notes_call(&cli, &settings, &socket, method).await
+                }
                 _ => unreachable!(),
             }
         })
+}
+
+/// Send a notes maintenance method to the resident and print its page: the JSON result
+/// with `--json`, else the text. A refused call (`data.error`) exits nonzero.
+async fn notes_call(
+    cli: &Cli,
+    settings: &config::ResidentSettings,
+    socket: &Path,
+    method: Method,
+) -> Result<()> {
+    let page = call(
+        settings,
+        socket,
+        &Request {
+            version: VERSION,
+            selection: Selection {
+                workspace: cli.workspace.clone(),
+                cwd: Some(cli.cwd()?),
+            },
+            cursor: None,
+            method,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        ExchangeError::Absent => anyhow::anyhow!("agent-memory resident is not running"),
+        ExchangeError::Failed(error) => error,
+    })?;
+    let error = page
+        .data
+        .as_ref()
+        .and_then(|data| data.get("error"))
+        .map(ToString::to_string);
+    let mut out = io::stdout().lock();
+    if cli.json {
+        serde_json::to_writer_pretty(&mut out, &page.data.unwrap_or_default())?;
+        writeln!(out)?;
+    } else {
+        out.write_all(page.text.as_bytes())?;
+    }
+    if let Some(error) = error {
+        bail!("refused: {error}");
+    }
+    Ok(())
 }
 
 impl Cli {
@@ -117,7 +222,536 @@ impl Cli {
     }
 }
 
+/// Choose the root `init` works on: an explicit `--root`, else the nearest ancestor that
+/// already holds workspace state (readable or not), else the working directory.
+fn init_root(cli: &Cli) -> Result<PathBuf> {
+    let start = cli.cwd()?;
+    if cli.root.is_some() {
+        return Ok(start);
+    }
+    Ok(start
+        .ancestors()
+        .find(|dir| dir.join(config::DIR).symlink_metadata().is_ok())
+        .unwrap_or(&start)
+        .to_owned())
+}
+
+/// Call the resident after authenticating it; an unreachable shared runtime directory
+/// counts as an absent resident.
+async fn call(
+    settings: &config::ResidentSettings,
+    socket: &Path,
+    request: &Request,
+) -> std::result::Result<Page, ExchangeError> {
+    let owner = resident_uid(settings, socket).map_err(|error| {
+        if matches!(
+            error.downcast_ref::<ResidentError>(),
+            Some(ResidentError::Unavailable)
+        ) {
+            ExchangeError::Absent
+        } else {
+            ExchangeError::Failed(error)
+        }
+    })?;
+    agent_memory_mcp::exchange(socket, owner, request).await
+}
+
+/// Turn a registration failure into an actionable message naming the project paths.
+fn explain(error: ExchangeError, root: &Path, socket: &Path) -> anyhow::Error {
+    let state = root.join(config::DIR);
+    match error {
+        ExchangeError::Absent => anyhow::anyhow!(
+            "the agent-memory resident is not running at {}. Start the service, or run \
+             `agent-memory init --local` for a private workspace owned by you",
+            socket.display()
+        ),
+        ExchangeError::Failed(error) => match error.downcast_ref::<ResidentError>() {
+            Some(ResidentError::StateConflict) => anyhow::anyhow!(
+                "{} belongs to another user, so the memory service cannot use it. Remove it \
+                 (rm -rf '{}') and run `agent-memory init` again",
+                state.display(),
+                state.display()
+            ),
+            Some(ResidentError::ServiceAccess) => anyhow::anyhow!(
+                "the memory service user cannot create or read {}. Give the service's group \
+                 read, write and search access to {} (for example a shared group and mode \
+                 2775), then run `agent-memory init` again",
+                state.display(),
+                root.display()
+            ),
+            Some(ResidentError::RootDenied) => anyhow::anyhow!(
+                "{} is neither owned nor writable by you; ask its owner to run this command",
+                root.display()
+            ),
+            Some(ResidentError::RootOverlap) => anyhow::anyhow!(
+                "{} contains or lies inside a workspace the service already serves; run \
+                 `agent-memory init` in that workspace's root instead",
+                root.display()
+            ),
+            Some(ResidentError::NotRegistered) => {
+                anyhow::anyhow!("no registered workspace contains {}", root.display())
+            }
+            _ => error,
+        },
+    }
+}
+
+/// Register the project with the resident when it lies under a register root; otherwise
+/// create local state owned by the caller.
+async fn init(
+    cli: &Cli,
+    settings: &config::ResidentSettings,
+    socket: &Path,
+    embeddings: Option<bool>,
+    local: bool,
+    follow: bool,
+) -> Result<()> {
+    let root = init_root(cli)?;
+    if local || cli.index_dir.is_some() || settings.registration_prefix(&root).is_none() {
+        return local_init(cli, settings, &root, embeddings);
+    }
+    let request = Request {
+        version: VERSION,
+        selection: Selection::default(),
+        cursor: None,
+        method: Method::Register(RegisterArgs {
+            root: root.clone(),
+            name: cli.workspace.clone(),
+            embeddings,
+        }),
+    };
+    let page = call(settings, socket, &request)
+        .await
+        .map_err(|error| explain(error, &root, socket))?;
+    io::stdout().write_all(page.text.as_bytes())?;
+    // The caller, not the service, owns the checkouts' Git metadata.
+    #[cfg(feature = "source-git")]
+    {
+        let name = config::default_name(&root, cli.workspace.as_deref())
+            .unwrap_or_else(|_| "workspace".into());
+        let excluded = config::detect_members(&root, &name).and_then(|detected| {
+            agent_memory_source_git::ensure_git_exclusions(
+                &root,
+                detected.repos.iter().map(|repo| root.join(&repo.path)),
+            )
+        });
+        if let Err(error) = excluded {
+            eprintln!("could not add /.agent-memory/ to Git info/exclude: {error:#}");
+        }
+    }
+    if !follow || page.text.contains("already served from the service config") {
+        return Ok(());
+    }
+    let poller = Poller {
+        settings: settings.clone(),
+        socket: socket.to_owned(),
+        selection: Selection {
+            workspace: cli.workspace.clone(),
+            cwd: Some(root),
+        },
+    };
+    match follow_build(&poller).await? {
+        follow::Ended::Idle(page) => {
+            // Nothing was running: the project was registered and built before.
+            let snapshot = progress::Snapshot::find(&page).unwrap_or_default();
+            follow::conclude(&mut io::stdout().lock(), &page, &snapshot)
+        }
+        follow::Ended::Finished | follow::Ended::NotStarted => Ok(()),
+    }
+}
+
+/// Terminal facts for drawing: whether stdout is a terminal and its width in columns.
+fn display_options() -> follow::Options {
+    use std::io::IsTerminal;
+    let tty = io::stdout().is_terminal();
+    let columns = rustix::termios::tcgetwinsize(io::stdout())
+        .ok()
+        .map(|size| usize::from(size.ws_col))
+        .filter(|columns| *columns > 0)
+        .or_else(|| {
+            env::var("COLUMNS")
+                .ok()
+                .and_then(|columns| columns.parse().ok())
+        })
+        .unwrap_or(80);
+    follow::Options {
+        tty,
+        columns,
+        poll: Duration::from_millis(if tty { 250 } else { 1000 }),
+        plain_every: Duration::from_secs(15),
+        start_wait: Duration::from_secs(30),
+    }
+}
+
+/// Follow the build the poller's workspace is running, stopping on Ctrl-C without touching it.
+async fn follow_build(poller: &Poller) -> Result<follow::Ended> {
+    let mut out = io::stdout().lock();
+    follow::follow(&mut out, &display_options(), || poller.page(), async {
+        // If the signal handler cannot be installed, never interrupt.
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    })
+    .await
+}
+
+/// `status --follow`: follow a running build, or print the status page when none is running.
+async fn follow_status(
+    cli: &Cli,
+    settings: &config::ResidentSettings,
+    socket: &Path,
+) -> Result<()> {
+    let poller = Poller {
+        settings: settings.clone(),
+        socket: socket.to_owned(),
+        selection: Selection {
+            workspace: cli.workspace.clone(),
+            cwd: Some(cli.cwd()?),
+        },
+    };
+    match follow_build(&poller).await? {
+        follow::Ended::Idle(page) => {
+            io::stdout().write_all(progress::strip(&page).as_bytes())?;
+            Ok(())
+        }
+        follow::Ended::Finished | follow::Ended::NotStarted => Ok(()),
+    }
+}
+
+/// Create or revisit caller-owned workspace state and report what was found.
+fn local_init(
+    cli: &Cli,
+    settings: &config::ResidentSettings,
+    root: &Path,
+    embeddings: Option<bool>,
+) -> Result<()> {
+    let report = config::init(
+        Some(root),
+        cli.index_dir.as_deref(),
+        config::InitOptions {
+            name: cli.workspace.as_deref(),
+            embeddings,
+            exclude: true,
+        },
+    )?;
+    let mut out = io::stdout().lock();
+    writeln!(out, "Workspace config: {}", report.config.display())?;
+    out.write_all(describe_members(&report).as_bytes())?;
+    if report.embeddings == Some(false) || settings.bm25 {
+        writeln!(
+            out,
+            "Embeddings: off. Builds stay local (BM25 and graph only)."
+        )?;
+    } else if let Ok(embedding) = EmbeddingConfig::service_default(cli.service_config.as_deref()) {
+        writeln!(
+            out,
+            "Embeddings: on. `agent-memory build` sends redacted code, documentation and \
+             commit text to {} (model {}). Use `build --bm25` or `init --embeddings off` to \
+             keep the project local.",
+            embedding.provider.base_url, embedding.provider.model
+        )?;
+    }
+    if report.created || report.changed {
+        writeln!(out, "Next: run `agent-memory build`.")?;
+    }
+    Ok(())
+}
+
+/// Ask the resident to stop serving the registered project containing the root or cwd.
+async fn unregister(
+    cli: &Cli,
+    settings: &config::ResidentSettings,
+    socket: &Path,
+    delete_index: bool,
+    include_notes: bool,
+) -> Result<()> {
+    let root = cli.cwd()?;
+    let request = Request {
+        version: VERSION,
+        selection: Selection::default(),
+        cursor: None,
+        method: Method::Unregister(UnregisterArgs {
+            root: root.clone(),
+            delete_index,
+            include_notes,
+        }),
+    };
+    let page = call(settings, socket, &request)
+        .await
+        .map_err(|error| explain(error, &root, socket))?;
+    io::stdout().write_all(page.text.as_bytes())?;
+    Ok(())
+}
+
+/// Answer `search`, `show`, `trace` or `pack` through the resident, for a caller who cannot
+/// read the index. The text is the resident's (the MCP evidence format). `--bm25`,
+/// `--evidence` and the resident's embedding settings are the service's choice here.
+pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
+    use agent_memory_mcp::{Facet, PackArgs, SearchArgs, ShowArgs, TraceArgs};
+    let (method, cursor, all_pages) = match &cli.command {
+        Operation::Search {
+            query,
+            limit,
+            no_graph,
+            facets,
+            ..
+        } => (
+            Method::Search(SearchArgs {
+                query: query.clone().context("missing search query")?,
+                k: Some(*limit),
+                graph: Some(!*no_graph),
+                facets: (!facets.is_empty()).then(|| {
+                    facets
+                        .iter()
+                        .map(|query| Facet {
+                            query: query.clone(),
+                            repo: None,
+                            symbol: None,
+                        })
+                        .collect()
+                }),
+            }),
+            None,
+            false,
+        ),
+        Operation::Show {
+            reference,
+            query,
+            full,
+            range,
+        } => {
+            let reference = match range {
+                Some(range)
+                    if reference
+                        .rsplit(':')
+                        .next()
+                        .is_some_and(|tail| tail.contains('-')) =>
+                {
+                    bail!(
+                        "put the line range in either the reference or the range argument, not both ({range})"
+                    )
+                }
+                Some(range) => format!("{reference}:{range}"),
+                None => reference.clone(),
+            };
+            (
+                Method::Show(ShowArgs {
+                    reference,
+                    query: query.clone(),
+                    full: Some(*full),
+                    links: Some(true),
+                }),
+                None,
+                true,
+            )
+        }
+        Operation::Trace {
+            reference,
+            depth,
+            query,
+        } => (
+            Method::Trace(TraceArgs {
+                reference: reference.clone(),
+                depth: Some(*depth),
+                query: Some(query.clone()),
+            }),
+            None,
+            false,
+        ),
+        Operation::Pack {
+            refs,
+            query,
+            budget,
+            cursor,
+        } => (
+            Method::Pack(PackArgs {
+                refs: refs.clone(),
+                query: query.clone(),
+                budget: Some(u64::from(*budget)),
+                seen: None,
+            }),
+            cursor.clone(),
+            false,
+        ),
+        _ => bail!("this command cannot run through the resident"),
+    };
+    let settings = config::resident_settings(cli.service_config.as_deref())?;
+    let socket = settings.socket.clone().unwrap_or_else(default_socket);
+    ensure!(
+        socket.is_absolute() && !socket.components().any(|part| part == Component::ParentDir),
+        "resident socket must be an absolute path without parent traversal"
+    );
+    let selection = Selection {
+        workspace: cli.workspace.clone(),
+        cwd: Some(cli.cwd()?),
+    };
+    let root = cli.cwd()?;
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut cursor = cursor;
+            for _ in 0..50 {
+                let request = Request {
+                    version: VERSION,
+                    selection: selection.clone(),
+                    cursor: cursor.take(),
+                    method: method.clone(),
+                };
+                let page = call(&settings, &socket, &request).await.map_err(
+                    |error| match error {
+                        ExchangeError::Absent => anyhow::anyhow!(
+                            "the project's index is private to the memory service and no resident \
+                             answers at {}. Start the service, or run this as the service user",
+                            socket.display()
+                        ),
+                        other => explain(other, &root, &socket),
+                    },
+                )?;
+                out.write_all(page.text.as_bytes())?;
+                match page.cursor {
+                    Some(next) if all_pages => cursor = Some(next),
+                    Some(next) => {
+                        writeln!(out, "\nNext cursor {next}")?;
+                        return Ok(());
+                    }
+                    None => return Ok(()),
+                }
+            }
+            Ok(())
+        })
+}
+
+/// Read the brief from the resident for a project whose notes are private to the service.
+/// `None` means the resident does not serve the directory (no workspace to brief).
+pub(super) fn brief(
+    select: &crate::brief::Select,
+    cwd: &Path,
+    args: &agent_memory_mcp::BriefArgs,
+) -> Result<Option<Page>> {
+    let settings = config::resident_settings(select.service_config.as_deref())?;
+    let socket = settings.socket.clone().unwrap_or_else(default_socket);
+    ensure!(
+        socket.is_absolute() && !socket.components().any(|part| part == Component::ParentDir),
+        "resident socket must be an absolute path without parent traversal"
+    );
+    let request = Request {
+        version: VERSION,
+        selection: Selection {
+            workspace: select.workspace.clone(),
+            cwd: Some(cwd.to_path_buf()),
+        },
+        cursor: None,
+        method: Method::Brief(args.clone()),
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            match call(&settings, &socket, &request).await {
+                Ok(page) => Ok(Some(page)),
+                Err(ExchangeError::Failed(error))
+                    if matches!(
+                        error.downcast_ref::<ResidentError>(),
+                        Some(
+                            ResidentError::Workspace
+                                | ResidentError::Cwd
+                                | ResidentError::Selection
+                        )
+                    ) =>
+                {
+                    Ok(None)
+                }
+                Err(ExchangeError::Absent) => anyhow::bail!(
+                    "the project's notes are private to the memory service and no resident \
+                     answers at {}. Start the service, or run this as the service user",
+                    socket.display()
+                ),
+                Err(other) => Err(explain(other, cwd, &socket)),
+            }
+        })
+}
+
+/// Reads a workspace's status page from the resident.
+struct Poller {
+    settings: config::ResidentSettings,
+    socket: PathBuf,
+    selection: Selection,
+}
+
+impl Poller {
+    /// The full status page, following continuation cursors. `None` means no resident is
+    /// reachable or it does not serve this workspace.
+    async fn page(&self) -> Result<Option<String>> {
+        let mut text = String::new();
+        let mut cursor = None;
+        loop {
+            let request = Request {
+                version: VERSION,
+                selection: self.selection.clone(),
+                cursor: cursor.take(),
+                method: Method::Status,
+            };
+            match call(&self.settings, &self.socket, &request).await {
+                Ok(page) => {
+                    text.push_str(&page.text);
+                    match page.cursor {
+                        Some(next) => cursor = Some(next),
+                        None => return Ok(Some(text)),
+                    }
+                }
+                Err(ExchangeError::Absent) => return Ok(None),
+                Err(ExchangeError::Failed(error))
+                    if matches!(
+                        error.downcast_ref::<ResidentError>(),
+                        Some(
+                            ResidentError::Workspace
+                                | ResidentError::Cwd
+                                | ResidentError::Selection
+                                | ResidentError::Unavailable
+                        )
+                    ) =>
+                {
+                    return Ok(None);
+                }
+                Err(ExchangeError::Failed(error)) => return Err(error),
+            }
+        }
+    }
+}
+
+/// Read the status page for the selected workspace from the resident. `None` means no
+/// resident is reachable or it does not serve this workspace.
+pub(super) fn status(cli: &Cli) -> Result<Option<String>> {
+    let settings = config::resident_settings(cli.service_config.as_deref())?;
+    let socket = match &cli.command {
+        Operation::Status {
+            socket: Some(socket),
+            ..
+        } => socket.clone(),
+        _ => settings.socket.clone().unwrap_or_else(default_socket),
+    };
+    if !socket.is_absolute() || socket.components().any(|part| part == Component::ParentDir) {
+        return Ok(None);
+    }
+    let poller = Poller {
+        settings,
+        socket,
+        selection: Selection {
+            workspace: cli.workspace.clone(),
+            cwd: Some(cli.cwd()?),
+        },
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(poller.page())
+}
+
 fn default_socket() -> PathBuf {
+    if config::hermetic() {
+        return PathBuf::from("/nonexistent/agent-memory-hermetic/memory.sock");
+    }
     env::var_os("XDG_RUNTIME_DIR")
         .map_or_else(
             || {
@@ -137,9 +771,25 @@ struct Target {
     workspace: Workspace,
     service_config: Option<PathBuf>,
     bm25: bool,
+    /// Seconds between fetches of the members' remote bases; zero disables fetching.
+    fetch_seconds: u64,
 }
 
 impl Target {
+    /// Serve one workspace; it stays lexical when the service or the workspace opts out.
+    fn new(
+        workspace: Workspace,
+        settings: &config::ResidentSettings,
+        service_config: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            bm25: settings.bm25 || !workspace.embeddings,
+            fetch_seconds: workspace.fetch_seconds.unwrap_or(settings.fetch_seconds),
+            workspace,
+            service_config,
+        }
+    }
+
     /// Resolve credentials at the workspace boundary and keep them inside the redactor.
     fn context(&self, refresh: bool) -> Result<(EmbeddingConfig, Redactor)> {
         let embedding = EmbeddingConfig::resolve(&self.workspace, self.service_config.as_deref())?;
@@ -209,14 +859,14 @@ fn select<T>(entries: &[T], choice: &Selection, target: impl Fn(&T) -> &Target) 
         return entries
             .iter()
             .position(|entry| target(entry).workspace.name == *name)
-            .context("unknown workspace");
+            .context(ResidentError::Workspace);
     }
     let cwd = choice
         .cwd
         .as_ref()
         .map(|path| -> Result<_> {
-            ensure!(path.is_absolute(), "caller cwd must be absolute");
-            Ok(path.canonicalize()?)
+            ensure!(path.is_absolute(), ResidentError::Cwd);
+            path.canonicalize().context(ResidentError::Cwd)
         })
         .transpose()?;
     if let Some(cwd) = cwd {
@@ -229,13 +879,15 @@ fn select<T>(entries: &[T], choice: &Selection, target: impl Fn(&T) -> &Target) 
             })
             .max()
             .map(|(_, i)| i)
-            .context("cwd is outside the configured workspaces")
+            .context(ResidentError::Cwd)
     } else {
-        ensure!(entries.len() == 1, "choose a workspace or provide a cwd");
+        ensure!(entries.len() == 1, ResidentError::Selection);
         Ok(0)
     }
 }
 
+/// Load the statically configured workspaces; a private resident without any configured
+/// root or registration prefix serves the workspace around its working directory.
 fn targets(
     cli: &Cli,
     settings: &config::ResidentSettings,
@@ -245,7 +897,9 @@ fn targets(
     if settings.socket_gid.is_none()
         && (cli.root.is_some()
             || cli.index_dir.is_some()
-            || (settings.workspaces.is_empty() && extra.is_empty()))
+            || (settings.workspaces.is_empty()
+                && extra.is_empty()
+                && settings.register_roots.is_empty()))
     {
         list.push(config::discover(
             cli.root.as_deref(),
@@ -270,19 +924,86 @@ fn targets(
     }
     Ok(list
         .into_iter()
-        .map(|workspace| {
-            Arc::new(Target {
-                workspace,
-                service_config: cli.service_config.clone(),
-                bm25: settings.bm25,
-            })
-        })
+        .map(|workspace| Arc::new(Target::new(workspace, settings, cli.service_config.clone())))
         .collect())
+}
+
+/// Load persisted registrations that are still under a register root and not already
+/// served. A registration that cannot be loaded is logged and kept for a later restart.
+fn registered_targets(
+    settings: &config::ResidentSettings,
+    service_config: Option<&Path>,
+    records: &[Registration],
+    served: &[Arc<Target>],
+) -> Vec<Arc<Target>> {
+    let mut list: Vec<Arc<Target>> = Vec::new();
+    for record in records {
+        let root = &record.root;
+        if settings.registration_prefix(root).is_none() {
+            eprintln!(
+                "registered workspace {} is outside service.register_roots; not served",
+                root.display()
+            );
+            continue;
+        }
+        let loaded = config::discover(Some(root), None, None).and_then(|workspace| {
+            ensure!(
+                workspace.root == *root,
+                "registered root has no workspace state"
+            );
+            Ok(workspace)
+        });
+        let workspace = match loaded {
+            Ok(workspace) => workspace,
+            Err(error) => {
+                eprintln!(
+                    "registered workspace {} unavailable: {error:#}",
+                    root.display()
+                );
+                continue;
+            }
+        };
+        let taken = served.iter().chain(&list).any(|target| {
+            target.workspace.root == workspace.root || target.workspace.name == workspace.name
+        });
+        if taken {
+            eprintln!(
+                "registered workspace {} duplicates a served root or name; not served",
+                root.display()
+            );
+            continue;
+        }
+        list.push(Arc::new(Target::new(
+            workspace,
+            settings,
+            service_config.map(Path::to_owned),
+        )));
+    }
+    list
 }
 
 async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> Result<()> {
     let cwd = cli.cwd()?;
-    let configured = cli.root.is_some() || !settings.workspaces.is_empty();
+    let structured = matches!(
+        cli.command,
+        Operation::Mcp {
+            structured: true,
+            ..
+        }
+    );
+    let profile = match &cli.command {
+        Operation::Mcp {
+            notes_profile: NotesProfile::Vacuum,
+            batch: Some(batch),
+            ..
+        } => Profile::Vacuum {
+            batch: batch.clone(),
+        },
+        _ => Profile::Default,
+    };
+    let configured = cli.root.is_some()
+        || !settings.workspaces.is_empty()
+        || !settings.register_roots.is_empty();
     // Discovery waits until fallback, so an MCP client can ask the resident for a
     // named workspace even when its startup cwd has no project.
     let cli = Arc::new(cli);
@@ -296,71 +1017,225 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
             if request.selection.workspace.is_none() {
                 request.selection.workspace.clone_from(&cli.workspace);
             }
-            let owner = resident_uid(&settings, &socket)?;
-            match agent_memory_mcp::exchange(&socket, owner, &request).await {
-                Ok(page) => Ok(page),
-                Err(ExchangeError::Failed(error)) => Err(error),
-                Err(ExchangeError::Absent) if rustix::process::geteuid().as_raw() != owner => {
-                    Err(ResidentError::Unavailable.into())
-                }
-                Err(ExchangeError::Absent) => {
-                    let permit = capacity
-                        .try_acquire_owned()
-                        .context("read workers are busy")?;
-                    tokio::task::spawn_blocking(move || {
-                        let _permit = permit;
-                        let target = if configured {
-                            let entries = targets(&cli, &settings, &[])?;
-                            let i = select(&entries, &request.selection, |entry| entry)?;
-                            Arc::clone(&entries[i])
-                        } else {
-                            let workspace = config::discover(
-                                request.selection.cwd.as_deref(),
-                                None,
-                                request.selection.workspace.as_deref(),
-                            )?;
-                            Arc::new(Target {
-                                workspace,
-                                service_config: cli.service_config.clone(),
-                                bm25: settings.bm25,
-                            })
-                        };
-                        let (embedding, redactor) = target.context(false)?;
-                        let conn = store::readable(&target.workspace.db)?;
-                        let tx = conn.unchecked_transaction()?;
-                        let client =
-                            registry::embedder(&embedding.provider, &redactor, target.bm25);
-                        let mut search = None;
-                        render(
-                            &target,
-                            &tx,
-                            &redactor,
-                            ReadInputs {
-                                client: client.as_deref(),
-                                cache: None,
-                                blobs: &mut crate::SourceCache::default(),
-                            },
-                            &mut search,
-                            request,
-                            "in-process read-only",
-                        )
-                    })
-                    .await?
+            let status = matches!(request.method, Method::Status);
+            let page = async move {
+                let owner = resident_uid(&settings, &socket)?;
+                match agent_memory_mcp::exchange(&socket, owner, &request).await {
+                    Ok(page) => Ok(page),
+                    Err(ExchangeError::Failed(error)) => Err(error),
+                    Err(ExchangeError::Absent) if rustix::process::geteuid().as_raw() != owner => {
+                        Err(ResidentError::Unavailable.into())
+                    }
+                    // Note writes need the resident's projection lane and the owner's state.
+                    Err(ExchangeError::Absent) if request.method.writes_notes() => {
+                        Err(ResidentError::NotesUnavailable.into())
+                    }
+                    Err(ExchangeError::Absent) => {
+                        let permit = capacity.try_acquire_owned().context(ResidentError::Busy)?;
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            let target = if configured {
+                                let mut entries = targets(&cli, &settings, &[])?;
+                                if let Ok(dir) = settings.state_dir() {
+                                    let owner = rustix::process::geteuid().as_raw();
+                                    let records =
+                                        Registry::new(dir, owner).load().unwrap_or_default();
+                                    let extra = registered_targets(
+                                        &settings,
+                                        cli.service_config.as_deref(),
+                                        &records,
+                                        &entries,
+                                    );
+                                    entries.extend(extra);
+                                }
+                                let i = select(&entries, &request.selection, |entry| entry)?;
+                                Arc::clone(&entries[i])
+                            } else {
+                                let workspace = config::discover(
+                                    request.selection.cwd.as_deref(),
+                                    None,
+                                    request.selection.workspace.as_deref(),
+                                )
+                                .context(ResidentError::Selection)?;
+                                Arc::new(Target::new(
+                                    workspace,
+                                    &settings,
+                                    cli.service_config.clone(),
+                                ))
+                            };
+                            let (embedding, redactor) = target.context(false)?;
+                            let conn = store::readable(&target.workspace.db)
+                                .context(ResidentError::NotReady)?;
+                            let tx = conn.unchecked_transaction()?;
+                            let client =
+                                registry::embedder(&embedding.provider, &redactor, target.bm25);
+                            let mut search = None;
+                            let notes = agent_memory_core::notes::open_readable(
+                                &agent_memory_core::notes::path_for(&target.workspace.db),
+                            )
+                            .ok()
+                            .flatten();
+                            render(
+                                &target,
+                                &tx,
+                                &redactor,
+                                ReadInputs {
+                                    client: client.as_deref(),
+                                    cache: None,
+                                    blobs: &mut crate::SourceCache::default(),
+                                    notes: notes.as_ref(),
+                                },
+                                &mut search,
+                                request,
+                                "in-process read-only",
+                            )
+                        })
+                        .await?
+                    }
                 }
             }
+            .await?;
+            Ok(if status {
+                crate::human::status_reply(page)
+            } else {
+                page
+            })
         })
     });
-    agent_memory_mcp::serve(backend, cwd).await
+    let categories = agent_memory_core::notes::CATEGORIES
+        .iter()
+        .map(|category| category.name.to_owned())
+        .collect();
+    agent_memory_mcp::serve_with_profile(backend, cwd, categories, profile, structured).await
 }
 
 type Reply = oneshot::Sender<Result<Page>>;
 type Job = (Request, Reply);
 
+/// The latest refresh outcome and any running build, shared by a workspace's workers.
+struct WorkspaceState {
+    last: Mutex<String>,
+    build: build::Progress,
+    /// Refresh outcomes recorded, successes and failures, since the workspace was served.
+    settled: AtomicU64,
+    /// Whether the latest outcome was a failure.
+    failed: AtomicBool,
+    /// Last fetch result per remote-based member.
+    fetches: Mutex<fetch::FetchBoard>,
+    /// Wakes the refresh worker for an ordinary stamp-checked refresh after a fetch moved refs.
+    wake: tokio::sync::Notify,
+}
+
+impl WorkspaceState {
+    fn new(target: &Target) -> Self {
+        Self::with_board(fetch::FetchBoard::new(target))
+    }
+
+    /// A state with the given fetch board.
+    fn with_board(board: fetch::FetchBoard) -> Self {
+        Self {
+            last: Mutex::new("awaiting source check".into()),
+            build: build::Progress::default(),
+            settled: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
+            fetches: Mutex::new(board),
+            wake: tokio::sync::Notify::new(),
+        }
+    }
+
+    /// Record one member's fetch result and return the previous one.
+    fn record_fetch(&self, name: &str, outcome: fetch::Outcome) -> Option<fetch::Outcome> {
+        self.fetches.lock().ok()?.record(name, outcome)
+    }
+
+    /// The service line with the per-member fetch lines that follow it.
+    fn report(&self) -> String {
+        let mut text = self.describe_with_progress();
+        if let Ok(board) = self.fetches.lock() {
+            for line in board.describe() {
+                text.push('\n');
+                text.push_str(&line);
+            }
+        }
+        text
+    }
+
+    /// Record the outcome of the latest refresh.
+    fn set(&self, text: String) {
+        self.record(text, false);
+    }
+
+    /// Record a refresh that failed. The text is already redacted and bounded.
+    fn fail(&self, text: String) {
+        self.record(text, true);
+    }
+
+    fn record(&self, text: String, failed: bool) {
+        if let Ok(mut last) = self.last.lock() {
+            *last = text;
+        }
+        self.failed.store(failed, Ordering::Release);
+        self.settled.fetch_add(1, Ordering::Release);
+    }
+
+    fn last(&self) -> String {
+        self.last
+            .lock()
+            .map(|last| last.clone())
+            .unwrap_or_default()
+    }
+
+    /// One status line: the running build's phase and counts, then the last outcome.
+    fn describe(&self) -> String {
+        let last = self.last();
+        match self.build.describe() {
+            Some(running) => format!("building: {running}; last result: {last}"),
+            None => last,
+        }
+    }
+
+    /// The structured progress reading, including the latest outcome.
+    fn snapshot(&self) -> progress::Snapshot {
+        // Read the outcome first: a build that settles between the reads then shows as
+        // still running, never as finished without its outcome.
+        let settled = self.settled.load(Ordering::Acquire);
+        let failed = self.failed.load(Ordering::Acquire);
+        let last = self.last();
+        progress::Snapshot {
+            settled,
+            failed,
+            last,
+            ..self.build.snapshot()
+        }
+    }
+
+    /// The text after "Service " on a status page: the 0.7.0 line, then the structured
+    /// `Progress {json}` line the CLI follows.
+    fn describe_with_progress(&self) -> String {
+        format!("{}\n{}", self.describe(), self.snapshot().line())
+    }
+
+    /// True while a build is running.
+    fn building(&self) -> bool {
+        self.build.describe().is_some()
+    }
+}
+
+/// One served workspace: its read lanes, refresh trigger and shared status.
 struct Resident {
     target: Arc<Target>,
     readers: [mpsc::Sender<Job>; READERS],
     next_reader: AtomicUsize,
     refresh: mpsc::Sender<()>,
+    /// Wakes the refresh worker to project notes written since its last pass.
+    project: mpsc::Sender<()>,
+    /// The single writer of this workspace's notes store.
+    notes: Arc<crate::notes::Writer>,
+    state: Arc<WorkspaceState>,
+    /// Set before an unregistered entry is dropped so its workers' exit is expected.
+    retired: Arc<AtomicBool>,
+    /// Resolves once the refresh worker, and so any running build, has stopped.
+    stopped: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
 impl Resident {
@@ -378,6 +1253,7 @@ impl Resident {
             return Ok(Page {
                 text: format!("{message} for {}", self.target.workspace.name),
                 cursor: None,
+                data: None,
             });
         }
         let (reply, result) = oneshot::channel();
@@ -389,8 +1265,206 @@ impl Resident {
                 Err(error) => job = error.into_inner(),
             }
         }
-        bail!("read workers are busy")
+        Err(ResidentError::Busy.into())
     }
+
+    /// Answer a note method on the blocking pool. Writes go to `notes.sqlite` only, so they
+    /// never wait for a running build; the projection lane is woken afterwards.
+    async fn notes(&self, request: Request, uid: u32, owner: u32) -> Result<Page> {
+        let writes = request.method.writes_notes();
+        let target = Arc::clone(&self.target);
+        let writer = Arc::clone(&self.notes);
+        let page =
+            tokio::task::spawn_blocking(move || note_method(&target, &writer, request, uid, owner))
+                .await??;
+        if writes
+            && page
+                .data
+                .as_ref()
+                .is_some_and(|data| data.get("error").is_none())
+        {
+            let _ = self.project.try_send(());
+        }
+        Ok(page)
+    }
+
+    /// Stop serving: mark worker exits as expected and hand back the stop signal.
+    fn retire(&self) -> Option<oneshot::Receiver<()>> {
+        self.retired.store(true, Ordering::Relaxed);
+        self.stopped.lock().ok()?.take()
+    }
+}
+
+/// The workspaces currently served. Registration adds and removes entries at run time.
+#[derive(Default)]
+struct Served(RwLock<Vec<Arc<Resident>>>);
+
+impl Served {
+    /// Resolve a request's selection against the current entries.
+    fn select(&self, selection: &Selection) -> Result<Arc<Resident>> {
+        let entries = self
+            .0
+            .read()
+            .map_err(|_| anyhow::anyhow!("served workspace list poisoned"))?;
+        let index = select(&entries, selection, |entry| &entry.target)?;
+        Ok(Arc::clone(&entries[index]))
+    }
+
+    /// The brief of a directory above the served workspaces: counts lines for the workspaces
+    /// under it. `None` when a workspace was named, a workspace contains the directory, or none
+    /// lies below it.
+    async fn overview(&self, selection: &Selection) -> Result<Option<Page>> {
+        let Some(cwd) = selection
+            .cwd
+            .as_ref()
+            .filter(|path| selection.workspace.is_none() && path.is_absolute())
+            .and_then(|path| path.canonicalize().ok())
+        else {
+            return Ok(None);
+        };
+        let entries = self.snapshot();
+        if entries
+            .iter()
+            .any(|entry| entry.target.workspace.selection_depth(&cwd).is_some())
+        {
+            return Ok(None);
+        }
+        let mut below: Vec<Arc<Target>> = entries
+            .iter()
+            .filter(|entry| {
+                entry
+                    .target
+                    .workspace
+                    .root
+                    .canonicalize()
+                    .is_ok_and(|root| root.starts_with(&cwd))
+            })
+            .map(|entry| Arc::clone(&entry.target))
+            .collect();
+        if below.is_empty() {
+            return Ok(None);
+        }
+        below.sort_by(|a, b| a.workspace.name.cmp(&b.workspace.name));
+        let page = tokio::task::spawn_blocking(move || {
+            let mut enabled = Vec::new();
+            for target in &below {
+                let limits =
+                    config::notes_limits(&target.workspace, target.service_config.as_deref())?;
+                enabled.push((&target.workspace, limits.enabled));
+            }
+            crate::notes::overview_method(&enabled)
+        })
+        .await??;
+        Ok(Some(page))
+    }
+
+    /// Clone the current entries without holding the lock.
+    fn snapshot(&self) -> Vec<Arc<Resident>> {
+        self.0
+            .read()
+            .map(|entries| entries.clone())
+            .unwrap_or_default()
+    }
+
+    /// Insert an entry, retiring any entry for the same root and returning its stop signal.
+    fn insert(&self, entry: Arc<Resident>) -> Option<oneshot::Receiver<()>> {
+        let mut entries = self.0.write().ok()?;
+        let mut previous = None;
+        entries.retain(|old| {
+            if old.target.workspace.root == entry.target.workspace.root {
+                previous = old.retire();
+                false
+            } else {
+                true
+            }
+        });
+        entries.push(entry);
+        previous
+    }
+
+    /// Remove and retire the entry for a root, returning it.
+    fn remove(&self, root: &Path) -> Option<Arc<Resident>> {
+        let mut entries = self.0.write().ok()?;
+        let at = entries
+            .iter()
+            .position(|entry| entry.target.workspace.root == root)?;
+        Some(entries.remove(at))
+    }
+}
+
+/// Worker tasks report whether they stopped because their workspace was unregistered.
+type Workers = JoinSet<bool>;
+
+/// Start a workspace's readers and refresh worker. `after` delays the first refresh until a
+/// replaced entry's build has stopped, so two builds never write one index at once.
+fn spawn_resident(
+    target: Arc<Target>,
+    seconds: u64,
+    after: Option<oneshot::Receiver<()>>,
+    workers: &mut Workers,
+    side: &mut JoinSet<()>,
+) -> Arc<Resident> {
+    if !target.bm25 {
+        let warm = Arc::clone(&target);
+        side.spawn_blocking(move || warm_provider(&warm));
+    }
+    let state = Arc::new(WorkspaceState::new(&target));
+    let retired = Arc::new(AtomicBool::new(false));
+    let pages = Arc::new(ResponseCache::default());
+    let readers = std::array::from_fn(|_| {
+        let (send, mut recv) = mpsc::channel(8);
+        let current = Arc::clone(&target);
+        let state = Arc::clone(&state);
+        let pages = Arc::clone(&pages);
+        let retired = Arc::clone(&retired);
+        workers.spawn_blocking(move || {
+            read_worker(&current, &mut recv, &state, &pages);
+            retired.load(Ordering::Relaxed)
+        });
+        send
+    });
+    let (refresh, signals) = mpsc::channel(1);
+    let (project, projections) = mpsc::channel(1);
+    let (done, stopped) = oneshot::channel::<()>();
+    let worker_state = Arc::clone(&state);
+    let worker_retired = Arc::clone(&retired);
+    let worker_target = Arc::clone(&target);
+    workers.spawn(async move {
+        if let Some(previous) = after {
+            let _ = previous.await;
+        }
+        // The fetch loop never ends on its own; it stops with the refresh worker.
+        tokio::select! {
+            () = refresh_worker(
+                Arc::clone(&worker_target),
+                seconds,
+                signals,
+                projections,
+                Arc::clone(&worker_state),
+            ) => {}
+            () = fetch::fetch_worker(worker_target, worker_state) => {}
+        }
+        drop(done);
+        worker_retired.load(Ordering::Relaxed)
+    });
+    Arc::new(Resident {
+        target,
+        readers,
+        next_reader: AtomicUsize::new(0),
+        refresh,
+        project,
+        notes: Arc::default(),
+        state,
+        retired,
+        stopped: Mutex::new(Some(stopped)),
+    })
+}
+
+/// True when the workspace index holds a completed build.
+fn has_build(target: &Target) -> bool {
+    store::readable(&target.workspace.db)
+        .and_then(|conn| store::meta(&conn, "last_build"))
+        .is_ok_and(|report| report.is_some())
 }
 
 type PageKey = ([u8; 32], [u8; 32]);
@@ -428,14 +1502,17 @@ impl ResponseCache {
     }
 }
 
+/// Answer read requests from one SQLite connection per job batch. Before the first
+/// completed build only status answers, with build progress; other reads fail with an
+/// index-building or not-ready error.
 fn read_worker(
     target: &Target,
     jobs: &mut mpsc::Receiver<Job>,
-    refresh: &watch::Receiver<String>,
+    refresh: &WorkspaceState,
     pages: &ResponseCache,
 ) {
     while let Some((request, reply)) = jobs.blocking_recv() {
-        let ready = (|| {
+        let ready = (|| -> Result<_> {
             Ok((
                 store::readable(&target.workspace.db)?,
                 target.context(false)?,
@@ -443,8 +1520,18 @@ fn read_worker(
         })();
         let (conn, (embedding, redactor)) = match ready {
             Ok(ready) => ready,
+            // Before the first build only status can answer, with the build's progress.
+            Err(_) if matches!(request.method, Method::Status) => {
+                let _ = reply.send(unbuilt_status(target, refresh));
+                continue;
+            }
             Err(error) => {
-                let _ = reply.send(Err(error));
+                let code = if refresh.building() {
+                    ResidentError::Building
+                } else {
+                    ResidentError::NotReady
+                };
+                let _ = reply.send(Err(error.context(code)));
                 continue;
             }
         };
@@ -456,12 +1543,14 @@ fn read_worker(
         });
         let mut search = None;
         let mut blobs = crate::SourceCache::default();
+        let notes_path = agent_memory_core::notes::path_for(&target.workspace.db);
+        let mut notes = None;
         let mut version = None;
         let mut generation = [0; 32];
         let mut job = Some((request, reply));
         while let Some((request, reply)) = job.take() {
             if !reply.is_closed() {
-                let state = refresh.borrow().clone();
+                let state = refresh.report();
                 let page = (|| {
                     let tx = conn.unchecked_transaction()?;
                     // Reading the publication identity pins the SQLite snapshot used below.
@@ -472,6 +1561,14 @@ fn read_worker(
                         )?
                         .query_row([], |row| row.get::<_, String>(0))
                         .optional()?;
+                    // A schema without any published build, e.g. after a failed first build.
+                    if version_key.is_none() && !matches!(request.method, Method::Status) {
+                        bail!(if refresh.building() {
+                            ResidentError::Building
+                        } else {
+                            ResidentError::NotReady
+                        });
+                    }
                     let key_generation =
                         Sha256::digest(version_key.as_deref().unwrap_or("").as_bytes()).into();
                     let current =
@@ -484,7 +1581,24 @@ fn read_worker(
                         version = Some(current);
                         generation = key_generation;
                     }
-                    let key = page_key(&request)?;
+                    // The notes store appears with the first note; open it lazily.
+                    if notes.is_none() {
+                        notes = agent_memory_core::notes::open_readable(&notes_path)
+                            .ok()
+                            .flatten();
+                    }
+                    let stamp = notes
+                        .as_ref()
+                        .map(agent_memory_core::notes::read::stamp)
+                        .transpose()?
+                        .unwrap_or(0);
+                    // Fresh-lane results and note pages change with every note mutation.
+                    let key = page_key(&request)?.map(|key| -> [u8; 32] {
+                        let mut hasher = Sha256::new();
+                        hasher.update(key);
+                        hasher.update(stamp.to_le_bytes());
+                        hasher.finalize().into()
+                    });
                     if let Some(key) = key
                         && let Some(page) = pages.get(generation, key)
                     {
@@ -499,6 +1613,7 @@ fn read_worker(
                             client: client.as_deref(),
                             cache: cache.as_ref(),
                             blobs: &mut blobs,
+                            notes: notes.as_ref(),
                         },
                         &mut search,
                         request,
@@ -519,11 +1634,28 @@ fn read_worker(
     }
 }
 
+/// Status page for a workspace whose index has no completed build yet.
+fn unbuilt_status(target: &Target, state: &WorkspaceState) -> Result<Page> {
+    let service = state.report();
+    let mut page = paginate(
+        format!(
+            "Workspace {}\nService {}\nNo completed build yet.\n",
+            target.workspace.name, service
+        ),
+        None,
+    )?;
+    page.data = Some(serde_json::json!({"workspace": target.workspace.name, "service": service}));
+    Ok(page)
+}
+
+/// Refresh on each queued signal and every `seconds`, recording outcomes and progress in
+/// `status`. Returns once the workspace's refresh sender is dropped.
 async fn refresh_worker(
     target: Arc<Target>,
     seconds: u64,
     mut signals: mpsc::Receiver<()>,
-    status: watch::Sender<String>,
+    mut projections: mpsc::Receiver<()>,
+    status: Arc<WorkspaceState>,
 ) {
     let mut timer = tokio::time::interval(Duration::from_secs(seconds));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -533,14 +1665,66 @@ async fn refresh_worker(
             biased;
             message = signals.recv() => {
                 if message.is_none() { break; }
-                true
+                Some(true)
             },
-            _ = timer.tick() => false,
+            message = projections.recv() => {
+                if message.is_none() { break; }
+                None
+            },
+            () = status.wake.notified() => Some(false),
+            _ = timer.tick() => Some(false),
         };
+        if let Some(forced) = forced {
+            build_pass(&target, forced, &status).await;
+        }
+        // Notes written since the last pass, including during a build, are projected in
+        // one short index transaction.
         let current = Arc::clone(&target);
-        match tokio::task::spawn_blocking(move || refresh(&current, forced)).await {
+        match tokio::task::spawn_blocking(move || project_notes(&current)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => eprintln!(
+                "workspace {} note projection failed: {error:#}",
+                target.workspace.name
+            ),
+            Err(error) => eprintln!(
+                "workspace {} note projection stopped: {error}",
+                target.workspace.name
+            ),
+        }
+    }
+}
+
+/// Project dirty notes into a built index. Before the first build the build projects them.
+fn project_notes(target: &Target) -> Result<()> {
+    use agent_memory_core::notes;
+    let path = notes::path_for(&target.workspace.db);
+    if !path.exists() || !has_build(target) {
+        return Ok(());
+    }
+    let notes_conn = notes::open_writable(&path)?;
+    let dirty: bool = notes_conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM notes WHERE projected_seq<seq)",
+        [],
+        |row| row.get(0),
+    )?;
+    if !dirty {
+        return Ok(());
+    }
+    let (embedding, redactor) = target.context(false)?;
+    let client = registry::embedder(&embedding.provider, &redactor, target.bm25);
+    let mut index = store::writable(&target.workspace.db)?;
+    notes::project::fast_path(&mut index, &notes_conn, client.as_deref())?;
+    Ok(())
+}
+
+/// One source check or forced build, recording its outcome in `status`.
+async fn build_pass(target: &Arc<Target>, forced: bool, status: &Arc<WorkspaceState>) {
+    {
+        let current = Arc::clone(target);
+        let state = Arc::clone(status);
+        match tokio::task::spawn_blocking(move || refresh(&current, forced, &state.build)).await {
             Ok(Ok(Some(message))) => {
-                status.send_replace(message);
+                status.set(message);
             }
             Ok(Ok(None)) => {}
             Ok(Err(error)) => {
@@ -548,24 +1732,66 @@ async fn refresh_worker(
                     "workspace {} refresh failed: {error:#}",
                     target.workspace.name
                 );
-                status.send_replace("refresh failed, previous committed index retained".into());
+                status.fail(failure(target, &error));
             }
             Err(error) => {
                 eprintln!(
                     "workspace {} refresh worker stopped: {error}",
                     target.workspace.name
                 );
-                status.send_replace("refresh worker failed".into());
+                status.fail("refresh worker failed".into());
             }
         }
     }
 }
 
-/// Compare fetch-free source stamps before any paid embedding probe.
-fn refresh(target: &Target, forced: bool) -> Result<Option<String>> {
-    let (embedding, redactor) = target.context(true)?;
+/// Describe a failed refresh for status pages, redacted and bounded.
+fn failure(target: &Target, error: &anyhow::Error) -> String {
+    let prefix = if has_build(target) {
+        "refresh failed, previous committed index retained"
+    } else {
+        "first build failed, retrying at the next source check"
+    };
+    let detail = target
+        .context(false)
+        .map(|(_, redactor)| redactor.text(&format!("{error:#}")))
+        .unwrap_or_default();
+    let detail = agent_memory_core::chunk::prefix(detail.trim(), 300);
+    if detail.is_empty() {
+        prefix.to_owned()
+    } else {
+        format!("{prefix}: {detail}")
+    }
+}
+
+/// Marks a build finished however it ends.
+struct Running<'a>(&'a build::Progress);
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.0.finish();
+    }
+}
+
+/// Read the workspace's config again from its state directory.
+fn reloaded(workspace: &config::Workspace) -> Result<config::Workspace> {
+    let data = workspace
+        .db
+        .parent()
+        .context("workspace index has no state directory")?;
+    config::discover(Some(&workspace.root), Some(data), Some(&workspace.name))
+        .with_context(|| format!("reload config of workspace {}", workspace.name))
+}
+
+/// Compare fetch-free source stamps before any paid embedding probe. A lexical workspace
+/// never needs the embedding credential.
+fn refresh(target: &Target, forced: bool, progress: &build::Progress) -> Result<Option<String>> {
+    let (embedding, redactor) = target.context(!target.bm25)?;
     let client = registry::embedder(&embedding.provider, &redactor, target.bm25);
-    let sources = registry::sources(&target.workspace)?;
+    // Members, worktrees and Run directories come from the config as it is now, so removing
+    // a worktree from `worktrees = [...]` takes effect without restarting the service.
+    let workspace = reloaded(&target.workspace)?;
+    let sources = registry::sources(&workspace)?;
     if let Ok(conn) = store::readable(&target.workspace.db) {
         if !target.bm25
             && client.is_none()
@@ -576,7 +1802,7 @@ fn refresh(target: &Target, forced: bool) -> Result<Option<String>> {
         if !forced
             && !build::needs_refresh(
                 &conn,
-                &target.workspace,
+                &workspace,
                 &embedding.provider,
                 client.is_some(),
                 &sources,
@@ -585,13 +1811,27 @@ fn refresh(target: &Target, forced: bool) -> Result<Option<String>> {
             return Ok(None);
         }
     }
+    progress.start(client.is_some());
+    let _running = Running(progress);
     let report = build::build(
-        &target.workspace,
+        &workspace,
         &redactor,
         &embedding.provider,
         client.as_deref(),
         &sources,
-        true,
+        build::Options {
+            preserve_vectors: true,
+            progress: Some(progress),
+            // Bad note settings must not stop indexing; writes report them.
+            notes: &config::notes_limits(&workspace, target.service_config.as_deref())
+                .unwrap_or_else(|error| {
+                    eprintln!(
+                        "workspace {} uses default note settings: {error:#}",
+                        workspace.name
+                    );
+                    agent_memory_core::notes::Limits::default()
+                }),
+        },
     )?;
     Ok(Some(format!(
         "{} refresh, {} chunks",
@@ -599,6 +1839,15 @@ fn refresh(target: &Target, forced: bool) -> Result<Option<String>> {
     )))
 }
 
+/// A request to the main loop to start serving a workspace.
+struct Install {
+    target: Arc<Target>,
+    refresh_now: bool,
+    reply: oneshot::Sender<Arc<Resident>>,
+}
+
+/// Serve static and registered workspaces on the socket until a termination signal or a
+/// worker failure. Registration requests start and retire workspaces through the main loop.
 async fn listen(
     cli: &Cli,
     settings: &config::ResidentSettings,
@@ -617,11 +1866,35 @@ async fn listen(
         "shared residents take workspace roots from service.workspaces"
     );
     let workspaces = targets(cli, settings, more)?;
+    // Registrations are only honored while their root stays under a register root. A
+    // registry that cannot be read is left untouched and registration is refused.
+    let registry = match settings.state_dir() {
+        Ok(dir) => Some(Registry::new(dir, uid)),
+        Err(error) => {
+            if !settings.register_roots.is_empty() {
+                eprintln!("project registration unavailable: {error:#}");
+            }
+            None
+        }
+    };
+    let (registry, records) = match registry.as_ref().map(Registry::load).transpose() {
+        Ok(records) => (registry, records.unwrap_or_default()),
+        Err(error) => {
+            eprintln!("project registration unavailable: {error:#}");
+            (None, Vec::new())
+        }
+    };
+    let registered = registered_targets(
+        settings,
+        cli.service_config.as_deref(),
+        &records,
+        &workspaces,
+    );
     if settings.socket_gid.is_some() {
         let parent = socket.parent().context("socket has no parent directory")?;
         let directory = parent.canonicalize().unwrap_or_else(|_| parent.to_owned());
         ensure!(
-            workspaces.iter().all(|target| target
+            workspaces.iter().chain(&registered).all(|target| target
                 .workspace
                 .db
                 .parent()
@@ -632,62 +1905,101 @@ async fn listen(
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let (listener, _socket) = Socket::bind(socket, settings)?;
+    eprintln!(
+        "agent-memory {} resident listening on {}\nWorkspaces: {} configured, {} registered; \
+         source check every {} s; project registration {}",
+        env!("CARGO_PKG_VERSION"),
+        socket.display(),
+        workspaces.len(),
+        registered.len(),
+        seconds,
+        if settings.register_roots.is_empty() {
+            "off".to_owned()
+        } else {
+            format!(
+                "allowed under {}",
+                settings
+                    .register_roots
+                    .iter()
+                    .map(|root| root.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    );
     let access = Arc::new(Ingress {
         owner: uid,
         allowed_uids: settings.allowed_uids.clone(),
     });
     let mut connections = JoinSet::new();
-    let mut workers = JoinSet::new();
-    let mut entries = Vec::new();
-    for target in workspaces {
-        if !target.bm25 {
-            let warm = Arc::clone(&target);
-            connections.spawn_blocking(move || warm_provider(&warm));
+    let mut workers = Workers::new();
+    let served = Arc::new(Served::default());
+    let statics: BTreeSet<PathBuf> = workspaces
+        .iter()
+        .map(|target| target.workspace.root.clone())
+        .collect();
+    for (target, registered) in workspaces
+        .into_iter()
+        .map(|target| (target, false))
+        .chain(registered.into_iter().map(|target| (target, true)))
+    {
+        // A registration whose first build never completed resumes it immediately.
+        let refresh_now = registered && !has_build(&target);
+        let entry = spawn_resident(target, seconds, None, &mut workers, &mut connections);
+        if refresh_now {
+            let _ = entry.refresh.try_send(());
         }
-        let (status, state) = watch::channel("awaiting source check".to_owned());
-        let pages = Arc::new(ResponseCache::default());
-        let readers = std::array::from_fn(|_| {
-            let (send, mut recv) = mpsc::channel(8);
-            let current = Arc::clone(&target);
-            let state = state.clone();
-            let pages = Arc::clone(&pages);
-            workers.spawn_blocking(move || read_worker(&current, &mut recv, &state, &pages));
-            send
-        });
-        let (refresh, signals) = mpsc::channel(1);
-        workers.spawn(refresh_worker(
-            Arc::clone(&target),
-            seconds,
-            signals,
-            status,
-        ));
-        entries.push(Resident {
-            target,
-            readers,
-            next_reader: AtomicUsize::new(0),
-            refresh,
-        });
+        served.insert(entry);
     }
-    let entries = Arc::new(entries);
+    let (install, mut installs) = mpsc::channel::<Install>(8);
+    let registrar = Arc::new(Registrar {
+        settings: settings.clone(),
+        service_config: cli.service_config.clone(),
+        owner: uid,
+        registry,
+        records: tokio::sync::Mutex::new(records),
+        statics,
+        install,
+    });
     let capacity = Arc::new(Semaphore::new(64));
     let result: Result<()> = loop {
         tokio::select! {
             _ = term.recv() => break Ok(()),
             _ = interrupt.recv() => break Ok(()),
             Some(joined) = workers.join_next() => {
-                break joined.context("resident worker panicked").and_then(|()| Err(anyhow::anyhow!("resident worker stopped")));
+                match joined {
+                    // An unregistered workspace's workers stop as expected.
+                    Ok(true) => {}
+                    Ok(false) => break Err(anyhow::anyhow!("resident worker stopped")),
+                    Err(error) => break Err(anyhow::Error::new(error).context("resident worker panicked")),
+                }
             }
             Some(joined) = connections.join_next() => {
                 if let Err(error) = joined { eprintln!("resident connection task: {error}"); }
             }
+            Some(request) = installs.recv() => {
+                let Install { target, refresh_now, reply } = request;
+                let previous = served
+                    .snapshot()
+                    .into_iter()
+                    .find(|entry| entry.target.workspace.root == target.workspace.root)
+                    .and_then(|entry| entry.retire());
+                let entry = spawn_resident(target, seconds, previous, &mut workers, &mut connections);
+                if refresh_now {
+                    let _ = entry.refresh.try_send(());
+                }
+                served.insert(Arc::clone(&entry));
+                let _ = reply.send(entry);
+            }
             stream = listener.accept() => match stream {
                 Ok((stream, _)) => {
                     if let Ok(permit) = Arc::clone(&capacity).try_acquire_owned() {
-                        let entries = Arc::clone(&entries);
+                        let served = Arc::clone(&served);
                         let access = Arc::clone(&access);
+                        let registrar = Arc::clone(&registrar);
                         connections.spawn(async move {
                             let _permit = permit;
-                            if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(30), handle(stream, &entries, &access)).await {
+                            if let Ok(Err(error)) = tokio::time::timeout(Duration::from_secs(30), handle(stream, &served, &access, Some(&registrar))).await {
                                 eprintln!("resident request: {error:#}");
                             }
                         });
@@ -699,7 +2011,8 @@ async fn listen(
     };
     drop(listener);
     connections.shutdown().await;
-    drop(entries);
+    drop(registrar);
+    drop(served);
     while let Some(joined) = workers.join_next().await {
         if let Err(error) = joined {
             eprintln!("resident worker shutdown: {error}");
@@ -738,11 +2051,368 @@ impl Ingress {
     }
 }
 
-async fn handle(mut stream: UnixStream, entries: &[Resident], access: &Ingress) -> Result<()> {
-    let uid = stream.peer_cred()?.uid();
+/// Registers and unregisters project roots for allowed callers. Operations are serialized
+/// by the registration list lock; the main loop starts and stops the workers.
+struct Registrar {
+    settings: config::ResidentSettings,
+    service_config: Option<PathBuf>,
+    owner: u32,
+    registry: Option<Registry>,
+    records: tokio::sync::Mutex<Vec<Registration>>,
+    statics: BTreeSet<PathBuf>,
+    install: mpsc::Sender<Install>,
+}
+
+/// What a validated registration found on disk.
+enum Prepared {
+    /// The root is served from the service config and is left as configured.
+    Static(PathBuf),
+    /// Service-owned state now exists for the root.
+    Ready(Box<(Workspace, config::Initialized)>),
+}
+
+impl Registrar {
+    /// Validate the caller and root, create or revisit the service-owned state, persist the
+    /// registration and start serving with an immediate background build.
+    async fn register(&self, peer: Peer, args: RegisterArgs, served: &Served) -> Result<Page> {
+        let mut records = self.records.lock().await;
+        ensure!(
+            !self.settings.register_roots.is_empty(),
+            ResidentError::RegistrationDisabled
+        );
+        let registry = self
+            .registry
+            .as_ref()
+            .context("resident registrations are unavailable; check the service state directory")?;
+        let taken: Vec<_> = served
+            .snapshot()
+            .iter()
+            .map(|entry| {
+                (
+                    entry.target.workspace.name.clone(),
+                    entry.target.workspace.root.clone(),
+                )
+            })
+            .collect();
+        let settings = self.settings.clone();
+        let owner = self.owner;
+        let statics = self.statics.clone();
+        let prepared = tokio::task::spawn_blocking(move || -> Result<Prepared> {
+            let (root, exists) = registration::admit(&settings, owner, peer, &args.root)?;
+            if statics.contains(&root) {
+                return Ok(Prepared::Static(root));
+            }
+            // Nested workspaces would capture each other's working directories.
+            ensure!(
+                !taken.iter().any(|(_, other)| *other != root
+                    && (other.starts_with(&root) || root.starts_with(other))),
+                ResidentError::RootOverlap
+            );
+            let conflict = |name: &str| {
+                taken
+                    .iter()
+                    .any(|(other, other_root)| other == name && *other_root != root)
+            };
+            if !exists {
+                let name = config::default_name(&root, args.name.as_deref())?;
+                ensure!(!conflict(&name), ResidentError::NameConflict);
+            }
+            let options = config::InitOptions {
+                name: args.name.as_deref(),
+                embeddings: args.embeddings,
+                exclude: false,
+            };
+            let report =
+                config::init(Some(&root), None, options).map_err(registration::service_access)?;
+            ensure!(!conflict(&report.name), ResidentError::NameConflict);
+            let workspace = config::discover(Some(&root), None, None)?;
+            ensure!(
+                workspace.root == root,
+                "registered root has no workspace state"
+            );
+            Ok(Prepared::Ready(Box::new((workspace, report))))
+        })
+        .await??;
+        let (workspace, report) = match prepared {
+            Prepared::Static(root) => {
+                return Ok(Page {
+                    text: format!(
+                        "{} is already served from the service config. Nothing changed.\n",
+                        root.display()
+                    ),
+                    cursor: None,
+                    data: None,
+                });
+            }
+            Prepared::Ready(ready) => *ready,
+        };
+        let root = workspace.root.clone();
+        let existing = served
+            .snapshot()
+            .into_iter()
+            .find(|entry| entry.target.workspace.root == root);
+        if let Some(entry) = &existing
+            && !report.created
+            && !report.changed
+        {
+            return Ok(Page {
+                text: format!(
+                    "{}Already registered. Service {}\n",
+                    describe_registration(&report, &entry.target),
+                    entry.state.describe()
+                ),
+                cursor: None,
+                data: None,
+            });
+        }
+        if !records.iter().any(|record| record.root == root) {
+            records.push(Registration {
+                root: root.clone(),
+                uid: peer.uid,
+                registered_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+            });
+            let snapshot = records.clone();
+            let saved = tokio::task::spawn_blocking({
+                let registry = registry.clone();
+                move || registry.save(&snapshot)
+            })
+            .await?;
+            if let Err(error) = saved {
+                records.retain(|record| record.root != root);
+                return Err(error.context("persist registration"));
+            }
+        }
+        let target = Arc::new(Target::new(
+            workspace,
+            &self.settings,
+            self.service_config.clone(),
+        ));
+        let (reply, installed) = oneshot::channel();
+        self.install
+            .send(Install {
+                target: Arc::clone(&target),
+                refresh_now: true,
+                reply,
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("resident is shutting down"))?;
+        installed.await.context("resident is shutting down")?;
+        let (verb, build) = if existing.is_some() {
+            ("Updated", "A refresh")
+        } else {
+            ("Registered", "The first build")
+        };
+        Ok(Page {
+            text: format!(
+                "{verb} workspace {} at {}.\n{}{build} runs in the background. Follow it with \
+                 `agent-memory status --follow` inside the project or the memory_status tool.\n",
+                report.name,
+                root.display(),
+                describe_registration(&report, &target),
+            ),
+            cursor: None,
+            data: None,
+        })
+    }
+
+    /// Stop serving the registered workspace containing `args.root`, optionally deleting its
+    /// service-owned state once its workers stop.
+    async fn unregister(&self, peer: Peer, args: UnregisterArgs, served: &Served) -> Result<Page> {
+        let mut records = self.records.lock().await;
+        let registry = self
+            .registry
+            .as_ref()
+            .context("resident registrations are unavailable; check the service state directory")?;
+        ensure!(args.root.is_absolute(), ResidentError::NotRegistered);
+        let path = args
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| args.root.clone());
+        let deepest = |roots: &mut dyn Iterator<Item = &PathBuf>| {
+            roots
+                .filter(|root| path.starts_with(root))
+                .max_by_key(|root| root.components().count())
+                .cloned()
+        };
+        let record = deepest(&mut records.iter().map(|record| &record.root));
+        let fixed = deepest(&mut self.statics.iter());
+        let root = match (record, fixed) {
+            (Some(root), Some(fixed)) if fixed.starts_with(&root) && fixed != root => {
+                bail!(ResidentError::StaticWorkspace)
+            }
+            (Some(root), _) => root,
+            (None, Some(_)) => bail!(ResidentError::StaticWorkspace),
+            (None, None) => bail!(ResidentError::NotRegistered),
+        };
+        let registered_by = records
+            .iter()
+            .find(|record| record.root == root)
+            .map(|record| record.uid);
+        let allowed = peer.uid == self.owner
+            || registered_by == Some(peer.uid)
+            || fs::metadata(&root).is_ok_and(|meta| registration::may_manage(peer, &meta));
+        ensure!(allowed, ResidentError::RootDenied);
+        let remaining: Vec<_> = records
+            .iter()
+            .filter(|record| record.root != root)
+            .cloned()
+            .collect();
+        let registry = registry.clone();
+        let snapshot = remaining.clone();
+        tokio::task::spawn_blocking(move || registry.save(&snapshot)).await??;
+        *records = remaining;
+        let stopped = served.remove(&root).and_then(|entry| entry.retire());
+        let mut text = format!("Stopped serving {}.\n", root.display());
+        if args.delete_index {
+            let owner = self.owner;
+            let target = root.clone();
+            let include_notes = args.include_notes;
+            tokio::spawn(async move {
+                if let Some(stopped) = stopped {
+                    let _ = stopped.await;
+                }
+                let removed = tokio::task::spawn_blocking(move || -> Result<()> {
+                    if registration::service_state(&target, owner)? {
+                        remove_state(&target.join(config::DIR), include_notes)?;
+                    }
+                    Ok(())
+                })
+                .await;
+                if let Ok(Err(error)) | Err(error) = removed.map_err(anyhow::Error::from) {
+                    eprintln!("delete unregistered index: {error:#}");
+                }
+            });
+            let notes = root.join(config::DIR).join("notes.sqlite");
+            if include_notes || !notes.exists() {
+                text.push_str(&format!(
+                    "Deleting {}/{} once its workers stop.\n",
+                    root.display(),
+                    config::DIR
+                ));
+            } else {
+                text.push_str(&format!(
+                    "Deleting {}/{} once its workers stop, except the agent notes in \
+                     notes.sqlite; use `--include-notes` to delete them too.\n",
+                    root.display(),
+                    config::DIR
+                ));
+            }
+        } else {
+            text.push_str(&format!(
+                "The index in {}/{} is kept for a later `agent-memory init`; use \
+                 `agent-memory unregister --delete-index` to remove it.\n",
+                root.display(),
+                config::DIR
+            ));
+        }
+        Ok(Page {
+            text,
+            cursor: None,
+            data: None,
+        })
+    }
+}
+
+/// Delete a workspace state directory. Agent notes (`notes.sqlite` and its WAL files) are
+/// kept unless `include_notes`; the directory itself goes once nothing is left.
+fn remove_state(dir: &Path, include_notes: bool) -> Result<()> {
+    const NOTES: [&str; 3] = ["notes.sqlite", "notes.sqlite-wal", "notes.sqlite-shm"];
+    if include_notes {
+        fs::remove_dir_all(dir)?;
+        return Ok(());
+    }
+    let mut kept = false;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if NOTES.iter().any(|name| entry.file_name() == *name) {
+            kept = true;
+            continue;
+        }
+        let path = entry.path();
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    if !kept {
+        fs::remove_dir(dir)?;
+    }
+    Ok(())
+}
+
+/// Summarize members, skipped directories and the embedding mode of a registration.
+fn describe_registration(report: &config::Initialized, target: &Target) -> String {
+    use std::fmt::Write as _;
+    let mut text = describe_members(report);
+    if target.bm25 {
+        text.push_str("Embeddings: off. Builds stay local (BM25 and graph only).\n");
+    } else if let Ok(embedding) =
+        EmbeddingConfig::resolve(&target.workspace, target.service_config.as_deref())
+    {
+        let _ = writeln!(
+            text,
+            "Embeddings: on. Builds send redacted code, documentation and commit text to {} \
+             (model {}). Run `agent-memory init --embeddings off` to keep the project local.",
+            embedding.provider.base_url, embedding.provider.model
+        );
+    }
+    text
+}
+
+/// List members with their bases, members added by this call and skipped directories.
+fn describe_members(report: &config::Initialized) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::from("Members:\n");
+    for repo in &report.repos {
+        let note = if repo.base() == "HEAD" {
+            " (local HEAD; no origin/HEAD, origin/main or origin/master)"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            text,
+            "  {}  {}  base {}{note}",
+            repo.name,
+            repo.path.display(),
+            repo.base()
+        );
+    }
+    if report.repos.is_empty() {
+        text.push_str("  (none found; add Git repositories under the root and run init again)\n");
+    }
+    if !report.added.is_empty() {
+        let _ = writeln!(text, "Added: {}", report.added.join(", "));
+    }
+    if !report.skipped.is_empty() {
+        let skipped: Vec<_> = report
+            .skipped
+            .iter()
+            .map(|(name, reason)| format!("{name} ({reason})"))
+            .collect();
+        let _ = writeln!(text, "Skipped: {}", skipped.join(", "));
+    }
+    text
+}
+
+/// Authenticate one connection by peer UID, then answer its single request: reads go to the
+/// selected workspace, registration changes to the registrar (refused when it is absent).
+async fn handle(
+    mut stream: UnixStream,
+    served: &Served,
+    access: &Ingress,
+    registrar: Option<&Registrar>,
+) -> Result<()> {
+    let credentials = stream.peer_cred()?;
+    let uid = credentials.uid();
     if !access.allows(uid) {
         return reply(&mut stream, None, Some("unauthorized")).await;
     }
+    let peer = Peer {
+        uid,
+        gid: credentials.gid(),
+        pid: credentials.pid(),
+    };
     let request: Request =
         serde_json::from_slice(&agent_memory_mcp::read_frame(&mut stream).await?)
             .map_err(|_| anyhow::anyhow!("invalid resident request"))?;
@@ -751,15 +2421,48 @@ async fn handle(mut stream: UnixStream, entries: &[Resident], access: &Ingress) 
     }
     let result = async {
         ensure!(request.version == VERSION, "unsupported resident protocol");
-        let index = select(entries, &request.selection, |entry| &entry.target)?;
-        entries[index].dispatch(request).await
+        if request.method.is_note_method() {
+            if let Method::Brief(_) = &request.method
+                && let Some(page) = served.overview(&request.selection).await?
+            {
+                return Ok(page);
+            }
+            return served
+                .select(&request.selection)?
+                .notes(request, uid, access.owner)
+                .await;
+        }
+        match request.method {
+            Method::Register(args) => {
+                registrar
+                    .context(ResidentError::RegistrationDisabled)?
+                    .register(peer, args, served)
+                    .await
+            }
+            Method::Unregister(args) => {
+                registrar
+                    .context(ResidentError::RegistrationDisabled)?
+                    .unregister(peer, args, served)
+                    .await
+            }
+            _ => served.select(&request.selection)?.dispatch(request).await,
+        }
     }
     .await;
     let (result, error) = match result {
         Ok(page) => (Some(page), None),
         Err(error) => {
             eprintln!("resident method failed: {error:#}");
-            (None, Some("request_unavailable"))
+            (
+                None,
+                Some(
+                    error
+                        .downcast_ref::<ResidentError>()
+                        .copied()
+                        .unwrap_or(ResidentError::RequestFailed)
+                        .code(),
+                ),
+            )
         }
     };
     reply(&mut stream, result, error).await
@@ -876,7 +2579,10 @@ impl Drop for Socket {
 
 /// Cache only immutable evidence responses, scoped to this reader's pinned generation.
 fn page_key(request: &Request) -> Result<Option<[u8; 32]>> {
-    if matches!(request.method, Method::Status | Method::Refresh) {
+    if matches!(
+        request.method,
+        Method::Status | Method::Refresh | Method::Register(_) | Method::Unregister(_)
+    ) {
         return Ok(None);
     }
     let bytes = serde_json::to_vec(&(&request.method, &request.cursor))?;
@@ -887,6 +2593,57 @@ struct ReadInputs<'a, 'b> {
     client: Option<&'a dyn agent_memory_core::embedding::Embedder>,
     cache: Option<&'a QueryCache>,
     blobs: &'b mut crate::SourceCache,
+    /// The private notes store, absent until the first note.
+    notes: Option<&'b rusqlite::Connection>,
+}
+
+/// Run one note method for a peer: writes as the attributed author, lists read-only.
+fn note_method(
+    target: &Target,
+    writer: &crate::notes::Writer,
+    request: Request,
+    uid: u32,
+    owner: u32,
+) -> Result<Page> {
+    ensure!(request.version == VERSION, "unsupported resident protocol");
+    if let Method::Brief(args) = &request.method {
+        let limits = config::notes_limits(&target.workspace, target.service_config.as_deref())?;
+        return crate::notes::brief_method(
+            args,
+            request.selection.cwd.as_deref(),
+            &target.workspace,
+            limits.enabled,
+        );
+    }
+    if let Method::NoteList(args) = request.method {
+        return crate::notes::list_method(args, request.cursor.as_deref(), &target.workspace);
+    }
+    ensure!(
+        request.cursor.is_none(),
+        "note writes do not accept a continuation"
+    );
+    #[cfg(feature = "source-run")]
+    let run_home = target
+        .workspace
+        .run
+        .enabled
+        .then_some(target.workspace.run.home.as_path());
+    #[cfg(not(feature = "source-run"))]
+    let run_home = None;
+    writer.write(
+        &target.workspace,
+        || {
+            let (_, redactor) = target.context(false)?;
+            let limits = config::notes_limits(&target.workspace, target.service_config.as_deref())?;
+            Ok((redactor, limits))
+        },
+        request.method,
+        crate::notes::Caller {
+            uid,
+            owner,
+            run_home,
+        },
+    )
 }
 
 /// Produce bounded pages from the same renderers as the one-shot CLI.
@@ -904,49 +2661,154 @@ fn render<'a>(
     match request.method {
         Method::Search(args) => {
             let k = args.k.unwrap_or(5);
-            ensure!(
-                (1..=20).contains(&k) && args.query.len() <= 4096,
-                "invalid search size"
-            );
+            ensure!((1..=20).contains(&k), ResidentError::Limit);
+            validate_query(&args.query, true)?;
+            let requested = args.facets.unwrap_or_default();
+            validate_facets(&requested)?;
+            let facets: Vec<_> = requested
+                .iter()
+                .map(|facet| agent_memory_core::search::Facet {
+                    query: facet.query.trim().to_owned(),
+                    repo: facet
+                        .repo
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|repo| !repo.is_empty())
+                        .map(str::to_owned),
+                    symbol: facet
+                        .symbol
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|symbol| !symbol.is_empty())
+                        .map(str::to_owned),
+                })
+                .collect();
             if search.is_none() {
-                *search = Some(Search::with_query_cache(
-                    conn,
-                    backend.client,
-                    redactor,
-                    backend.cache,
-                )?);
+                let mut session =
+                    Search::with_query_cache(conn, backend.client, redactor, backend.cache)?;
+                if let Ok(limits) =
+                    config::notes_limits(workspace, target.service_config.as_deref())
+                {
+                    session.set_max_note_seeds(limits.max_note_seeds);
+                }
+                *search = Some(session);
             }
             let search = search.as_mut().context("search session unavailable")?;
-            let result =
-                crate::run_query(search, &args.query, k as usize, args.graph.unwrap_or(true))?;
+            // Read-your-writes: notes not yet projected are matched lexically in the store.
+            let fresh = match backend.notes {
+                Some(notes) => agent_memory_core::notes::read::fresh(
+                    notes,
+                    &agent_memory_core::search::lexical_expression(redactor, &args.query),
+                )?,
+                None => agent_memory_core::notes::read::Fresh::default(),
+            };
+            search.set_fresh_notes(fresh);
+            let result = crate::run_faceted_query(
+                search,
+                &args.query,
+                &facets,
+                k as usize,
+                args.graph.unwrap_or(true),
+            )?;
             if search.degraded() {
                 writeln!(
                     text,
                     "Lexical fallback. The query embedding was unavailable."
                 )?;
             }
-            text.extend_from_slice(crate::presentation::search(&result, true)?.as_bytes());
+            let redacted: Vec<_> = facets
+                .iter()
+                .map(|facet| {
+                    (
+                        redactor.text(&facet.query),
+                        facet.repo.as_deref().map(|repo| redactor.text(repo)),
+                        facet.symbol.as_deref().map(|symbol| redactor.text(symbol)),
+                    )
+                })
+                .collect();
+            let views: Vec<_> = redacted
+                .iter()
+                .map(|(query, repo, symbol)| crate::presentation::FacetView {
+                    query,
+                    repo: repo.as_deref(),
+                    symbol: symbol.as_deref(),
+                })
+                .collect();
+            let blobs = backend.blobs;
+            text.extend_from_slice(
+                crate::presentation::evidence_search(
+                    conn,
+                    &result,
+                    &views,
+                    &redactor.text(&args.query),
+                    search.labels(),
+                    &mut |refs| crate::load_sources(workspace, conn, redactor, refs, blobs),
+                )?
+                .as_bytes(),
+            );
+            let shown: Vec<String> = result
+                .hits
+                .iter()
+                .map(|seed| seed.hit.reference.clone())
+                .collect();
+            let listed: BTreeSet<String> = shown
+                .iter()
+                .filter(|reference| agent_memory_core::notes::parse_ref(reference).is_some())
+                .cloned()
+                .collect();
+            if let Some(footer) =
+                agent_memory_core::notes::project::attached(conn, &shown, &listed)?
+            {
+                if !text.ends_with(b"\n") {
+                    text.push(b'\n');
+                }
+                writeln!(text, "{}", footer.trim_end())?;
+            }
         }
         Method::Show(args) => {
-            ensure!(
-                !(args.full == Some(true) && args.query.is_some()),
-                "full and query are mutually exclusive"
-            );
+            validate_reference(&args.reference)?;
+            if let Some(query) = args.query.as_deref() {
+                validate_query(query, false)?;
+            }
+            let reference = agent_memory_core::reference::normalize_copy(&args.reference);
             let full = args.full.unwrap_or(false);
-            let query = args.query.as_deref().or((!full).then_some(""));
+            let range = if full || args.query.is_none() {
+                agent_memory_core::reference::FileRef::parse(&reference)
+                    .ok()
+                    .and_then(|file| file.lines)
+            } else {
+                None
+            };
+            let query = args
+                .query
+                .as_deref()
+                .or((!full && range.is_none()).then_some(""));
             crate::render_show(
                 &mut text,
                 Some(conn),
                 |r| backend.blobs.load(workspace, Some(conn), redactor, r),
-                &args.reference,
-                query,
-                full,
-                None,
-            )?;
+                &reference,
+                crate::ShowOptions {
+                    query,
+                    full,
+                    range,
+                    compact: !full,
+                    links: if args.links.unwrap_or(false) {
+                        crate::LinkMode::Listed
+                    } else {
+                        crate::LinkMode::Compact
+                    },
+                },
+            )
+            .context(ResidentError::Reference)?;
         }
         Method::Trace(args) => {
             let depth = args.depth.unwrap_or(4);
-            ensure!((1..=6).contains(&depth), "invalid trace depth");
+            ensure!((1..=6).contains(&depth), ResidentError::Depth);
+            validate_reference(&args.reference)?;
+            if let Some(query) = args.query.as_deref() {
+                validate_query(query, false)?;
+            }
             crate::render_trace(
                 &mut text,
                 workspace,
@@ -955,65 +2817,180 @@ fn render<'a>(
                 &args.reference,
                 args.query.as_deref().unwrap_or(""),
                 depth,
-            )?;
+            )
+            .context(ResidentError::Reference)?;
         }
         Method::Pack(args) => {
-            ensure!(args.refs.len() <= 24, "too many evidence references");
+            ensure!(
+                (1..=24).contains(&args.refs.len()),
+                ResidentError::References
+            );
+            validate_query(&args.query, true)?;
+            let seen = args.seen.unwrap_or_default();
+            ensure!(
+                seen.len() <= 48 && seen.iter().all(|span| span.len() <= 8192),
+                ResidentError::References
+            );
             let refs = crate::pack_reference_order(&args.refs);
-            ensure!(
-                !refs.is_empty() && refs.len() <= 24,
-                "invalid evidence references"
-            );
-            let refs = crate::pack_sources(conn, refs, &redactor.text(&args.query))?;
+            // A single-ref read starts smaller and continues on request.
+            let default = if refs.len() == 1 {
+                agent_memory_mcp::SINGLE_PACK_BYTES
+            } else {
+                agent_memory_mcp::DEFAULT_PACK_BYTES
+            };
+            let ceiling = MAX_TEXT as u64;
+            let budget = args.budget.unwrap_or(default as u64).min(ceiling) as usize;
+            ensure!(budget >= 128, ResidentError::Budget);
+            ensure!(!refs.is_empty(), ResidentError::References);
+            let refs: Vec<_> = refs
+                .into_iter()
+                .filter(|reference| agent_memory_core::reference::openable(reference))
+                .collect();
+            ensure!(!refs.is_empty(), ResidentError::References);
+            let explicit = refs.len();
+            let query = redactor.text(&args.query);
+            let refs = crate::pack_sources(conn, refs, &query, true)?;
             let sources =
-                crate::evidence_sources_cached(workspace, conn, redactor, &refs, backend.blobs)?;
-            let budget = args.budget.unwrap_or(MAX_TEXT as u32) as usize;
-            ensure!(
-                (128..=MAX_TEXT).contains(&budget),
-                "invalid evidence budget"
-            );
-            let page = graph::evidence_pack(
+                crate::evidence_sources_cached(workspace, conn, redactor, &refs, backend.blobs)
+                    .context(ResidentError::References)?;
+            let page = graph::evidence_pack_with(
                 conn,
                 &sources,
-                &redactor.text(&args.query),
-                budget,
-                request.cursor.as_deref(),
-            )?;
+                &query,
+                graph::PackOptions {
+                    budget,
+                    explicit,
+                    cursor: request.cursor.as_deref(),
+                    seen: &seen,
+                },
+            )
+            .map_err(|error| {
+                if error.is::<graph::PackCursorError>() {
+                    error.context(ResidentError::Cursor)
+                } else {
+                    error
+                }
+            })?;
             return Ok(Page {
                 text: page.text,
                 cursor: page.next,
+                data: None,
             });
         }
         Method::Status => {
             writeln!(text, "Workspace {}\nService {status}", workspace.name)?;
-            let report = store::meta(conn, "last_build")?.context("no completed build")?;
-            crate::write_report(
-                &mut text,
-                serde_json::from_str(&report)?,
-                fs::metadata(&workspace.db)?.len(),
-            )?;
+            let mut data = serde_json::json!({"workspace": workspace.name, "service": status});
+            match store::meta(conn, "last_build")? {
+                Some(report) => {
+                    let mut report: serde_json::Value = serde_json::from_str(&report)?;
+                    let size = fs::metadata(&workspace.db)?.len();
+                    report["database_bytes"] = serde_json::Value::from(size);
+                    serde_json::to_writer_pretty(&mut text, &report)?;
+                    writeln!(text)?;
+                    // The structured result is the report itself plus the live state.
+                    if let (Some(extra), Some(report)) = (data.as_object(), report.as_object_mut())
+                    {
+                        for (key, value) in extra {
+                            report.entry(key.clone()).or_insert_with(|| value.clone());
+                        }
+                    }
+                    data = report;
+                }
+                None => writeln!(text, "No completed build yet.")?,
+            }
+            if let Some(notes) = backend.notes {
+                let line = agent_memory_core::notes::read::status_line(notes)?;
+                writeln!(text, "{}", line.trim_end())?;
+                data["notes"] = line.trim_end().into();
+            }
+            let mut page = paginate(String::from_utf8(text)?, request.cursor.as_deref())?;
+            if request.cursor.is_none() {
+                page.data = Some(data);
+            }
+            return Ok(page);
         }
+        Method::NoteList(args) => {
+            return crate::notes::list_method(args, request.cursor.as_deref(), workspace);
+        }
+        Method::Brief(args) => {
+            let limits = config::notes_limits(workspace, target.service_config.as_deref())?;
+            return crate::notes::brief_method(
+                &args,
+                request.selection.cwd.as_deref(),
+                workspace,
+                limits.enabled,
+            );
+        }
+        Method::NoteAdd(_)
+        | Method::NoteUpdate(_)
+        | Method::NoteSupersede(_)
+        | Method::NoteForget(_)
+        | Method::NoteMerge(_)
+        | Method::NoteTriage(_)
+        | Method::NoteReview(_)
+        | Method::NoteUndo(_)
+        | Method::NoteVacuum(_)
+        | Method::ReviewDigest(_) => bail!(ResidentError::NotesUnavailable),
         Method::Refresh => bail!("read-only backend cannot refresh"),
+        Method::Register(_) | Method::Unregister(_) => {
+            bail!("read-only backend cannot change registrations")
+        }
     }
     paginate(String::from_utf8(text)?, request.cursor.as_deref())
+}
+
+fn validate_reference(reference: &str) -> Result<()> {
+    ensure!(
+        !reference.trim().is_empty() && reference.len() <= 8192,
+        ResidentError::Reference
+    );
+    Ok(())
+}
+
+/// Accept at most three short facets with bounded hints.
+fn validate_facets(facets: &[agent_memory_mcp::Facet]) -> Result<()> {
+    ensure!(
+        facets.len() <= agent_memory_mcp::MAX_FACETS
+            && facets.iter().all(|facet| {
+                let query = facet.query.trim();
+                !query.is_empty()
+                    && query.len() <= 256
+                    && facet.repo.as_deref().is_none_or(|repo| repo.len() <= 128)
+                    && facet
+                        .symbol
+                        .as_deref()
+                        .is_none_or(|symbol| symbol.len() <= 128)
+            }),
+        ResidentError::Facets
+    );
+    Ok(())
+}
+
+fn validate_query(query: &str, required: bool) -> Result<()> {
+    ensure!(
+        query.len() <= 4096 && (!required || !query.trim().is_empty()),
+        ResidentError::Query
+    );
+    Ok(())
 }
 
 /// Bind continuation to the exact rendered content and only cut at UTF-8 boundaries.
 pub(super) fn paginate(text: String, cursor: Option<&str>) -> Result<Page> {
     let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
     let start = if let Some(cursor) = cursor {
-        let (offset, id) = cursor.split_once(':').context("invalid continuation")?;
-        ensure!(digest == id, "continuation expired");
-        offset.parse::<usize>()?
+        let (offset, id) = cursor.split_once(':').context(ResidentError::Cursor)?;
+        ensure!(digest == id, ResidentError::Cursor);
+        offset.parse::<usize>().context(ResidentError::Cursor)?
     } else {
         0
     };
-    ensure!(text.is_char_boundary(start), "invalid continuation offset");
+    ensure!(text.is_char_boundary(start), ResidentError::Cursor);
     let tail = &text[start..];
     if tail.len() <= PAGE_BYTES {
         return Ok(Page {
             text: tail.into(),
             cursor: None,
+            data: None,
         });
     }
     let prefix = agent_memory_core::chunk::prefix(tail, PAGE_BYTES);
@@ -1021,11 +2998,86 @@ pub(super) fn paginate(text: String, cursor: Option<&str>) -> Result<Page> {
     Ok(Page {
         text: prefix[..end].into(),
         cursor: Some(format!("{}:{digest}", start + end)),
+        data: None,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::WorkspaceState;
+
+    /// `unregister --delete-index` keeps the agent notes unless `--include-notes`.
+    #[test]
+    fn deleting_state_keeps_notes_unless_included() -> anyhow::Result<()> {
+        use std::fs;
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().join(".agent-memory");
+        let fill = || -> anyhow::Result<()> {
+            fs::create_dir_all(dir.join("spool"))?;
+            for name in [
+                "index.sqlite",
+                "config.toml",
+                "notes.sqlite",
+                "notes.sqlite-wal",
+            ] {
+                fs::write(dir.join(name), name)?;
+            }
+            fs::write(dir.join("spool/part"), "x")?;
+            Ok(())
+        };
+        fill()?;
+        super::remove_state(&dir, false)?;
+        let mut left: Vec<_> = fs::read_dir(&dir)?
+            .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+            .collect::<Result<_, _>>()?;
+        left.sort();
+        assert_eq!(left, ["notes.sqlite", "notes.sqlite-wal"]);
+        super::remove_state(&dir, true)?;
+        assert!(!dir.exists());
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("index.sqlite"), "")?;
+        super::remove_state(&dir, false)?;
+        assert!(!dir.exists(), "without notes the directory goes");
+        Ok(())
+    }
+
+    /// Status text keeps the 0.7.0 `Service` line and adds one parseable progress line that
+    /// records the latest outcome.
+    #[test]
+    fn status_text_adds_a_progress_line() {
+        let state = WorkspaceState::with_board(super::fetch::FetchBoard::empty());
+        let idle = state.describe_with_progress();
+        assert!(
+            idle.starts_with("awaiting source check\nProgress {"),
+            "{idle}"
+        );
+        state.build.start(false);
+        let running = state.describe_with_progress();
+        let (legacy, line) = running.split_once('\n').unwrap_or_default();
+        assert!(
+            legacy.starts_with("building: checking sources, "),
+            "{legacy}"
+        );
+        assert!(
+            legacy.ends_with("last result: awaiting source check"),
+            "{legacy}"
+        );
+        let snapshot = crate::progress::Snapshot::find(line);
+        assert!(snapshot.is_some_and(|s| s.running && s.phase == "check" && s.settled == 0));
+        state.build.finish();
+        state.fail("first build failed, retrying at the next source check: boom".into());
+        let failed = crate::progress::Snapshot::find(&state.describe_with_progress());
+        assert!(
+            failed.is_some_and(|s| !s.running
+                && s.failed
+                && s.settled == 1
+                && s.last.ends_with("boom"))
+        );
+        state.set("full refresh, 3 chunks".into());
+        let ok = state.snapshot();
+        assert!(!ok.failed && ok.settled == 2 && ok.last == "full refresh, 3 chunks");
+    }
+
     use super::*;
 
     /// Continuations bind the exact response and retain every byte of multibyte source.
@@ -1054,14 +3106,14 @@ mod tests {
         };
         let (mut client, server) = UnixStream::pair()?;
         // A denied connection receives an error before it sends any request.
-        handle(server, &[], &policy).await?;
+        handle(server, &Served::default(), &policy, None).await?;
         let denied: Response =
             serde_json::from_slice(&agent_memory_mcp::read_frame(&mut client).await?)?;
         assert_eq!(denied.error.as_deref(), Some("unauthorized"));
 
         policy.allowed_uids.insert(uid);
         for (method, code) in [
-            (Method::Status, "request_unavailable"),
+            (Method::Status, "invalid_workspace"),
             (Method::Refresh, "unauthorized"),
         ] {
             let (mut client, server) = UnixStream::pair()?;
@@ -1076,7 +3128,7 @@ mod tests {
             })?;
             request.push(b'\n');
             client.write_all(&request).await?;
-            handle(server, &[], &policy).await?;
+            handle(server, &Served::default(), &policy, None).await?;
             let response: Response =
                 serde_json::from_slice(&agent_memory_mcp::read_frame(&mut client).await?)?;
             assert_eq!(response.error.as_deref(), Some(code));
@@ -1134,6 +3186,97 @@ mod tests {
         let stale = std::os::unix::net::UnixListener::bind(&socket)?;
         drop(stale);
         let (_listener, _guard) = Socket::bind(&socket, &config::ResidentSettings::default())?;
+        Ok(())
+    }
+
+    /// A refresh reads the config as it is now and survives a worktree that vanished: removing
+    /// the entry applies without a restart, and a still-listed one is skipped with a warning.
+    #[cfg(feature = "source-git")]
+    #[test]
+    fn refresh_follows_config_and_survives_removed_worktrees() -> Result<()> {
+        use std::process::Command;
+        let git = |path: &std::path::Path, args: &[&str]| -> Result<()> {
+            let status = Command::new("git")
+                .current_dir(path)
+                .args([
+                    "-c",
+                    "user.name=Memory Test",
+                    "-c",
+                    "user.email=m@example.test",
+                ])
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()?;
+            ensure!(status.success(), "git {args:?} failed");
+            Ok(())
+        };
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        let linked = temp.path().join("linked");
+        fs::create_dir_all(&root)?;
+        git(&root, &["init", "-q", "-b", "main"])?;
+        fs::write(root.join("README.md"), "# Base\nbasecontent")?;
+        git(&root, &["add", "."])?;
+        git(&root, &["commit", "-q", "-m", "base"])?;
+        git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+        let linked_text = linked.to_str().context("path")?;
+        git(&root, &["worktree", "add", "-q", "-b", "task", linked_text])?;
+        fs::write(linked.join("extra.md"), "# Extra\nextracontent")?;
+        git(&linked, &["add", "."])?;
+        git(&linked, &["commit", "-q", "-m", "extra"])?;
+        let options = config::InitOptions {
+            name: Some("refreshing"),
+            embeddings: Some(false),
+            exclude: false,
+        };
+        let initial = config::init(Some(&root), None, options)?;
+        let file = initial.config;
+        let plain = fs::read_to_string(&file)?;
+        let listed = plain.replace("path = \".\"", "path = \".\"\nworktrees = [\"../linked\"]");
+        ensure!(listed != plain, "config did not list the worktree");
+        fs::write(&file, &listed)?;
+        let settings = config::ResidentSettings::default();
+        let target = Target::new(config::discover(Some(&root), None, None)?, &settings, None);
+        let progress = build::Progress::default();
+        let report = |target: &Target| -> Result<serde_json::Value> {
+            let conn = store::readable(&target.workspace.db)?;
+            let json = store::meta(&conn, "last_build")?.context("no build")?;
+            Ok(serde_json::from_str(&json)?)
+        };
+        refresh(&target, true, &progress)?;
+        let first = report(&target)?;
+        assert_eq!(
+            first["revisions"]["refreshing"].as_array().map(Vec::len),
+            Some(2),
+            "{first}"
+        );
+
+        // The service still holds the old member list while the config no longer names the
+        // worktree, which is now gone.
+        fs::remove_dir_all(&linked)?;
+        git(&root, &["worktree", "prune"])?;
+        fs::write(&file, &plain)?;
+        assert!(refresh(&target, false, &progress)?.is_some());
+        let current = report(&target)?;
+        assert_eq!(
+            current["revisions"]["refreshing"].as_array().map(Vec::len),
+            Some(1)
+        );
+        assert!(current.get("warnings").is_none(), "{current}");
+
+        // A config that still lists it is skipped with a warning naming the path.
+        fs::write(&file, &listed)?;
+        assert!(refresh(&target, false, &progress)?.is_some());
+        let current = report(&target)?;
+        let warnings = current["warnings"].as_array().context("warnings")?;
+        assert_eq!(warnings.len(), 1, "{current}");
+        let warning = warnings[0].as_str().unwrap_or_default();
+        assert!(
+            warning.contains("refreshing") && warning.contains("../linked"),
+            "{warning}"
+        );
         Ok(())
     }
 }

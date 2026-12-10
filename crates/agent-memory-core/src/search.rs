@@ -19,6 +19,8 @@ use crate::{
 
 const RRF_OFFSET: f64 = 60.0;
 const CACHE_SIZE: usize = 128;
+/// Lexical candidates considered for each facet.
+const FACET_CANDIDATES: usize = 32;
 
 /// A ranked seed with its fused score and index record.
 #[derive(Debug, Serialize)]
@@ -39,6 +41,29 @@ pub struct RankedHit {
     /// Configured branch snapshots containing the same matched content.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub also_in: Vec<String>,
+    /// Other revisions of the same declaration collapsed into this seed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<String>,
+}
+
+/// A short subquery that should be represented among the search seeds.
+#[derive(Debug, Clone, Default)]
+pub struct Facet {
+    /// Distinct aspect of the question, such as a component, producer or consumer.
+    pub query: String,
+    /// Repository expected to hold the facet's evidence.
+    pub repo: Option<String>,
+    /// Exact identifier expected in the facet's evidence.
+    pub symbol: Option<String>,
+}
+
+/// Ranked seeds with the seed reserved for each requested facet.
+#[derive(Debug, Default)]
+pub struct FacetedHits {
+    /// Main hybrid seeds followed by facet seeds that were not already represented.
+    pub hits: Vec<RankedHit>,
+    /// Index into `hits` of each facet's reserved seed, or `None` when nothing matched.
+    pub facets: Vec<Option<usize>>,
 }
 
 /// Keep the normalized f32 query alongside its compact search projection.
@@ -194,6 +219,8 @@ pub struct Search<'a> {
     embedding_ms: Option<f64>,
     redactor: &'a Redactor,
     labels: Labels,
+    fresh: crate::notes::read::Fresh,
+    max_note_seeds: usize,
 }
 
 impl<'a> Search<'a> {
@@ -240,7 +267,33 @@ impl<'a> Search<'a> {
             embedding_ms: None,
             redactor,
             labels: Labels::from_snapshot(conn)?,
+            fresh: crate::notes::read::Fresh::default(),
+            max_note_seeds: 2,
         })
+    }
+
+    /// Overlay notes written since the last projection (read-your-writes). Replaces any
+    /// earlier overlay; call before each query.
+    pub fn set_fresh_notes(&mut self, fresh: crate::notes::read::Fresh) {
+        self.fresh = fresh;
+    }
+
+    /// Limit note seeds per page unless the query is about notes.
+    pub fn set_max_note_seeds(&mut self, limit: usize) {
+        self.max_note_seeds = limit;
+    }
+
+    /// Ranking metadata of a projected note chunk.
+    fn note_meta(&self, id: i64) -> Result<Option<crate::notes::project::NoteMeta>> {
+        let body: Option<Option<String>> = self
+            .conn
+            .prepare_cached(
+                "SELECT n.body FROM chunk_nodes j JOIN nodes n ON n.id=j.node_id
+                 WHERE j.chunk_id=? AND n.kind LIKE 'note:%' LIMIT 1",
+            )?
+            .query_row([id], |row| row.get(0))
+            .optional()?;
+        Ok(body.and_then(|body| crate::notes::project::NoteMeta::parse(body.as_deref())))
     }
 
     /// Return the top fused seeds, with lexical ranking when query encoding fails.
@@ -255,12 +308,180 @@ impl<'a> Search<'a> {
         limit: usize,
         expand: bool,
     ) -> Result<Vec<RankedHit>> {
+        Ok(self.retrieve(text, limit, expand, &[])?.0)
+    }
+
+    /// Run the hybrid question once and retrieve each facet lexically in the same snapshot
+    /// while the query embedding is in flight. Reserve one seed per facet that the main
+    /// seeds do not already represent.
+    pub fn query_faceted(
+        &mut self,
+        text: &str,
+        facets: &[Facet],
+        limit: usize,
+        expand: bool,
+    ) -> Result<FacetedHits> {
+        let facets: Vec<Facet> = facets
+            .iter()
+            .map(|facet| Facet {
+                query: self.redactor.text(&facet.query),
+                repo: facet.repo.clone(),
+                symbol: facet
+                    .symbol
+                    .as_deref()
+                    .map(|symbol| self.redactor.text(symbol)),
+            })
+            .collect();
+        let expressions: Vec<_> = facets.iter().map(facet_expression).collect();
+        let (mut hits, candidates) = self.retrieve(text, limit, expand, &expressions)?;
+        let redacted = self.redactor.text(text);
+        let question = prefix(redacted.trim(), 4096);
+        let prefer_code = !rationale_query(question) && code_query(question);
+        let mut reserved = Vec::with_capacity(facets.len());
+        for (facet, ids) in facets.iter().zip(&candidates) {
+            let terms = facet_terms(&facet.query);
+            // A main seed represents the facet only when it is the facet's own best candidate.
+            let at = match self.facet_seed(question, facet, &terms, ids, prefer_code)? {
+                Some(best) => Some(
+                    hits.iter()
+                        .position(|seed| same_location(seed, &best))
+                        .unwrap_or_else(|| {
+                            hits.push(best);
+                            hits.len() - 1
+                        }),
+                ),
+                None => hits.iter().position(|hit| represents(facet, &terms, hit)),
+            };
+            reserved.push(at);
+        }
+        Ok(FacetedHits {
+            hits,
+            facets: reserved,
+        })
+    }
+
+    /// Choose a facet's best lexical candidate, ordered by facet rank, similarity to the whole
+    /// question, term coverage and the facet's repository and symbol hints.
+    fn facet_seed(
+        &self,
+        question: &str,
+        facet: &Facet,
+        terms: &BTreeSet<String>,
+        ids: &[i64],
+        prefer_code: bool,
+    ) -> Result<Option<RankedHit>> {
+        let vector = self
+            .cache
+            .iter()
+            .find(|(text, _)| text == question)
+            .map(|(_, vector)| vector);
+        let semantic: HashMap<i64, usize> = vector
+            .map(|vector| {
+                let mut scored: Vec<_> = ids
+                    .iter()
+                    .filter_map(|&id| {
+                        let at = self.vectors.ids.binary_search(&id).ok()?;
+                        Some((id, self.vectors.score(at, vector)))
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                scored
+                    .into_iter()
+                    .enumerate()
+                    .map(|(rank, (id, _))| (id, rank))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Score each candidate as the declaration it documents, once per declaration.
+        let mut scored = Vec::new();
+        let mut targets = BTreeSet::new();
+        for (rank, &id) in ids.iter().enumerate() {
+            let (role, kind, tag, parent, owner) = self.details(id)?;
+            let documents = prefer_code && kind.as_deref() == Some("doc comment");
+            let target = owner.filter(|_| documents).unwrap_or(id);
+            if !targets.insert(target) {
+                continue;
+            }
+            let hit = store::by_id(self.conn, target)?;
+            let mut score = 1.0 / (RRF_OFFSET + (rank + 1) as f64);
+            if let Some(position) = semantic.get(&id) {
+                score += 0.5 / (RRF_OFFSET + (*position + 1) as f64);
+            }
+            let text = format!("{}\n{}", hit.title, hit.body);
+            score *= 0.5 + weighted_coverage(facet, terms, &text);
+            if let Some(wanted) = facet.repo.as_deref() {
+                let repo = hit.reference.split_once('@').map(|(repo, _)| repo);
+                score *= if repo == Some(wanted) { 1.6 } else { 0.5 };
+            }
+            if let Some(symbol) = facet.symbol.as_deref().filter(|s| !s.trim().is_empty()) {
+                score *= if text.contains(symbol.trim()) {
+                    1.8
+                } else {
+                    0.7
+                };
+            }
+            let lines = crate::reference::FileRef::parse(&hit.reference)
+                .ok()
+                .and_then(|file| file.lines);
+            if hit.title.ends_with("(function)") || hit.title.ends_with("(method)") {
+                score *= 1.15;
+            } else if lines.is_some_and(|lines| lines.last - lines.first < 2)
+                && hit.body.trim().len() < 120
+            {
+                score *= 0.8;
+            }
+            let priority = match (prefer_code, role.as_str()) {
+                (true, "production") => 0,
+                (true, "test") => 2,
+                _ => 1,
+            };
+            let kind = if documents {
+                Some("symbol".into())
+            } else {
+                kind
+            };
+            let parent = parent.filter(|_| !documents);
+            scored.push((priority, score, target, role, kind, tag, parent));
+        }
+        scored.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
+        if let Some((_, score, target, role, kind, tag, parent)) = scored.into_iter().next() {
+            let (id, also_in) = self.canonical(target)?;
+            return Ok(Some(RankedHit {
+                score,
+                hit: store::by_id(self.conn, id)?,
+                role,
+                kind,
+                tag,
+                parent,
+                also_in,
+                variants: Vec::new(),
+            }));
+        }
+        Ok(None)
+    }
+
+    /// Fuse lexical and semantic rankings for the question and return the facet expressions'
+    /// lexical candidates from the same snapshot.
+    fn retrieve(
+        &mut self,
+        text: &str,
+        limit: usize,
+        expand: bool,
+        facets: &[String],
+    ) -> Result<(Vec<RankedHit>, Vec<Vec<i64>>)> {
         self.embedding_ms = None;
         let redacted = self.redactor.text(text);
         let text = prefix(redacted.trim(), 4096);
         ensure!(!text.is_empty(), "search query must be nonempty");
         let candidates = (limit * 4).clamp(64, 400);
         let lexical = || store::lexical(self.conn, &expression(text), candidates);
+        let facet_lexical = || {
+            facets
+                .iter()
+                .map(|expression| store::lexical(self.conn, expression, FACET_CANDIDATES))
+                .collect::<Result<Vec<_>>>()
+        };
+        let mut facet_result = None;
         let mut lexical_result = None;
         self.degraded = self.verification_failed;
         let semantic = if let Some(client) = self.embedder.filter(|_| !self.vectors.ids.is_empty())
@@ -288,6 +509,7 @@ impl<'a> Search<'a> {
                                 (vector, started.elapsed().as_secs_f64() * 1000.0)
                             });
                             lexical_result = Some(lexical());
+                            facet_result = Some(facet_lexical());
                             if expand
                                 && !query.is_finished()
                                 && let Some(Ok(ids)) = &lexical_result
@@ -332,10 +554,12 @@ impl<'a> Search<'a> {
             Vec::new()
         };
         let lexical = lexical_result.unwrap_or_else(lexical)?;
-        let prefer_code = code_query(text);
+        let facet_ids = facet_result.unwrap_or_else(facet_lexical)?;
+        let rationale = rationale_query(text);
+        let prefer_code = !rationale && code_query(text);
         let prefer_data = prefer_code && data_flow_query(text);
-        let rationale = text.trim_start().to_ascii_lowercase().starts_with("why ");
         let named = query_repos(text, &self.labels);
+        let about_notes = notes_query(text);
         let explicit = text.contains(['`', '_']) || text.contains("::");
         let semantic_weight =
             if !explicit && text.trim_start().to_ascii_lowercase().starts_with("if ") {
@@ -360,6 +584,17 @@ impl<'a> Search<'a> {
                 id
             };
             let hit = store::by_id(self.conn, id)?;
+            let mut note_rank = None;
+            if role == "note" {
+                if self.fresh.hidden.contains(&hit.reference) {
+                    continue;
+                }
+                let meta = self.note_meta(id)?.unwrap_or_default();
+                let Some(adjusted) = note_ranking(&meta, rationale, about_notes) else {
+                    continue;
+                };
+                note_rank = Some(adjusted);
+            }
             let file = crate::reference::FileRef::parse(&hit.reference).ok();
             let styles = file
                 .as_ref()
@@ -369,10 +604,16 @@ impl<'a> Search<'a> {
             if repo.is_some_and(|repo| named.contains(repo)) {
                 score *= 1.12;
             }
-            if rationale {
-                score *= match hit.source.as_str() {
+            if !rationale && role == "orchestrator" {
+                score *= 1.10;
+            }
+            if rationale && note_rank.is_none() {
+                score *= match role.as_str() {
+                    "orchestrator" => 2.4,
+                    "decision" | "proposal" | "leader" => 1.65,
+                    "brief" | "agent" | "member" | "vote" => 1.3,
                     "doc" => 1.32,
-                    "report" | "pool" => 0.85,
+                    "report" => 0.85,
                     _ => 1.0,
                 };
             }
@@ -386,12 +627,18 @@ impl<'a> Search<'a> {
             {
                 score *= 0.81;
             }
-            let priority = match (prefer_code, role.as_str(), styles && prefer_data) {
+            let mut priority = match (prefer_code, role.as_str(), styles && prefer_data) {
                 (true, "production", false) => 0,
                 (true, "test", _) => 3,
                 (true, "production", true) => 2,
                 _ => 1,
             };
+            let mut tag = tag;
+            if let Some((multiplier, tier, label)) = note_rank {
+                score *= multiplier;
+                priority = tier;
+                tag = label;
+            }
             ranked.push((
                 priority,
                 alias,
@@ -403,6 +650,34 @@ impl<'a> Search<'a> {
                     tag,
                     parent,
                     also_in,
+                    variants: Vec::new(),
+                },
+            ));
+        }
+        // Fresh lane: notes not yet projected rank as a lexical-only projected note would.
+        for note in &self.fresh.hits {
+            let Some((multiplier, tier, label)) = note_ranking(&note.meta, rationale, about_notes)
+            else {
+                continue;
+            };
+            let id = crate::notes::parse_ref(&note.reference).unwrap_or(0);
+            ranked.push((
+                tier,
+                -id,
+                RankedHit {
+                    score: multiplier / (RRF_OFFSET + (note.rank + 1) as f64),
+                    hit: Hit {
+                        reference: note.reference.clone(),
+                        source: "note".into(),
+                        title: note.title.clone(),
+                        body: note.body.clone(),
+                    },
+                    role: "note".into(),
+                    kind: Some(format!("note:{}", note.meta.category)),
+                    tag: label,
+                    parent: None,
+                    also_in: Vec::new(),
+                    variants: Vec::new(),
                 },
             ));
         }
@@ -418,10 +693,24 @@ impl<'a> Search<'a> {
         if prefer_code && !explicit {
             refine_file_slots(&mut ranked, &redacted, limit);
         }
-        Ok(ranked.into_iter().take(limit).map(|row| row.2).collect())
+        collapse_duplicates(&mut ranked, &self.labels);
+        if !about_notes {
+            let mut notes = 0;
+            ranked.retain(|row| {
+                if row.2.role != "note" {
+                    return true;
+                }
+                notes += 1;
+                notes <= self.max_note_seeds
+            });
+        }
+        Ok((
+            ranked.into_iter().take(limit).map(|row| row.2).collect(),
+            facet_ids,
+        ))
     }
 
-    /// Prefer the origin/main copy of a byte-identical excerpt. The indexed embedding
+    /// Prefer the pinned base copy of a byte-identical excerpt. The indexed embedding
     /// prefix narrows lookup, while full text and title equality prove equivalence.
     fn canonical(&self, id: i64) -> Result<(i64, Vec<String>)> {
         let mut stmt = self.conn.prepare_cached(
@@ -462,9 +751,9 @@ impl<'a> Search<'a> {
     /// Share a symbol's seed slot among its declaration, doc comments, and evidence spans.
     fn details(&self, id: i64) -> Result<SeedDetails> {
         let mut role=self.conn.prepare_cached(
-            "SELECT c.role,n.kind,n.symbol_key,p.ref,
+            "SELECT CASE WHEN rcd.kind LIKE 'conversation-%' THEN substr(rcd.kind,14) ELSE c.role END,n.kind,n.symbol_key,p.ref,
               (SELECT min(chunk_id) FROM chunk_nodes r WHERE r.node_id=CASE WHEN n.kind IN ('commit','agent report','pool record') THEN n.id ELSE p.id END)
-             FROM chunks c LEFT JOIN chunk_nodes j ON c.id=j.chunk_id LEFT JOIN nodes n ON j.node_id=n.id
+             FROM chunks c LEFT JOIN source_records rcd ON rcd.id=c.record_id LEFT JOIN chunk_nodes j ON c.id=j.chunk_id LEFT JOIN nodes n ON j.node_id=n.id
              LEFT JOIN edges e ON e.src=n.id AND ((n.kind='doc comment' AND e.type='documents') OR e.type='part_of')
              LEFT JOIN nodes p ON p.id=e.dst AND p.kind='symbol'
              WHERE c.id=? ORDER BY p.id IS NULL LIMIT 1")?;
@@ -701,6 +990,256 @@ fn refine_file_slots(ranked: &mut [(usize, i64, RankedHit)], question: &str, lim
     }
 }
 
+/// Build a facet's lexical expression from its subquery and hints. A separated identifier
+/// also matches as the phrase of its tokenized parts.
+fn facet_expression(facet: &Facet) -> String {
+    let mut text = facet.query.clone();
+    if let Some(symbol) = &facet.symbol {
+        text.push(' ');
+        text.push_str(symbol);
+    }
+    if let Some(repo) = &facet.repo {
+        text.push(' ');
+        text.push_str(repo.strip_prefix("agent-").unwrap_or(repo));
+    }
+    let mut result = expression(prefix(text.trim(), 512));
+    if let Some(symbol) = &facet.symbol {
+        let parts: Vec<_> = symbol
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|part| !part.is_empty())
+            .map(str::to_lowercase)
+            .collect();
+        if parts.len() > 1 {
+            if !result.is_empty() {
+                result.push_str(" OR ");
+            }
+            result.push('"');
+            result.push_str(&parts.join(" "));
+            result.push('"');
+        }
+    }
+    result
+}
+
+/// Fraction of a facet's terms present in the text, counting identifier-like terms
+/// (camelCase, snake_case or digits) twice because they name the asked-for code.
+fn weighted_coverage(facet: &Facet, terms: &BTreeSet<String>, text: &str) -> f64 {
+    let identifiers: BTreeSet<String> = facet
+        .query
+        .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+        .filter(|word| {
+            word.contains('_')
+                || word.chars().any(|ch| ch.is_ascii_digit())
+                || word.chars().skip(1).any(char::is_uppercase)
+        })
+        .flat_map(|word| word.split('_'))
+        .map(str::to_lowercase)
+        .collect();
+    let weight = |term: &String| {
+        if identifiers
+            .iter()
+            .any(|known| known == term || known.contains(term.as_str()))
+        {
+            2.0
+        } else {
+            1.0
+        }
+    };
+    let total: f64 = terms.iter().map(weight).sum();
+    if total == 0.0 {
+        return 0.0;
+    }
+    let lower = text.to_lowercase();
+    terms
+        .iter()
+        .filter(|term| lower.contains(term.as_str()))
+        .map(weight)
+        .sum::<f64>()
+        / total
+}
+
+/// Meaningful lowercase terms of a facet subquery.
+fn facet_terms(query: &str) -> BTreeSet<String> {
+    query
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter(|word| word.len() >= 3)
+        .map(str::to_lowercase)
+        .filter(|word| {
+            !matches!(
+                word.as_str(),
+                "the"
+                    | "and"
+                    | "for"
+                    | "from"
+                    | "with"
+                    | "what"
+                    | "where"
+                    | "which"
+                    | "does"
+                    | "when"
+                    | "how"
+                    | "that"
+                    | "this"
+            )
+        })
+        .collect()
+}
+
+/// The same chunk, or overlapping lines of the same file in any revision.
+fn same_location(a: &RankedHit, b: &RankedHit) -> bool {
+    use crate::reference::FileRef;
+    if a.hit.reference == b.hit.reference {
+        return true;
+    }
+    match (
+        FileRef::parse(&a.hit.reference),
+        FileRef::parse(&b.hit.reference),
+    ) {
+        (Ok(x), Ok(y)) => {
+            x.repo == y.repo
+                && x.path == y.path
+                && match (x.lines, y.lines) {
+                    (Some(p), Some(q)) => p.first <= q.last && q.first <= p.last,
+                    _ => false,
+                }
+        }
+        _ => false,
+    }
+}
+
+/// Without lexical candidates, a main seed represents a facet when it satisfies the hints
+/// and mentions most of the facet's terms.
+fn represents(facet: &Facet, terms: &BTreeSet<String>, hit: &RankedHit) -> bool {
+    if facet
+        .repo
+        .as_deref()
+        .is_some_and(|repo| hit.hit.reference.split_once('@').map(|(r, _)| r) != Some(repo))
+    {
+        return false;
+    }
+    let text = format!("{}\n{}", hit.hit.title, hit.hit.body);
+    if let Some(symbol) = facet.symbol.as_deref().filter(|s| !s.trim().is_empty()) {
+        return text.contains(symbol.trim());
+    }
+    if terms.is_empty() {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    let found = terms
+        .iter()
+        .filter(|term| lower.contains(term.as_str()))
+        .count();
+    found * 5 >= terms.len() * 3
+}
+
+/// Merge seeds that repeat one piece of evidence into the earliest slot: spans of one file
+/// and revision that mostly coincide, and the same declaration in another revision. The kept
+/// copy prefers the current snapshot and short executable code over commentary.
+fn collapse_duplicates(ranked: &mut Vec<(usize, i64, RankedHit)>, labels: &Labels) {
+    let mut kept: Vec<(usize, i64, RankedHit)> = Vec::with_capacity(ranked.len());
+    for row in ranked.drain(..) {
+        let Some(at) = kept
+            .iter()
+            .position(|(_, _, seed)| same_evidence(seed, &row.2, labels))
+        else {
+            kept.push(row);
+            continue;
+        };
+        let loser = if prefer_copy(&row.2, &kept[at].2, labels) {
+            std::mem::replace(&mut kept[at], row)
+        } else {
+            row
+        };
+        let winner = &mut kept[at].2;
+        if let (Ok(lost), Ok(won)) = (
+            crate::reference::FileRef::parse(&loser.2.hit.reference),
+            crate::reference::FileRef::parse(&winner.hit.reference),
+        ) && lost.rev != won.rev
+            && !labels.is_primary(lost.repo, lost.rev)
+        {
+            let label = labels.worktree(lost.repo, lost.rev);
+            if !winner.variants.contains(&label) {
+                winner.variants.push(label);
+            }
+        }
+    }
+    *ranked = kept;
+}
+
+/// Decide whether two seeds show the same evidence.
+fn same_evidence(a: &RankedHit, b: &RankedHit, labels: &Labels) -> bool {
+    use crate::reference::FileRef;
+    let (Ok(x), Ok(y)) = (
+        FileRef::parse(&a.hit.reference),
+        FileRef::parse(&b.hit.reference),
+    ) else {
+        return false;
+    };
+    let (Some(p), Some(q)) = (x.lines, y.lines) else {
+        return false;
+    };
+    if x.repo != y.repo || x.path != y.path {
+        return false;
+    }
+    let overlap = p.first <= q.last && q.first <= p.last;
+    if x.rev == y.rev {
+        // Comparable spans only: a short comment or declaration inside a broad region is
+        // distinct evidence, while a declaration and its doc-comment-extended copy are not.
+        let shared = (p.last.min(q.last) + 1).saturating_sub(p.first.max(q.first));
+        let longest = (p.last - p.first).max(q.last - q.first) + 1;
+        return overlap && shared * 2 >= longest;
+    }
+    let declaration = a.hit.title == b.hit.title && a.hit.title.ends_with(')');
+    (labels.is_primary(x.repo, x.rev) || labels.is_primary(y.repo, y.rev))
+        && (overlap || declaration)
+}
+
+/// Prefer the current snapshot, then a short executable span over commentary. Otherwise the
+/// earlier, higher-ranked copy stays, so a broad container never displaces a precise span.
+fn prefer_copy(candidate: &RankedHit, current: &RankedHit, labels: &Labels) -> bool {
+    use crate::reference::FileRef;
+    let facts = |seed: &RankedHit| {
+        FileRef::parse(&seed.hit.reference).map_or((false, usize::MAX), |file| {
+            (
+                labels.is_primary(file.repo, file.rev),
+                file.lines
+                    .map_or(usize::MAX, |lines| lines.last - lines.first),
+            )
+        })
+    };
+    let (new_primary, new_span) = facts(candidate);
+    let (old_primary, _) = facts(current);
+    if new_primary != old_primary {
+        return new_primary;
+    }
+    commentary(current) && !commentary(candidate) && new_span < 40
+}
+
+/// A code chunk that is a doc comment or consists mostly of comment lines.
+fn commentary(seed: &RankedHit) -> bool {
+    if seed.kind.as_deref() == Some("doc comment") {
+        return true;
+    }
+    let code = crate::reference::FileRef::parse(&seed.hit.reference)
+        .is_ok_and(|file| crate::graph::code_path(file.path));
+    if !code {
+        return false;
+    }
+    let lines: Vec<_> = seed
+        .hit
+        .body
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    !lines.is_empty()
+        && lines
+            .iter()
+            .filter(|line| crate::graph::comment_line(line))
+            .count()
+            * 5
+            >= lines.len() * 3
+}
+
 /// Choose a corroborated lead while keeping the remaining fused evidence in order.
 fn promote_supported_file(ranked: &mut [(usize, i64, RankedHit)], implementation: bool) {
     let identity = |reference: &str| {
@@ -858,6 +1397,65 @@ fn expression(question: &str) -> String {
         .join(" OR ")
 }
 
+/// The FTS5 expression search runs for a question, for the notes fresh lane.
+pub fn lexical_expression(redactor: &Redactor, question: &str) -> String {
+    expression(prefix(redactor.text(question).trim(), 4096))
+}
+
+/// Whether the question asks about notes themselves, lifting the note seed cap and
+/// including closed todos and tasks.
+fn notes_query(question: &str) -> bool {
+    let lower = question.to_lowercase();
+    lower.contains("note-")
+        || lower.split(|ch: char| !ch.is_alphanumeric()).any(|word| {
+            matches!(
+                word,
+                "note"
+                    | "notes"
+                    | "todo"
+                    | "todos"
+                    | "task"
+                    | "tasks"
+                    | "decision"
+                    | "decisions"
+                    | "convention"
+                    | "conventions"
+                    | "gotcha"
+                    | "gotchas"
+                    | "howto"
+            )
+        })
+}
+
+/// Score multiplier, priority tier and label of a note seed, or `None` when it must not be
+/// a seed. Unverified notes take tier 4, below every code, test and doc seed.
+fn note_ranking(
+    meta: &crate::notes::project::NoteMeta,
+    rationale: bool,
+    about_notes: bool,
+) -> Option<(f64, usize, Option<String>)> {
+    if meta.closed() && !about_notes {
+        return None;
+    }
+    let mut multiplier = 1.0;
+    let mut label = None;
+    if meta.confirmed {
+        multiplier *= 1.10;
+        label = Some("confirmed".to_owned());
+    }
+    if rationale {
+        multiplier *= crate::notes::category(&meta.category).map_or(1.0, |c| c.rationale);
+    }
+    if let Some(reason) = &meta.stale {
+        multiplier *= 0.70;
+        label = Some(format!("STALE {reason}"));
+    }
+    if meta.unverified() {
+        return Some((multiplier * 0.5, 4, Some("UNVERIFIED".into())));
+    }
+    Some((multiplier, 1, label))
+}
+
 /// Fuse rank lists with equal weight and prefer lexical position for equal scores.
 fn rrf(lexical: &[i64], semantic: &[i64], semantic_weight: f64) -> Vec<(i64, f64)> {
     let mut scores = BTreeMap::<i64, f64>::new();
@@ -885,6 +1483,20 @@ fn rrf(lexical: &[i64], semantic: &[i64], semantic_weight: f64) -> Vec<(i64, f64
     ranked
 }
 
+/// Recognize questions asking for reasoning or an earlier decision.
+pub(crate) fn rationale_query(query: &str) -> bool {
+    let lower = query.trim_start().to_ascii_lowercase();
+    lower.starts_with("why ")
+        || lower.contains("why was ")
+        || lower.contains("why did ")
+        || lower.contains("decided")
+        || lower.contains("decision")
+        || lower.contains("rationale")
+        || lower.contains("agreed")
+        || lower.contains("rejected")
+        || lower.contains("trade-off")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -906,6 +1518,90 @@ mod tests {
             expression("What is AGENT_RUN? agent RUN"),
             "\"agent\" OR \"run\""
         );
+    }
+
+    /// Build a code seed for collapse tests.
+    fn seed(reference: &str, title: &str, body: &str) -> (usize, i64, RankedHit) {
+        (
+            0,
+            0,
+            RankedHit {
+                score: 1.0,
+                hit: Hit {
+                    reference: reference.into(),
+                    source: "code".into(),
+                    title: title.into(),
+                    body: body.into(),
+                },
+                role: "production".into(),
+                kind: Some("symbol".into()),
+                tag: None,
+                parent: None,
+                also_in: Vec::new(),
+                variants: Vec::new(),
+            },
+        )
+    }
+
+    /// Collapse near-identical spans and older revisions, but keep precise spans distinct
+    /// from a broad container.
+    #[test]
+    fn collapse_keeps_precise_current_seeds() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let conn = store::writable(&dir.path().join("labels.sqlite"))?;
+        let primary = "a".repeat(40);
+        let worktree = "b".repeat(40);
+        let tx = conn.unchecked_transaction()?;
+        store::set_meta(
+            &tx,
+            "last_build",
+            &serde_json::json!({"revisions":{"demo":[primary, worktree]}}).to_string(),
+        )?;
+        tx.commit()?;
+        let labels = Labels::from_snapshot(&conn)?;
+        let current = |lines: &str| format!("demo@{primary}:src/sort.rs:{lines}");
+        let mut ranked = vec![
+            seed(
+                &format!("demo@{worktree}:src/sort.rs:57-65"),
+                "sort (function)",
+                "fn sort() {}",
+            ),
+            seed(&current("57-65"), "sort (function)", "fn sort() {}"),
+            seed(
+                &current("56-65"),
+                "sort (function)",
+                "/// Sorts.\nfn sort() {}",
+            ),
+            seed(&current("1-55"), "header", "use std::cmp;"),
+            seed(
+                &current("40-40"),
+                "LIMIT (constant)",
+                "const LIMIT: u8 = 3;",
+            ),
+        ];
+        collapse_duplicates(&mut ranked, &labels);
+        let refs: Vec<_> = ranked
+            .iter()
+            .map(|row| row.2.hit.reference.clone())
+            .collect();
+        assert_eq!(refs, [current("57-65"), current("1-55"), current("40-40")]);
+        assert_eq!(ranked[0].2.variants, [worktree[..12].to_owned()]);
+        Ok(())
+    }
+
+    /// Facet expressions add hint terms and the phrase of a separated identifier.
+    #[test]
+    fn facet_expression_uses_hints() {
+        let expression = facet_expression(&Facet {
+            query: "outbox tick".into(),
+            repo: Some("agent-pool".into()),
+            symbol: Some("OBSERVATION_INTERVAL".into()),
+        });
+        assert!(expression.contains("\"outbox\""));
+        assert!(expression.contains("\"pool\""));
+        assert!(expression.ends_with("\"observation interval\""));
+        let terms = facet_terms("the startup clock origin");
+        assert!(terms.contains("startup") && !terms.contains("the"));
     }
 
     /// Test encoder that returns a known vector while counting requests.

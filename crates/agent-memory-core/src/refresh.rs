@@ -279,6 +279,10 @@ pub fn embedding_input(row: &Chunk) -> String {
 }
 
 /// Fingerprint the exact displayed prefix sent to the embedding model.
+pub(crate) fn input_digest(row: &Chunk) -> [u8; 32] {
+    digest(row)
+}
+
 fn digest(row: &Chunk) -> [u8; 32] {
     Sha256::digest(embedding_input(row).as_bytes()).into()
 }

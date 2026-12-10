@@ -1,5 +1,7 @@
 //! Read completed, verified Agent Run reports through the local state and CLI.
 
+mod conversation;
+
 use std::{
     collections::BTreeSet,
     fs::File,
@@ -46,10 +48,10 @@ impl SourcePlugin for RunSource<'_> {
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )
         .context("open Agent Run refresh metadata")?;
-        let allowed = report_dirs(self)?;
+        let allowed = report_dirs(self);
         let mut query = conn.prepare(
             "SELECT id,workdir,finished_at,answer_sha256,answer_bytes
-             FROM agents WHERE finished_at IS NOT NULL AND answer_path IS NOT NULL ORDER BY id",
+             FROM agents WHERE finished_at IS NOT NULL ORDER BY id",
         )?;
         let mut rows = query.query([])?;
         let mut digest = Sha256::new();
@@ -73,6 +75,16 @@ impl SourcePlugin for RunSource<'_> {
         Ok(Some(format!("{:x}", digest.finalize())))
     }
 
+    fn collect_work(
+        &self,
+        redactor: &Redactor,
+        known: &agent_memory_core::work::SourceState,
+    ) -> Result<SourceBatch> {
+        let mut batch = self.collect(redactor)?;
+        conversation::collect(self, redactor, &known.runs, &mut batch)?;
+        Ok(batch)
+    }
+
     /// Filter report provenance before asking Agent Run to verify an answer.
     fn collect(&self, redactor: &Redactor) -> Result<SourceBatch> {
         let mut snapshot = SourceBatch::default();
@@ -81,7 +93,8 @@ impl SourcePlugin for RunSource<'_> {
             r"(?i)TRIAL-RULES|measurement\s+trial|memtrial|blind\s+grader|failure\s+analysis|hard\s+cross-project\s+questions|^memory proto",
         )?;
         let id_pattern = Regex::new(r"^ag-[0-9]{8}-[0-9]{6}-[a-f0-9]{10}$")?;
-        let allowed = report_dirs(self)?;
+        let (allowed, warnings) = report_dirs_checked(self);
+        snapshot.warnings = warnings;
         let conn = Connection::open_with_flags(
             self.home.join("state.db"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -246,28 +259,46 @@ fn report_repo(dir: &Path, repos: &[agent_memory_core::source::Repo]) -> Option<
 }
 
 /// Family checkout directories and historical managed worktrees for report provenance.
-fn report_dirs(config: &RunSource<'_>) -> Result<BTreeSet<std::path::PathBuf>> {
+fn report_dirs(config: &RunSource<'_>) -> BTreeSet<PathBuf> {
+    report_dirs_checked(config).0
+}
+
+/// Like [`report_dirs`], with one warning per configured directory that cannot be used. A
+/// vanished worktree is not an error: its reports still match by the recorded path prefix.
+fn report_dirs_checked(config: &RunSource<'_>) -> (BTreeSet<PathBuf>, Vec<String>) {
     let mut allowed = BTreeSet::new();
-    for path in config.workdirs {
-        // A report may outlive its worktree. Normalize the parent before matching
-        // the workdir prefix recorded by Run.
-        let normalized = if path.exists() {
-            path.canonicalize()?
-        } else if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
-            match parent.canonicalize() {
-                Ok(parent) => parent.join(name),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
+    let mut warnings = Vec::new();
+    for path in config.workdirs.iter().chain(&config.checkout_dirs) {
+        match normalized(path) {
+            Ok(Some(path)) => {
+                allowed.insert(path);
             }
-        } else {
-            continue;
-        };
-        allowed.insert(normalized);
+            Ok(None) => {}
+            Err(error) => warnings.push(format!(
+                "skipped Agent Run directory {}: {error}",
+                path.display()
+            )),
+        }
     }
-    for path in &config.checkout_dirs {
-        allowed.insert(path.canonicalize()?);
+    (allowed, warnings)
+}
+
+/// A report may outlive its worktree. Normalize the parent of a missing directory before
+/// matching the workdir prefix recorded by Run. `None` means the path has no parent to match.
+fn normalized(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    match path.canonicalize() {
+        Ok(path) => Ok(Some(path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                return Ok(None);
+            };
+            match parent.canonicalize() {
+                Ok(parent) => Ok(Some(parent.join(name))),
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
     }
-    Ok(allowed)
 }
 
 /// The verified-answer projection; absent answers carry no artifact.
@@ -431,4 +462,56 @@ pub fn prototype_records(
         .into_iter()
         .map(|(id, record)| record.into_record(id, RecordState::ImportedPrototype))
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Removed worktrees and workdirs must not abort the Run source: reports under a missing
+    /// directory still match by prefix, and an unusable entry becomes a warning.
+    #[test]
+    fn missing_directories_are_skipped_with_warnings() -> Result<()> {
+        let base = std::env::temp_dir().join(format!("agent-memory-run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let live = base.join("worktrees");
+        std::fs::create_dir_all(&home)?;
+        std::fs::create_dir_all(&live)?;
+        let state = Connection::open(home.join("state.db"))?;
+        state.execute_batch(
+            "CREATE TABLE agents(id TEXT, display_name TEXT, task TEXT, workdir TEXT,
+             finished_at REAL, answer_path TEXT, answer_sha256 TEXT, answer_bytes INTEGER);",
+        )?;
+        drop(state);
+        let removed = live.join("removed-task");
+        let missing_parent = base.join("never-existed").join("task");
+        let source = RunSource {
+            home: &home,
+            binary: Path::new("/nonexistent/agent-run"),
+            broker_socket: None,
+            workdirs: &[removed.clone(), missing_parent.clone()],
+            checkout_dirs: vec![live.join("linked-gone"), base.clone()],
+            member_repos: &[],
+            excluded: BTreeSet::new(),
+        };
+        let allowed = report_dirs(&source);
+        assert!(allowed.contains(&base.canonicalize()?.join("worktrees/removed-task")));
+        assert!(allowed.contains(&base.canonicalize()?.join("worktrees/linked-gone")));
+        assert!(
+            !allowed
+                .iter()
+                .any(|path| path.ends_with("never-existed/task"))
+        );
+        assert!(source.stamp()?.is_some());
+        let batch = source.collect(&Redactor::with_key(None)?)?;
+        assert_eq!(batch.warnings.len(), 1, "{:?}", batch.warnings);
+        assert!(
+            batch.warnings[0].contains(&missing_parent.display().to_string()),
+            "{:?}",
+            batch.warnings
+        );
+        std::fs::remove_dir_all(&base)?;
+        Ok(())
+    }
 }

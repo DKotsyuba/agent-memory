@@ -193,7 +193,7 @@ pub struct Location<'a> {
     pub path: &'a Path,
     /// Redacted snapshot body.
     pub body: &'a str,
-    /// True at the member's origin/main revision.
+    /// True at the member's pinned base revision.
     pub primary: bool,
 }
 

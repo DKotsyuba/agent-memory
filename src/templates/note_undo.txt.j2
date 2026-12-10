@@ -1,0 +1,8 @@
+Undo {{ batch }} · {% if restored %}restored {{ restored }}{% else %}nothing restored{% endif %}
+
+{% for conflict in conflicts %}
+- skipped: {{ conflict }}
+{% endfor %}
+{% if resident_note %}
+The resident projects the change at its next source check; `agent-memory notes undo {{ batch }}` reverts it.
+{% endif %}

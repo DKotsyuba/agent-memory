@@ -7,6 +7,11 @@ socket_mode = 0o660
 socket_uid = 1003
 allowed_uids = [1000, 1001, 1002, 1003]
 refresh_seconds = 30
+# Seconds between `git fetch` runs of each member's remote base branch; 0 disables.
+fetch_seconds = 300
+# Projects under these prefixes can be added with `agent-memory init`. Empty disables it.
+register_roots = ["/home/pluto/projects"]
+# Registrations live in $STATE_DIRECTORY (/var/lib/agent-memory) unless state_dir is set.
 # Set to true for a lexical-only deployment.
 bm25 = false
 

@@ -1,4 +1,5 @@
-//! Project-local workspace discovery, private initialization, and dobi defaults.
+//! Project-local workspace discovery, private initialization, member detection, and dobi
+//! defaults.
 
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -16,7 +17,10 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "source-git")]
 use agent_memory_core::classify::Classifier;
 use agent_memory_core::{
-    classify::FileRules, embedding::Provider, source::Repo, store::private_file,
+    classify::FileRules,
+    embedding::Provider,
+    source::{DEFAULT_BASE, Repo},
+    store::private_file,
 };
 
 const FAMILY: &str = "/home/pluto/projects/agent-mcp";
@@ -31,8 +35,22 @@ const FAMILY_REPOS: &[&str] = &[
     "agent-stats",
     "agent-worktree",
 ];
-const DIR: &str = ".agent-memory";
+/// Private per-project state directory name.
+pub(crate) const DIR: &str = ".agent-memory";
 const CONFIG: &str = "config.toml";
+/// Direct children of a project root that never become members.
+const SKIPPED_DIRS: &[(&str, &str)] = &[
+    ("worktrees", "linked worktree directory"),
+    ("tmp", "scratch directory"),
+    ("temp", "scratch directory"),
+    ("node_modules", "dependency directory"),
+    ("vendor", "dependency directory"),
+    ("target", "build output"),
+    ("build", "build output"),
+    ("dist", "build output"),
+    ("venv", "virtual environment"),
+    ("__pycache__", "build output"),
+];
 
 /// Agent Run state, verified-answer CLI, and additional allowed workdir prefixes for this workspace.
 #[derive(Debug, Deserialize, Serialize)]
@@ -65,6 +83,8 @@ pub(crate) struct PoolConfig {
     socket: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub peer_uid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto: Option<bool>,
     pub ids: BTreeSet<String>,
     pub excluded_ids: BTreeSet<String>,
 }
@@ -72,6 +92,7 @@ pub(crate) struct PoolConfig {
 impl PoolConfig {
     fn is_empty(&self) -> bool {
         self.socket.is_none()
+            && self.auto.is_none()
             && self.ids.is_empty()
             && self.excluded_ids.is_empty()
             && self.peer_uid.is_none()
@@ -107,6 +128,17 @@ struct Settings {
     excluded_runs_file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "EmbeddingSettings::is_empty")]
     embedding: EmbeddingSettings,
+    /// `false` keeps the workspace lexical (BM25 and graph) and never calls the provider.
+    /// Omitted follows the service configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    embeddings: Option<bool>,
+    /// Seconds between resident `git fetch` runs for this workspace; `0` disables them.
+    /// Omitted follows `service.fetch_seconds`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fetch_seconds: Option<u64>,
+    /// Agent-notes limits and quotas overriding the service `[notes]` table key by key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notes: Option<toml::Table>,
 }
 
 /// The isolated sources and SQLite location for one project. The resident can
@@ -129,7 +161,32 @@ pub(crate) struct Workspace {
     excluded_run_ids: Vec<String>,
     excluded_runs_file: Option<PathBuf>,
     embedding: EmbeddingSettings,
+    /// False when the workspace config opts out of embedding requests.
+    pub embeddings: bool,
+    /// Workspace override of the resident fetch interval; `Some(0)` disables fetching.
+    pub fetch_seconds: Option<u64>,
+    /// Workspace `[notes]` overrides, layered over the service table by [`notes_limits`].
+    notes: Option<toml::Table>,
 }
+
+/// The workspace's `.agent-memory` belongs to another user, usually the memory service.
+/// Read commands fall back to the resident; the others report it.
+#[derive(Debug)]
+pub(crate) struct PrivateState(pub PathBuf);
+
+impl std::fmt::Display for PrivateState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is private to another user, usually the memory service. `search`, `show`, \
+             `trace`, `pack` and `status` read through the running service; this command needs \
+             the index itself, so run it as the service user",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for PrivateState {}
 
 /// Resolve settings from the nearest ancestor of the invocation directory or from an explicit state directory.
 pub(crate) fn discover(
@@ -146,49 +203,162 @@ pub(crate) fn discover(
         match data.join(CONFIG).symlink_metadata() {
             Ok(_) => return load(root, &data, name),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                return Err(PrivateState(data).into());
+            }
             Err(error) => return Err(error).context("locate workspace configuration"),
         }
     }
-    bail!("no {DIR}/{CONFIG} found; run agent-memory init")
+    Err(NoWorkspace.into())
 }
 
-/// Create private workspace state and an untracked default config without modifying tracked files.
+/// No directory from the start upward holds a workspace config.
+#[derive(Debug)]
+pub(crate) struct NoWorkspace;
+
+impl std::fmt::Display for NoWorkspace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no {DIR}/{CONFIG} found; run agent-memory init")
+    }
+}
+
+impl std::error::Error for NoWorkspace {}
+
+/// Choices for creating or revisiting a workspace config.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InitOptions<'a> {
+    /// Workspace name for a new config, or the name an existing config must have.
+    pub name: Option<&'a str>,
+    /// Record an explicit embedding choice; `None` keeps the current or service default.
+    pub embeddings: Option<bool>,
+    /// Add `/.agent-memory/` to the root's and members' Git `info/exclude` files. Only the
+    /// checkout owner does this; the resident never edits project Git metadata.
+    pub exclude: bool,
+}
+
+/// What `init` found, created or added, for the caller's report.
+pub(crate) struct Initialized {
+    /// The workspace config file.
+    pub config: PathBuf,
+    /// True when this call created the config.
+    pub created: bool,
+    /// Workspace name recorded in the config.
+    pub name: String,
+    /// Every configured member, with paths relative to the root.
+    pub repos: Vec<Repo>,
+    /// Names of members this call added to an existing config.
+    pub added: Vec<String>,
+    /// Root children that were considered and left out, with the reason.
+    pub skipped: Vec<(String, String)>,
+    /// The recorded embedding choice, if any.
+    pub embeddings: Option<bool>,
+    /// True when this call changed an existing config.
+    pub changed: bool,
+}
+
+/// Create private workspace state and an untracked config, or revisit an existing one.
+///
+/// A new config lists detected members with their snapshot bases. Revisiting adds newly
+/// detected member repositories (except for the curated family root) and applies an explicit
+/// embedding choice; it never removes members. Tracked files are never modified.
 pub(crate) fn init(
     root: Option<&Path>,
     index_dir: Option<&Path>,
-    name: Option<&str>,
-) -> Result<PathBuf> {
+    options: InitOptions<'_>,
+) -> Result<Initialized> {
     let root = absolute_dir(root)?;
     let data = index_dir.map_or_else(|| root.join(DIR), Path::to_owned);
     let config = data.join(CONFIG);
-    let managed_here = index_dir.is_none() || data == root.join(DIR);
-    if config.exists() {
-        let _workspace = load(&root, &data, name)?;
-        if managed_here {
-            #[cfg(feature = "source-git")]
-            agent_memory_source_git::ensure_git_exclusions(
-                &root,
-                _workspace.repos.iter().map(|repo| repo.path.clone()),
-            )?;
+    let managed_here = options.exclude && (index_dir.is_none() || data == root.join(DIR));
+    let mut report = if config.exists() {
+        revisit(&root, &data, options)?
+    } else {
+        let (settings, skipped) = defaults(&root, options.name, options.embeddings)?;
+        private_dir(&data, true)?;
+        let payload = toml::to_string_pretty(&settings)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(&data)?;
+        temporary.write_all(payload.as_bytes())?;
+        temporary
+            .persist_noclobber(&config)
+            .map_err(|error| error.error)?;
+        Initialized {
+            config: config.clone(),
+            created: true,
+            name: settings.name,
+            repos: settings.repos,
+            added: Vec::new(),
+            skipped,
+            embeddings: settings.embeddings,
+            changed: false,
         }
-        return Ok(config);
-    }
-    let settings = defaults(&root, name)?;
+    };
     if managed_here {
         #[cfg(feature = "source-git")]
         agent_memory_source_git::ensure_git_exclusions(
             &root,
-            settings.repos.iter().map(|repo| root.join(&repo.path)),
+            report.repos.iter().map(|repo| root.join(&repo.path)),
         )?;
     }
-    private_dir(&data, true)?;
-    let payload = toml::to_string_pretty(&settings)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(&data)?;
-    temporary.write_all(payload.as_bytes())?;
-    temporary
-        .persist_noclobber(&config)
-        .map_err(|error| error.error)?;
-    Ok(config)
+    report.config = config;
+    Ok(report)
+}
+
+/// Load an existing config, add newly detected members and apply an embedding choice.
+fn revisit(root: &Path, data: &Path, options: InitOptions<'_>) -> Result<Initialized> {
+    let workspace = load(root, data, options.name)?;
+    let config = data.join(CONFIG);
+    let mut settings: Settings = read_toml(&config)?;
+    let mut table: toml::Table = read_toml(&config)?;
+    let mut added = Vec::new();
+    let mut skipped = Vec::new();
+    if root != Path::new(FAMILY) {
+        let detected = detect_members(root, &settings.name)?;
+        skipped = detected.skipped;
+        let mut names: BTreeSet<_> = settings.repos.iter().map(|r| r.name.clone()).collect();
+        let configured: Vec<_> = workspace.repos.iter().map(|repo| &repo.path).collect();
+        for mut repo in detected.repos {
+            if configured.contains(&&root.join(&repo.path)) {
+                continue;
+            }
+            repo.name = unique_name(&repo.name, &names);
+            names.insert(repo.name.clone());
+            added.push(repo.name.clone());
+            let entry = toml::Value::try_from(&repo)?;
+            let repos = table
+                .entry("repos")
+                .or_insert_with(|| toml::Value::Array(Vec::new()));
+            repos
+                .as_array_mut()
+                .context("repos must be an array of tables")?
+                .push(entry);
+            settings.repos.push(repo);
+        }
+    }
+    let mut changed = !added.is_empty();
+    if let Some(choice) = options.embeddings
+        && settings.embeddings != Some(choice)
+    {
+        table.insert("embeddings".into(), toml::Value::Boolean(choice));
+        settings.embeddings = Some(choice);
+        changed = true;
+    }
+    if changed {
+        let payload = toml::to_string_pretty(&table)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(data)?;
+        temporary.write_all(payload.as_bytes())?;
+        temporary.persist(&config).map_err(|error| error.error)?;
+        load(root, data, options.name)?;
+    }
+    Ok(Initialized {
+        config,
+        created: false,
+        name: settings.name,
+        repos: settings.repos,
+        added,
+        skipped,
+        embeddings: settings.embeddings,
+        changed,
+    })
 }
 
 /// Locate the actual root without requiring it to be a Git checkout.
@@ -219,6 +389,13 @@ fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
     let mut repos = BTreeSet::new();
     for repo in &mut settings.repos {
         validate_name(&repo.name)?;
+        if let Some(base) = &repo.base {
+            ensure!(
+                agent_memory_core::reference::valid_base(base),
+                "repository {} has an invalid base; use HEAD or REMOTE/BRANCH",
+                repo.name
+            );
+        }
         ensure!(
             repos.insert(&repo.name),
             "duplicate repository name {}",
@@ -283,6 +460,9 @@ fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
         excluded_run_ids: settings.excluded_run_ids,
         excluded_runs_file: settings.excluded_runs_file.map(|file| data.join(file)),
         embedding: settings.embedding,
+        embeddings: settings.embeddings != Some(false),
+        fetch_seconds: settings.fetch_seconds,
+        notes: settings.notes,
     })
 }
 
@@ -301,7 +481,25 @@ impl Workspace {
             .max()
     }
 
-    /// Combine the permanent provenance exclusions with this workspace's list.
+    /// The member repository whose checkout or configured worktree contains `cwd`; the
+    /// deepest match wins.
+    pub(crate) fn repo_of(&self, cwd: &Path) -> Option<&str> {
+        let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        self.repos
+            .iter()
+            .flat_map(|repo| {
+                std::iter::once(&repo.path)
+                    .chain(&repo.worktrees)
+                    .map(move |path| (repo.name.as_str(), path))
+            })
+            .filter_map(|(name, path)| Some((name, path.canonicalize().ok()?)))
+            .filter(|(_, path)| cwd.starts_with(path))
+            .max_by_key(|(_, path)| path.components().count())
+            .map(|(name, _)| name)
+    }
+
+    /// Combine the permanent provenance exclusions with this workspace's list and the Run
+    /// executions of its vacuum batches.
     pub(crate) fn excluded_runs(&self) -> Result<BTreeSet<String>> {
         let mut ids = BTreeSet::new();
         add_ids(&mut ids, include_str!("../excluded-runs.txt"));
@@ -311,6 +509,16 @@ impl Workspace {
         if let Some(path) = &self.excluded_runs_file {
             private_file(path)?;
             add_ids(&mut ids, &fs::read_to_string(path)?);
+        }
+        // Vacuum runs only tidy notes; their reports are housekeeping, not project memory.
+        // Best effort: an unreadable notes store must not stop the build.
+        let notes = agent_memory_core::notes::path_for(&self.db);
+        match agent_memory_core::notes::open_readable(&notes).and_then(|conn| {
+            conn.map(|conn| agent_memory_core::notes::vacuum::executions(&conn))
+                .transpose()
+        }) {
+            Ok(executions) => ids.extend(executions.unwrap_or_default()),
+            Err(error) => eprintln!("vacuum executions unavailable: {error:#}"),
         }
         Ok(ids)
     }
@@ -336,51 +544,162 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Use the known family config on dobi, and discover a single local checkout elsewhere.
-fn defaults(root: &Path, name: Option<&str>) -> Result<Settings> {
+/// Repositories detected under a project root and the children left out.
+pub(crate) struct Detected {
+    /// Members with root-relative paths and detected bases. `origin/main` stays implicit.
+    pub repos: Vec<Repo>,
+    /// Considered children with the reason they are not members.
+    pub skipped: Vec<(String, String)>,
+}
+
+/// Detect member repositories: the root itself when it is a Git repository, otherwise the
+/// Git repositories directly under it. Hidden directories, symlinks, linked worktrees and
+/// the scratch, dependency and build directories in [`SKIPPED_DIRS`] are left out. Each
+/// member gets the base chosen by `agent_memory_source_git::detect_base`.
+pub(crate) fn detect_members(root: &Path, name: &str) -> Result<Detected> {
+    let mut detected = Detected {
+        repos: Vec::new(),
+        skipped: Vec::new(),
+    };
+    #[cfg(feature = "source-git")]
+    {
+        use agent_memory_source_git::{Checkout, checkout_kind, detect_base};
+        let member = |detected: &mut Detected, name: String, path: PathBuf, label: String| {
+            match detect_base(&root.join(&path)) {
+                Ok(base) => detected.repos.push(Repo {
+                    name,
+                    path,
+                    worktrees: Vec::new(),
+                    base: (base != DEFAULT_BASE).then_some(base),
+                }),
+                Err(error) => detected.skipped.push((label, format!("{error:#}"))),
+            }
+        };
+        if checkout_kind(root) == Checkout::Repository {
+            member(&mut detected, name.to_owned(), ".".into(), ".".into());
+            return Ok(detected);
+        }
+        let mut children: Vec<_> = fs::read_dir(root)
+            .context("list project root")?
+            .collect::<io::Result<_>>()?;
+        children.sort_by_key(fs::DirEntry::file_name);
+        let mut names = BTreeSet::new();
+        for child in children {
+            let Some(label) = child.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let kind = child.file_type()?;
+            if label.starts_with('.') || !kind.is_dir() && !kind.is_symlink() {
+                continue;
+            }
+            if kind.is_symlink() {
+                if child.path().join(".git").exists() {
+                    detected
+                        .skipped
+                        .push((label, "symbolic link, not followed".into()));
+                }
+                continue;
+            }
+            if let Some((_, reason)) = SKIPPED_DIRS
+                .iter()
+                .find(|(skip, _)| label.eq_ignore_ascii_case(skip))
+            {
+                detected.skipped.push((label, (*reason).into()));
+                continue;
+            }
+            match checkout_kind(&child.path()) {
+                Checkout::Repository => {
+                    let name = unique_name(&repo_name(&label), &names);
+                    names.insert(name.clone());
+                    member(&mut detected, name, label.clone().into(), label);
+                }
+                Checkout::LinkedWorktree => detected
+                    .skipped
+                    .push((label, "linked worktree of another member".into())),
+                Checkout::None => detected
+                    .skipped
+                    .push((label, "not a Git repository".into())),
+            }
+        }
+    }
+    #[cfg(not(feature = "source-git"))]
+    let _ = (root, name);
+    Ok(detected)
+}
+
+/// Map a directory name onto the restricted repository alphabet.
+fn repo_name(label: &str) -> String {
+    let name: String = label
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if agent_memory_core::reference::valid_repo(&name) {
+        name
+    } else {
+        "repo".into()
+    }
+}
+
+/// Suffix a repository name until it is unused.
+fn unique_name(name: &str, taken: &BTreeSet<String>) -> String {
+    let mut candidate = name.to_owned();
+    let mut n = 2;
+    while taken.contains(&candidate) {
+        candidate = format!("{name}-{n}");
+        n += 1;
+    }
+    candidate
+}
+
+/// Use the known family config on dobi, and detect member checkouts elsewhere.
+fn defaults(
+    root: &Path,
+    name: Option<&str>,
+    embeddings: Option<bool>,
+) -> Result<(Settings, Vec<(String, String)>)> {
     let family = root == Path::new(FAMILY);
-    let basename = root
-        .file_name()
-        .and_then(|part| part.to_str())
-        .unwrap_or("workspace");
-    let name = name.unwrap_or(if agent_memory_core::reference::valid_repo(basename) {
-        basename
-    } else {
-        "workspace"
-    });
-    validate_name(name)?;
-    let repos = if family {
-        FAMILY_REPOS
+    let name = &default_name(root, name)?;
+    let (repos, skipped) = if family {
+        let repos = FAMILY_REPOS
             .iter()
+            .copied()
+            .chain(
+                root.join("agent-memory/.git")
+                    .exists()
+                    .then_some("agent-memory"),
+            )
             .map(|name| Repo {
-                name: (*name).into(),
-                path: (*name).into(),
+                name: name.into(),
+                path: name.into(),
                 worktrees: Vec::new(),
+                base: None,
             })
-            .collect()
-    } else if root.join(".git").exists() {
-        vec![Repo {
-            name: name.into(),
-            path: ".".into(),
-            worktrees: Vec::new(),
-        }]
+            .collect();
+        (repos, Vec::new())
     } else {
-        Vec::new()
+        let detected = detect_members(root, name)?;
+        (detected.repos, detected.skipped)
     };
     let run = RunConfig {
         enabled: family,
         broker_socket: family.then(|| "/run/agent-mcp/api.sock".into()),
         workdirs: if family {
-            FAMILY_REPOS
+            repos
                 .iter()
-                .map(|repo| Path::new("../worktrees").join(repo))
+                .map(|repo| Path::new("../worktrees").join(&repo.name))
                 .collect()
         } else {
             Vec::new()
         },
         ..RunConfig::default()
     };
-    Ok(Settings {
+    let settings = Settings {
         name: name.into(),
         repos,
         docs_roots: Vec::new(),
@@ -391,7 +710,26 @@ fn defaults(root: &Path, name: Option<&str>) -> Result<Settings> {
         excluded_run_ids: Vec::new(),
         excluded_runs_file: None,
         embedding: EmbeddingSettings::default(),
-    })
+        embeddings,
+        fetch_seconds: None,
+        notes: None,
+    };
+    Ok((settings, skipped))
+}
+
+/// The requested workspace name, or the root's directory name when it is a valid name.
+pub(crate) fn default_name(root: &Path, name: Option<&str>) -> Result<String> {
+    let basename = root
+        .file_name()
+        .and_then(|part| part.to_str())
+        .unwrap_or("workspace");
+    let name = name.unwrap_or(if agent_memory_core::reference::valid_repo(basename) {
+        basename
+    } else {
+        "workspace"
+    });
+    validate_name(name)?;
+    Ok(name.to_owned())
 }
 
 /// Default commit horizon used by the prototype.
@@ -502,6 +840,7 @@ enum Credential {
 struct ServiceConfig {
     embedding: EmbeddingSettings,
     service: ResidentSettings,
+    notes: Option<toml::Table>,
 }
 
 /// Installed and scratch resident settings.
@@ -515,7 +854,15 @@ pub(crate) struct ResidentSettings {
     pub allowed_uids: BTreeSet<u32>,
     pub workspaces: Vec<PathBuf>,
     pub refresh_seconds: u64,
+    /// Seconds between periodic `git fetch` runs of each member's base branch; `0` disables.
+    pub fetch_seconds: u64,
     pub bm25: bool,
+    /// Directories whose descendants allowed callers may register with `init`. Empty
+    /// disables registration.
+    pub register_roots: Vec<PathBuf>,
+    /// Private resident state holding registrations. Defaults to `$STATE_DIRECTORY`, then
+    /// `$XDG_STATE_HOME/agent-memory`, then `~/.local/state/agent-memory`.
+    pub state_dir: Option<PathBuf>,
 }
 
 impl Default for ResidentSettings {
@@ -528,7 +875,10 @@ impl Default for ResidentSettings {
             allowed_uids: BTreeSet::new(),
             workspaces: Vec::new(),
             refresh_seconds: 30,
+            fetch_seconds: 300,
             bm25: false,
+            register_roots: Vec::new(),
+            state_dir: None,
         }
     }
 }
@@ -561,10 +911,52 @@ impl ResidentSettings {
             "shared socket permissions and allowed_uids require socket_gid"
         );
         ensure!(
-            self.socket_gid.is_none() || !self.workspaces.is_empty(),
-            "a shared resident requires registered service.workspaces"
+            self.socket_gid.is_none()
+                || !self.workspaces.is_empty()
+                || !self.register_roots.is_empty(),
+            "a shared resident requires service.workspaces or service.register_roots"
+        );
+        ensure!(
+            self.register_roots
+                .iter()
+                .chain(&self.state_dir)
+                .all(|path| path.is_absolute()
+                    && !path
+                        .components()
+                        .any(|part| part == std::path::Component::ParentDir)),
+            "register_roots and state_dir must be absolute paths without parent traversal"
         );
         Ok(())
+    }
+
+    /// The configured registration prefix that strictly contains a canonical root, if any.
+    /// Prefixes are canonicalized too, so a symlinked prefix matches its real location and
+    /// a root reached through a symlink is judged by where it really lives.
+    pub(crate) fn registration_prefix(&self, root: &Path) -> Option<PathBuf> {
+        self.register_roots
+            .iter()
+            .filter_map(|prefix| prefix.canonicalize().ok())
+            .find(|prefix| root != prefix && root.starts_with(prefix))
+    }
+
+    /// Resolve the private resident state directory.
+    pub(crate) fn state_dir(&self) -> Result<PathBuf> {
+        if let Some(path) = &self.state_dir {
+            return Ok(path.clone());
+        }
+        // systemd lists one path per StateDirectory= entry, separated by colons.
+        if let Some(path) = env::var_os("STATE_DIRECTORY")
+            .and_then(|value| env::split_paths(&value).next())
+            .filter(|path| path.is_absolute())
+        {
+            return Ok(path);
+        }
+        let base = env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/state")))
+            .context("set service.state_dir; no state directory is known")?;
+        Ok(base.join("agent-memory"))
     }
 }
 
@@ -575,6 +967,9 @@ fn service_settings(path: Option<&Path>) -> Result<(ServiceConfig, PathBuf)> {
     let file = explicit
         .clone()
         .unwrap_or_else(|| PathBuf::from("/etc/agent-memory/config.toml"));
+    if explicit.is_none() && hermetic() {
+        return Ok((ServiceConfig::default(), file));
+    }
     let service = match read_toml(&file) {
         Ok(service) => service,
         Err(error)
@@ -590,6 +985,18 @@ fn service_settings(path: Option<&Path>) -> Result<(ServiceConfig, PathBuf)> {
     Ok((service, file))
 }
 
+/// Environment variable that isolates a process from the installed service: set to any
+/// non-empty value, the system config `/etc/agent-memory/config.toml` is not read and the
+/// default socket is an unreachable path. An explicit `--service-config`, `AGENT_MEMORY_CONFIG`
+/// or `--socket` still applies. Tests and demos set it so they can never reach a real resident.
+pub(crate) const HERMETIC: &str = "AGENT_MEMORY_HERMETIC";
+
+/// Whether this process must not reach the installed service implicitly. Unit tests are
+/// always hermetic.
+pub(crate) fn hermetic() -> bool {
+    cfg!(test) || env::var_os(HERMETIC).is_some_and(|value| !value.is_empty())
+}
+
 /// Resolve socket configuration identically for the server and both clients.
 pub(crate) fn resident_settings(path: Option<&Path>) -> Result<ResidentSettings> {
     let (service, _) = service_settings(path)?;
@@ -597,13 +1004,41 @@ pub(crate) fn resident_settings(path: Option<&Path>) -> Result<ResidentSettings>
     Ok(service.service)
 }
 
+/// Agent-notes limits: builtin defaults, then the service `[notes]` table, then the
+/// workspace `[notes]` table, merged key by key. Unknown keys are rejected.
+pub(crate) fn notes_limits(
+    workspace: &Workspace,
+    service_config: Option<&Path>,
+) -> Result<agent_memory_core::notes::Limits> {
+    let (service, _) = service_settings(service_config)?;
+    let mut table = service.notes.unwrap_or_default();
+    for (key, value) in workspace.notes.clone().unwrap_or_default() {
+        // `[notes.vacuum]` layers key by key like the top-level limits.
+        match (table.get_mut(&key), value) {
+            (Some(toml::Value::Table(base)), toml::Value::Table(local)) => base.extend(local),
+            (_, value) => {
+                table.insert(key, value);
+            }
+        }
+    }
+    table.try_into().context("invalid [notes] settings")
+}
+
 impl EmbeddingConfig {
     /// Merge builtin defaults, the selected service file, and project overrides.
     pub(crate) fn resolve(workspace: &Workspace, service_config: Option<&Path>) -> Result<Self> {
+        Self::layered(&workspace.embedding, service_config)
+    }
+
+    /// The provider a new workspace without overrides would use.
+    pub(crate) fn service_default(service_config: Option<&Path>) -> Result<Self> {
+        Self::layered(&EmbeddingSettings::default(), service_config)
+    }
+
+    fn layered(local: &EmbeddingSettings, service_config: Option<&Path>) -> Result<Self> {
         let (mut service, file) = service_settings(service_config)?;
         let global = &mut service.embedding;
         global.resolve_credential(file.parent().unwrap_or_else(|| Path::new(".")))?;
-        let local = &workspace.embedding;
         let global_url = base_url(
             global
                 .base_url
@@ -733,6 +1168,17 @@ fn read_toml<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
 
 #[cfg(test)]
 mod tests {
+    /// Unit tests never read the system service config or inherit an `AGENT_MEMORY_CONFIG`
+    /// socket, so a test cannot register with an installed resident.
+    #[test]
+    fn unit_tests_are_hermetic() -> anyhow::Result<()> {
+        assert!(super::hermetic());
+        let (service, _) = super::service_settings(None)?;
+        assert!(service.service.register_roots.is_empty());
+        assert!(service.service.socket.is_none());
+        Ok(())
+    }
+
     use super::*;
 
     /// TOML group ingress stays opt-in and accepts Unix octal modes.
@@ -753,11 +1199,101 @@ mod tests {
 
     /// Resolve service defaults, scoped credentials, and strict project overrides.
     #[test]
+    fn notes_limits_layer_service_then_workspace() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        fs::create_dir(&root)?;
+        let config = init(
+            Some(&root),
+            None,
+            InitOptions {
+                name: Some("notes-test"),
+                exclude: true,
+                ..InitOptions::default()
+            },
+        )?
+        .config;
+        let service = temp.path().join("service.toml");
+        fs::write(&service, "[notes]\nadds_per_hour = 5\nmax_live = 50\n")?;
+        let base = fs::read_to_string(&config)?;
+        fs::write(&config, format!("{base}\n[notes]\nmax_live = 7\n"))?;
+        let workspace = discover(Some(&root), None, None)?;
+        let limits = notes_limits(&workspace, Some(&service))?;
+        assert_eq!(limits.adds_per_hour, 5);
+        assert_eq!(limits.max_live, 7);
+        assert_eq!(
+            limits.max_note_seeds,
+            agent_memory_core::notes::Limits::default().max_note_seeds
+        );
+        fs::write(&config, format!("{base}\n[notes]\nadds_per_minute = 1\n"))?;
+        let workspace = discover(Some(&root), None, None)?;
+        assert!(notes_limits(&workspace, Some(&service)).is_err());
+        // `[notes.vacuum]` layers key by key.
+        fs::write(
+            &service,
+            "[notes.vacuum]\nmax_actions = 9\nmodel = \"claude-sonnet-5-5\"\n",
+        )?;
+        fs::write(
+            &config,
+            format!("{base}\n[notes.vacuum]\nmax_actions = 4\n"),
+        )?;
+        let workspace = discover(Some(&root), None, None)?;
+        let vacuum = notes_limits(&workspace, Some(&service))?.vacuum;
+        assert_eq!(
+            (vacuum.max_actions, vacuum.model.as_str()),
+            (4, "claude-sonnet-5-5")
+        );
+        assert_eq!(vacuum.forget_after_days, 30);
+        Ok(())
+    }
+
+    /// The Run executions of vacuum batches join the excluded runs.
+    #[test]
+    fn vacuum_executions_are_excluded_runs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        fs::create_dir(&root)?;
+        init(
+            Some(&root),
+            None,
+            InitOptions {
+                name: Some("vacuum-test"),
+                exclude: true,
+                ..InitOptions::default()
+            },
+        )?;
+        let workspace = discover(Some(&root), None, None)?;
+        let before = workspace.excluded_runs()?;
+        let notes = agent_memory_core::notes::open_writable(&agent_memory_core::notes::path_for(
+            &workspace.db,
+        ))?;
+        notes.execute_batch(
+            "INSERT INTO note_batches(id,actor_kind,kind,started_at) VALUES('b-1','vacuum','vacuum',1);
+             INSERT INTO vacuum_batches(batch_id,max_actions,deadline,forget_after_days,work,execution_id)
+               VALUES('b-1',5,2,30,'[]','ag-20261210-000000-vacuum0001');",
+        )?;
+        let after = workspace.excluded_runs()?;
+        assert!(!before.contains("ag-20261210-000000-vacuum0001"));
+        assert!(after.contains("ag-20261210-000000-vacuum0001"));
+        assert_eq!(after.len(), before.len() + 1);
+        Ok(())
+    }
+
+    #[test]
     fn provider_config_precedence() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("project");
         fs::create_dir(&root)?;
-        let config = init(Some(&root), None, Some("memory-test"))?;
+        let config = init(
+            Some(&root),
+            None,
+            InitOptions {
+                name: Some("memory-test"),
+                exclude: true,
+                ..InitOptions::default()
+            },
+        )?
+        .config;
         let state = config.parent().context("missing test state parent")?;
         let global = temp.path().join("service.toml");
         fs::write(temp.path().join("global.key"), "test-global-credential")?;
@@ -798,6 +1334,201 @@ mod tests {
         assert!(
             result.is_err_and(|error| !error.to_string().contains("inline-value-must-not-leak"))
         );
+        Ok(())
+    }
+
+    /// Execute a fixture Git command with a local identity and no hooks.
+    #[cfg(feature = "source-git")]
+    fn git(path: &Path, args: &[&str]) -> Result<()> {
+        let status = std::process::Command::new("git")
+            .current_dir(path)
+            .args([
+                "-c",
+                "user.name=Memory Test",
+                "-c",
+                "user.email=memory@example.test",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        ensure!(status.success(), "git {args:?} failed");
+        Ok(())
+    }
+
+    #[cfg(feature = "source-git")]
+    fn repository(path: &Path, branch: &str) -> Result<()> {
+        fs::create_dir_all(path)?;
+        git(path, &["init", "-q", "-b", branch])?;
+        fs::write(path.join("README.md"), "fixture")?;
+        git(path, &["add", "README.md"])?;
+        git(path, &["commit", "-q", "-m", "fixture"])
+    }
+
+    /// Detect child repositories with their bases, skip non-project directories and linked
+    /// worktrees, and add a later repository on a second init without other changes.
+    #[cfg(feature = "source-git")]
+    #[test]
+    fn init_detects_members_and_bases() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("analytics project");
+        let platform = root.join("platform");
+        repository(&platform, "master")?;
+        git(
+            &platform,
+            &["update-ref", "refs/remotes/origin/master", "HEAD"],
+        )?;
+        git(
+            &platform,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/master",
+            ],
+        )?;
+        let pipeline = root.join("data pipeline");
+        repository(&pipeline, "main")?;
+        git(
+            &pipeline,
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        )?;
+        repository(&root.join("docs"), "trunk")?;
+        repository(&root.join("tmp/scratch"), "main")?;
+        repository(&root.join(".hidden"), "main")?;
+        fs::create_dir_all(root.join("notes"))?;
+        let linked = root.join("worktrees/platform-task");
+        fs::create_dir_all(root.join("worktrees"))?;
+        let linked_text = linked.to_str().context("non-UTF-8 test path")?;
+        git(
+            &platform,
+            &["worktree", "add", "-q", "-b", "task", linked_text],
+        )?;
+        let stray = root.join("stray-worktree");
+        let stray_text = stray.to_str().context("non-UTF-8 test path")?;
+        git(
+            &platform,
+            &["worktree", "add", "-q", "-b", "stray", stray_text],
+        )?;
+        std::os::unix::fs::symlink(&platform, root.join("alias"))?;
+
+        let report = init(
+            Some(&root),
+            None,
+            InitOptions {
+                embeddings: Some(false),
+                ..InitOptions::default()
+            },
+        )?;
+        assert!(report.created);
+        assert_eq!(report.name, "workspace");
+        let found: Vec<_> = report
+            .repos
+            .iter()
+            .map(|repo| (repo.name.as_str(), repo.base()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("data-pipeline", "origin/main"),
+                ("docs", "HEAD"),
+                ("platform", "origin/master")
+            ]
+        );
+        let skipped: BTreeSet<_> = report.skipped.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            skipped,
+            BTreeSet::from(["alias", "notes", "stray-worktree", "tmp", "worktrees"])
+        );
+        let text = fs::read_to_string(&report.config)?;
+        assert!(text.contains("base = \"origin/master\""), "{text}");
+        assert!(text.contains("base = \"HEAD\""), "{text}");
+        assert!(text.contains("embeddings = false"), "{text}");
+        let workspace = discover(Some(&root), None, None)?;
+        assert!(!workspace.embeddings);
+        assert!(
+            workspace
+                .repos
+                .iter()
+                .any(|repo| repo.base_revision() == "HEAD")
+        );
+
+        repository(&root.join("later"), "main")?;
+        let again = init(Some(&root), None, InitOptions::default())?;
+        assert!(!again.created && again.changed);
+        assert_eq!(again.added, ["later"]);
+        assert_eq!(again.embeddings, Some(false));
+        assert_eq!(discover(Some(&root), None, None)?.repos.len(), 4);
+        // Fetching follows the service unless the workspace overrides it.
+        assert_eq!(ResidentSettings::default().fetch_seconds, 300);
+        assert_eq!(workspace.fetch_seconds, None);
+        let config = root.join(DIR).join(CONFIG);
+        let mut text = fs::read_to_string(&config)?;
+        text.insert_str(0, "fetch_seconds = 0\n");
+        fs::write(&config, text)?;
+        assert_eq!(discover(Some(&root), None, None)?.fetch_seconds, Some(0));
+        let unchanged = init(Some(&root), None, InitOptions::default())?;
+        assert!(!unchanged.changed && unchanged.added.is_empty());
+        Ok(())
+    }
+
+    /// A Git root is its own single member and bases reject revision expressions.
+    #[cfg(feature = "source-git")]
+    #[test]
+    fn root_repository_and_base_validation() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("solo");
+        repository(&root, "main")?;
+        repository(&root.join("nested"), "main")?;
+        let report = init(Some(&root), None, InitOptions::default())?;
+        assert_eq!(report.repos.len(), 1);
+        assert_eq!(report.repos[0].path, Path::new("."));
+        assert_eq!(report.repos[0].base(), "HEAD");
+        let config = fs::read_to_string(&report.config)?;
+        fs::write(
+            &report.config,
+            config.replace("base = \"HEAD\"", "base = \"HEAD~1\""),
+        )?;
+        assert!(discover(Some(&root), None, None).is_err());
+        Ok(())
+    }
+
+    /// Registration prefixes match strict descendants by real location only.
+    #[test]
+    fn registration_prefixes_are_canonical() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let projects = temp.path().join("projects");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(projects.join("app"))?;
+        fs::create_dir_all(&outside)?;
+        std::os::unix::fs::symlink(&outside, projects.join("escape"))?;
+        let settings = ResidentSettings {
+            register_roots: vec![projects.clone()],
+            ..ResidentSettings::default()
+        };
+        settings.validate()?;
+        let canonical = |path: &Path| path.canonicalize();
+        assert!(
+            settings
+                .registration_prefix(&canonical(&projects.join("app"))?)
+                .is_some()
+        );
+        assert!(
+            settings
+                .registration_prefix(&canonical(&projects)?)
+                .is_none()
+        );
+        assert!(
+            settings
+                .registration_prefix(&canonical(&projects.join("escape"))?)
+                .is_none()
+        );
+        let relative = ResidentSettings {
+            register_roots: vec!["projects".into()],
+            ..ResidentSettings::default()
+        };
+        assert!(relative.validate().is_err());
         Ok(())
     }
 }
