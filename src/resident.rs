@@ -622,6 +622,56 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
         })
 }
 
+/// Read the brief from the resident for a project whose notes are private to the service.
+/// `None` means the resident does not serve the directory (no workspace to brief).
+pub(super) fn brief(
+    select: &crate::brief::Select,
+    cwd: &Path,
+    args: &agent_memory_mcp::BriefArgs,
+) -> Result<Option<Page>> {
+    let settings = config::resident_settings(select.service_config.as_deref())?;
+    let socket = settings.socket.clone().unwrap_or_else(default_socket);
+    ensure!(
+        socket.is_absolute() && !socket.components().any(|part| part == Component::ParentDir),
+        "resident socket must be an absolute path without parent traversal"
+    );
+    let request = Request {
+        version: VERSION,
+        selection: Selection {
+            workspace: select.workspace.clone(),
+            cwd: Some(cwd.to_path_buf()),
+        },
+        cursor: None,
+        method: Method::Brief(args.clone()),
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            match call(&settings, &socket, &request).await {
+                Ok(page) => Ok(Some(page)),
+                Err(ExchangeError::Failed(error))
+                    if matches!(
+                        error.downcast_ref::<ResidentError>(),
+                        Some(
+                            ResidentError::Workspace
+                                | ResidentError::Cwd
+                                | ResidentError::Selection
+                        )
+                    ) =>
+                {
+                    Ok(None)
+                }
+                Err(ExchangeError::Absent) => anyhow::bail!(
+                    "the project's notes are private to the memory service and no resident \
+                     answers at {}. Start the service, or run this as the service user",
+                    socket.display()
+                ),
+                Err(other) => Err(explain(other, cwd, &socket)),
+            }
+        })
+}
+
 /// Reads a workspace's status page from the resident.
 struct Poller {
     settings: config::ResidentSettings,
@@ -2484,6 +2534,15 @@ fn note_method(
     owner: u32,
 ) -> Result<Page> {
     ensure!(request.version == VERSION, "unsupported resident protocol");
+    if let Method::Brief(args) = &request.method {
+        let limits = config::notes_limits(&target.workspace, target.service_config.as_deref())?;
+        return crate::notes::brief_method(
+            args,
+            request.selection.cwd.as_deref(),
+            &target.workspace,
+            limits.enabled,
+        );
+    }
     if let Method::NoteList(args) = request.method {
         return crate::notes::list_method(args, request.cursor.as_deref(), &target.workspace);
     }
@@ -2766,6 +2825,15 @@ fn render<'a>(
         }
         Method::NoteList(args) => {
             return crate::notes::list_method(args, request.cursor.as_deref(), workspace);
+        }
+        Method::Brief(args) => {
+            let limits = config::notes_limits(workspace, target.service_config.as_deref())?;
+            return crate::notes::brief_method(
+                &args,
+                request.selection.cwd.as_deref(),
+                workspace,
+                limits.enabled,
+            );
         }
         Method::NoteAdd(_)
         | Method::NoteUpdate(_)

@@ -6,7 +6,7 @@ use std::path::Path;
 
 use agent_memory_core::{
     notes::{
-        self, Author, Limits, NoteError,
+        self, Author, Limits, NoteError, brief,
         curate::{self, Review, Triage},
         read::{self, ListQuery},
         vacuum::{self, Action},
@@ -16,7 +16,7 @@ use agent_memory_core::{
     store,
 };
 use agent_memory_mcp::{
-    AuthorHint, Method, NoteLink, NoteListArgs, NoteVacuumArgs, Page, ReviewDigestArgs,
+    AuthorHint, BriefArgs, Method, NoteLink, NoteListArgs, NoteVacuumArgs, Page, ReviewDigestArgs,
 };
 use anyhow::{Context as _, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -581,6 +581,58 @@ fn list(path: &Path, query: &ListQuery, cursor: Option<&str>, workspace: &str) -
         text: page.text.clone(),
         cursor: page.cursor.clone(),
         data: Some(serde_json::to_value(&page)?),
+    })
+}
+
+/// `memory_brief`: the project memory brief, or its one-line counts. Pure reads of the
+/// notes store, so the in-process fallback answers it too. The page is empty (and `data`
+/// absent) when notes are disabled, were never written, or hold nothing live.
+pub(crate) fn brief_method(
+    args: &BriefArgs,
+    cwd: Option<&Path>,
+    workspace: &Workspace,
+    enabled: bool,
+) -> Result<Page> {
+    let empty = || Page {
+        text: String::new(),
+        cursor: None,
+        data: None,
+    };
+    if !enabled {
+        return Ok(empty());
+    }
+    let Some(conn) = notes::open_readable(&notes::path_for(&workspace.db))? else {
+        return Ok(empty());
+    };
+    if args.counts == Some(true) {
+        return Ok(match brief::counts(&conn, &workspace.name)? {
+            Some(counts) => Page {
+                text: counts.text.clone(),
+                cursor: None,
+                data: Some(serde_json::to_value(&counts)?),
+            },
+            None => empty(),
+        });
+    }
+    let budget = args
+        .budget
+        .map_or(brief::DEFAULT_BUDGET, |budget| {
+            usize::try_from(budget).unwrap_or(brief::MAX_BUDGET)
+        })
+        .clamp(brief::MIN_BUDGET, brief::MAX_BUDGET);
+    let options = brief::Options {
+        workspace: &workspace.name,
+        repo: cwd.and_then(|cwd| workspace.repo_of(cwd)),
+        budget,
+        now: notes::now_ms(),
+    };
+    Ok(match brief::build(&conn, &options)? {
+        Some(brief) => Page {
+            text: brief.text.clone(),
+            cursor: None,
+            data: Some(serde_json::to_value(&brief)?),
+        },
+        None => empty(),
     })
 }
 

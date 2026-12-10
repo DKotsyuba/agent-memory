@@ -5,6 +5,7 @@
 //! only holds a projection (chunk, node and link edges per live note). Every mutation is
 //! journaled with full before/after snapshots in the same transaction, so it can be undone.
 
+pub mod brief;
 pub mod curate;
 mod db;
 pub mod project;
@@ -13,6 +14,8 @@ pub mod stale;
 pub mod vacuum;
 pub mod write;
 
+#[cfg(test)]
+mod brief_tests;
 #[cfg(test)]
 mod stale_tests;
 #[cfg(test)]

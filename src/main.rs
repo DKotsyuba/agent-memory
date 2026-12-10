@@ -1,5 +1,6 @@
 //! Local project memory CLI.
 
+mod brief;
 mod build;
 mod config;
 mod eval;
@@ -296,6 +297,29 @@ enum Operation {
         #[command(subcommand)]
         command: NotesCommand,
     },
+    /// Print the project memory brief for a session: conventions, top gotchas, tasks in
+    /// progress, recent decisions and confirmed facts, within a byte budget. Prints nothing
+    /// and exits 0 when there is no workspace or no notes. Reads the notes store only (no
+    /// embedding calls), through the resident when the index is private. `--json` adds the
+    /// digest and the included notes per section.
+    Brief {
+        /// Directory whose repository scopes gotchas and facts (default: the working
+        /// directory, or `--root`).
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Maximum text size in bytes.
+        #[arg(long, default_value_t = brief::DEFAULT, value_parser = clap::value_parser!(u32).range(256..=16384))]
+        budget: u32,
+        /// Print only the one-line task and review counts; its digest covers the counts
+        /// alone, so a hook can show it when it changes.
+        #[arg(long)]
+        counts: bool,
+    },
+    /// Host hook entry points for Claude Code and Codex. They never fail the hook.
+    Hook {
+        #[command(subcommand)]
+        command: brief::HookCommand,
+    },
     /// Serve configured workspaces over the local Unix socket.
     Serve {
         /// Override the configured socket path.
@@ -368,6 +392,14 @@ struct QueryResult {
 /// Dispatch the CLI and handle errors at the terminal boundary.
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // Hooks run blindly: every outcome exits successfully.
+    if let Operation::Hook {
+        command: brief::HookCommand::Context { host },
+    } = &cli.command
+    {
+        brief::hook(&cli, *host);
+        return ExitCode::SUCCESS;
+    }
     let result = if matches!(
         cli.command,
         Operation::Serve { .. }
@@ -413,6 +445,14 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
     let root = cli.root.as_deref();
     let index = cli.index_dir.as_deref();
     let name = cli.workspace.as_deref();
+    if let Operation::Brief {
+        cwd,
+        budget,
+        counts,
+    } = &cli.command
+    {
+        return brief::cli(&cli, out, cwd.as_deref(), *budget, *counts);
+    }
     if matches!(cli.command, Operation::Status { .. }) {
         let local = (|| -> Result<_> {
             let workspace = config::discover(root, index, name)?;
@@ -711,6 +751,8 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
         | Operation::GraphStats
         | Operation::Forget { .. }
         | Operation::Notes { .. }
+        | Operation::Brief { .. }
+        | Operation::Hook { .. }
         | Operation::Serve { .. }
         | Operation::Mcp { .. }
         | Operation::Refresh { .. } => {

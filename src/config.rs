@@ -209,8 +209,20 @@ pub(crate) fn discover(
             Err(error) => return Err(error).context("locate workspace configuration"),
         }
     }
-    bail!("no {DIR}/{CONFIG} found; run agent-memory init")
+    Err(NoWorkspace.into())
 }
+
+/// No directory from the start upward holds a workspace config.
+#[derive(Debug)]
+pub(crate) struct NoWorkspace;
+
+impl std::fmt::Display for NoWorkspace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no {DIR}/{CONFIG} found; run agent-memory init")
+    }
+}
+
+impl std::error::Error for NoWorkspace {}
 
 /// Choices for creating or revisiting a workspace config.
 #[derive(Clone, Copy, Default)]
@@ -467,6 +479,23 @@ impl Workspace {
             .filter(|root| cwd.starts_with(root))
             .map(|path| path.components().count())
             .max()
+    }
+
+    /// The member repository whose checkout or configured worktree contains `cwd`; the
+    /// deepest match wins.
+    pub(crate) fn repo_of(&self, cwd: &Path) -> Option<&str> {
+        let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        self.repos
+            .iter()
+            .flat_map(|repo| {
+                std::iter::once(&repo.path)
+                    .chain(&repo.worktrees)
+                    .map(move |path| (repo.name.as_str(), path))
+            })
+            .filter_map(|(name, path)| Some((name, path.canonicalize().ok()?)))
+            .filter(|(_, path)| cwd.starts_with(path))
+            .max_by_key(|(_, path)| path.components().count())
+            .map(|(name, _)| name)
     }
 
     /// Combine the permanent provenance exclusions with this workspace's list and the Run

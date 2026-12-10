@@ -485,6 +485,18 @@ pub struct ReviewDigestArgs {
     pub ack: Option<String>,
 }
 
+/// `memory_brief`: the compact project memory brief. The workspace and directory come from
+/// the request's selection.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct BriefArgs {
+    /// Text byte budget (default 1800).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<u64>,
+    /// Only the one-line counts summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counts: Option<bool>,
+}
+
 /// Stop serving a registered project.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct UnregisterArgs {
@@ -526,6 +538,8 @@ pub enum Method {
     NoteSupersede(NoteSupersedeArgs),
     /// List notes.
     NoteList(NoteListArgs),
+    /// The project memory brief. Reads `notes.sqlite` only.
+    Brief(BriefArgs),
     /// Soft-delete a note.
     NoteForget(NoteForgetArgs),
     /// Merge near duplicates (vacuum).
@@ -563,7 +577,7 @@ impl Method {
 
     /// Whether the resident's notes lane answers the method.
     pub fn is_note_method(&self) -> bool {
-        self.writes_notes() || matches!(self, Self::NoteList(_))
+        self.writes_notes() || matches!(self, Self::NoteList(_) | Self::Brief(_))
     }
 
     /// Attach the front end's attribution hint to a note write.
@@ -1267,6 +1281,15 @@ impl ServerHandler for Memory {
                 json!({}),
             ),
             definition(
+                "memory_brief",
+                "Compact project memory brief for this session: all active conventions, top gotchas, tasks in progress and urgent open tasks, recent decisions, confirmed facts and the review queue size, within a byte budget (default 1800). Read it after a context reset or compaction. counts: true returns only the one-line task and review counts. Empty when the workspace has no notes.",
+                &[],
+                json!({
+                    "budget":{"type":"integer","minimum":256,"maximum":16384,"default":1800},
+                    "counts":{"type":"boolean","default":false}
+                }),
+            ),
+            definition(
                 "memory_note_add",
                 "Record one durable, atomic note for later agents: a fact, decision, convention, gotcha, howto, todo (follow-up/tech debt) or task (work item with status). Link the code it is about with refs copied from memory_search. Secrets are redacted; exact duplicates are merged. Use state unverified when unsure.",
                 &["category", "title", "body"],
@@ -1409,6 +1432,7 @@ impl ServerHandler for Memory {
             ("query", "string"),
             ("reference", "string"),
             ("full", "boolean"),
+            ("counts", "boolean"),
             ("graph", "boolean"),
             ("links", "boolean"),
             ("refs", "array of strings"),
@@ -1493,6 +1517,7 @@ impl ServerHandler for Memory {
             "memory_note_update" => read!(NoteUpdate, NoteUpdateArgs),
             "memory_note_supersede" => read!(NoteSupersede, NoteSupersedeArgs),
             "memory_note_list" => read!(NoteList, NoteListArgs),
+            "memory_brief" => read!(Brief, BriefArgs),
             "memory_note_forget" => read!(NoteForget, NoteForgetArgs),
             "memory_note_review" => read!(NoteReview, NoteReviewArgs),
             "memory_note_undo" => read!(NoteUndo, NoteUndoArgs),
@@ -1686,6 +1711,27 @@ mod tests {
             digest,
             Method::ReviewDigest(ReviewDigestArgs { ack: None })
         ));
+        Ok(())
+    }
+
+    /// The brief is a read-only note-lane method with optional budget and counts.
+    #[test]
+    fn brief_wire_shape() -> Result<()> {
+        let brief: Method = serde_json::from_value(serde_json::json!({
+            "method": "brief", "arguments": {"budget": 900, "counts": true}
+        }))?;
+        assert!(!brief.writes_notes() && brief.is_note_method());
+        assert_eq!(
+            serde_json::to_value(&brief)?,
+            serde_json::json!({"method":"brief","arguments":{"budget":900,"counts":true}})
+        );
+        let bare: Method =
+            serde_json::from_value(serde_json::json!({"method": "brief", "arguments": {}}))?;
+        let Method::Brief(args) = bare else {
+            anyhow::bail!("wrong method");
+        };
+        assert_eq!(args, BriefArgs::default());
+        assert!(Profile::Default.offers("memory_brief"));
         Ok(())
     }
 }

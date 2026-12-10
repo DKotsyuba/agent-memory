@@ -36,7 +36,7 @@ const IDENTITY: &[&str] = &[
 ];
 
 /// One MCP stdio client speaking JSON-RPC line by line.
-struct Client {
+pub(super) struct Client {
     _process: Process,
     input: std::process::ChildStdin,
     output: BufReader<std::process::ChildStdout>,
@@ -44,7 +44,7 @@ struct Client {
 }
 
 impl Client {
-    fn start(command: &mut std::process::Command) -> Result<Self> {
+    pub(super) fn start(command: &mut std::process::Command) -> Result<Self> {
         let mut process = Process(
             command
                 .stdin(Stdio::piped())
@@ -84,7 +84,7 @@ impl Client {
         Ok(client)
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Result<Value> {
+    pub(super) fn request(&mut self, method: &str, params: Value) -> Result<Value> {
         self.id += 1;
         let value = json!({"jsonrpc":"2.0","id":self.id,"method":method,"params":params});
         writeln!(self.input, "{value}")?;
@@ -100,7 +100,7 @@ impl Client {
     }
 
     /// Call a tool and return `(text, structuredContent)`, failing on a tool error.
-    fn call(&mut self, name: &str, arguments: Value) -> Result<(String, Value)> {
+    pub(super) fn call(&mut self, name: &str, arguments: Value) -> Result<(String, Value)> {
         let response = self.raw(name, arguments)?;
         ensure!(
             response["result"]["isError"] != true,

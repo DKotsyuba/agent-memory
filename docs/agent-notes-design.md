@@ -949,3 +949,32 @@ execution id is bound, so no Run-side filter is needed. The owner reverts a whol
 Hub (read-only): until `notes_overview` exists, the page can use `memory_note_list` (states
 `unverified`, `stale`), `agent-memory --json notes journal --batch <id>` for batch detail and
 `review-digest` for the header counts. Undo buttons wait for an authenticated write path (Q5).
+
+## 22. Memory brief (0.8.3)
+
+`crates/agent-memory-core/src/notes/brief.rs`, `src/brief.rs`. A session-start digest so agents
+keep project rules across compaction and resume. Contract for deliverers (a Claude Code
+SessionStart hook, Agent Run through Bridge):
+
+- **Surface.** `agent-memory brief [--cwd] [--workspace] [--budget] [--counts] [--json]`, socket
+  method `brief {budget?, counts?}` (cwd and workspace travel in the request selection) and MCP
+  tool `memory_brief`. Pure reads of `notes.sqlite`; the resident answers in its notes lane.
+  Empty output (no data, exit 0) when no workspace, no live notes, or `[notes] enabled = false`.
+- **Selection.** Active notes only. Conventions: all, `must` first, then oldest. Gotchas: top 5
+  by severity then recency; with a repo of the cwd, that repo's and workspace-wide (no `repo`).
+  Tasks: `in_progress`, and `open` with p0/p1, by priority. Decisions: `accepted` (or no status)
+  created within seven days. Facts: `confirmed_at` set, or `repo` / a link in the cwd's repo, 5.
+  `Review:` counts live `unverified` and live `stale` notes. The cwd's repo is the member whose
+  checkout or configured worktree contains it (deepest wins).
+- **Budget.** Default 1,800 bytes, clamped to 256–16,384. Trim removes lines from the bottom
+  section upward (Review first), one at a time; a section with lines cut ends in `(+K more)`; a
+  section with every line cut keeps its heading and marker if that fits, else it is dropped.
+- **Digest.** First 16 hex of SHA-256 over workspace, scope, live count, and for each shown
+  section its included `note-N@revision`, trimmed counts and the review counts: equal digest, equal
+  text. `--counts` hashes only the six counts and the workspace.
+- **Hook** `agent-memory hook context --host claude|codex`: `SessionStart` prints the brief and
+  resets the session's counts record; `UserPromptSubmit` prints the counts line when its digest
+  differs from the record, then stores it (`<state>/agent-memory/hooks/<session_id>`, 0700 dir,
+  0600 file, symlinks refused, files older than seven days pruned; ids that are not plain
+  identifiers are hashed into the file name). The envelope matches `agent-quota hook context`.
+  The whole call is bounded at 1.8 s and every failure is silent with exit 0.

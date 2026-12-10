@@ -419,6 +419,71 @@ batches are excluded from the Run source.
 # schedule = "daily 03:30"   # read by the launcher; or interval_hours = 24
 ```
 
+#### Memory brief for sessions
+
+Agents lose project rules after a context compaction or in a fresh session.
+`agent-memory brief` prints a compact, deterministic digest of the notes worth keeping in
+context. It reads `notes.sqlite` only (no embedding calls, well under 50 ms) and prints
+nothing, exit 0, when there is no workspace, no notes, or `[notes] enabled = false`, so a
+hook can run it blindly. A private index is read through the resident, like `search`.
+
+```bash
+agent-memory brief [--cwd DIR] [--workspace NAME] [--budget BYTES] [--json]
+agent-memory brief --counts          # one line for orchestrator sessions
+```
+
+```text
+Project memory brief — atlas (all repos) · 11 notes · digest 4ccdace0c1a9e9ac
+Conventions:
+- Run cargo xtask check before every commit [note-1]
+- Prefer small modules over long files [note-2]
+Gotchas:
+- The notes store is WAL: never copy notes.sqlite alone [note-3] → copy the -wal and -shm files too, or stop the resident first
+Tasks in progress:
+- note-4 Wire the brief into the Crew session hook (in_progress, ag-crew)
+Urgent open tasks:
+- note-5 Fix the stalled outbox on restart (open)
+Recent decisions:
+- Brief text is capped by bytes, not tokens [note-8]
+Facts:
+- The resident answers brief without embeddings [note-9]
+Review: 1 unverified
+More: memory_note_list(category=…) / memory_search.
+```
+
+Sections appear in this order and are omitted when empty. Conventions: all active ones,
+`must` first. Gotchas: the top five (high severity first) for the repository of the working
+directory plus workspace-wide ones, or for the whole workspace outside a member. Tasks:
+`in_progress`, and `open` with priority `p0` or `p1`. Decisions: accepted in the last seven
+days. Facts: owner-confirmed ones or ones anchored in the working directory's repository,
+at most five. `Review:` counts unverified and stale notes. The default budget is 1,800
+bytes; over budget the bottom sections are trimmed first and each trimmed section ends in
+`(+K more)`; titles are cut to about 100 characters. The `digest` is a hash of the included
+note ids and revisions, so a deliverer can skip a brief it already showed. `--json` adds
+`workspace`, `repo`, `digest`, `bytes` and the included notes per section next to `text`.
+
+The same text is the socket method `brief` and the MCP tool `memory_brief` (`cwd`,
+`workspace`, `budget`, `counts`). `--counts` prints
+`Memory · <workspace>: tasks <open> open / <in progress> in progress / <blocked> blocked · todo <n> open · unverified <n> · stale <n> · digest <16 hex>`
+with zero segments omitted except tasks; its digest covers the counts only, so a hook can
+print the line when it changes.
+
+`agent-memory hook context --host claude|codex` wires this into a host without shell glue.
+It reads the hook JSON from stdin (`cwd`, `session_id`, `hook_event_name`) and prints the
+`hookSpecificOutput.additionalContext` envelope that `agent-quota hook context` uses:
+`SessionStart` (startup, resume, compact or clear) delivers the full brief, and
+`UserPromptSubmit` the counts line only when its digest differs from the last one shown in
+the session. That record is a private file (mode 0600) at
+`$XDG_STATE_HOME` or `~/.local/state`, `/agent-memory/hooks/<session_id>`, pruned after seven
+days. The hook never fails: any error prints nothing and exits 0, within two seconds.
+
+```json
+{"hooks":{
+  "SessionStart":[{"hooks":[{"type":"command","command":"agent-memory hook context --host claude"}]}],
+  "UserPromptSubmit":[{"hooks":[{"type":"command","command":"agent-memory hook context --host claude"}]}]
+}}
+```
+
 ### Run and Pool archives
 
 Set `broker_socket` under `[run]` to enable conversation ingestion through

@@ -11,6 +11,7 @@ use std::{
 use anyhow::{Result, ensure};
 use rusqlite::Connection;
 
+mod brief;
 mod notes;
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-memory");
