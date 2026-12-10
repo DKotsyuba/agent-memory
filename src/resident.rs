@@ -2683,6 +2683,24 @@ fn render<'a>(
                         .map(str::to_owned),
                 })
                 .collect();
+            // A hint naming no member repository of this workspace is probably a typo or a
+            // hint for another workspace; say so before any results.
+            let mut unknown: Vec<&str> = Vec::new();
+            for repo in facets.iter().filter_map(|facet| facet.repo.as_deref()) {
+                if !workspace.repos.iter().any(|member| member.name == repo)
+                    && !unknown.contains(&repo)
+                {
+                    unknown.push(repo);
+                }
+            }
+            for repo in unknown {
+                writeln!(
+                    text,
+                    "{} is not indexed in workspace {}",
+                    redactor.text(repo),
+                    workspace.name
+                )?;
+            }
             if search.is_none() {
                 let mut session =
                     Search::with_query_cache(conn, backend.client, redactor, backend.cache)?;

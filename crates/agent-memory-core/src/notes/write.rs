@@ -80,6 +80,8 @@ pub struct Change {
     pub title: Option<String>,
     /// New body.
     pub body: Option<String>,
+    /// A paragraph to append to the body, separated by a blank line. Rejected with `body`.
+    pub append: Option<String>,
     /// Replace all labels.
     pub labels: Option<Vec<String>>,
     /// Add labels.
@@ -1601,8 +1603,32 @@ pub(crate) fn update_as(
     if let Some(title) = &change.title {
         after.title = clean_title(ctx, title, &mut redacted)?;
     }
-    if let Some(body) = &change.body {
-        after.body = clean_body(ctx, body, &mut redacted)?;
+    match (&change.body, &change.append) {
+        (Some(_), Some(_)) => {
+            return Err(NoteError::invalid(
+                "append",
+                "use either body or append, not both: append keeps the existing paragraphs",
+            )
+            .into());
+        }
+        (Some(body), None) => after.body = clean_body(ctx, body, &mut redacted)?,
+        (None, Some(append)) => {
+            let append = append.trim();
+            if append.is_empty() {
+                return Err(NoteError::invalid(
+                    "append",
+                    "must not be empty; pass the paragraph to add",
+                )
+                .into());
+            }
+            let body = if after.body.trim().is_empty() {
+                append.to_owned()
+            } else {
+                format!("{}\n\n{append}", after.body.trim_end())
+            };
+            after.body = clean_body(ctx, &body, &mut redacted)?;
+        }
+        (None, None) => {}
     }
     let reworded = after.title != before.title || after.body != before.body;
     if reworded

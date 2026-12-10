@@ -270,7 +270,10 @@ a typed path with its call site only when the path connects two relevant
 facets. Otherwise a verified cross-layer boundary remains as navigation. The
 footer lists the evidence already shown, names a weak facet with a targeted
 search, and suggests one pack of outstanding refs with the shown spans as
-`seen`.
+`seen`. When an excerpt was cut short, one line points at the nearby lines as
+`memory_show <ref> full=true`. A facet `repo` that names no member repository
+of the workspace gets one line `<repo> is not indexed in workspace <name>`
+before the results.
 
 The socket defaults to `$XDG_RUNTIME_DIR/agent-memory/memory.sock`. With no
 runtime directory it uses the user's state directory. By default, the socket
@@ -333,7 +336,10 @@ redacts credentials, merges exact duplicates, reports near duplicates and applie
 quotas. A write returns before the note is projected into the index; search finds
 it at once through a fresh lane and through the index after the next projection.
 Unverified notes rank below code and documentation. `memory_show note-N` shows the
-full note, and `memory_status` reports note counts.
+full note, and `memory_status` reports note counts. `memory_note_update` edits a
+note as a new revision: `body` replaces the text, while `append` adds a paragraph
+after a blank line without rewriting the existing body (use one or the other).
+The joined body keeps the 4000-byte limit, notes being atomic.
 
 ```toml
 # Service or workspace config; workspace keys override service keys.
@@ -489,18 +495,21 @@ An orchestrator whose working directory lies above the served workspaces (for ex
 `~/projects` over `~/projects/agent-mcp` and `~/projects/analytix`) gets an overview
 instead of nothing: `brief` (and `--counts`, and `memory_brief` without a workspace) prints
 one counts line per workspace that has notes, then `More: memory_brief(workspace=<name>)`.
-The hook shows it at `SessionStart` and again at a prompt only when the combined digest of
-the lines changed. The resident supplies the list of served workspaces; without a running
+The hook shows it at `SessionStart` and again at a prompt only for the lines whose
+digest changed. The resident supplies the list of served workspaces; without a running
 resident the command prints nothing.
 
 `agent-memory hook context --host claude|codex` wires this into a host without shell glue.
 It reads the hook JSON from stdin (`cwd`, `session_id`, `hook_event_name`) and prints the
 `hookSpecificOutput.additionalContext` envelope that `agent-quota hook context` uses:
 `SessionStart` (startup, resume, compact or clear) delivers the full brief, and
-`UserPromptSubmit` the counts line only when its digest differs from the last one shown in
-the session. That record is a private file (mode 0600) at
-`$XDG_STATE_HOME` or `~/.local/state`, `/agent-memory/hooks/<session_id>`, pruned after seven
-days. The hook never fails: any error prints nothing and exits 0, within two seconds.
+`UserPromptSubmit` a workspace's counts line only when its digest differs from the last
+line this hook printed for that workspace in the session. Moving between an overview and
+one of its workspaces therefore does not repeat an unchanged line, and an overview prints
+only its changed lines and the `More:` pointer. The record is a private JSON file (mode
+0600) at `$XDG_STATE_HOME` or `~/.local/state`, `/agent-memory/hooks/<session_id>`, pruned
+after seven days. The hook never fails: any error prints nothing and exits 0, within two
+seconds.
 
 ```json
 {"hooks":{
