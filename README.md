@@ -619,3 +619,7 @@ a directly referenced constant or a topical contract's other endpoint. Recall co
 matching lines or hops among all lines or hops shown. Latencies exclude
 process startup and socket transport. Diagnostics identify unindexed gold,
 ranked-out evidence, absent graph hops, and missed windows.
+
+## Agent skill
+
+[`skills/agent-memory/SKILL.md`](skills/agent-memory/SKILL.md) tells a coding agent what this service is, what it enables and where its boundary lies.
