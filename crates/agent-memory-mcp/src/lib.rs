@@ -1265,7 +1265,7 @@ impl Memory {
         let tools = vec![
             definition(
                 "memory_search",
-                "Use this FIRST for any question about this project's code, docs, history or past decisions, before grep/rg or opening files: one call searches every repository of the workspace (code, docs, commits, Agent Run/Pool reports and agent notes) and returns the exact numbered source lines of the best matches plus the definitions of referenced constants and callees, usually enough to answer without reading files. Pass the whole question; add up to 3 facets naming its distinct parts (component, producer/consumer, exact symbol; optional repo/symbol hints). Notes from earlier agents (gotchas, conventions, decisions) appear among the results. Search again only for a facet reported missing.",
+                "Use this FIRST for any question about this project's code, docs, history or past decisions, before grep/rg or opening files: one call searches every repository of the workspace (code, docs, commits, Agent Run/Pool reports and agent notes) and returns the exact numbered source lines of the best matches plus the definitions of referenced constants and callees, usually enough to answer without reading files. Pass the whole question; add up to 3 facets naming its distinct parts (component, producer/consumer, exact symbol; optional repo/symbol hints). Notes from earlier agents (gotchas, conventions, decisions) appear among the results. Search again only for a facet reported missing. Ref format repo@commit:path:A-B: repository, git commit of the indexed snapshot (short hash or base branch), file path from the repo root, lines A-B inclusive; the local file may differ, so read refs with memory_show/memory_pack, not as file paths.",
                 &["query"],
                 json!({
                     "query":{"type":"string"}, "k":{"type":"integer","minimum":1,"maximum":20,"default":5}, "graph":{"type":"boolean","default":true},
@@ -1274,7 +1274,7 @@ impl Memory {
             ),
             definition(
                 "memory_show",
-                "Read one ref from a search result (repo@rev:path:A-B or note-N) instead of opening the file: default shows the focused evidence lines; full: the complete range (paged); query: only the matching lines inside it; links: the graph links of that code (callers, callees, routes, tests).",
+                "Read one ref from a search result (repo@commit:path:A-B or note-N) instead of opening the file: default shows the focused evidence lines; full: the complete range (paged); query: only the matching lines inside it; links: the graph links of that code (callers, callees, routes, tests).",
                 &["reference"],
                 json!({
                     "reference":{"type":"string"}, "query":{"type":"string"}, "full":{"type":"boolean","default":false}, "links":{"type":"boolean","default":false}

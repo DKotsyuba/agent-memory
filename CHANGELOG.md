@@ -14,6 +14,10 @@
   - `memory_note_update` accepts `append`: the text is added to the body as a new paragraph without rewriting it. `body` and `append` are mutually exclusive, an empty append is refused, and the joined body keeps the 4000-byte limit (`note_too_large`).
   - A search page whose excerpt did not fit its seed range adds `Nearby lines: memory_show <ref> full=true` to the footer.
 
+## 0.8.9
+
+- Tool descriptions explain the ref format once: `memory_search` describes `repo@commit:path:A-B` (repository, git commit of the indexed snapshot or base branch, path from the repo root, inclusive lines) and says to read refs with `memory_show`/`memory_pack` rather than as file paths; `memory_show` names the part `commit` instead of `rev`. Search output is unchanged.
+
 ## 0.8.8
 
 - The notes status line (`memory_status`, read by Agent Hub) adds ` · N backlog tasks` after `open tasks` when any task is in backlog; `open tasks` keeps counting only open, in-progress and blocked tasks.
