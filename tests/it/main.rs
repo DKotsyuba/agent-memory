@@ -355,6 +355,67 @@ fn answer_page_attaches_definitions_and_facets() -> Result<()> {
     Ok(())
 }
 
+/// A search excerpt that does not fit its seed range adds one footer line: the nearby lines
+/// are one `memory_show <ref> full=true` away, and that call shows them.
+#[cfg(feature = "lang-rust")]
+#[test]
+fn a_truncated_search_excerpt_points_at_memory_show_full() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("long");
+    let service = temp.path().join("service.toml");
+    fs::create_dir_all(root.join("src"))?;
+    fs::write(&service, "")?;
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname='long'\nversion='0.1.0'\n",
+    )?;
+    fs::write(root.join("src/lib.rs"), "pub mod spindle;\n")?;
+    let mut body = String::from(
+        "/// Rotates the spindle through every configured gear.\npub fn rotate_spindle(gears: &mut [u64]) -> u64 {\n    let mut total = 0;\n",
+    );
+    for gear in 0..80 {
+        body.push_str(&format!("    total += gears[{gear}] * {gear};\n"));
+    }
+    body.push_str("    total\n}\n");
+    fs::write(root.join("src/spindle.rs"), body)?;
+    git(&root, &["init", "-b", "main"])?;
+    git(&root, &["add", "."])?;
+    git(&root, &["commit", "-m", "Add long spindle"])?;
+    git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    let memory = || {
+        let mut command = memory_bin();
+        command
+            .current_dir(&root)
+            .arg("--service-config")
+            .arg(&service);
+        command
+    };
+    execute(memory().arg("init"))?;
+    execute(memory().args(["build", "--bm25"]))?;
+    let page = String::from_utf8(
+        execute(memory().args(["search", "--bm25", "--evidence", "rotate spindle total"]))?.stdout,
+    )?;
+    assert!(
+        page.contains("Already shown:") && page.contains("excerpts"),
+        "{page}"
+    );
+    let hint = page
+        .lines()
+        .find(|line| line.starts_with("Nearby lines: memory_show "))
+        .ok_or_else(|| anyhow::anyhow!("missing nearby hint: {page}"))?;
+    let reference = hint
+        .trim_start_matches("Nearby lines: memory_show ")
+        .strip_suffix(" full=true")
+        .ok_or_else(|| anyhow::anyhow!("malformed hint: {hint}"))?;
+    assert!(
+        !page.contains("gears[79]"),
+        "the excerpt is truncated: {page}"
+    );
+    let full = String::from_utf8(execute(memory().args(["show", reference, "--full"]))?.stdout)?;
+    assert!(full.contains("gears[79]"), "{full}");
+    Ok(())
+}
+
 /// Resolve cross-repo Cargo and Go bindings, frontend edges, and keep graph expansion separate.
 #[cfg(all(
     feature = "lang-rust",

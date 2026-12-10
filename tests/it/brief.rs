@@ -669,9 +669,10 @@ fn hooks_deliver_the_brief_at_session_start_and_changed_counts_at_prompts() -> R
         assert_eq!(fs::metadata(&dir)?.permissions().mode() & 0o777, 0o700);
         let file = dir.join("s-1");
         assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
-        let saved = fs::read_to_string(&file)?;
-        assert_eq!(saved.len(), 16);
-        assert!(line.ends_with(&format!("digest {saved}")));
+        let saved: Value = serde_json::from_str(&fs::read_to_string(&file)?)?;
+        let digest = saved["atlas"].as_str().unwrap_or_default();
+        assert_eq!(digest.len(), 16);
+        assert!(line.ends_with(&format!("digest {digest}")));
     }
     Ok(())
 }

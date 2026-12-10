@@ -1082,6 +1082,21 @@ fn footer(out: &mut String, page: &FooterInputs<'_>) -> Result<()> {
         };
         writeln!(out, "Already shown: {}{definitions}.", parts.join("; "))?;
     }
+    // An excerpt cut short by the page budget points at the full range in one call.
+    let truncated = partial.iter().find_map(|&at| {
+        let seed = &page.seeds[at - 1];
+        FileRef::parse(&seed.reference)
+            .ok()
+            .and_then(|file| file.lines)
+            .map(|_| seed)
+    });
+    if let Some(seed) = truncated {
+        writeln!(
+            out,
+            "Nearby lines: memory_show {} full=true",
+            seed.reference
+        )?;
+    }
     let weak: Vec<usize> = page
         .facets
         .iter()

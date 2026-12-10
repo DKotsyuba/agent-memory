@@ -327,6 +327,29 @@ fn notes_are_written_found_listed_superseded_forgotten_and_undone() -> Result<()
     );
     ensure!(page.contains("[note:fact]"), "{page}");
 
+    // A repo facet naming no member repository says so before the results, once per repo.
+    let (page, _) = owner.call(
+        "memory_search",
+        json!({"query":"upload retry","facets":[
+            {"query":"retry budget","repo":"zephyr"},
+            {"query":"retry clamp","repo":"zephyr"},
+            {"query":"upload latency","repo":"nimbus"}
+        ]}),
+    )?;
+    ensure!(
+        page.starts_with(
+            "zephyr is not indexed in workspace atlas\nnimbus is not indexed in workspace atlas\n"
+        ),
+        "{page}"
+    );
+    ensure!(page.matches("zephyr is not indexed").count() == 1, "{page}");
+    // A member repository is not called out.
+    let (page, _) = owner.call(
+        "memory_search",
+        json!({"query":"upload retry","facets":[{"query":"retry budget","repo":"atlas"}]}),
+    )?;
+    ensure!(!page.contains("is not indexed in workspace"), "{page}");
+
     // Code pages mention notes attached to the shown code unless the note is a seed itself.
     let (page, _) = owner.call("memory_search", json!({"query":"saturating_mul"}))?;
     ensure!(

@@ -282,6 +282,7 @@ fn mutate(
             let change = Change {
                 title: args.title,
                 body: args.body,
+                append: args.append,
                 labels: args.labels,
                 add_labels: args.add_labels.unwrap_or_default(),
                 links: args.links.map(|links| self::links(Some(links))),

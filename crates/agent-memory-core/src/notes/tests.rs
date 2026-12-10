@@ -378,6 +378,78 @@ fn update_supersede_forget_and_tasks() -> Result<()> {
     Ok(())
 }
 
+/// `append` extends the body as a new paragraph in one revision, separately from `body`, and
+/// the joined text obeys the body size limit.
+#[test]
+fn append_extends_the_body_as_a_paragraph() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let a = agent();
+    let fact = f.add(
+        &a,
+        &draft(
+            "fact",
+            "Uploads retry",
+            "A fixed budget bounds upload latency.",
+        ),
+        NOW,
+    )?;
+    let appended = f.update(
+        fact.id,
+        &Change {
+            append: Some("The retry cap lives in upload_retry_budget.".into()),
+            ..Change::default()
+        },
+        NOW + 1,
+    )?;
+    assert_eq!((appended.action, appended.revision), ("updated", 2));
+    let shown = show(&f.notes, fact.id, None)?;
+    assert!(
+        shown.contains(
+            "A fixed budget bounds upload latency.\n\nThe retry cap lives in upload_retry_budget."
+        ),
+        "{shown}"
+    );
+    // An empty paragraph is refused, and body and append cannot be combined.
+    let empty = f
+        .update(
+            fact.id,
+            &Change {
+                append: Some("   ".into()),
+                ..Change::default()
+            },
+            NOW + 2,
+        )
+        .failure();
+    assert_eq!(code(&empty), "note_invalid");
+    let both = f
+        .update(
+            fact.id,
+            &Change {
+                body: Some("Replaced.".into()),
+                append: Some("More.".into()),
+                ..Change::default()
+            },
+            NOW + 3,
+        )
+        .failure();
+    assert_eq!(code(&both), "note_invalid");
+    assert!(both.to_string().contains("either body or append"), "{both}");
+    // The limit applies to the joined body, with the body's own clear error.
+    let too_long = f
+        .update(
+            fact.id,
+            &Change {
+                append: Some("x".repeat(f.limits.body_max_bytes)),
+                ..Change::default()
+            },
+            NOW + 4,
+        )
+        .failure();
+    assert_eq!(code(&too_long), "note_too_large");
+    assert!(too_long.to_string().contains("4000 bytes"), "{too_long}");
+    Ok(())
+}
+
 /// `backlog` is a valid task status: stored, moved to and from every other status
 /// (statuses have no transition table), listed by filter, and left out of the open-task count.
 #[test]

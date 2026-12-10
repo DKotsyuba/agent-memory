@@ -176,6 +176,44 @@ fn every_note_tool_replies_with_templated_text_and_structured_content_on_request
     assert_eq!(text, "Unchanged note-4 · rev 2\n");
     assert_eq!(data["action"], "unchanged");
 
+    // append adds a paragraph without replacing the body
+    let (text, data) = tools.call(
+        "memory_note_update",
+        json!({"id":"note-4","append":"Blocked on Crew shipping the hook."}),
+    )?;
+    assert_eq!(text, "Updated note-4 · task · active · rev 3\n");
+    assert_eq!(data["revision"].as_i64(), Some(3));
+    let (text, _) = tools.call("memory_show", json!({"reference":"note-4"}))?;
+    assert!(
+        text.contains("Crew installs the hook.\n\nBlocked on Crew shipping the hook."),
+        "{text}"
+    );
+    // body and append together, and an oversized append, are refused with a clear error
+    let error = tools.client.raw(
+        "memory_note_update",
+        json!({"id":"note-4","body":"Rewritten.","append":"More."}),
+    )?;
+    assert!(error["result"]["isError"] == true, "{error}");
+    assert_eq!(
+        error["result"]["structuredContent"]["error"]["code"],
+        "note_invalid"
+    );
+    let error = tools.client.raw(
+        "memory_note_update",
+        json!({"id":"note-4","append":"x".repeat(4000)}),
+    )?;
+    assert!(error["result"]["isError"] == true, "{error}");
+    assert_eq!(
+        error["result"]["structuredContent"]["error"]["code"],
+        "note_too_large"
+    );
+    assert!(
+        error["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("4000 bytes")),
+        "{error}"
+    );
+
     // supersede
     let (text, data) = tools.call(
         "memory_note_supersede",
@@ -251,7 +289,7 @@ fn every_note_tool_replies_with_templated_text_and_structured_content_on_request
     // show keeps its detail format
     let (text, _) = tools.call("memory_show", json!({"reference":"note-4"}))?;
     assert!(
-        text.starts_with("note-4 · task · active · rev 2 · atlas\ntitle: Wire the brief"),
+        text.starts_with("note-4 · task · active · rev 3 · atlas\ntitle: Wire the brief"),
         "{text}"
     );
 

@@ -233,6 +233,9 @@ pub struct NoteUpdateArgs {
     /// New body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// A paragraph to append to the body, separated by a blank line. Not with `body`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub append: Option<String>,
     /// Replace all labels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<Vec<String>>,
@@ -1302,7 +1305,7 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_note_update",
-                "Refine the same claim of a note (wording, fields, labels, links, task status) as a new revision. Re-anchor a STALE note by passing the current code ref in add_links: it replaces the broken link of the same kind on that file or symbol. Use memory_note_supersede when the claim itself changed; accepted decisions must be superseded.",
+                "Refine the same claim of a note (wording, fields, labels, links, task status) as a new revision. Pass append to add a paragraph to the body without rewriting it (not with body). Re-anchor a STALE note by passing the current code ref in add_links: it replaces the broken link of the same kind on that file or symbol. Use memory_note_supersede when the claim itself changed; accepted decisions must be superseded.",
                 &["id"],
                 {
                     let mut properties = note_properties(&self.categories, false);
@@ -1315,6 +1318,10 @@ impl ServerHandler for Memory {
                             );
                         }
                         map.insert("add_links".into(), link_schema());
+                        map.insert(
+                            "append".into(),
+                            json!({"type":"string","description":"A paragraph appended to the body after a blank line; the body must stay within 4000 bytes. Not with body."}),
+                        );
                         map.insert("reason".into(), json!({"type":"string"}));
                         map.insert(
                             "expect_revision".into(),
