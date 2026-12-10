@@ -4,7 +4,8 @@
 //! repository, the hook prints one short line suggesting `memory_search`. The line appears at
 //! most once per session and workspace; it never blocks the tool, and paths memory cannot see
 //! stay quiet. A memory search followed by a grep is a miss: the hook appends it, and every
-//! nudge, to a bounded local log in the workspace's memory data directory. No network.
+//! nudge, to a bounded local log in the hook's own private state directory. The workspace's
+//! `.agent-memory` belongs to the memory service, so nothing is written there. No network.
 
 use std::{
     collections::BTreeSet,
@@ -22,7 +23,9 @@ use serde_json::json;
 
 use crate::{
     Cli,
-    brief::{Host, Select, input_cwd, private_file, read_input, session_name, state_dir},
+    brief::{
+        Host, Select, input_cwd, private_dir, private_file, read_input, session_name, state_dir,
+    },
     config,
 };
 
@@ -34,8 +37,8 @@ const LOG_BYTES: u64 = 256 * 1024;
 const LINE_BYTES: usize = 2048;
 /// Longest pattern or query kept in a record.
 const TEXT_CHARS: usize = 200;
-/// The miss log, inside the workspace's memory data directory.
-const MISSES: &str = "misses.jsonl";
+/// The miss log, in the private per-user state directory the hooks share.
+pub(crate) const MISSES: &str = "misses.jsonl";
 /// Memory tools whose call precedes a grep fallback, with the argument that names the need.
 const MEMORY_TOOLS: [(&str, [&str; 2]); 3] = [
     ("memory_search", ["query", "facets"]),
@@ -52,10 +55,9 @@ struct Grep {
     stdin: bool,
 }
 
-/// An indexed repository of a workspace that contains a path, and where its state lives.
+/// An indexed repository of a workspace that contains a path.
 struct Hit {
     workspace: String,
-    data: PathBuf,
     repo: Option<String>,
     /// True when the path lies in what the workspace indexes.
     indexed: bool,
@@ -81,7 +83,7 @@ struct Last {
 struct Outcome {
     event: &'static str,
     hint: Option<String>,
-    misses: Vec<(PathBuf, serde_json::Value)>,
+    misses: Vec<serde_json::Value>,
 }
 
 /// `agent-memory hook search`: always exits successfully, printing at most one envelope.
@@ -94,8 +96,13 @@ pub(crate) fn hook(cli: &Cli, host: Host) {
     let Ok(Some(outcome)) = receiver.recv_timeout(DEADLINE) else {
         return;
     };
-    for (data, record) in &outcome.misses {
-        let _ = append_miss(data, record);
+    if !outcome.misses.is_empty()
+        && let Some(dir) = state_dir()
+        && let Ok(mut log) = open_miss_log(&dir)
+    {
+        for record in &outcome.misses {
+            let _ = append_miss(&mut log, record);
+        }
     }
     let Some(hint) = outcome.hint else {
         return;
@@ -151,15 +158,12 @@ fn observe(select: &Select, host: Host) -> Option<Outcome> {
                 found.workspace,
                 found.repo.as_deref().unwrap_or("an indexed repository")
             ));
-            misses.push((found.data.clone(), miss(&grep, &cwd, found, "nudge", &seen)));
+            misses.push(miss(&grep, &cwd, found, "nudge", &seen));
             save(&state_path, &seen);
         }
         Some(found) => {
             if seen.search.is_some() {
-                misses.push((
-                    found.data.clone(),
-                    miss(&grep, &cwd, found, "fallback", &seen),
-                ));
+                misses.push(miss(&grep, &cwd, found, "fallback", &seen));
             }
         }
         None => {
@@ -170,14 +174,21 @@ fn observe(select: &Select, host: Host) -> Option<Outcome> {
                     select.index_dir.as_deref(),
                     select.workspace.as_deref(),
                 )
-                && let Some(data) = workspace.db.parent()
             {
-                misses.push((
-                    data.to_path_buf(),
-                    miss(&grep, &cwd, &cwd_workspace(&workspace), "fallback", &seen),
+                misses.push(miss(
+                    &grep,
+                    &cwd,
+                    &cwd_workspace(&workspace),
+                    "fallback",
+                    &seen,
                 ));
             }
         }
+    }
+    // A host with both events registered reports one grep twice: it is recorded once, at
+    // `PreToolUse`. `PostToolUse` may still carry the hint, in case only it is registered.
+    if event == "PostToolUse" {
+        misses.clear();
     }
     Some(Outcome {
         event,
@@ -340,11 +351,6 @@ fn split_commands(command: &str) -> Vec<Vec<String>> {
 fn cwd_workspace(workspace: &config::Workspace) -> Hit {
     Hit {
         workspace: workspace.name.clone(),
-        data: workspace
-            .db
-            .parent()
-            .unwrap_or_else(|| &workspace.root)
-            .to_path_buf(),
         repo: None::<String>,
         indexed: false,
     }
@@ -382,7 +388,6 @@ fn hit(select: &Select, cwd: &Path, path: &Path) -> Option<Hit> {
     }
     Some(Hit {
         workspace: workspace.name,
-        data: workspace.db.parent()?.to_path_buf(),
         repo,
         indexed: true,
     })
@@ -470,36 +475,47 @@ fn save(path: &Path, seen: &Seen) {
     }
 }
 
-/// Append one miss record to the workspace log, dropping its oldest half when full.
-fn append_miss(data: &Path, record: &serde_json::Value) -> io::Result<()> {
+/// Open the miss log of a private state directory for appending, holding an exclusive lock
+/// until the file is dropped. The directory must be this user's alone; a symlink in place of
+/// the log is not followed.
+fn open_miss_log(dir: &Path) -> io::Result<fs::File> {
+    private_dir(dir)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(dir.join(MISSES))?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    file.lock_exclusive()?;
+    Ok(file)
+}
+
+/// Append one miss record to the open log, dropping its oldest half when full.
+fn append_miss(log: &mut fs::File, record: &serde_json::Value) -> io::Result<()> {
     // Patterns and queries are the agent's own text: stored redacted, like everything else.
     let mut line = redact(&serde_json::to_string(record)?).into_bytes();
     if line.len() + 1 > LINE_BYTES {
         return Ok(());
     }
     line.push(b'\n');
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-        .open(data.join(MISSES))?;
-    file.lock_exclusive()?;
-    if file.metadata()?.len() + line.len() as u64 > LOG_BYTES {
+    if log.metadata()?.len() + line.len() as u64 > LOG_BYTES {
         let mut text = Vec::new();
-        file.read_to_end(&mut text)?;
+        log.read_to_end(&mut text)?;
         let half = text.len() / 2;
         let keep = text[half..]
             .iter()
             .position(|&byte| byte == b'\n')
             .map_or(text.len(), |at| half + at + 1);
-        file.set_len(0)?;
-        file.seek(SeekFrom::Start(0))?;
-        file.write_all(&text[keep..])?;
+        log.set_len(0)?;
+        log.seek(SeekFrom::Start(0))?;
+        log.write_all(&text[keep..])?;
     }
-    file.seek(SeekFrom::End(0))?;
-    file.write_all(&line)
+    log.seek(SeekFrom::End(0))?;
+    log.write_all(&line)
 }
 
 #[cfg(test)]
@@ -609,11 +625,14 @@ mod tests {
     #[test]
     fn the_miss_log_is_private_and_bounded() -> io::Result<()> {
         let base = testdir()?;
-        let data = base.path();
+        // The temporary directory itself is shared (0755); the log lives in a private one
+        // below it, created by the hook.
+        let data = base.path().join("state");
         let log = data.join(MISSES);
         // A record with a credential keeps the label and loses the secret.
+        let mut open = open_miss_log(&data)?;
         append_miss(
-            data,
+            &mut open,
             &json!({"kind":"fallback","pattern":"password=hunter2hunter2"}),
         )?;
         let text = fs::read_to_string(&log)?;
@@ -625,8 +644,9 @@ mod tests {
         // Many records stay under the bound and keep the newest ones.
         let wide = "x".repeat(400);
         for i in 0..2000 {
-            append_miss(data, &json!({"kind":"fallback","pattern":wide,"i":i}))?;
+            append_miss(&mut open, &json!({"kind":"fallback","pattern":wide,"i":i}))?;
         }
+        drop(open);
         assert!(fs::metadata(&log)?.len() <= LOG_BYTES);
         let kept: Vec<Value> = fs::read_to_string(&log)?
             .lines()
@@ -640,19 +660,25 @@ mod tests {
             kept[0]["i"].as_u64().unwrap_or(0) > 0,
             "the oldest half was dropped"
         );
-        // An oversized record is skipped, and a symlink is not followed.
+        // An oversized record is skipped, and a symlink in place of the log is not followed.
         let before = fs::metadata(&log)?.len();
+        let mut open = open_miss_log(&data)?;
         append_miss(
-            data,
+            &mut open,
             &json!({"kind":"fallback","pattern":"y".repeat(LINE_BYTES)}),
         )?;
+        drop(open);
         assert_eq!(fs::metadata(&log)?.len(), before);
         let elsewhere = base.path().join("elsewhere");
-        std::os::unix::fs::symlink(&elsewhere, data.join("link"))?;
-        assert!(
-            append_miss(&data.join("link"), &json!({"kind":"nudge"})).is_err()
-                && !elsewhere.exists()
-        );
+        let other = base.path().join("other");
+        assert_eq!(fs::metadata(&data)?.permissions().mode() & 0o777, 0o700);
+        fs::create_dir(&other)?;
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o700))?;
+        std::os::unix::fs::symlink(&elsewhere, other.join(MISSES))?;
+        assert!(open_miss_log(&other).is_err() && !elsewhere.exists());
+        // A shared state directory is refused.
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o755))?;
+        assert!(open_miss_log(&data).is_err());
         Ok(())
     }
 }

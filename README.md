@@ -547,14 +547,18 @@ command of a shell tool) over files inside an indexed repository, it prints one 
 suggesting `memory_search` (and `memory_show` for nearby lines): at most once per
 session and workspace, as context only, never blocking the tool. Paths outside every
 indexed repository, a workspace without an index, a plain `grep` of standard input and
-a session without an id stay silent. The same events feed a local miss log,
-`.agent-memory/misses.jsonl` (mode 0600, at most 256 KiB, oldest half dropped) in the
-workspace's memory data directory: one JSON record per nudge, and per grep that
+a session without an id stay silent. The same greps feed a local miss log,
+`agent-memory/hooks/misses.jsonl` under `$XDG_STATE_HOME` (default `~/.local/state`):
+the hook's own per-user state directory, writable where the workspace's `.agent-memory`
+belongs to the memory service user. One JSON record per nudge, and per grep that
 follows a `memory_search`, `memory_show` or `memory_pack` call of the same session
 (`kind` `nudge` or `fallback`, timestamp, workspace, repository, `indexed`, tool,
 pattern, paths and the preceding memory call; patterns and queries are redacted and
-cut to 200 characters). Nothing leaves the machine. The per-session state is a private
-file next to the context hook's, pruned the same way.
+cut to 200 characters). It is recorded on `PreToolUse` only, so a host that registers
+both events logs one grep once; `PostToolUse` may still carry the hint. The file is
+mode 0600, at most 256 KiB with the oldest half dropped, in a mode 0700 directory.
+Nothing leaves the machine. The per-session state is a private file next to the miss
+log, pruned after 7 days; the log itself is never pruned by age.
 
 ```json
 {"hooks":{

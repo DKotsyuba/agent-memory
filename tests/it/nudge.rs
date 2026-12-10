@@ -74,8 +74,10 @@ fn search(project: &Project, host: &str, input: &str, state: &Path) -> Result<St
     Ok(String::from_utf8(output.stdout)?)
 }
 
-fn misses(project: &Project) -> Result<Vec<Value>> {
-    let path = project.root.join(".agent-memory/misses.jsonl");
+/// The miss log lives in the hook's own per-user state directory, never in the workspace's
+/// `.agent-memory`, which belongs to the memory service on a real host.
+fn misses(state: &Path) -> Result<Vec<Value>> {
+    let path = state.join("agent-memory/hooks/misses.jsonl");
     if !path.exists() {
         return Ok(Vec::new());
     }
@@ -127,7 +129,7 @@ fn a_grep_of_indexed_code_is_nudged_once_and_logged_as_a_miss() -> Result<()> {
     }
 
     // A shell grep of the indexed repository: one line suggesting memory_search, and a miss
-    // record in the workspace's memory data directory.
+    // record in the hook's private state directory.
     let first = search(
         &project,
         "claude",
@@ -143,7 +145,7 @@ fn a_grep_of_indexed_code_is_nudged_once_and_logged_as_a_miss() -> Result<()> {
             && line.len() < 400,
         "{line}"
     );
-    let log = misses(&project)?;
+    let log = misses(&state)?;
     ensure!(log.len() == 1, "{log:?}");
     assert_eq!(log[0]["kind"], "nudge");
     assert_eq!(log[0]["workspace"], "atlas");
@@ -157,7 +159,18 @@ fn a_grep_of_indexed_code_is_nudged_once_and_logged_as_a_miss() -> Result<()> {
         "a timestamp: {}",
         log[0]
     );
-    let log_file = project.root.join(".agent-memory/misses.jsonl");
+    let log_file = state.join("agent-memory/hooks/misses.jsonl");
+    assert_eq!(
+        fs::metadata(state.join("agent-memory/hooks"))?
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert!(
+        !project.root.join(".agent-memory/misses.jsonl").exists(),
+        "nothing is written into the workspace"
+    );
     assert_eq!(fs::metadata(&log_file)?.permissions().mode() & 0o777, 0o600);
 
     // The same session is not nudged again, for either event or tool, and without a memory
@@ -190,7 +203,7 @@ fn a_grep_of_indexed_code_is_nudged_once_and_logged_as_a_miss() -> Result<()> {
         )?,
         ""
     );
-    assert_eq!(misses(&project)?.len(), 1);
+    assert_eq!(misses(&state)?.len(), 1);
 
     // Paths outside every indexed repository stay quiet and leave no record.
     assert_eq!(
@@ -223,9 +236,10 @@ fn a_grep_of_indexed_code_is_nudged_once_and_logged_as_a_miss() -> Result<()> {
         )?,
         ""
     );
-    assert_eq!(misses(&project)?.len(), 1);
+    assert_eq!(misses(&state)?.len(), 1);
 
-    // Another session gets its own single nudge, on the PostToolUse event too.
+    // Another session gets its own single nudge, on the PostToolUse event too, which
+    // carries the hint but records nothing.
     let out = search(
         &project,
         "codex",
@@ -233,6 +247,7 @@ fn a_grep_of_indexed_code_is_nudged_once_and_logged_as_a_miss() -> Result<()> {
         &state,
     )?;
     assert!(hint(&out, "PostToolUse")?.contains("memory_search"));
+    assert_eq!(misses(&state)?.len(), 1);
     assert_eq!(
         search(
             &project,
@@ -248,7 +263,26 @@ fn a_grep_of_indexed_code_is_nudged_once_and_logged_as_a_miss() -> Result<()> {
         )?,
         ""
     );
-    assert_eq!(misses(&project)?.len(), 2);
+    assert_eq!(misses(&state)?.len(), 1);
+    // A third session, on PreToolUse, is the second record.
+    assert!(
+        search(
+            &project,
+            "codex",
+            &event(
+                root,
+                "s-3",
+                "PreToolUse",
+                "Grep",
+                json!({"pattern":"LIMIT","path":"src/lib.rs","output_mode":"content"})
+            ),
+            &state
+        )?
+        .contains("memory_search")
+    );
+    let log = misses(&state)?;
+    ensure!(log.len() == 2, "{log:?}");
+    assert_eq!(log[1]["tool"], "Grep");
     Ok(())
 }
 
@@ -276,7 +310,7 @@ fn a_grep_after_a_memory_search_is_logged_as_a_fallback() -> Result<()> {
         )?,
         ""
     );
-    assert!(misses(&project)?.is_empty());
+    assert!(misses(&state)?.is_empty());
     // The nudge and its record, which names the memory call it follows.
     let out = search(
         &project,
@@ -285,7 +319,7 @@ fn a_grep_after_a_memory_search_is_logged_as_a_fallback() -> Result<()> {
         &state,
     )?;
     assert!(hint(&out, "PreToolUse")?.contains("memory_search"));
-    let log = misses(&project)?;
+    let log = misses(&state)?;
     ensure!(log.len() == 1, "{log:?}");
     assert_eq!(log[0]["kind"], "nudge");
     assert_eq!(log[0]["memory"]["query"], "default note limit");
@@ -305,7 +339,7 @@ fn a_grep_after_a_memory_search_is_logged_as_a_fallback() -> Result<()> {
         )?,
         ""
     );
-    let log = misses(&project)?;
+    let log = misses(&state)?;
     ensure!(log.len() == 2, "{log:?}");
     assert_eq!(log[1]["kind"], "fallback");
     assert_eq!(log[1]["memory"]["tool"], "memory_search");
@@ -331,7 +365,7 @@ fn a_grep_after_a_memory_search_is_logged_as_a_fallback() -> Result<()> {
         )?,
         ""
     );
-    assert_eq!(misses(&project)?.len(), 2);
+    assert_eq!(misses(&state)?.len(), 2);
     // A grep naming a file outside the indexed repositories, run from inside the workspace,
     // is a fallback memory could not have answered: indexed false.
     let file = outside.join("x.log");
@@ -350,12 +384,71 @@ fn a_grep_after_a_memory_search_is_logged_as_a_fallback() -> Result<()> {
         )?,
         ""
     );
-    let log = misses(&project)?;
+    let log = misses(&state)?;
     ensure!(log.len() == 3, "{log:?}");
     assert_eq!(log[2]["kind"], "fallback");
     assert_eq!(log[2]["indexed"], false);
     assert_eq!(log[2]["repo"], Value::Null);
     assert_eq!(log[2]["path"], json!([file]));
+    Ok(())
+}
+
+/// A host with both tool events registered reports one grep twice. It is recorded once, at
+/// `PreToolUse`; `PostToolUse` may still carry the hint for a host that registers only it.
+#[test]
+fn a_grep_reported_by_both_tool_events_is_logged_once() -> Result<()> {
+    let (project, _outside) = indexed()?;
+    let state = project.base.join("state");
+    let root = project.root.as_path();
+    let grep = json!({"command":"rg -n 'LIMIT' src"});
+    let memory = json!({"query":"note limits"});
+
+    // Only PostToolUse: the hint still goes out, and the nudge is not logged twice once
+    // PreToolUse follows.
+    let post = event(root, "s-post", "PostToolUse", "Bash", grep.clone());
+    let out = search(&project, "claude", &post, &state)?;
+    assert!(hint(&out, "PostToolUse")?.contains("memory_search"));
+    assert_eq!(misses(&state)?.len(), 0, "PostToolUse records nothing");
+    assert_eq!(
+        search(
+            &project,
+            "claude",
+            &event(root, "s-post", "PreToolUse", "Bash", grep.clone()),
+            &state
+        )?,
+        ""
+    );
+    assert_eq!(misses(&state)?.len(), 0, "this session was already nudged");
+
+    // Both events, in the order a host sends them.
+    let pre = event(root, "s-both", "PreToolUse", "Bash", grep.clone());
+    let after = event(root, "s-both", "PostToolUse", "Bash", grep.clone());
+    assert!(search(&project, "claude", &pre, &state)?.contains("memory_search"));
+    assert_eq!(search(&project, "claude", &after, &state)?, "");
+    assert_eq!(misses(&state)?.len(), 1, "one nudge, one record");
+
+    // A memory call, then the same grep again: one fallback record, not two.
+    assert_eq!(
+        search(
+            &project,
+            "claude",
+            &event(
+                root,
+                "s-both",
+                "PreToolUse",
+                "mcp__agent-memory__memory_search",
+                memory
+            ),
+            &state
+        )?,
+        ""
+    );
+    assert_eq!(search(&project, "claude", &pre, &state)?, "");
+    assert_eq!(search(&project, "claude", &after, &state)?, "");
+    let log = misses(&state)?;
+    ensure!(log.len() == 2, "{log:?}");
+    assert_eq!(log[1]["kind"], "fallback");
+    assert_eq!(log[1]["memory"]["query"], "note limits");
     Ok(())
 }
 
@@ -372,7 +465,7 @@ fn without_a_session_or_an_index_the_hook_stays_silent() -> Result<()> {
         search(&project, "claude", &anonymous.to_string(), &state)?,
         ""
     );
-    assert!(misses(&project)?.is_empty());
+    assert!(misses(&state)?.is_empty());
     for garbage in ["", "not json", "[]", "null", "{\"tool_input\": 3}"] {
         assert_eq!(search(&project, "codex", garbage, &state)?, "");
     }
@@ -394,7 +487,7 @@ fn without_a_session_or_an_index_the_hook_stays_silent() -> Result<()> {
         )?,
         ""
     );
-    assert!(!fresh.root.join(".agent-memory/misses.jsonl").exists());
+    assert!(!state.join("agent-memory/hooks/misses.jsonl").exists());
 
     // Neither has a directory without a workspace.
     let bare = project.base.join("bare");

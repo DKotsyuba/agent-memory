@@ -341,6 +341,7 @@ pub(crate) fn session_name(host: Host, id: &str) -> Option<String> {
         return None;
     }
     let plain = id.len() <= 128
+        && id != crate::nudge::MISSES
         && !id.starts_with('.')
         && id
             .bytes()
@@ -430,15 +431,7 @@ fn remember(path: &Path, shown: &Shown) -> io::Result<()> {
 /// directory and a symlink in place of the file.
 pub(crate) fn private_file(path: &Path) -> io::Result<fs::File> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    let meta = fs::symlink_metadata(dir)?;
-    if !meta.is_dir()
-        || meta.uid() != rustix::process::geteuid().as_raw()
-        || meta.mode() & 0o077 != 0
-    {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    prune(dir);
+    private_dir(dir)?;
     let file = OpenOptions::new()
         .write(true)
         .create(true)
@@ -452,13 +445,32 @@ pub(crate) fn private_file(path: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
-/// Delete regular state files not changed for [`STATE_DAYS`] days.
+/// Make sure the private state directory exists and belongs to this user alone, and prune it.
+/// A shared or foreign directory is refused.
+pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    prune(dir);
+    Ok(())
+}
+
+/// Delete regular state files not changed for [`STATE_DAYS`] days, except the miss log,
+/// which a pruning hook never rewrites and which keeps its own bound.
 fn prune(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     let limit = Duration::from_secs(STATE_DAYS * 86_400);
     for entry in entries.flatten().take(PRUNE_ENTRIES) {
+        if entry.file_name() == crate::nudge::MISSES {
+            continue;
+        }
         let old = entry
             .metadata()
             .ok()

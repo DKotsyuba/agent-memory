@@ -4,7 +4,7 @@
 
 - Agent notes, hooks:
   - `agent-memory hook search --host claude|codex` reads `PreToolUse`/`PostToolUse` events and, when a grep (the `Grep` tool or a `grep`/`rg` command) targets an indexed repository, prints one line suggesting `memory_search`: at most once per session and workspace, context only, never blocking the tool. Silent outside indexed repositories, without an index, for a `grep` of standard input and without a session id.
-  - Local miss log `.agent-memory/misses.jsonl` in the workspace's memory data directory: one record per nudge and per grep that follows a `memory_search`/`memory_show`/`memory_pack` call in the session (`kind`, timestamp, workspace, repository, `indexed`, tool, pattern, paths, preceding memory call). Redacted, mode 0600, bounded to 256 KiB, no network.
+  - Local miss log `agent-memory/hooks/misses.jsonl` in the hook's per-user state directory (`$XDG_STATE_HOME`, default `~/.local/state`), not in the workspace's `.agent-memory`, which hooks running as an agent user cannot write: one record per nudge and per grep that follows a `memory_search`/`memory_show`/`memory_pack` call in the session (`kind`, timestamp, workspace, repository, `indexed`, tool, pattern, paths, preceding memory call). Recorded on `PreToolUse` only, so a host registering both tool events logs one grep once. Redacted, mode 0600 in a mode 0700 directory, bounded to 256 KiB, no network.
   - Fixed: `hook context` printed the counts lines twice when a session started above the served workspaces (an overview) and then moved into one of them. The overview shown at `SessionStart` now counts as shown; a prompt repeats only a line whose counts changed.
 
 ## 0.8.11
