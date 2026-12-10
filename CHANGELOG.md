@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## 0.8.5
+
+- The MCP server sends text only by default: no `structuredContent` for any tool. Claude Code shows `structuredContent` to the model instead of the text block, so 0.8.4's templated replies still reached the model as raw JSON. Errors carry their code in the text (`note_invalid: category: …`). `agent-memory mcp --structured` restores the structured payload (same data as before, `next_arguments` included) for tools and tests that parse it. Pagination works from the text: the reply ends in `Next cursor <value>`; pass it as the tool's `cursor` with the same arguments. Tool descriptions no longer mention structured results.
+- A working directory above the served workspaces (an orchestrator in `~/projects`) now gets an overview instead of nothing. `agent-memory brief` (also `--counts`) and `memory_brief` without a workspace print one counts line per workspace that has notes, in name order, then `More: memory_brief(workspace=<name>)`; naming a workspace or being inside one gives the usual brief. `hook context` shows the overview at `SessionStart` and at `UserPromptSubmit` only when the combined digest changed. The resident answers it from its served list, so without a running resident there is no output.
+
 ## 0.8.4
 
 - MCP replies are compact templated text for every tool, and JSON appears only in `structuredContent` (kept as before, so clients that read it are unaffected). Note writes (`memory_note_add`, `update`, `supersede`, `forget`, `review`, and the vacuum profile's `merge` and `triage`) answer with one headline (`Added note-72 · decision · active · rev 1`, `Updated …`, `Superseded note-1 with note-5 · …`, `Forgot …`, `Confirmed …`, `Duplicate: note-1 already records this · nothing added`, `Unchanged note-4 · rev 2`) and then only what the author must act on: labels, anchors, redactions, quota (non-owners), warnings, similar notes with the next call, and the batch to undo for review and merge outcomes. `memory_note_list` prints numbered lines `1. note-63 task · in_progress · p1 · <title> (updated 2026-12-10)` (list items gain a `priority` field in the structured result) and the family `Next cursor` line. `memory_note_undo` prints `Undo <batch> · restored note-…`.

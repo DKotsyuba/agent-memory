@@ -1,4 +1,5 @@
-//! MCP replies are compact templated text; JSON lives only in `structuredContent`.
+//! MCP replies are compact templated text; JSON is sent as `structuredContent` only when the
+//! server is started with `--structured`.
 
 use std::{
     fs,
@@ -63,7 +64,7 @@ impl Tools {
 }
 
 #[test]
-fn every_note_tool_replies_with_templated_text_and_structured_content() -> Result<()> {
+fn every_note_tool_replies_with_templated_text_and_structured_content_on_request() -> Result<()> {
     let project = Project::new()?;
     fs::write(
         project.root.join("README.md"),
@@ -95,7 +96,7 @@ fn every_note_tool_replies_with_templated_text_and_structured_content() -> Resul
     }
     // The agent running these tests must not leak its identity into the fixture.
     let mut mcp = project.memory();
-    mcp.args(["mcp", "--socket"]).arg(&socket);
+    mcp.args(["mcp", "--structured", "--socket"]).arg(&socket);
     for name in IDENTITY {
         mcp.env_remove(name);
     }
@@ -289,5 +290,100 @@ fn every_note_tool_replies_with_templated_text_and_structured_content() -> Resul
         text.len()
     );
     assert_eq!(data["items"].as_array().map(Vec::len), Some(20));
+    Ok(())
+}
+
+/// The default server sends text only (hosts show `structuredContent` to the model instead
+/// of the text), errors carry their code in the text, and a list paginates from the text.
+#[test]
+fn the_default_server_sends_text_only_and_paginates_from_the_text() -> Result<()> {
+    let project = Project::new()?;
+    let socket_dir = project.base.join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    let _server = Server(
+        project
+            .memory()
+            .args(["serve", "--refresh-seconds", "1", "--socket"])
+            .arg(&socket)
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !socket.exists() {
+        ensure!(Instant::now() < deadline, "resident did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut command = project.memory();
+    command.args(["mcp", "--socket"]).arg(&socket);
+    for name in IDENTITY {
+        command.env_remove(name);
+    }
+    let mut client = Client::start(&mut command)?;
+    for n in 1..=3 {
+        let response = client.raw(
+            "memory_note_add",
+            json!({"category":"fact","title":format!("Fact number {n}"),"body":format!("Body {n}, distinct.")}),
+        )?;
+        ensure!(response["result"]["isError"] != true, "{response}");
+        ensure!(
+            response["result"]["structuredContent"].is_null(),
+            "no structuredContent by default: {response}"
+        );
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        ensure!(
+            text.starts_with(&format!("Added note-{n} · fact")),
+            "{text}"
+        );
+    }
+
+    // Page one names the cursor; the same call plus that cursor returns the rest.
+    let first = client.raw("memory_note_list", json!({"limit":2}))?;
+    ensure!(first["result"]["structuredContent"].is_null(), "{first}");
+    let text = first["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    ensure!(
+        text.starts_with("Notes · all categories · active · 1-2 of 3 · atlas\n"),
+        "{text}"
+    );
+    let (_, cursor) = text
+        .rsplit_once("\nNext cursor ")
+        .ok_or_else(|| anyhow::anyhow!("no continuation line: {text}"))?;
+    let cursor = cursor.trim();
+    assert_eq!(cursor, "o2");
+    let second = client.raw("memory_note_list", json!({"limit":2,"cursor":cursor}))?;
+    ensure!(second["result"]["structuredContent"].is_null(), "{second}");
+    let text = second["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        text.starts_with("Notes · all categories · active · 3-3 of 3 · atlas\n"),
+        "{text}"
+    );
+    assert!(text.contains("3. note-1 fact"), "{text}");
+    assert!(!text.contains("Next cursor"), "{text}");
+
+    // A refused call: an error result whose text names the code.
+    let refused = client.raw(
+        "memory_note_add",
+        json!({"category":"rumor","title":"t","body":"b"}),
+    )?;
+    assert_eq!(refused["result"]["isError"], true);
+    assert!(
+        refused["result"]["structuredContent"].is_null(),
+        "{refused}"
+    );
+    let text = refused["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.starts_with("note_invalid: category:"), "{text}");
+
+    // Status carries no JSON in the text and no structured block.
+    let status = client.raw("memory_status", json!({}))?;
+    assert!(status["result"]["structuredContent"].is_null(), "{status}");
     Ok(())
 }

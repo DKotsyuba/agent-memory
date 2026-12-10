@@ -985,9 +985,16 @@ SessionStart hook, Agent Run through Bridge):
 
 ## 23. Reply text (0.8.4)
 
-Every MCP reply is compact templated text (`src/templates/*.txt.j2`, `src/reply.rs`, one shared
+Every MCP reply is compact templated text, with no `structuredContent` unless the server runs with `--structured` (0.8.5; Claude Code shows structured content to the model instead of the text, and errors name their code in the text). Templates: (`src/templates/*.txt.j2`, `src/reply.rs`, one shared
 MiniJinja environment with strict undefined values and a fuel limit); the structured data
-(`Outcome`, `ListPage`, status report) travels only in `structuredContent`. Core returns data, not
+(`Outcome`, `ListPage`, status report) travels only in `structuredContent` behind `--structured`. Core returns data, not
 text, for outcomes, lists and the status counts; `show` keeps its core-built detail text. The
 resident's socket status page keeps its text form for the CLI follower and adds the structured
 status as `data`; the MCP front end turns it into the CLI's summary (`human::status_reply`).
+
+**Overview above the workspaces (0.8.5).** `brief` from a directory that no served workspace
+contains but that contains served workspaces (`Served::overview`, `notes::overview_method`)
+returns one counts line per workspace with live notes, sorted by name, and
+`More: memory_brief(workspace=<name>)`. `data.digest` hashes the per-workspace digests, so the hook
+shows the lines at a prompt only when a count changed. The CLI asks the resident when it finds no
+workspace config; any failure there prints nothing.

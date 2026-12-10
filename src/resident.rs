@@ -984,6 +984,13 @@ fn registered_targets(
 
 async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> Result<()> {
     let cwd = cli.cwd()?;
+    let structured = matches!(
+        cli.command,
+        Operation::Mcp {
+            structured: true,
+            ..
+        }
+    );
     let profile = match &cli.command {
         Operation::Mcp {
             notes_profile: NotesProfile::Vacuum,
@@ -1099,7 +1106,7 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
         .iter()
         .map(|category| category.name.to_owned())
         .collect();
-    agent_memory_mcp::serve_with_profile(backend, cwd, categories, profile).await
+    agent_memory_mcp::serve_with_profile(backend, cwd, categories, profile, structured).await
 }
 
 type Reply = oneshot::Sender<Result<Page>>;
@@ -1301,6 +1308,54 @@ impl Served {
             .map_err(|_| anyhow::anyhow!("served workspace list poisoned"))?;
         let index = select(&entries, selection, |entry| &entry.target)?;
         Ok(Arc::clone(&entries[index]))
+    }
+
+    /// The brief of a directory above the served workspaces: counts lines for the workspaces
+    /// under it. `None` when a workspace was named, a workspace contains the directory, or none
+    /// lies below it.
+    async fn overview(&self, selection: &Selection) -> Result<Option<Page>> {
+        let Some(cwd) = selection
+            .cwd
+            .as_ref()
+            .filter(|path| selection.workspace.is_none() && path.is_absolute())
+            .and_then(|path| path.canonicalize().ok())
+        else {
+            return Ok(None);
+        };
+        let entries = self.snapshot();
+        if entries
+            .iter()
+            .any(|entry| entry.target.workspace.selection_depth(&cwd).is_some())
+        {
+            return Ok(None);
+        }
+        let mut below: Vec<Arc<Target>> = entries
+            .iter()
+            .filter(|entry| {
+                entry
+                    .target
+                    .workspace
+                    .root
+                    .canonicalize()
+                    .is_ok_and(|root| root.starts_with(&cwd))
+            })
+            .map(|entry| Arc::clone(&entry.target))
+            .collect();
+        if below.is_empty() {
+            return Ok(None);
+        }
+        below.sort_by(|a, b| a.workspace.name.cmp(&b.workspace.name));
+        let page = tokio::task::spawn_blocking(move || {
+            let mut enabled = Vec::new();
+            for target in &below {
+                let limits =
+                    config::notes_limits(&target.workspace, target.service_config.as_deref())?;
+                enabled.push((&target.workspace, limits.enabled));
+            }
+            crate::notes::overview_method(&enabled)
+        })
+        .await??;
+        Ok(Some(page))
     }
 
     /// Clone the current entries without holding the lock.
@@ -2367,6 +2422,11 @@ async fn handle(
     let result = async {
         ensure!(request.version == VERSION, "unsupported resident protocol");
         if request.method.is_note_method() {
+            if let Method::Brief(_) = &request.method
+                && let Some(page) = served.overview(&request.selection).await?
+            {
+                return Ok(page);
+            }
             return served
                 .select(&request.selection)?
                 .notes(request, uid, access.owner)

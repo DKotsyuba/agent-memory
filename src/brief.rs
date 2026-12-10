@@ -109,7 +109,11 @@ pub(crate) fn fetch(select: &Select, cwd: &Path, args: &BriefArgs) -> Result<Opt
         select.workspace.as_deref(),
     ) {
         Ok(workspace) => workspace,
-        Err(error) if error.downcast_ref::<NoWorkspace>().is_some() => return Ok(None),
+        // Above the served workspaces (an orchestrator's directory): the resident answers with
+        // an overview of the workspaces below. Without one, there is nothing to show.
+        Err(error) if error.downcast_ref::<NoWorkspace>().is_some() => {
+            return Ok(through_resident().ok().flatten());
+        }
         Err(error)
             if select.index_dir.is_none() && error.downcast_ref::<PrivateState>().is_some() =>
         {

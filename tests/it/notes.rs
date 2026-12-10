@@ -115,7 +115,7 @@ impl Client {
         ))
     }
 
-    fn raw(&mut self, name: &str, arguments: Value) -> Result<Value> {
+    pub(super) fn raw(&mut self, name: &str, arguments: Value) -> Result<Value> {
         self.request("tools/call", json!({"name":name,"arguments":arguments}))
     }
 }
@@ -202,7 +202,11 @@ fn notes_are_written_found_listed_superseded_forgotten_and_undone() -> Result<()
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    let mut owner = Client::start(memory().args(["mcp", "--socket"]).arg(&socket))?;
+    let mut owner = Client::start(
+        memory()
+            .args(["mcp", "--structured", "--socket"])
+            .arg(&socket),
+    )?;
     let tools = owner.request("tools/list", json!({}))?;
     let names: Vec<&str> = tools["result"]["tools"]
         .as_array()
@@ -418,10 +422,15 @@ fn notes_are_written_found_listed_superseded_forgotten_and_undone() -> Result<()
     );
 
     // A Run-launched agent is attributed and quota-limited even under the owner's UID.
-    let mut agent = Client::start(memory().args(["mcp", "--socket"]).arg(&socket).env(
-        "AGENT_RUN_LAUNCH_ID",
-        "00000000-0000-4000-8000-000000000001",
-    ))?;
+    let mut agent = Client::start(
+        memory()
+            .args(["mcp", "--structured", "--socket"])
+            .arg(&socket)
+            .env(
+                "AGENT_RUN_LAUNCH_ID",
+                "00000000-0000-4000-8000-000000000001",
+            ),
+    )?;
     let (_, howto) = agent.call(
         "memory_note_add",
         json!({
@@ -510,7 +519,11 @@ fn an_edit_to_an_anchored_function_flags_its_note_within_one_refresh() -> Result
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    let mut owner = Client::start(memory().args(["mcp", "--socket"]).arg(&socket))?;
+    let mut owner = Client::start(
+        memory()
+            .args(["mcp", "--structured", "--socket"])
+            .arg(&socket),
+    )?;
     let (_, gotcha) = owner.call(
         "memory_note_add",
         json!({
@@ -671,7 +684,11 @@ fn a_scripted_vacuum_agent_tidies_notes_within_budget_and_one_undo_restores_them
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    let mut owner = Client::start(memory().args(["mcp", "--socket"]).arg(&socket))?;
+    let mut owner = Client::start(
+        memory()
+            .args(["mcp", "--structured", "--socket"])
+            .arg(&socket),
+    )?;
     let names = tool_names(&mut owner)?;
     for name in ["memory_note_review", "memory_note_undo"] {
         ensure!(names.iter().any(|n| n == name), "{name} missing: {names:?}");
@@ -775,6 +792,7 @@ fn a_scripted_vacuum_agent_tidies_notes_within_budget_and_one_undo_restores_them
     let mut agent = Client::start(
         memory()
             .args(&args)
+            .arg("--structured")
             .arg("--socket")
             .arg(&socket)
             .env("AGENT_RUN_AGENT_ID", "ag-20261210-000000-vacuum0001"),

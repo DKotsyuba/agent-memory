@@ -344,6 +344,10 @@ enum Operation {
         /// The open vacuum batch the vacuum profile joins.
         #[arg(long, required_if_eq("notes_profile", "vacuum"))]
         batch: Option<String>,
+        /// Also send structured JSON results as MCP `structuredContent`. Off by default:
+        /// Claude Code shows it to the model instead of the text.
+        #[arg(long)]
+        structured: bool,
     },
     /// Queue a refresh in the resident service.
     Refresh {

@@ -13,6 +13,7 @@ use rusqlite::Connection;
 
 mod brief;
 mod notes;
+mod overview;
 mod reply;
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-memory");
@@ -980,7 +981,10 @@ fn mcp_evidence_honors_budgets_ranges_and_typed_errors() -> Result<()> {
     let mut finished = false;
     for i in 0..10 {
         let response = tool("memory_pack", args.clone())?;
-        let next = response["result"]["structuredContent"]["next_arguments"].clone();
+        assert!(
+            response["result"]["structuredContent"].is_null(),
+            "the default server sends text only"
+        );
         let page = read(response)?;
         assert!(page.len() <= agent_memory_mcp::MAX_TEXT);
         let Some((text, cursor)) = page.rsplit_once("\nNext cursor ") else {
@@ -993,11 +997,8 @@ fn mcp_evidence_honors_budgets_ranges_and_typed_errors() -> Result<()> {
         assert_ne!(cursor, previous);
         collected.push_str(text);
         previous = cursor.to_owned();
-        assert_eq!(next["cursor"], cursor);
-        for field in ["refs", "query", "budget"] {
-            assert_eq!(next[field], args[field]);
-        }
-        args = next;
+        // Pagination works from the text alone: the same call plus the cursor.
+        args["cursor"] = json!(cursor);
     }
     assert!(finished);
     assert_eq!(collected.matches('é').count(), 6100);

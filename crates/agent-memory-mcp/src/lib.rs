@@ -1002,6 +1002,9 @@ struct Memory {
     cwd: PathBuf,
     categories: Vec<String>,
     profile: Profile,
+    /// Also send each result's data as MCP `structuredContent`. Hosts such as Claude Code show
+    /// it to the model instead of the text, so it is off unless a tool or test asks for it.
+    structured: bool,
 }
 
 /// Bounded attribution value from the environment or client info.
@@ -1141,7 +1144,9 @@ impl Memory {
                 } else {
                     CallToolResult::success(vec![ContentBlock::text(text)])
                 };
-                result.structured_content = structured;
+                if self.structured {
+                    result.structured_content = structured;
+                }
                 result
             }
             Err(error) => {
@@ -1259,7 +1264,7 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_pack",
-                "Batch all outstanding refs in one call. seen: ranges already shown, skipped. Budget bytes default 6144 (3072 for one ref), capped at 8192; repeat next_arguments to continue.",
+                "Batch all outstanding refs in one call. seen: ranges already shown, skipped. Budget bytes default 6144 (3072 for one ref), capped at 8192; repeat the call with the reply's Next cursor as cursor to continue.",
                 &["refs", "query"],
                 json!({
                     "refs":{"type":"array","items":{"type":"string"}}, "query":{"type":"string"}, "budget":{"type":"integer","minimum":128,"default":DEFAULT_PACK_BYTES},
@@ -1276,7 +1281,7 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_status",
-                "Report the workspace state, last build (contents, members, warnings) and note counts as compact text. The structured result carries the full report.",
+                "Report the workspace state, last build (contents, members, warnings) and note counts as compact text.",
                 &[],
                 json!({}),
             ),
@@ -1338,7 +1343,7 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_note_list",
-                "List notes of one category or all: filter by state (active default, unverified, stale, superseded, forgotten, all), status (decision/todo/task), assignee, parent task, label, author, repo, ref (anchored in a file or span) or query; page with next_arguments.",
+                "List notes of one category or all: filter by state (active default, unverified, stale, superseded, forgotten, all), status (decision/todo/task), assignee, parent task, label, author, repo, ref (anchored in a file or span) or query; continue with the reply's Next cursor as cursor.",
                 &[],
                 json!({
                     "category": category_schema(&self.categories),
@@ -1571,21 +1576,24 @@ pub async fn serve_with_categories(
     cwd: PathBuf,
     categories: Vec<String>,
 ) -> Result<()> {
-    serve_with_profile(backend, cwd, categories, Profile::Default).await
+    serve_with_profile(backend, cwd, categories, Profile::Default, false).await
 }
 
-/// Run MCP over stdio with the note tools of `profile`.
+/// Run MCP over stdio with the note tools of `profile`. Replies are text only unless
+/// `structured` also asks for `structuredContent`.
 pub async fn serve_with_profile(
     backend: Backend,
     cwd: PathBuf,
     categories: Vec<String>,
     profile: Profile,
+    structured: bool,
 ) -> Result<()> {
     let server = Memory {
         backend,
         cwd,
         categories,
         profile,
+        structured,
     }
     .serve(rmcp::transport::stdio())
     .await?;

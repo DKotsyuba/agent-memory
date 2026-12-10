@@ -21,6 +21,7 @@ use agent_memory_mcp::{
 use anyhow::{Context as _, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Value, json};
+use sha2::Digest as _;
 use std::sync::Mutex;
 
 use crate::config::Workspace;
@@ -606,6 +607,47 @@ pub(crate) fn brief_method(
             data: Some(serde_json::to_value(&brief)?),
         },
         None => empty(),
+    })
+}
+
+/// The brief for a directory above the served workspaces: one counts line per workspace
+/// with notes, then a pointer to the per-workspace brief. `data.digest` covers all lines, so a
+/// hook can show the overview only when a count changed. The page is empty when no workspace
+/// has live notes.
+pub(crate) fn overview_method(workspaces: &[(&Workspace, bool)]) -> Result<Page> {
+    let counts = BriefArgs {
+        budget: None,
+        counts: Some(true),
+    };
+    let mut text = String::new();
+    let mut entries = Vec::new();
+    let mut digests = String::new();
+    for (workspace, enabled) in workspaces {
+        let page = brief_method(&counts, None, workspace, *enabled)?;
+        let Some(data) = page.data else {
+            continue;
+        };
+        text.push_str(&page.text);
+        digests.push_str(data["digest"].as_str().unwrap_or_default());
+        entries.push(data);
+    }
+    if entries.is_empty() {
+        return Ok(Page {
+            text: String::new(),
+            cursor: None,
+            data: None,
+        });
+    }
+    text.push_str("More: memory_brief(workspace=<name>)\n");
+    let combined: String = sha2::Sha256::digest(digests.as_bytes())
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok(Page {
+        text,
+        cursor: None,
+        data: Some(json!({ "overview": true, "digest": combined, "workspaces": entries })),
     })
 }
 

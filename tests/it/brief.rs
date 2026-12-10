@@ -23,7 +23,7 @@ use super::{execute, git, memory_bin};
 
 /// A hermetic project with an initialized workspace and notes written straight into its store.
 pub(super) struct Project {
-    _temp: tempfile::TempDir,
+    _temp: Option<tempfile::TempDir>,
     pub(super) base: PathBuf,
     pub(super) root: PathBuf,
     pub(super) service: PathBuf,
@@ -33,11 +33,25 @@ impl Project {
     pub(super) fn new() -> Result<Self> {
         let temp = tempfile::tempdir()?;
         let base = temp.path().canonicalize()?;
-        let root = base.join("atlas");
-        fs::create_dir(&root)?;
-        git(&root, &["init", "-q", "-b", "main"])?;
         let service = base.join("service.toml");
         fs::write(&service, "")?;
+        Self::create(Some(temp), base, "atlas", service)
+    }
+
+    /// Another project next to this one, under the same parent directory.
+    pub(super) fn sibling(&self, name: &str) -> Result<Self> {
+        Self::create(None, self.base.clone(), name, self.service.clone())
+    }
+
+    fn create(
+        temp: Option<tempfile::TempDir>,
+        base: PathBuf,
+        name: &str,
+        service: PathBuf,
+    ) -> Result<Self> {
+        let root = base.join(name);
+        fs::create_dir(&root)?;
+        git(&root, &["init", "-q", "-b", "main"])?;
         let project = Self {
             _temp: temp,
             base,
@@ -57,12 +71,12 @@ impl Project {
         command
     }
 
-    fn store(&self) -> PathBuf {
+    pub(super) fn store(&self) -> PathBuf {
         self.root.join(".agent-memory/notes.sqlite")
     }
 
     /// Add notes as `(category, title, fields)`; returns their ids.
-    fn add(&self, notes: &[(&str, &str, Value)]) -> Result<Vec<i64>> {
+    pub(super) fn add(&self, notes: &[(&str, &str, Value)]) -> Result<Vec<i64>> {
         let mut conn = notes::open_writable(&self.store())?;
         let redactor = Redactor::with_key(None)?;
         let limits = Limits::default();
@@ -151,7 +165,7 @@ impl Project {
     }
 }
 
-fn run(command: &mut Command) -> Result<String> {
+pub(super) fn run(command: &mut Command) -> Result<String> {
     Ok(String::from_utf8(execute(command)?.stdout)?)
 }
 
@@ -481,7 +495,7 @@ fn the_resident_serves_the_brief_over_the_socket_and_mcp() -> Result<()> {
 }
 
 /// Run `hook context` the way a host does and return stdout; asserts a quiet success.
-fn hook(project: &Project, host: &str, input: &str, state: &Path) -> Result<String> {
+pub(super) fn hook(project: &Project, host: &str, input: &str, state: &Path) -> Result<String> {
     let mut child = memory_bin()
         .current_dir(&project.base)
         .env("XDG_STATE_HOME", state)
@@ -508,7 +522,7 @@ fn hook(project: &Project, host: &str, input: &str, state: &Path) -> Result<Stri
     Ok(String::from_utf8(output.stdout)?)
 }
 
-fn envelope(output: &str, event: &str) -> Result<String> {
+pub(super) fn envelope(output: &str, event: &str) -> Result<String> {
     let value: Value = serde_json::from_str(output.trim_end())?;
     ensure!(
         output.ends_with('\n') && output.matches('\n').count() == 1,

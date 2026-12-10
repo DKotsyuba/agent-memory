@@ -227,15 +227,17 @@ Configure `agent-memory mcp` as a stdio MCP server. The five read tools are
 `memory_status`. Each accepts an optional `workspace`, `cwd`, or continuation
 `cursor`. Workspace selection uses an explicit name first, then an unambiguous
 MCP root or the caller's working directory. Supply the returned cursor with the
-same arguments to continue, or copy `structuredContent.next_arguments` directly
-into the same tool. A changed result can invalidate a cursor.
-Every reply is compact templated text; machine-readable JSON appears only in the
-MCP `structuredContent`. A note write answers with one headline such as
+same arguments to continue (the reply ends in `Next cursor <value>`; pass it as the
+tool's `cursor`). A changed result can invalidate a cursor.
+Every reply is compact templated text, errors included (`note_invalid: category: …`).
+No `structuredContent` is sent: Claude Code shows it to the model instead of the text.
+`agent-memory mcp --structured` adds it (the same data as before) for tools and tests
+that parse it. A note write answers with one headline such as
 `Added note-72 · decision · active · rev 1` and then only what the author must
 act on (labels, anchors, warnings, similar notes). `memory_note_list` answers with
 numbered lines like `1. note-63 task · in_progress · p1 · Title (updated 2026-12-10)`
 and the continuation line. `memory_status` summarizes the state, last build,
-contents, members, warnings and note counts; the full report is structured data.
+contents, members, warnings and note counts.
 Text replies stay within 8 KB.
 `memory_show` defaults to focused evidence. Supply `query` to select relevant
 lines. `full: true` shows the complete requested range as numbered lines page
@@ -478,6 +480,14 @@ The same text is the socket method `brief` and the MCP tool `memory_brief` (`cwd
 `Memory · <workspace>: tasks <open> open / <in progress> in progress / <blocked> blocked · todo <n> open · unverified <n> · stale <n> · digest <16 hex>`
 with zero segments omitted except tasks; its digest covers the counts only, so a hook can
 print the line when it changes.
+
+An orchestrator whose working directory lies above the served workspaces (for example
+`~/projects` over `~/projects/agent-mcp` and `~/projects/analytix`) gets an overview
+instead of nothing: `brief` (and `--counts`, and `memory_brief` without a workspace) prints
+one counts line per workspace that has notes, then `More: memory_brief(workspace=<name>)`.
+The hook shows it at `SessionStart` and again at a prompt only when the combined digest of
+the lines changed. The resident supplies the list of served workspaces; without a running
+resident the command prints nothing.
 
 `agent-memory hook context --host claude|codex` wires this into a host without shell glue.
 It reads the hook JSON from stdin (`cwd`, `session_id`, `hook_event_name`) and prints the
