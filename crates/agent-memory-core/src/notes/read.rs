@@ -573,6 +573,13 @@ pub fn status_line(conn: &Connection) -> Result<String> {
         [],
         |r| r.get(0),
     )?;
+    // Backlog tasks are recorded wishes, not open work; reported apart from `open tasks`.
+    let backlog: i64 = conn.query_row(
+        "SELECT count(*) FROM note_task e JOIN notes n ON n.id=e.note_id
+         WHERE n.state IN ('active','unverified') AND e.status='backlog'",
+        [],
+        |r| r.get(0),
+    )?;
     let per: Vec<_> = counts.iter().map(|(c, n)| format!("{c} {n}")).collect();
     let mut line = format!("Notes: {live} live");
     if !per.is_empty() {
@@ -583,6 +590,9 @@ pub fn status_line(conn: &Connection) -> Result<String> {
         line.push_str(&format!(" (oldest {})", super::date(oldest)));
     }
     line.push_str(&format!(" · {stale} stale · {open_tasks} open tasks"));
+    if backlog > 0 {
+        line.push_str(&format!(" · {backlog} backlog tasks"));
+    }
     if pending > 0 {
         line.push_str(&format!(" · {pending} pending projection"));
     }

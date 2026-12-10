@@ -410,7 +410,7 @@ fn backlog_status_is_stored_listed_and_not_open_work() -> Result<()> {
     let id = format!("note-{}", wish.id);
     assert_eq!(listed(&f, "backlog")?, vec![id.clone()]);
     assert_eq!(listed(&f, "open")?.len(), 1);
-    assert!(status_line(&f.notes)?.contains("1 open tasks"));
+    assert!(status_line(&f.notes)?.contains("1 open tasks · 1 backlog tasks"));
     // Every move to and from backlog is allowed.
     let mut now = NOW + 10;
     for status in [

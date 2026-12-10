@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.8.8
+
+- The notes status line (`memory_status`, read by Agent Hub) adds ` · N backlog tasks` after `open tasks` when any task is in backlog; `open tasks` keeps counting only open, in-progress and blocked tasks.
+
 ## 0.8.7
 
 - Task notes have a new status, `backlog`: a recorded idea or owner wish that is not decided yet. `open` now means decided and waiting in the queue; `in_progress`, `blocked`, `done` and `cancelled` are unchanged. `backlog` is accepted wherever statuses are validated (`memory_note_add`/`update`, CLI), listable with `status=backlog`, and moves freely to and from the other statuses. Backlog tasks are not listed in the brief and no longer count as open work; the full brief shows one `Backlog: N tasks` pointer (on the `Review:` line) and the counts line adds `/ N backlog` after `blocked` when there are any (`Memory · ws: tasks 8 open / 3 in progress / 2 blocked / 20 backlog · …`). No storage migration: `status` has no CHECK constraint, so existing notes stay valid.
