@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.8.9
+
+- Tool descriptions explain the ref format once: `memory_search` describes `repo@commit:path:A-B` (repository, git commit of the indexed snapshot or base branch, path from the repo root, inclusive lines) and says to read refs with `memory_show`/`memory_pack` rather than as file paths; `memory_show` names the part `commit` instead of `rev`. Search output is unchanged.
+
 ## 0.8.8
 
 - The notes status line (`memory_status`, read by Agent Hub) adds ` · N backlog tasks` after `open tasks` when any task is in backlog; `open tasks` keeps counting only open, in-progress and blocked tasks.
