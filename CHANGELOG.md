@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+## 0.8.6
+
+- MCP server instructions and tool descriptions now say when and why to use each tool: memory_search first for any project question before grep or reading files (all repositories, docs, commits, work history and agent notes), memory_pack and memory_show instead of opening files, memory_trace for callers, callees and cross-repository links, memory_brief after a context reset, and memory_note_add for findings before finishing a task.
+
 ## 0.8.5
 
 - The MCP server sends text only by default: no `structuredContent` for any tool. Claude Code shows `structuredContent` to the model instead of the text block, so 0.8.4's templated replies still reached the model as raw JSON. Errors carry their code in the text (`note_invalid: category: …`). `agent-memory mcp --structured` restores the structured payload (same data as before, `next_arguments` included) for tools and tests that parse it. Pagination works from the text: the reply ends in `Next cursor <value>`; pass it as the tool's `cursor` with the same arguments. Tool descriptions no longer mention structured results.

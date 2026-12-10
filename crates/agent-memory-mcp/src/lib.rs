@@ -1247,7 +1247,7 @@ impl ServerHandler for Memory {
         let tools = vec![
             definition(
                 "memory_search",
-                "Start with the whole question and add up to 3 facets naming its distinct parts (component, producer/consumer, exact symbol; optional repo/symbol hints). One call returns numbered source lines for the best refs plus referenced constant and callee definitions: answer from them. Search again only for a facet reported missing.",
+                "Use this FIRST for any question about this project's code, docs, history or past decisions, before grep/rg or opening files: one call searches every repository of the workspace (code, docs, commits, Agent Run/Pool reports and agent notes) and returns the exact numbered source lines of the best matches plus the definitions of referenced constants and callees, usually enough to answer without reading files. Pass the whole question; add up to 3 facets naming its distinct parts (component, producer/consumer, exact symbol; optional repo/symbol hints). Notes from earlier agents (gotchas, conventions, decisions) appear among the results. Search again only for a facet reported missing.",
                 &["query"],
                 json!({
                     "query":{"type":"string"}, "k":{"type":"integer","minimum":1,"maximum":20,"default":5}, "graph":{"type":"boolean","default":true},
@@ -1256,7 +1256,7 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_show",
-                "Read one ref. Default: focused evidence. full: the complete requested range (paged), or with query all matches in it. links: list graph links.",
+                "Read one ref from a search result (repo@rev:path:A-B or note-N) instead of opening the file: default shows the focused evidence lines; full: the complete range (paged); query: only the matching lines inside it; links: the graph links of that code (callers, callees, routes, tests).",
                 &["reference"],
                 json!({
                     "reference":{"type":"string"}, "query":{"type":"string"}, "full":{"type":"boolean","default":false}, "links":{"type":"boolean","default":false}
@@ -1264,7 +1264,7 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_pack",
-                "Batch all outstanding refs in one call. seen: ranges already shown, skipped. Budget bytes default 6144 (3072 for one ref), capped at 8192; repeat the call with the reply's Next cursor as cursor to continue.",
+                "Read several refs in ONE call instead of opening many files: pass every outstanding ref from search results with your query; it returns the decisive lines of each within a byte budget (default 6144, 3072 for one ref, max 8192). seen: ranges you already have are skipped. Continue with the reply's Next cursor.",
                 &["refs", "query"],
                 json!({
                     "refs":{"type":"array","items":{"type":"string"}}, "query":{"type":"string"}, "budget":{"type":"integer","minimum":128,"default":DEFAULT_PACK_BYTES},
@@ -1273,7 +1273,7 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_trace",
-                "Trace typed graph hops from a reference.",
+                "Follow how code connects across files and repositories from a ref: who calls a function and what it calls, HTTP route to handler, RPC/MCP request to implementation, SQL to migration, config key to its readers, commit or agent report to the code it changed. Use it to answer \"where is this used / what does this reach\" without grepping; depth limits the hops.",
                 &["reference"],
                 json!({
                     "reference":{"type":"string"}, "query":{"type":"string"}, "depth":{"type":"integer","minimum":1,"maximum":6,"default":4}
@@ -1296,7 +1296,7 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_note_add",
-                "Record one durable, atomic note for later agents: a fact, decision, convention, gotcha, howto, todo (follow-up/tech debt) or task (work item with status). Link the code it is about with refs copied from memory_search. Secrets are redacted; exact duplicates are merged. Use state unverified when unsure.",
+                "Save what the next agent would otherwise rediscover. Call it when you find non-obvious behaviour or a trap (gotcha), learn a fact about the project, make or receive a decision, follow a project rule (convention), verify a procedure (howto), notice follow-up work or tech debt (todo) or take on a work item (task) — and before you finish a task. One atomic claim per note; link the code with refs copied from memory_search. Secrets are redacted; exact duplicates are merged. Use state unverified when unsure.",
                 &["category", "title", "body"],
                 note_properties(&self.categories, true),
             ),
@@ -1560,7 +1560,7 @@ impl ServerHandler for Memory {
             );
         }
         server.with_instructions(
-            "Agent-memory: read-only code and history search plus agent-written notes. Select a workspace explicitly when you have multiple roots. Search once with the whole question and its distinct facets, answer from the shown lines, batch outstanding refs in one pack, and search again only for a missing facet. Record durable findings (facts, decisions, conventions, gotchas, howtos, todos, tasks) with memory_note_add.",
+            "Agent-memory is the project's indexed memory: code of every repository, docs, commits, Agent Run/Pool work history and notes left by earlier agents (conventions, gotchas, decisions, tasks). Start every question about the project with memory_search before grep/rg or reading files: it is faster, spans all repositories and shows the exact lines. Answer from the shown lines, batch remaining refs in one memory_pack, use memory_trace for callers/callees and cross-repo links, and search again only for a missing facet. After a context reset read memory_brief. Record what you learn (gotchas, facts, decisions, conventions, todos, tasks) with memory_note_add before finishing. Select a workspace explicitly when you have multiple roots.",
         )
     }
 }
