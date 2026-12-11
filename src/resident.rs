@@ -3225,6 +3225,12 @@ fn validate_query(query: &str, required: bool) -> Result<()> {
 
 /// Bind continuation to the exact rendered content and only cut at UTF-8 boundaries.
 pub(super) fn paginate(text: String, cursor: Option<&str>) -> Result<Page> {
+    let (start, digest) = offset(&text, cursor)?;
+    Ok(cut(&text, start, digest, &text[start..]).0)
+}
+
+/// The byte offset of `cursor` in `text` and the digest of the whole text.
+fn offset(text: &str, cursor: Option<&str>) -> Result<(usize, String)> {
     let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
     let start = if let Some(cursor) = cursor {
         let (offset, id) = cursor.split_once(':').context(ResidentError::Cursor)?;
@@ -3234,21 +3240,56 @@ pub(super) fn paginate(text: String, cursor: Option<&str>) -> Result<Page> {
         0
     };
     ensure!(text.is_char_boundary(start), ResidentError::Cursor);
-    let tail = &text[start..];
-    if tail.len() <= PAGE_BYTES {
-        return Ok(Page {
-            text: tail.into(),
-            cursor: None,
+    Ok((start, digest))
+}
+
+/// The page that starts at `start`; the rest is cut at its last line that fits.
+fn cut(text: &str, start: usize, digest: String, tail: &str) -> (Page, usize) {
+    let (end, whole) = if tail.len() <= PAGE_BYTES {
+        (start + tail.len(), true)
+    } else {
+        let prefix = agent_memory_core::chunk::prefix(tail, PAGE_BYTES);
+        (
+            start + prefix.rfind('\n').map_or(prefix.len(), |i| i + 1),
+            false,
+        )
+    };
+    (
+        Page {
+            text: text[start..end].into(),
+            cursor: (!whole).then(|| format!("{end}:{digest}")),
             data: None,
-        });
+        },
+        end,
+    )
+}
+
+/// Like `paginate`, but the page ends at the last of the sorted `ends` (byte offsets into
+/// `text`) that fits, so a unit such as a group is never split; a unit longer than a page
+/// is cut at a line. Also returns the offset the page ends at.
+pub(super) fn paginate_between(
+    text: &str,
+    cursor: Option<&str>,
+    ends: &[usize],
+) -> Result<(Page, usize)> {
+    let (start, digest) = offset(text, cursor)?;
+    let tail = &text[start..];
+    if tail.len() > PAGE_BYTES
+        && let Some(end) = ends
+            .iter()
+            .rev()
+            .find(|end| **end > start && **end <= start + PAGE_BYTES)
+    {
+        return Ok((
+            Page {
+                text: text[start..*end].into(),
+                cursor: Some(format!("{}:{digest}", *end)),
+                data: None,
+            },
+            *end,
+        ));
     }
-    let prefix = agent_memory_core::chunk::prefix(tail, PAGE_BYTES);
-    let end = prefix.rfind('\n').map_or(prefix.len(), |i| i + 1);
-    Ok(Page {
-        text: prefix[..end].into(),
-        cursor: Some(format!("{}:{digest}", start + end)),
-        data: None,
-    })
+    Ok(cut(text, start, digest, tail))
 }
 
 #[cfg(test)]

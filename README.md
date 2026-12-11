@@ -546,7 +546,8 @@ Duplicates of workspace atlas: 2 groups, 1 across repositories; blocks of 6+ lin
 
 Groups are ranked by total duplicated lines. The same text is the socket method
 `duplicates` and the MCP tool `memory_duplicates` (`min_lines`, `cross_repo`); a long
-report ends in a cursor for the next page, and `--json` prints every group with all refs.
+report ends in a cursor for the next page (pages end between two groups, and the structured
+result of a page lists its groups), and `--json` prints every group with all refs.
 
 `agent-memory hook context --host claude|codex` wires this into a host without shell glue.
 It reads the hook JSON from stdin (`cwd`, `session_id`, `hook_event_name`) and prints the
