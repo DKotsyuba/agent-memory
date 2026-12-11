@@ -3,6 +3,7 @@
 mod brief;
 mod build;
 mod config;
+mod duplicates;
 mod eval;
 mod follow;
 mod history_cache;
@@ -317,6 +318,21 @@ enum Operation {
         #[arg(long)]
         counts: bool,
     },
+    /// Report duplicate code blocks across the files and repositories of the workspace:
+    /// identical once comments and whitespace are removed, ranked by duplicated lines, with
+    /// refs and a one-line hint. Changes nothing. Through the resident when the index is
+    /// private. `--json` prints every group with all of its refs.
+    Duplicates {
+        /// Minimum lines of one duplicated block.
+        #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u32).range(2..=200))]
+        min_lines: u32,
+        /// Only blocks that appear in two or more repositories.
+        #[arg(long)]
+        cross_repo: bool,
+        /// Continue from the cursor printed by an earlier page.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
     /// Host hook entry points for Claude Code and Codex. They never fail the hook.
     Hook {
         #[command(subcommand)]
@@ -561,6 +577,20 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
     if let Operation::Notes { command } = &cli.command {
         return notes::cli(out, &workspace, command, cli.json);
     }
+    if let Operation::Duplicates {
+        min_lines,
+        cross_repo,
+        cursor,
+    } = &cli.command
+    {
+        return duplicates::cli(
+            &cli,
+            out,
+            &workspace,
+            &duplicates::args(*min_lines, *cross_repo),
+            cursor.as_deref(),
+        );
+    }
     let state_dir = workspace
         .db
         .parent()
@@ -767,6 +797,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
         | Operation::Forget { .. }
         | Operation::Notes { .. }
         | Operation::Brief { .. }
+        | Operation::Duplicates { .. }
         | Operation::Hook { .. }
         | Operation::Serve { .. }
         | Operation::Mcp { .. }
@@ -1462,6 +1493,7 @@ fn resident_read(command: &Operation) -> bool {
             | Operation::Show { .. }
             | Operation::Trace { .. }
             | Operation::Pack { .. }
+            | Operation::Duplicates { .. }
     )
 }
 

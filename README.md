@@ -523,6 +523,31 @@ The hook shows it at `SessionStart` and again at a prompt only for the lines who
 digest changed. The resident supplies the list of served workspaces; without a running
 resident the command prints nothing.
 
+### Duplicates
+
+`agent-memory duplicates` reports identical pieces of code in different places, without
+changing anything. It compares the files of the indexed snapshot (not tests, vendor or
+generated files) after removing comments and whitespace, so copies that differ only in
+layout are found; renamed identifiers are not. Blocks shorter than `--min-lines` (default
+6) are ignored, `--cross-repo` keeps only blocks that appear in two or more repositories.
+A private index is read through the resident, like `search`.
+
+```bash
+agent-memory duplicates [--cwd DIR] [--workspace NAME] [--min-lines N] [--cross-repo] [--json]
+```
+
+```text
+Duplicates of workspace atlas: 2 groups, 1 across repositories; blocks of 6+ lines; 6 files compared.
+1. 2 copies, 25 lines duplicated in total, cross-repo
+   12 lines  alpha@a1b2c3d:src/calc.rs:1-12
+   13 lines  beta@9f8e7d6:src/title.rs:3-15
+   Hint: ...
+```
+
+Groups are ranked by total duplicated lines. The same text is the socket method
+`duplicates` and the MCP tool `memory_duplicates` (`min_lines`, `cross_repo`); a long
+report ends in a cursor for the next page, and `--json` prints every group with all refs.
+
 `agent-memory hook context --host claude|codex` wires this into a host without shell glue.
 It reads the hook JSON from stdin (`cwd`, `session_id`, `hook_event_name`) and prints the
 `hookSpecificOutput.additionalContext` envelope that `agent-quota hook context` uses:

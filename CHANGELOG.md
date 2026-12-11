@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.14
+
+- `agent-memory duplicates [--workspace W] [--min-lines N] [--cross-repo]` reports duplicate code blocks of the indexed snapshot without changing anything: blocks of at least 6 lines (2 to 200) that are identical once comments and whitespace are removed, across files and repositories; tests, vendor and generated files are not compared. Groups are ranked by total duplicated lines, each copy is a `repo@rev:path:A-B` ref, and a line says whether the group crosses repositories. The same text is the socket method `duplicates` and the read-only MCP tool `memory_duplicates` (`min_lines`, `cross_repo`); long reports are paginated with a cursor, and `--json` prints every group.
+
 ## 0.8.12
 
 - Refresh speed (an incremental refresh of the agent-mcp workspace, 1721 files, 105k chunks, one changed repository): 27.5 s → 9.0 s build time (median of three paired release runs on a private copy of the live index; process wall time 28.1 → 9.4 s). Every graph table, chunk binding, vector, refresh stamp and `graph_delta` stays byte-identical to the previous build, so the published graph and its row identities do not change. Peak memory during a refresh rises from about 0.73 to 1.24 GB because the candidate and live child rows are held in memory.
