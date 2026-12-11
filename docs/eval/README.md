@@ -35,3 +35,27 @@ Before freezing it:
    which make up most of the agent benchmark, so the set covers chains as DEV does.
 3. Grow it to at least 20 questions, freeze it in `agent-memory-design/eval/`, and record
    its digest. Then evaluate each release once against the frozen copy.
+
+## `heldout-2.json` (independent set, unverified)
+
+Second held-out set requested in note-32. **Status: unverified. Review it before use; do
+not report held-out results from it yet.**
+
+- 30 questions, 47 gold spans and 4 typed hops: 18 code location, 6 cross-file,
+  3 cross-project chain, 2 cross-repository and 1 call chain. The chains cover
+  Run → Quota (`serves`), Pool → Run (`serves`), Hub → Stats (`serves`) and the
+  Stats socket → task validation (`calls`).
+- Written 2026-12-11 by deepseek-v4.1-flash (Tier D, `opencode-go`), a different model
+  family from the draft's author. It did not read `heldout-2-draft.json` or the DEV
+  questions; topics and gold were found with plain `git show` and file reads, not with
+  `memory_search`.
+- Every gold span records the indexed commit it was read from (`commit`, repeated as
+  `anchor_rev`), its `symbol` and the question's `key_facts`, so anchors can be checked
+  and moved when lines drift. The evaluator ignores `symbol`, `anchor_rev` and
+  `key_facts`.
+- The commits are the workspace index's primary revisions, so the spans match the
+  indexed chunks. Each span was confirmed to lie inside one indexed chunk, and each hop
+  was confirmed against a graph edge between the declared spans.
+- It still needs an independent review against the code at `anchor_rev` and a freeze in
+  `agent-memory-design/eval/` with a recorded digest (steps 1 and 3 above) before it can
+  serve as a held-out score.

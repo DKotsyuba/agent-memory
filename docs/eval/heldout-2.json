@@ -1,0 +1,805 @@
+[
+  {
+    "id": "run-task-export-cadence",
+    "type": "code_location",
+    "question": "How often does an Agent Run broker push finished task records to Agent Stats, and how many does one pass send?",
+    "key_facts": [
+      "The broker maintenance loop calls Exporter::tick about every 15 s.",
+      "It does nothing unless [stats] export = true names a socket.",
+      "One pass projects queued/missing records, then sends up to 20 pending revisions, one record_task request per connection.",
+      "A retryable failure stops the pass and backs off from 5 s to 5 min."
+    ],
+    "gold": [
+      {
+        "repo": "agent-run",
+        "path": "crates/agent-run-core/src/task_export.rs",
+        "commit": "799bffb4139d1184a2995b31081a658cfbe1f21e",
+        "anchor_rev": "799bffb4139d1184a2995b31081a658cfbe1f21e",
+        "start_line": 1,
+        "end_line": 10,
+        "symbol": "task_export"
+      }
+    ]
+  },
+  {
+    "id": "run-stats-export-config",
+    "type": "code_location",
+    "question": "Which Agent Run configuration section enables task-record export, and when does it actually resolve a socket?",
+    "key_facts": [
+      "The section is [stats] (StatsExport), with fields socket and export.",
+      "enabled_socket returns Some only when export is true and socket is set.",
+      "The struct is deny_unknown_fields and default-valued."
+    ],
+    "gold": [
+      {
+        "repo": "agent-run",
+        "path": "crates/agent-run-config/src/provider_config.rs",
+        "commit": "799bffb4139d1184a2995b31081a658cfbe1f21e",
+        "anchor_rev": "799bffb4139d1184a2995b31081a658cfbe1f21e",
+        "start_line": 757,
+        "end_line": 781,
+        "symbol": "StatsExport"
+      }
+    ]
+  },
+  {
+    "id": "run-answer-operation",
+    "type": "code_location",
+    "question": "Where does the Agent Run broker handle an `answer` request, and what does it reply with?",
+    "key_facts": [
+      "The dispatch arm is \"answer\".",
+      "It parses an Id (agent_id plus optional run_id), resolves the run, and calls service.answer.",
+      "The reply is wrapped by agent_identity::result so the agent identity is included."
+    ],
+    "gold": [
+      {
+        "repo": "agent-run",
+        "path": "crates/agent-run-core/src/dispatch.rs",
+        "commit": "799bffb4139d1184a2995b31081a658cfbe1f21e",
+        "anchor_rev": "799bffb4139d1184a2995b31081a658cfbe1f21e",
+        "start_line": 713,
+        "end_line": 717,
+        "symbol": "dispatch::answer"
+      }
+    ]
+  },
+  {
+    "id": "run-quota-pace-read-chain",
+    "type": "cross_project_chain",
+    "question": "How does Agent Run read Agent Quota's pace snapshot, and where does Quota dispatch that method?",
+    "key_facts": [
+      "quota_client::pace_snapshot sends the \"pace_snapshot\" method over the authenticated Quota socket.",
+      "Quota dispatches \"pace_snapshot\" in its socket service match to Engine::pace_snapshot.",
+      "The client treats an older service as UnsupportedMethod and a different schema/policy as UnsupportedVersion."
+    ],
+    "gold": [
+      {
+        "repo": "agent-run",
+        "path": "crates/agent-run-core/src/quota_client.rs",
+        "commit": "799bffb4139d1184a2995b31081a658cfbe1f21e",
+        "anchor_rev": "799bffb4139d1184a2995b31081a658cfbe1f21e",
+        "start_line": 622,
+        "end_line": 646,
+        "symbol": "quota_client::pace_snapshot"
+      },
+      {
+        "repo": "agent-quota",
+        "path": "src/service.rs",
+        "commit": "4c4959a9c1cd9e1fd584b426c161569a5a9b5433",
+        "anchor_rev": "4c4959a9c1cd9e1fd584b426c161569a5a9b5433",
+        "start_line": 3769,
+        "end_line": 3776,
+        "symbol": "service::pace_snapshot"
+      }
+    ],
+    "hops": [
+      {
+        "from": 0,
+        "to": 1,
+        "kind": "serves"
+      }
+    ]
+  },
+  {
+    "id": "run-task-record-frame",
+    "type": "cross_repository",
+    "question": "How does Agent Run frame a task record for Agent Stats, and which Stats check decides whether the sending process may write?",
+    "key_facts": [
+      "send_record opens a fresh connection and writes one line: version 1, op record_task, and the exact stored record JSON.",
+      "Agent Stats compares the kernel peer UID with config.task_writer_uids for RecordTask.",
+      "A UID outside the list is answered not_permitted and the write is not attempted."
+    ],
+    "gold": [
+      {
+        "repo": "agent-run",
+        "path": "crates/agent-run-core/src/task_export.rs",
+        "commit": "799bffb4139d1184a2995b31081a658cfbe1f21e",
+        "anchor_rev": "799bffb4139d1184a2995b31081a658cfbe1f21e",
+        "start_line": 83,
+        "end_line": 95,
+        "symbol": "send_record"
+      },
+      {
+        "repo": "agent-stats",
+        "path": "src/stats/socket.rs",
+        "commit": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "anchor_rev": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "start_line": 161,
+        "end_line": 167,
+        "symbol": "dispatch::RecordTask"
+      }
+    ]
+  },
+  {
+    "id": "stats-task-writer-uids",
+    "type": "cross_file",
+    "question": "Which Agent Stats setting lists the processes allowed to push task records, and what does any other process receive?",
+    "key_facts": [
+      "task_writer_uids holds exact UIDs; an empty list disables the operation.",
+      "Authorization uses the kernel-reported peer UID, not socket ownership.",
+      "A rejected push increments denied_task_writes and returns not_permitted."
+    ],
+    "gold": [
+      {
+        "repo": "agent-stats",
+        "path": "src/stats/socket.rs",
+        "commit": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "anchor_rev": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "start_line": 161,
+        "end_line": 167,
+        "symbol": "dispatch::RecordTask"
+      },
+      {
+        "repo": "agent-stats",
+        "path": "src/stats/config.rs",
+        "commit": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "anchor_rev": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "start_line": 25,
+        "end_line": 26,
+        "symbol": "Config::task_writer_uids"
+      }
+    ]
+  },
+  {
+    "id": "stats-retention-windows",
+    "type": "cross_file",
+    "question": "How long does Agent Stats keep raw samples and ratings, and how long do the daily aggregates survive?",
+    "key_facts": [
+      "Raw samples and hourly rollups are retained for 30 days (RETENTION_NS).",
+      "Ratings stay in full for those 30 days, then are folded into daily aggregates.",
+      "Daily rollups are retained for 400 days (DAILY_RETENTION_NS)."
+    ],
+    "gold": [
+      {
+        "repo": "agent-stats",
+        "path": "src/stats/mod.rs",
+        "commit": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "anchor_rev": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "start_line": 41,
+        "end_line": 44,
+        "symbol": "RETENTION_NS"
+      },
+      {
+        "repo": "agent-stats",
+        "path": "src/stats/rollup.rs",
+        "commit": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "anchor_rev": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "start_line": 15,
+        "end_line": 18,
+        "symbol": "DAILY_RETENTION_NS"
+      }
+    ]
+  },
+  {
+    "id": "stats-http-ingest-token",
+    "type": "cross_file",
+    "question": "How does the Agent Stats HTTP ingest endpoint authenticate a request, and where does the expected token come from by default?",
+    "key_facts": [
+      "Ingest reads exactly one x-stats-token header and compares its SHA-256 digest with the configured digest in constant time.",
+      "Missing, repeated or mismatching tokens return 401.",
+      "token_file is configured in [stats]/Config and defaults to /etc/agent-stats/ingest.token."
+    ],
+    "gold": [
+      {
+        "repo": "agent-stats",
+        "path": "src/stats/http.rs",
+        "commit": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "anchor_rev": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "start_line": 49,
+        "end_line": 64,
+        "symbol": "http::ingest"
+      },
+      {
+        "repo": "agent-stats",
+        "path": "src/stats/config.rs",
+        "commit": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "anchor_rev": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "start_line": 33,
+        "end_line": 33,
+        "symbol": "Config::token_file"
+      },
+      {
+        "repo": "agent-stats",
+        "path": "src/stats/config.rs",
+        "commit": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "anchor_rev": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "start_line": 57,
+        "end_line": 57,
+        "symbol": "Config::default::token_file"
+      }
+    ]
+  },
+  {
+    "id": "stats-record-validation-chain",
+    "type": "call_chain",
+    "question": "Where does the Agent Stats socket handler hand a pushed task record to validation, and what does that validation do with an unknown record version?",
+    "key_facts": [
+      "record_task calls task::check(record, now) before queueing a Write::Task.",
+      "task::check accepts only RECORD_VERSIONS (currently [1]).",
+      "Any other record_version returns the error code unsupported_record_version."
+    ],
+    "gold": [
+      {
+        "repo": "agent-stats",
+        "path": "src/stats/socket.rs",
+        "commit": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "anchor_rev": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "start_line": 216,
+        "end_line": 219,
+        "symbol": "record_task"
+      },
+      {
+        "repo": "agent-stats",
+        "path": "src/stats/task.rs",
+        "commit": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "anchor_rev": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "start_line": 352,
+        "end_line": 362,
+        "symbol": "task::check"
+      }
+    ],
+    "hops": [
+      {
+        "from": 0,
+        "to": 1,
+        "kind": "calls"
+      }
+    ]
+  },
+  {
+    "id": "bridge-mode-wire-names",
+    "type": "code_location",
+    "question": "What delivery modes can a Bridge publisher request, and what are their exact wire names?",
+    "key_facts": [
+      "Mode has three variants: Inject, Message and Auto.",
+      "Their canonical wire names are inject, message and auto; parsing refuses every other spelling and has no default.",
+      "Auto is a selector resolved at dispatch time, not a third transport."
+    ],
+    "gold": [
+      {
+        "repo": "agent-bridge",
+        "path": "crates/bridge-core/src/types.rs",
+        "commit": "04e9df18ca610e8ae581f00351fd260d2649bff6",
+        "anchor_rev": "04e9df18ca610e8ae581f00351fd260d2649bff6",
+        "start_line": 537,
+        "end_line": 578,
+        "symbol": "Mode"
+      }
+    ]
+  },
+  {
+    "id": "bridge-auto-mode-resolution",
+    "type": "code_location",
+    "question": "How does Bridge resolve an `auto` delivery mode against the recipient's lifecycle, and when does it refuse to choose one?",
+    "key_facts": [
+      "inject and message stay themselves.",
+      "Auto maps Active to Inject and Inactive to Message.",
+      "Auto with AwaitingInput or Unknown returns None: the caller must hold and never wake the recipient."
+    ],
+    "gold": [
+      {
+        "repo": "agent-bridge",
+        "path": "crates/bridge-core/src/dispatch.rs",
+        "commit": "04e9df18ca610e8ae581f00351fd260d2649bff6",
+        "anchor_rev": "04e9df18ca610e8ae581f00351fd260d2649bff6",
+        "start_line": 668,
+        "end_line": 681,
+        "symbol": "resolve_mode"
+      }
+    ]
+  },
+  {
+    "id": "bridge-schema-version",
+    "type": "code_location",
+    "question": "Which Bridge store schema version does this build write, and what happens to a database whose stored version has no migration path?",
+    "key_facts": [
+      "SCHEMA_VERSION is 11; the version history names each migration through v11.",
+      "An unrecognized stored version returns a corrupt error: refusing the database, with no migration path."
+    ],
+    "gold": [
+      {
+        "repo": "agent-bridge",
+        "path": "crates/bridge-core/src/schema.rs",
+        "commit": "04e9df18ca610e8ae581f00351fd260d2649bff6",
+        "anchor_rev": "04e9df18ca610e8ae581f00351fd260d2649bff6",
+        "start_line": 25,
+        "end_line": 33,
+        "symbol": "SCHEMA_VERSION"
+      },
+      {
+        "repo": "agent-bridge",
+        "path": "crates/bridge-core/src/schema.rs",
+        "commit": "04e9df18ca610e8ae581f00351fd260d2649bff6",
+        "anchor_rev": "04e9df18ca610e8ae581f00351fd260d2649bff6",
+        "start_line": 472,
+        "end_line": 476,
+        "symbol": "ensure_schema::other"
+      }
+    ]
+  },
+  {
+    "id": "bridge-outcome-unknown",
+    "type": "code_location",
+    "question": "What does the `outcome_unknown` attempt state mean for automatic retry?",
+    "key_facts": [
+      "OutcomeUnknown means a possible hand-off whose effect is unknown.",
+      "Such an attempt is never automatically retried."
+    ],
+    "gold": [
+      {
+        "repo": "agent-bridge",
+        "path": "crates/bridge-core/src/dispatch.rs",
+        "commit": "04e9df18ca610e8ae581f00351fd260d2649bff6",
+        "anchor_rev": "04e9df18ca610e8ae581f00351fd260d2649bff6",
+        "start_line": 156,
+        "end_line": 159,
+        "symbol": "AttemptState"
+      },
+      {
+        "repo": "agent-bridge",
+        "path": "crates/bridge-core/src/dispatch.rs",
+        "commit": "04e9df18ca610e8ae581f00351fd260d2649bff6",
+        "anchor_rev": "04e9df18ca610e8ae581f00351fd260d2649bff6",
+        "start_line": 176,
+        "end_line": 177,
+        "symbol": "AttemptState::OutcomeUnknown"
+      }
+    ]
+  },
+  {
+    "id": "pool-observer-read-surface",
+    "type": "code_location",
+    "question": "Which Pool-state reads does the group-accessible observer socket expose, and which resident capabilities does it deliberately withhold?",
+    "key_facts": [
+      "Peers are authorized by kernel peer UID against an allowlist; there is no credential.",
+      "The closed allowlist admits identity, list, inventory_snapshot, completion_get, enrollment_get, and get only for nine retained-state sections without include_bindings.",
+      "It withholds run_proof_v1, managed_capacity_v1 and delivery_attention_v1; managed capacity and delivery attention requests are Unauthorized."
+    ],
+    "gold": [
+      {
+        "repo": "agent-pool",
+        "path": "src/observer_socket.rs",
+        "commit": "9625e852e39d5bfdaa30f8cbf9a97a51b9ee20d8",
+        "anchor_rev": "9625e852e39d5bfdaa30f8cbf9a97a51b9ee20d8",
+        "start_line": 26,
+        "end_line": 68,
+        "symbol": "observer_socket::permitted"
+      }
+    ]
+  },
+  {
+    "id": "pool-observer-peer-admission",
+    "type": "cross_file",
+    "question": "How does the Pool observer socket decide whether a connecting process may read, and which configuration fields control that?",
+    "key_facts": [
+      "admitted accepts only a kernel-reported peer UID contained in allowed_uids.",
+      "ObserverSocket configuration holds path, gid, mode (0o660 default or 0o600) and allowed_uids.",
+      "admit_owner additionally refuses the resident UID even if it were listed."
+    ],
+    "gold": [
+      {
+        "repo": "agent-pool",
+        "path": "src/observer_socket.rs",
+        "commit": "9625e852e39d5bfdaa30f8cbf9a97a51b9ee20d8",
+        "anchor_rev": "9625e852e39d5bfdaa30f8cbf9a97a51b9ee20d8",
+        "start_line": 108,
+        "end_line": 113,
+        "symbol": "observer_socket::admitted"
+      },
+      {
+        "repo": "agent-pool",
+        "path": "src/config.rs",
+        "commit": "9625e852e39d5bfdaa30f8cbf9a97a51b9ee20d8",
+        "anchor_rev": "9625e852e39d5bfdaa30f8cbf9a97a51b9ee20d8",
+        "start_line": 70,
+        "end_line": 84,
+        "symbol": "ObserverSocket"
+      }
+    ]
+  },
+  {
+    "id": "pool-run-start-chain",
+    "type": "cross_project_chain",
+    "question": "How does Agent Pool submit a new agent start to Agent Run, and where does Run dispatch that operation?",
+    "key_facts": [
+      "integrations::start inserts the request key into the frozen spec and calls run_rpc with \"start\".",
+      "Agent Run dispatches \"start\" to service.start_provider and wraps the result as an admission identity."
+    ],
+    "gold": [
+      {
+        "repo": "agent-pool",
+        "path": "src/integrations.rs",
+        "commit": "9625e852e39d5bfdaa30f8cbf9a97a51b9ee20d8",
+        "anchor_rev": "9625e852e39d5bfdaa30f8cbf9a97a51b9ee20d8",
+        "start_line": 1174,
+        "end_line": 1209,
+        "symbol": "integrations::start"
+      },
+      {
+        "repo": "agent-run",
+        "path": "crates/agent-run-core/src/dispatch.rs",
+        "commit": "799bffb4139d1184a2995b31081a658cfbe1f21e",
+        "anchor_rev": "799bffb4139d1184a2995b31081a658cfbe1f21e",
+        "start_line": 603,
+        "end_line": 608,
+        "symbol": "dispatch::start"
+      }
+    ],
+    "hops": [
+      {
+        "from": 0,
+        "to": 1,
+        "kind": "serves"
+      }
+    ]
+  },
+  {
+    "id": "quota-pace-policy-constants",
+    "type": "code_location",
+    "question": "Where are the Agent Quota pace policy version, owner reserve and conserve/burn thresholds fixed, and what are their values?",
+    "key_facts": [
+      "Pace schema and policy are both version 1; owner reserve is 10.0 percent.",
+      "Conserve entry/exit ratios are 0.75/0.90; burn entry is 1.30 with a 5 percentage-point surplus requirement.",
+      "Minimum burn period is 7 days; burn hold ratio is 1.15 and hold surplus 3.0 pp."
+    ],
+    "gold": [
+      {
+        "repo": "agent-quota",
+        "path": "src/pace.rs",
+        "commit": "4c4959a9c1cd9e1fd584b426c161569a5a9b5433",
+        "anchor_rev": "4c4959a9c1cd9e1fd584b426c161569a5a9b5433",
+        "start_line": 12,
+        "end_line": 42,
+        "symbol": "pace::policy"
+      }
+    ]
+  },
+  {
+    "id": "quota-priority-score",
+    "type": "cross_file",
+    "question": "How is a provider's capacity score weighted by its configured priority, and what values does configuration validation allow?",
+    "key_facts": [
+      "The provider score is best * priority_multiplier, saturated at f64::MAX.",
+      "priority_multiplier must be positive and finite.",
+      "reset_credit_floor and paid_credit_bonus must be within 0.0..=2.0; unknown providers fail validation."
+    ],
+    "gold": [
+      {
+        "repo": "agent-quota",
+        "path": "src/capacity.rs",
+        "commit": "4c4959a9c1cd9e1fd584b426c161569a5a9b5433",
+        "anchor_rev": "4c4959a9c1cd9e1fd584b426c161569a5a9b5433",
+        "start_line": 648,
+        "end_line": 658,
+        "symbol": "capacity::score"
+      },
+      {
+        "repo": "agent-quota",
+        "path": "src/config.rs",
+        "commit": "4c4959a9c1cd9e1fd584b426c161569a5a9b5433",
+        "anchor_rev": "4c4959a9c1cd9e1fd584b426c161569a5a9b5433",
+        "start_line": 350,
+        "end_line": 362,
+        "symbol": "Config::plan::provider_ranking"
+      }
+    ]
+  },
+  {
+    "id": "quota-ranking-config-defaults",
+    "type": "code_location",
+    "question": "Which configuration keys control Agent Quota's capacity ranking, and what are their defaults?",
+    "key_facts": [
+      "priority_multiplier exists per source and per provider, defaults to 1.0, and must be positive finite.",
+      "ordered_accounts defaults to false; reset_credit_floor to 0.25; paid_credit_bonus to 0.5."
+    ],
+    "gold": [
+      {
+        "repo": "agent-quota",
+        "path": "docs/configuration.md",
+        "commit": "4c4959a9c1cd9e1fd584b426c161569a5a9b5433",
+        "anchor_rev": "4c4959a9c1cd9e1fd584b426c161569a5a9b5433",
+        "start_line": 40,
+        "end_line": 58,
+        "symbol": "configuration::capacity-ranking"
+      }
+    ]
+  },
+  {
+    "id": "worktree-repo-identity",
+    "type": "code_location",
+    "question": "How does Agent Worktree derive a stable repository identity, and how is its 12-character form obtained?",
+    "key_facts": [
+      "The identity is SHA-256 over the tag aw-repo-id-v1, a NUL separator and the canonical absolute Git common-directory bytes.",
+      "Linked worktrees of one repository share the identity; independent clones differ.",
+      "id12 is the first 12 lowercase hex characters, used in directory names and tool ids."
+    ],
+    "gold": [
+      {
+        "repo": "agent-worktree",
+        "path": "src/worktree.rs",
+        "commit": "e7bb6577ab8b4c7fdc1b25ef964701e684dc9f5d",
+        "anchor_rev": "e7bb6577ab8b4c7fdc1b25ef964701e684dc9f5d",
+        "start_line": 13,
+        "end_line": 47,
+        "symbol": "RepoId"
+      }
+    ]
+  },
+  {
+    "id": "worktree-policy-defaults",
+    "type": "code_location",
+    "question": "What are the default activity and size thresholds for classifying a worktree, and what ordering must a custom policy satisfy?",
+    "key_facts": [
+      "Policy revision 2 defaults: recent and idle after 24 hours, stale after 30 days, size warning at 2 GiB.",
+      "validate requires recent_after_secs <= idle_after_secs <= stale_after_secs."
+    ],
+    "gold": [
+      {
+        "repo": "agent-worktree",
+        "path": "src/worktree.rs",
+        "commit": "e7bb6577ab8b4c7fdc1b25ef964701e684dc9f5d",
+        "anchor_rev": "e7bb6577ab8b4c7fdc1b25ef964701e684dc9f5d",
+        "start_line": 448,
+        "end_line": 492,
+        "symbol": "Policy"
+      }
+    ]
+  },
+  {
+    "id": "worktree-removal-vetoes",
+    "type": "code_location",
+    "question": "Which conditions can block automatic worktree removal, and what stable codes are reported?",
+    "key_facts": [
+      "Vetoes cover main worktree, bare repository, Git lock, dirty or untracked files, conflicts, dirty submodules, ignored non-disposable paths, live processes, fingerprint mismatch, unknown probes and unmerged HEAD.",
+      "Each veto has a stable snake_case code such as dirty, live_process or probe_unknown."
+    ],
+    "gold": [
+      {
+        "repo": "agent-worktree",
+        "path": "src/worktree.rs",
+        "commit": "e7bb6577ab8b4c7fdc1b25ef964701e684dc9f5d",
+        "anchor_rev": "e7bb6577ab8b4c7fdc1b25ef964701e684dc9f5d",
+        "start_line": 561,
+        "end_line": 615,
+        "symbol": "Veto"
+      }
+    ]
+  },
+  {
+    "id": "worktree-removal-deadline",
+    "type": "code_location",
+    "question": "Why does worktree removal get a larger time budget than other mutations, and how long is it?",
+    "key_facts": [
+      "A removal killed mid-delete can leave a half-deleted tree that vetoes itself as dirty.",
+      "Removal therefore gets a 600 s per-target deadline instead of the generic 30 s mutation budget.",
+      "A dispatched removal that misses the deadline is detached and reported as outcome_unknown."
+    ],
+    "gold": [
+      {
+        "repo": "agent-worktree",
+        "path": "src/service.rs",
+        "commit": "e7bb6577ab8b4c7fdc1b25ef964701e684dc9f5d",
+        "anchor_rev": "e7bb6577ab8b4c7fdc1b25ef964701e684dc9f5d",
+        "start_line": 22,
+        "end_line": 30,
+        "symbol": "REMOVE_MUTATION_SECS"
+      }
+    ]
+  },
+  {
+    "id": "hub-quota-endpoint-trust",
+    "type": "code_location",
+    "question": "How does the Hub server resolve the Agent Quota socket for its only mutating action, and what does it verify before trusting it?",
+    "key_facts": [
+      "Resolution order: absolute AGENT_HUB_CONFIG, then XDG/HOME dev.agent-mcp.hub/connections.json, then /etc/agent-hub/connections.json.",
+      "On Linux the fallback is /run/agent-quota/quota.sock with uid 999; a malformed explicit config disables the action.",
+      "checkedSocket requires a socket owned by the expected uid with no other permission bits, and a parent directory owned by that uid or root with no group/other write."
+    ],
+    "gold": [
+      {
+        "repo": "agent-hub",
+        "path": "server/src/redeem.ts",
+        "commit": "4eeb9edd5a9115d9a4644b645e831171350ec51f",
+        "anchor_rev": "4eeb9edd5a9115d9a4644b645e831171350ec51f",
+        "start_line": 45,
+        "end_line": 88,
+        "symbol": "resolveQuotaEndpoint"
+      }
+    ]
+  },
+  {
+    "id": "hub-model-speed-stats-chain",
+    "type": "cross_project_chain",
+    "question": "How does the Hub server read model-speed data from Agent Stats, and where does the Stats socket dispatch that read?",
+    "key_facts": [
+      "readModelSpeed sends a version-1 model_stats or model_series request, defaulting to /run/agent-stats/read.sock.",
+      "Agent Stats dispatches the authorized read through api::read under a read permit.",
+      "Hub maps version, error and shape mismatches to explicit observations instead of leaking producer text."
+    ],
+    "gold": [
+      {
+        "repo": "agent-hub",
+        "path": "server/src/model-speed.ts",
+        "commit": "4eeb9edd5a9115d9a4644b645e831171350ec51f",
+        "anchor_rev": "4eeb9edd5a9115d9a4644b645e831171350ec51f",
+        "start_line": 42,
+        "end_line": 51,
+        "symbol": "readModelSpeed"
+      },
+      {
+        "repo": "agent-stats",
+        "path": "src/stats/socket.rs",
+        "commit": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "anchor_rev": "1df0e4c85ccddef1fad98b9dc2ae89829d42679e",
+        "start_line": 174,
+        "end_line": 193,
+        "symbol": "socket::dispatch::read"
+      }
+    ],
+    "hops": [
+      {
+        "from": 0,
+        "to": 1,
+        "kind": "serves"
+      }
+    ]
+  },
+  {
+    "id": "libs-presentation-limits",
+    "type": "code_location",
+    "question": "What are the shared limits for MCP text responses, external JSON and page rows?",
+    "key_facts": [
+      "MAX_TEXT_BYTES is 8 KiB; MAX_SOURCE_BYTES is 64 KiB; MAX_PAGE_ROWS is 20.",
+      "An oversized page is refused rather than truncated to unshown rows."
+    ],
+    "gold": [
+      {
+        "repo": "agent-mcp-libs",
+        "path": "crates/agent-mcp-presentation/src/lib.rs",
+        "commit": "9bf8108a07bf2412d82a5b9b426ee140820a2859",
+        "anchor_rev": "9bf8108a07bf2412d82a5b9b426ee140820a2859",
+        "start_line": 30,
+        "end_line": 35,
+        "symbol": "presentation::limits"
+      }
+    ]
+  },
+  {
+    "id": "names-generated-display",
+    "type": "code_location",
+    "question": "How is a stable generated display name for an agent produced, and when is an explicit name used instead?",
+    "key_facts": [
+      "The name is \"Adjective Noun\": the first eight SHA-256 digest bytes of the stable id select one word from each fixed 199-word list.",
+      "display uses a trimmed non-empty explicit name; otherwise it falls back to the generated name."
+    ],
+    "gold": [
+      {
+        "repo": "agent-mcp-libs",
+        "path": "crates/agent-mcp-names/src/lib.rs",
+        "commit": "9bf8108a07bf2412d82a5b9b426ee140820a2859",
+        "anchor_rev": "9bf8108a07bf2412d82a5b9b426ee140820a2859",
+        "start_line": 1,
+        "end_line": 6,
+        "symbol": "names"
+      },
+      {
+        "repo": "agent-mcp-libs",
+        "path": "crates/agent-mcp-names/src/lib.rs",
+        "commit": "9bf8108a07bf2412d82a5b9b426ee140820a2859",
+        "anchor_rev": "9bf8108a07bf2412d82a5b9b426ee140820a2859",
+        "start_line": 70,
+        "end_line": 85,
+        "symbol": "names::name"
+      }
+    ]
+  },
+  {
+    "id": "template-response-profile-check",
+    "type": "cross_file",
+    "question": "Which response profile and standard version must a scaffolded project declare, and which files must exist for the template check to pass?",
+    "key_facts": [
+      "family.toml must declare response_profile = rust-minijinja-v1 and standard_version = 1.0.0-rc.2.",
+      "xtask standard checks those values plus product identity.",
+      "Required files include Cargo.lock, AGENTS.md, SECURITY.md, CHANGELOG.md, deny.toml, schemas/tools.json and docs/MCP_RESPONSE_STANDARD.md."
+    ],
+    "gold": [
+      {
+        "repo": "agent-mcp-template",
+        "path": "scaffold/family.toml",
+        "commit": "6e562592385a124226dfd8beef696c4f7b395512",
+        "anchor_rev": "6e562592385a124226dfd8beef696c4f7b395512",
+        "start_line": 1,
+        "end_line": 9,
+        "symbol": "family.toml"
+      },
+      {
+        "repo": "agent-mcp-template",
+        "path": "scaffold/xtask/src/main.rs",
+        "commit": "6e562592385a124226dfd8beef696c4f7b395512",
+        "anchor_rev": "6e562592385a124226dfd8beef696c4f7b395512",
+        "start_line": 107,
+        "end_line": 127,
+        "symbol": "xtask::standard"
+      }
+    ]
+  },
+  {
+    "id": "memory-run-answer-verification",
+    "type": "code_location",
+    "question": "How does the memory index obtain and verify an Agent Run answer report before indexing it?",
+    "key_facts": [
+      "It runs the configured agent-run binary with answer --home --run-id (and optional --broker-socket).",
+      "It requires availability, a valid agent id, the expected SHA-256 when a digest is supplied, and a final digest match after reading.",
+      "Artifact paths must be relative normal components, stay under the agent Run directory, and fit the file size limit."
+    ],
+    "gold": [
+      {
+        "repo": "agent-memory",
+        "path": "crates/agent-memory-source-run/src/lib.rs",
+        "commit": "6eada5772709bb63fcb07da2f07024eda46a3224",
+        "anchor_rev": "6eada5772709bb63fcb07da2f07024eda46a3224",
+        "start_line": 322,
+        "end_line": 386,
+        "symbol": "source_run::answer"
+      }
+    ]
+  },
+  {
+    "id": "memory-mcp-text-ceiling",
+    "type": "cross_repository",
+    "question": "Where does the memory MCP server's response text ceiling come from, and where is it enforced?",
+    "key_facts": [
+      "MAX_TEXT is an alias of agent_mcp_presentation::MAX_TEXT_BYTES, so the family shared ceiling is 8 KiB.",
+      "The render path rejects a reply whose final text, including a continuation cursor line, exceeds MAX_TEXT."
+    ],
+    "gold": [
+      {
+        "repo": "agent-memory",
+        "path": "crates/agent-memory-mcp/src/lib.rs",
+        "commit": "6eada5772709bb63fcb07da2f07024eda46a3224",
+        "anchor_rev": "6eada5772709bb63fcb07da2f07024eda46a3224",
+        "start_line": 25,
+        "end_line": 30,
+        "symbol": "MAX_TEXT"
+      },
+      {
+        "repo": "agent-mcp-libs",
+        "path": "crates/agent-mcp-presentation/src/lib.rs",
+        "commit": "9bf8108a07bf2412d82a5b9b426ee140820a2859",
+        "anchor_rev": "9bf8108a07bf2412d82a5b9b426ee140820a2859",
+        "start_line": 30,
+        "end_line": 35,
+        "symbol": "MAX_TEXT_BYTES"
+      },
+      {
+        "repo": "agent-memory",
+        "path": "crates/agent-memory-mcp/src/lib.rs",
+        "commit": "6eada5772709bb63fcb07da2f07024eda46a3224",
+        "anchor_rev": "6eada5772709bb63fcb07da2f07024eda46a3224",
+        "start_line": 626,
+        "end_line": 637,
+        "symbol": "Page::render"
+      }
+    ]
+  }
+]
