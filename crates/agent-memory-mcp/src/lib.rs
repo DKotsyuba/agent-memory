@@ -1,5 +1,6 @@
 //! MCP transport and the authenticated version-one Agent Memory socket contract.
 
+use agent_memory_core::duplicates::Mode as DuplicateMode;
 use anyhow::{Result, bail, ensure};
 use rmcp::{
     RoleServer, ServerHandler, ServiceExt,
@@ -530,8 +531,8 @@ pub struct BriefArgs {
     pub counts: Option<bool>,
 }
 
-/// `memory_duplicates`: duplicate code blocks of the workspace's index. The workspace and
-/// directory come from the request's selection.
+/// Arguments of the socket method `duplicates` (the CLI's `agent-memory duplicates`). Not an
+/// MCP tool: duplicate search is CLI-only, so agents do not carry it in their context.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct DuplicatesArgs {
     /// Minimum lines of one duplicated block, 2 through 200 (default 6).
@@ -540,6 +541,13 @@ pub struct DuplicatesArgs {
     /// Only blocks that appear in two or more repositories.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_repo: Option<bool>,
+    /// How far two blocks may differ: `exact` (default), `renamed` (identifiers and
+    /// literals read as placeholders) or `near` (functions that differ in a few lines).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<DuplicateMode>,
+    /// Near mode only: likeness of two blocks in percent, 50 through 100 (default 80).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similarity: Option<u64>,
 }
 
 /// Stop serving a registered project.
@@ -585,7 +593,8 @@ pub enum Method {
     NoteList(NoteListArgs),
     /// The project memory brief. Reads `notes.sqlite` only.
     Brief(BriefArgs),
-    /// Duplicate code blocks across files and repositories. Report only.
+    /// Duplicate code blocks across files and repositories. Report only; the CLI's tool, not
+    /// offered through MCP.
     Duplicates(DuplicatesArgs),
     /// Soft-delete a note.
     NoteForget(NoteForgetArgs),
@@ -1533,15 +1542,6 @@ impl Memory {
                 }),
             ),
             definition(
-                "memory_duplicates",
-                "Find duplicate code in the workspace, across files and repositories, and report it: groups of blocks that are identical once comments and whitespace are removed (default 6+ lines), largest total first, each with refs repo@commit:path:A-B to read with memory_show. Read-only; it never edits code. cross_repo: only blocks shared by two or more repositories. Tests, vendored and generated files are left out. Use it to see what could be shared before refactoring.",
-                &[],
-                json!({
-                    "min_lines":{"type":"integer","minimum":2,"maximum":200,"default":6},
-                    "cross_repo":{"type":"boolean","default":false}
-                }),
-            ),
-            definition(
                 "memory_note_add",
                 format!(
                     "Save what the next agent would otherwise rediscover. Call it when you find non-obvious behaviour or a trap (gotcha), learn a fact about the project, make or receive a decision, follow a project rule (convention), verify a procedure (howto), notice tech debt (todo), record an owner wish or idea as a task with status backlog, or take on a work item (task, status open once decided) — and before you finish a task. One atomic claim per note; link the code with refs copied from memory_search. Secrets are redacted; exact duplicates are merged. Use state unverified when unsure. {shape}",
@@ -1793,7 +1793,7 @@ impl ServerHandler for Memory {
             "memory_note_supersede" => read!(NoteSupersede, NoteSupersedeArgs),
             "memory_note_list" => read!(NoteList, NoteListArgs),
             "memory_brief" => read!(Brief, BriefArgs),
-            "memory_duplicates" => read!(Duplicates, DuplicatesArgs),
+            // `duplicates` stays a socket method of the CLI; no `memory_duplicates` tool.
             "memory_note_forget" => read!(NoteForget, NoteForgetArgs),
             "memory_note_review" => read!(NoteReview, NoteReviewArgs),
             "memory_note_undo" => read!(NoteUndo, NoteUndoArgs),
@@ -2251,17 +2251,7 @@ mod tests {
         );
         let bare: Method =
             serde_json::from_value(serde_json::json!({"method": "duplicates", "arguments": {}}))?;
-        let Method::Duplicates(args) = bare else {
-            anyhow::bail!("wrong method");
-        };
-        assert_eq!(args, DuplicatesArgs::default());
-        assert!(Profile::Default.offers("memory_duplicates"));
-        assert!(
-            !Profile::Vacuum {
-                batch: "b-1".into()
-            }
-            .offers("memory_duplicates")
-        );
+        assert!(matches!(bare, Method::Duplicates(_)));
         Ok(())
     }
 }

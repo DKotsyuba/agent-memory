@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Removed: the read-only MCP tool `memory_duplicates`. Duplicate search is a CLI-only tool used about once a month; agents no longer carry it in their context. `agent-memory duplicates` and the socket method it uses are unchanged.
+- `agent-memory duplicates --mode exact|renamed|near` (default `exact`; the same `mode` on the socket method `duplicates`): `renamed` also reports blocks that differ only in identifier names and literals (Type-2 clones: names, numbers and strings read as placeholders, keywords and operators kept for Rust, TypeScript/JavaScript and Python, both lists for other C-like files). `near` reports, beside the exact groups, functions that differ in a few lines (Type-3 clones): the unit is a brace block of at least `min_lines` lines (a window of `min_lines` lines where braces do not structure the language), compared by MinHash signatures (64 hashes) with LSH banding (16 bands of 4 rows) over 5-token shingles and verified with the exact Jaccard similarity; pairs at least `--similarity` percent alike (default 80, 50 to 100) are kept with their similarity and the number of lines that differ, and units that are equal without renaming are left to the exact groups. Near groups add `similarity` and `differing` to the structured result and name the mode in the text; the default report reads as before. Skip directories, the generated-file check, the 20,000-line file bound, the boilerplate cap (a band bucket that holds more than 64 units) and the cursor paging apply to every mode.
+
 ## 0.8.15
 
 - Fixed: the first page of a long `duplicates` report carried every group in its structured result and exceeded the socket frame limit ("invalid socket frame"). A page now ends between two groups, lists only the groups it prints (`more` says whether a next page exists), and local `--json` reads the pages one by one.
