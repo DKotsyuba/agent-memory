@@ -227,7 +227,8 @@ Configure `agent-memory mcp` as a stdio MCP server. The five read tools are
 `memory_status`. Each accepts an optional `workspace`, `cwd`, or continuation
 `cursor`. Workspace selection uses an explicit name first, then an unambiguous
 MCP root or the caller's working directory. Supply the returned cursor with the
-same arguments to continue (the reply ends in `Next cursor <value>`; pass it as the
+same arguments to continue (a reply with more pages ends in its own last line
+`Next cursor: <value>`; pass the value as the
 tool's `cursor`). A changed result can invalidate a cursor.
 Every reply is compact templated text, errors included (`note_invalid: category: …`).
 No `structuredContent` is sent: Claude Code shows it to the model instead of the text.
@@ -257,19 +258,23 @@ the full lines, and every window carries a ref for an exact read.
 Copy decorated or bare refs from any tool. Pack headings include the exact
 line range and work in show and trace.
 
-MCP search answers in one page of about 3.5–4.5 KiB. Pass the whole question
+MCP search answers in one page of about 3–4.5 KiB. Pass the whole question
 and up to three `facets`, each a short subquery string or a
 `{query, repo, symbol}` object. Facets are retrieved lexically in the same
 snapshot while the question's embedding is in flight, and each reserves one
 seed. Overlapping spans of one declaration and its older revisions collapse
 into the current copy. The page reuses the pack window selector to show
-numbered source lines for the best three to five distinct refs and facets. It
-attaches the constants and guard callees those lines verifiably use, and shows
-a typed path with its call site only when the path connects two relevant
-facets. Otherwise a verified cross-layer boundary remains as navigation. The
-footer lists the evidence already shown, names a weak facet with a targeted
-search, and suggests one pack of outstanding refs with the shown spans as
-`seen`.
+numbered source lines for the best three distinct refs, or each facet's seed
+and one more ref, within about 2.4 KiB of windows. It attaches the constants
+and guard callees those lines verifiably use, and shows a typed path with its
+call site only when the path connects two relevant facets. Otherwise a verified
+cross-layer boundary remains as navigation. Related lines name a declaration
+target. The footer lists the evidence already shown, names a facet that no
+shown block covers with a targeted search, and suggests one pack of
+outstanding refs with the shown spans as `seen`. When an excerpt was cut short, one line points at the nearby lines as
+`memory_show <ref> full=true`. A facet `repo` that names no member repository
+of the workspace gets one line `<repo> is not indexed in workspace <name>`
+before the results.
 
 The socket defaults to `$XDG_RUNTIME_DIR/agent-memory/memory.sock`. With no
 runtime directory it uses the user's state directory. By default, the socket
@@ -297,7 +302,18 @@ readable by clients. Keep the embedding key and all workspace state private.
 MCP authenticates the resident using `socket_uid` when supplied or the owner
 of a protected shared runtime directory. Shared callers select only listed or
 registered workspaces and receive an unavailable error when the resident is down. The
-service UID can fall back to in-process read-only access.
+service UID can fall back to in-process read-only access; every fallback reply starts with
+`Read-only fallback: no agent-memory resident listens at <socket>; …`, and a note write
+fails with the same reason instead of a bare refusal.
+
+The MCP front end and the resident exchange their package versions (0.8.11 and later).
+When they differ, every MCP reply, errors included, starts with one line naming the
+outdated side, for example `agent-memory MCP is outdated (client 0.8.11, service 0.8.12):
+restart the MCP server or the session`. A long-lived MCP process started before an
+upgrade therefore says so instead of failing quietly. An MCP older than 0.8.11 cannot
+compare versions; the resident adds the line to its note write replies. Within socket
+protocol version 1, fields are only added where the receiver ignores unknown fields
+(requests, method arguments and result pages); the response envelope never changes.
 
 Periodic refresh reads each member's local base and configured worktree HEADs. It
 reads already-fetched refs and relies on the operator or stack to update them. The
@@ -311,7 +327,10 @@ Agents record durable findings with the MCP note tools: `memory_note_add`,
 `memory_note_update`, `memory_note_supersede`, `memory_note_list` and
 `memory_note_forget`. A note has a category, a one-line title, a body, labels,
 category fields and links to code, files, symbols, commits, Run reports, Pool records
-or other notes (`note-N`). The categories are:
+or other notes (`note-N`). A decision can name the repository document it was decided in
+(`decided_in` an ADR or report file, `repo@rev:path` or a span `repo@rev:path:A-B`), and
+`see` on every category but howto accepts files and spans besides notes; these anchors
+are tracked for staleness like code links. The categories are:
 
 | Category | Use | Fields |
 | --- | --- | --- |
@@ -323,6 +342,15 @@ or other notes (`note-N`). The categories are:
 | `todo` | tech debt or a follow-up noticed while working (wishes and ideas are `task`/`backlog`) | `status` (open, done) |
 | `task` | an actionable work item | `status` (backlog, open, in_progress, blocked, done, cancelled), `priority` (p0–p3), `assignee`, `parent` |
 
+Any note can carry an `external_id`: the tracker id of the issue or merge request it
+records, such as `AB-225` or `!386` (at most 64 bytes, no spaces). At most one live note of
+a workspace holds an id, compared without ASCII case: a second `memory_note_add` with the
+same id is refused with `note_conflict: external_id: live note-N already has this
+external_id (…)`. `memory_note_list` filters on it exactly (`external_id`), a
+`memory_search` query that is exactly an id starts with `External id AB-225: note-N …`,
+supersede keeps the id unless the replacement names another, and `memory_note_update`
+with an empty `external_id` clears it.
+
 `backlog` is a recorded idea or owner wish that is not decided yet; `open` is decided and waiting in the queue. File wishes as `backlog`, move them to `open` when the work is accepted. Backlog tasks are not listed in the brief and do not count as open work.
 
 
@@ -332,7 +360,10 @@ redacts credentials, merges exact duplicates, reports near duplicates and applie
 quotas. A write returns before the note is projected into the index; search finds
 it at once through a fresh lane and through the index after the next projection.
 Unverified notes rank below code and documentation. `memory_show note-N` shows the
-full note, and `memory_status` reports note counts.
+full note, and `memory_status` reports note counts. `memory_note_update` edits a
+note as a new revision: `body` replaces the text, while `append` adds a paragraph
+after a blank line without rewriting the existing body (use one or the other).
+The joined body keeps the 4000-byte limit, notes being atomic.
 
 ```toml
 # Service or workspace config; workspace keys override service keys.
@@ -488,23 +519,101 @@ An orchestrator whose working directory lies above the served workspaces (for ex
 `~/projects` over `~/projects/agent-mcp` and `~/projects/analytix`) gets an overview
 instead of nothing: `brief` (and `--counts`, and `memory_brief` without a workspace) prints
 one counts line per workspace that has notes, then `More: memory_brief(workspace=<name>)`.
-The hook shows it at `SessionStart` and again at a prompt only when the combined digest of
-the lines changed. The resident supplies the list of served workspaces; without a running
+The hook shows it at `SessionStart` and again at a prompt only for the lines whose
+digest changed. The resident supplies the list of served workspaces; without a running
 resident the command prints nothing.
+
+### Duplicates
+
+`agent-memory duplicates` reports identical pieces of code in different places, without
+changing anything. It compares the files of the indexed snapshot (not tests, vendor or
+generated files) after removing comments and whitespace, so copies that differ only in
+layout are found; renamed identifiers are not. Blocks shorter than `--min-lines` (default
+6) are ignored, `--cross-repo` keeps only blocks that appear in two or more repositories.
+A private index is read through the resident, like `search`.
+
+```bash
+agent-memory duplicates [--cwd DIR] [--workspace NAME] [--min-lines N] [--cross-repo] [--json]
+```
+
+```text
+Duplicates of workspace atlas: 2 groups, 1 across repositories; blocks of 6+ lines; 6 files compared.
+1. 2 copies, 25 lines duplicated in total, cross-repo
+   12 lines  alpha@a1b2c3d:src/calc.rs:1-12
+   13 lines  beta@9f8e7d6:src/title.rs:3-15
+   Hint: ...
+```
+
+Groups are ranked by total duplicated lines. The same text is the socket method
+`duplicates` that the CLI uses; it is a CLI-only tool, not offered as an MCP tool. A long
+report ends in a cursor for the next page (pages end between two groups, and the structured
+result of a page lists its groups), and `--json` prints every group with all refs.
+
+`--mode renamed` also finds blocks that differ only in identifier names and literals.
+`--mode near` adds functions that differ in a few lines: at least `--similarity` percent
+alike (default 80) after renaming, each group with its similarity and the lines that
+differ:
+
+```
+Duplicates of workspace atlas: 3 groups, 1 across repositories; blocks of 6+ lines (near mode: names and literals ignored); 6 files compared.
+1. 2 copies, 25 lines duplicated in total, cross-repo
+   ...
+2. 2 copies, 48 lines duplicated in total, in repo alpha, 91% similar, 2 lines differ
+   24 lines  alpha@a1b2c3d:src/weight.rs:1-24
+   24 lines  alpha@a1b2c3d:src/mass.rs:1-24
+   Hint: near mode: same code up to a few lines; compare the two and extract one function, or accept the copy.
+```
+
+The mode is the `mode` argument of that socket method
+(`exact`, `renamed`, `near`; `similarity` in percent). Near mode compares whole brace
+blocks, so a short function where one of six lines differs is less alike than a long one;
+raise `min_lines` to see only functions large enough, or lower `--similarity` to 50.
 
 `agent-memory hook context --host claude|codex` wires this into a host without shell glue.
 It reads the hook JSON from stdin (`cwd`, `session_id`, `hook_event_name`) and prints the
 `hookSpecificOutput.additionalContext` envelope that `agent-quota hook context` uses:
 `SessionStart` (startup, resume, compact or clear) delivers the full brief, and
-`UserPromptSubmit` the counts line only when its digest differs from the last one shown in
-the session. That record is a private file (mode 0600) at
-`$XDG_STATE_HOME` or `~/.local/state`, `/agent-memory/hooks/<session_id>`, pruned after seven
-days. The hook never fails: any error prints nothing and exits 0, within two seconds.
+`UserPromptSubmit` a workspace's counts line only when its digest differs from the last
+line this hook printed for that workspace in the session. Moving between an overview and
+one of its workspaces therefore does not repeat an unchanged line, and an overview prints
+only its changed lines and the `More:` pointer. The record is a private JSON file (mode
+0600) at `$XDG_STATE_HOME` or `~/.local/state`, `/agent-memory/hooks/<session_id>`, pruned
+after seven days. The hook never fails: any error prints nothing and exits 0, within two
+seconds.
 
 ```json
 {"hooks":{
   "SessionStart":[{"hooks":[{"type":"command","command":"agent-memory hook context --host claude"}]}],
   "UserPromptSubmit":[{"hooks":[{"type":"command","command":"agent-memory hook context --host claude"}]}]
+}}
+```
+
+`agent-memory hook search --host claude|codex` handles tool events. When a
+`PreToolUse` or `PostToolUse` event shows a grep (the `Grep` tool, or a `grep`/`rg`
+command of a shell tool) over files inside an indexed repository, it prints one line
+suggesting `memory_search` (and `memory_show` for nearby lines): at most once per
+session and workspace, as context only, never blocking the tool. Paths outside every
+indexed repository, a workspace without an index, a plain `grep` of standard input and
+a session without an id stay silent. When `.agent-memory` belongs to the memory service
+and the hook's user cannot read it, the resident decides over its socket, as for `hook
+context`: without a reachable resident the hook stays silent. The same greps feed a local
+miss log,
+`agent-memory/hooks/misses.jsonl` under `$XDG_STATE_HOME` (default `~/.local/state`):
+the hook's own per-user state directory, writable where the workspace's `.agent-memory`
+belongs to the memory service user. One JSON record per nudge, and per grep that
+follows a `memory_search`, `memory_show` or `memory_pack` call of the same session
+(`kind` `nudge` or `fallback`, timestamp, workspace, repository, `indexed`, tool,
+pattern, paths and the preceding memory call; patterns and queries are redacted and
+cut to 200 characters). It is recorded on `PreToolUse` only, so a host that registers
+both events logs one grep once; `PostToolUse` may still carry the hint. The file is
+mode 0600, at most 256 KiB with the oldest half dropped, in a mode 0700 directory.
+Nothing leaves the machine. The per-session state is a private file next to the miss
+log, pruned after 7 days; the log itself is never pruned by age.
+
+```json
+{"hooks":{
+  "PreToolUse":[{"hooks":[{"type":"command","command":"agent-memory hook search --host claude"}]}],
+  "PostToolUse":[{"hooks":[{"type":"command","command":"agent-memory hook search --host claude"}]}]
 }}
 ```
 
@@ -584,7 +693,14 @@ provider latency. Build retains redacted first-parent syntax projections in
 `history-projections.sqlite` and reads Git patches only for missing commits.
 Both caches live alongside the workspace index. Refresh computes a candidate graph
 and reconciles the live rows by stable identity. This preserves existing rows for
-unchanged observations and keeps publication atomic. Complete redacted file
+unchanged observations and keeps publication atomic. The candidate's nodes and
+spans are staged beside the live graph; its roles, edges and unresolved
+observations stay in memory and are compared key-ordered with the live rows, which a
+separate read-only connection loads while files parse, so publication writes only
+the changed rows. Protocol detection and the closing source stamp run beside the
+single SQLite writer. `build --json` reports each phase in `timings`; the phases
+`history_read`, `protocol_extract`, `protocol_bind` and `embedding_worker` overlap
+the others. Complete redacted file
 bodies are deduplicated in the index so show and pack can skip Git reads for
 pinned snapshots. Missing bodies still resolve through Git.
 

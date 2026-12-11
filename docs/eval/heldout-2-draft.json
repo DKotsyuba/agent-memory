@@ -1,0 +1,213 @@
+[
+ {
+  "id": "h2-01",
+  "type": "code_location",
+  "question": "Where does the Hub terminal give up on an exact transcript export, and how long does it wait?",
+  "gold": [
+   {
+    "repo": "agent-hub",
+    "path": "terminal/src/export-exact.ts",
+    "start_line": 11,
+    "end_line": 11,
+    "role": "primary",
+    "symbol": "TIMEOUT_MS",
+    "anchor_rev": "4eeb9edd5a9115d9a4644b645e831171350ec51f"
+   },
+   {
+    "repo": "agent-hub",
+    "path": "terminal/src/export-exact.ts",
+    "start_line": 76,
+    "end_line": 82,
+    "role": "primary",
+    "symbol": "exportExact",
+    "anchor_rev": "4eeb9edd5a9115d9a4644b645e831171350ec51f"
+   }
+  ],
+  "key_facts": [
+   "The export has a 30-second budget (TIMEOUT_MS = 30_000).",
+   "A timer aborts the controller; the deadline is checked again after synchronous decoding or formatting work.",
+   "An external abort signal cancels the export too."
+  ]
+ },
+ {
+  "id": "h2-02",
+  "type": "code_location",
+  "question": "How long does the Hub terminal keep trying to restore a session's history position before it gives up?",
+  "gold": [
+   {
+    "repo": "agent-hub",
+    "path": "terminal/src/hub.ts",
+    "start_line": 112,
+    "end_line": 112,
+    "role": "primary",
+    "symbol": "HISTORY_RESTORE_MS",
+    "anchor_rev": "4eeb9edd5a9115d9a4644b645e831171350ec51f"
+   },
+   {
+    "repo": "agent-hub",
+    "path": "terminal/src/hub.ts",
+    "start_line": 1208,
+    "end_line": 1208,
+    "role": "supporting",
+    "symbol": null,
+    "anchor_rev": "4eeb9edd5a9115d9a4644b645e831171350ec51f"
+   },
+   {
+    "repo": "agent-hub",
+    "path": "terminal/src/hub.ts",
+    "start_line": 1090,
+    "end_line": 1090,
+    "role": "supporting",
+    "symbol": null,
+    "anchor_rev": "4eeb9edd5a9115d9a4644b645e831171350ec51f"
+   }
+  ],
+  "key_facts": [
+   "Restoration is bounded by HISTORY_RESTORE_MS = 5000 ms measured with performance.now().",
+   "After the bound the pending position is dropped and its request aborted."
+  ]
+ },
+ {
+  "id": "h2-03",
+  "type": "code_location",
+  "question": "Which Quota usage sample decides whether a forecast is still fresh, and can older samples whose validity expired still be used?",
+  "gold": [
+   {
+    "repo": "agent-quota",
+    "path": "src/forecast.rs",
+    "start_line": 106,
+    "end_line": 113,
+    "role": "primary",
+    "symbol": "forecast_fresh",
+    "anchor_rev": "4c4959a9c1cd9e1fd584b426c161569a5a9b5433"
+   },
+   {
+    "repo": "agent-quota",
+    "path": "src/forecast.rs",
+    "start_line": 114,
+    "end_line": 121,
+    "role": "primary",
+    "symbol": "forecast",
+    "anchor_rev": "4c4959a9c1cd9e1fd584b426c161569a5a9b5433"
+   }
+  ],
+  "key_facts": [
+   "Only the newest sample gates freshness.",
+   "Older samples from the same reset cycle remain usable as burn evidence even when their own validity expired.",
+   "A missing valid_until or observed_at is an absent bound, not a failed one."
+  ]
+ },
+ {
+  "id": "h2-04",
+  "type": "code_location",
+  "question": "How does Bridge decide whether a presented replay origin can be trusted without spending the caller's evidence?",
+  "gold": [
+   {
+    "repo": "agent-bridge",
+    "path": "crates/bridge-adapters/src/registry/claims.rs",
+    "start_line": 274,
+    "end_line": 313,
+    "role": "primary",
+    "symbol": "replay_origin",
+    "anchor_rev": "04e9df18ca610e8ae581f00351fd260d2649bff6"
+   }
+  ],
+  "key_facts": [
+   "Sealed proofs require a verified relay and a current sealed record whose source expiry is still in the future.",
+   "Other metadata is inspected natively without spending evidence; expiry is the observation time plus max_call_age_ms.",
+   "Missing, lost or expired evidence yields no origin."
+  ]
+ },
+ {
+  "id": "h2-05",
+  "type": "code_location",
+  "question": "How does the memory service decide that a periodic source check needs no rebuild?",
+  "gold": [
+   {
+    "repo": "agent-memory",
+    "path": "src/build.rs",
+    "start_line": 840,
+    "end_line": 857,
+    "role": "primary",
+    "symbol": "needs_refresh",
+    "anchor_rev": "6eada5772709bb63fcb07da2f07024eda46a3224"
+   },
+   {
+    "repo": "agent-memory",
+    "path": "src/build.rs",
+    "start_line": 859,
+    "end_line": 886,
+    "role": "primary",
+    "symbol": "stamp",
+    "anchor_rev": "6eada5772709bb63fcb07da2f07024eda46a3224"
+   }
+  ],
+  "key_facts": [
+   "The check compares a source stamp with the stored refresh_stamp and does not sample the embedding service.",
+   "The stamp digests the package version, workspace config, provider, exclusions, plug-in counts, the UTC day and every source plug-in's stamp.",
+   "A plug-in that cannot stamp forces a refresh."
+  ]
+ },
+ {
+  "id": "h2-06",
+  "type": "impact",
+  "question": "If someone edits the memory workspace's config file without any source change, are the cached history projections still reused on the next build?",
+  "gold": [
+   {
+    "repo": "agent-memory",
+    "path": "src/history_cache.rs",
+    "start_line": 52,
+    "end_line": 75,
+    "role": "primary",
+    "symbol": "cached",
+    "anchor_rev": "6eada5772709bb63fcb07da2f07024eda46a3224"
+   }
+  ],
+  "key_facts": [
+   "No: the cache scope digest includes the config file bytes, the package version, the language parser ids and the redaction key.",
+   "Rows with another scope are deleted, so every commit's patches are read again."
+  ]
+ },
+ {
+  "id": "h2-07",
+  "type": "code_location",
+  "question": "How many pages of Agent Run's agent listing will the memory service read before it stops stamping Run reports?",
+  "gold": [
+   {
+    "repo": "agent-memory",
+    "path": "crates/agent-memory-source-run/src/lib.rs",
+    "start_line": 175,
+    "end_line": 213,
+    "role": "primary",
+    "symbol": "completions",
+    "anchor_rev": "6eada5772709bb63fcb07da2f07024eda46a3224"
+   }
+  ],
+  "key_facts": [
+   "At most 128 pages of 100 agents each.",
+   "The cursor must advance and the listing must end complete; otherwise the stamp fails.",
+   "Only finished rows with an available answer inside the report directories count."
+  ]
+ },
+ {
+  "id": "h2-08",
+  "type": "why_decision",
+  "question": "Why may the memory service reach a locally hosted embedding server over plain HTTP while other providers must use HTTPS?",
+  "gold": [
+   {
+    "repo": "agent-memory",
+    "path": "src/config.rs",
+    "start_line": 1122,
+    "end_line": 1148,
+    "role": "primary",
+    "symbol": "base_url",
+    "anchor_rev": "6eada5772709bb63fcb07da2f07024eda46a3224"
+   }
+  ],
+  "key_facts": [
+   "Plain HTTP is accepted only for a literal loopback IP host, which never leaves the machine.",
+   "Any other host must use HTTPS.",
+   "The URL may not embed user info, a query or a fragment."
+  ]
+ }
+]

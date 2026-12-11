@@ -13,6 +13,7 @@ use regex::Regex;
 use rusqlite::{Transaction, params};
 use sha2::{Digest, Sha256};
 
+use super::publication::{CandidateRows, LiveRows, PendingEdge, PendingUnresolved};
 use crate::{
     chunk::{Chunk, Origin, Source, chunks, prefix},
     classify::FileKind,
@@ -26,7 +27,11 @@ use crate::{
 
 /// Chunk-to-node associations to attach after chunk rows and embeddings are inserted.
 #[derive(Default)]
-pub struct ChunkLinks(Vec<(String, i64)>, Vec<(&'static str, f64)>);
+pub struct ChunkLinks(
+    Vec<(String, i64)>,
+    Vec<(&'static str, f64)>,
+    Option<CandidateRows>,
+);
 
 impl ChunkLinks {
     /// Wall time for the individual graph passes, excluding chunk staging.
@@ -37,6 +42,11 @@ impl ChunkLinks {
     /// Add bindings produced outside the source graph passes, such as projected notes.
     pub fn extend(&mut self, bindings: impl IntoIterator<Item = (String, i64)>) {
         self.0.extend(bindings);
+    }
+
+    /// Take the staged candidate rows that publication merges from memory.
+    pub(crate) fn take_rows(&mut self) -> Option<CandidateRows> {
+        self.2.take()
     }
 
     /// Reconcile chunk associations after a candidate graph has been published.
@@ -167,8 +177,116 @@ impl Catalog for Index<'_> {
 struct Writer<'a> {
     tx: &'a Transaction<'a>,
     bindings: ChunkLinks,
-    staged: bool,
+    /// Identity maps for a candidate graph staged beside the live one; `None` writes the
+    /// live tables directly.
+    staged: Option<Staging>,
+    /// Child rows written by [`Writer::flush`] after the last node.
+    pending: Pending,
+    /// Live rows publication compares with, read on a separate connection meanwhile.
+    live: std::cell::Cell<Option<std::thread::JoinHandle<Result<LiveRows>>>>,
     declaration_order: std::cell::RefCell<HashMap<i64, usize>>,
+}
+
+/// Exact span location whose live row ID a candidate span may take over.
+type SpanKey = (i64, String, i64, i64, i64, i64);
+
+/// Live identities read once per refresh, so each candidate row is a plain insert instead of
+/// per-row lookups into the live indexes.
+struct Staging {
+    /// Live node IDs by ref. A candidate with the same ref keeps its published ID.
+    live_nodes: HashMap<String, i64>,
+    /// Candidate node IDs by ref. A repeated ref returns the first candidate's ID.
+    nodes: std::cell::RefCell<HashMap<String, i64>>,
+    /// Unclaimed live span IDs per exact location, highest last so `pop` takes the lowest.
+    live_spans: std::cell::RefCell<HashMap<SpanKey, Vec<i64>>>,
+}
+
+impl Staging {
+    /// Read the live node and span identities that candidate rows may keep.
+    fn load(conn: &rusqlite::Connection) -> Result<Self> {
+        let mut live_nodes = HashMap::new();
+        let mut nodes = conn.prepare("SELECT ref,id FROM main.nodes")?;
+        let mut rows = nodes.query([])?;
+        while let Some(row) = rows.next()? {
+            live_nodes.insert(row.get(0)?, row.get(1)?);
+        }
+        let mut live_spans = HashMap::<SpanKey, Vec<i64>>::new();
+        let mut spans = conn.prepare(
+            "SELECT id,node_id,kind,first_line,last_line,first_byte,end_byte FROM main.spans
+             WHERE first_byte IS NOT NULL AND end_byte IS NOT NULL ORDER BY id DESC",
+        )?;
+        let mut rows = spans.query([])?;
+        while let Some(row) = rows.next()? {
+            live_spans
+                .entry((
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+                .or_default()
+                .push(row.get(0)?);
+        }
+        Ok(Self {
+            live_nodes,
+            nodes: Default::default(),
+            live_spans: std::cell::RefCell::new(live_spans),
+        })
+    }
+}
+
+/// Child rows held back until every candidate node exists.
+#[derive(Default)]
+struct Pending {
+    roles: std::cell::RefCell<Vec<(i64, String)>>,
+    edges: std::cell::RefCell<Vec<PendingEdge>>,
+    unresolved: std::cell::RefCell<Vec<PendingUnresolved>>,
+}
+
+/// Parameters of one `edges(src,type,dst,evidence,confidence)` row.
+fn edge_values(edge: &PendingEdge) -> impl Iterator<Item = &dyn rusqlite::ToSql> {
+    [
+        &edge.src as &dyn rusqlite::ToSql,
+        &edge.kind,
+        &edge.dst,
+        &edge.evidence,
+        &edge.confidence,
+    ]
+    .into_iter()
+}
+
+/// Rows per multi-row insert statement.
+const BATCH_ROWS: usize = 64;
+
+/// Insert rows with `columns` values each through multi-row `VALUES` statements.
+fn insert_rows<'r, T, I>(
+    tx: &Transaction<'_>,
+    head: &str,
+    columns: usize,
+    rows: &'r [T],
+    values: impl Fn(&'r T) -> I,
+) -> Result<()>
+where
+    I: Iterator<Item = &'r dyn rusqlite::ToSql>,
+{
+    let tuple = format!("({})", vec!["?"; columns].join(","));
+    let full = format!("{head} {}", vec![tuple.as_str(); BATCH_ROWS].join(","));
+    let (batches, remainder) = rows.as_chunks::<BATCH_ROWS>();
+    {
+        let mut statement = tx.prepare_cached(&full)?;
+        for batch in batches {
+            let parameters: Vec<_> = batch.iter().flat_map(&values).collect();
+            statement.execute(parameters.as_slice())?;
+        }
+    }
+    let mut single = tx.prepare_cached(&format!("{head} {tuple}"))?;
+    for row in remainder {
+        let parameters: Vec<_> = values(row).collect();
+        single.execute(parameters.as_slice())?;
+    }
+    Ok(())
 }
 
 struct Node<'a> {
@@ -186,17 +304,87 @@ struct Node<'a> {
 impl Writer<'_> {
     /// Insert a typed node and its role and exact location.
     fn node(&self, row: Node<'_>) -> Result<i64> {
-        let file = row.file;
-        let sql = if self.staged {
-            "INSERT INTO nodes(id,ref,kind,repo,rev,path,language,symbol_key,title,body)
-             VALUES ((SELECT id FROM main.nodes WHERE ref=?1),?1,?2,?3,?4,?5,?6,?7,?8,?9)
-             ON CONFLICT(ref) DO UPDATE SET ref=excluded.ref RETURNING id"
-        } else {
-            "INSERT INTO nodes(ref,kind,repo,rev,path,language,symbol_key,title,body) VALUES(?,?,?,?,?,?,?,?,?)
-             ON CONFLICT(ref) DO UPDATE SET ref=excluded.ref RETURNING id"
+        let id = match &self.staged {
+            Some(staging) => self.staged_node(staging, &row)?,
+            None => {
+                let file = row.file;
+                self.tx
+                    .prepare_cached(
+                        "INSERT INTO nodes(ref,kind,repo,rev,path,language,symbol_key,title,body) VALUES(?,?,?,?,?,?,?,?,?)
+                         ON CONFLICT(ref) DO UPDATE SET ref=excluded.ref RETURNING id",
+                    )?
+                    .query_row(
+                        params![
+                            row.reference,
+                            row.kind,
+                            file.map(|f| &f.repo),
+                            file.map(|f| &f.rev),
+                            file.map(|f| &f.path),
+                            row.language,
+                            row.key,
+                            row.title,
+                            row.body
+                        ],
+                        |row| row.get(0),
+                    )?
+            }
         };
-        let id = self.tx.prepare_cached(sql)?.query_row(
-            params![
+        let mut order = self.declaration_order.borrow_mut();
+        let ordinal = order.len();
+        order.entry(id).or_insert(ordinal);
+        if let Some(role) = row.role {
+            self.pending.roles.borrow_mut().push((id, role.to_owned()));
+        }
+        if let Some(site) = row.site {
+            let location = (
+                id,
+                row.kind.to_owned(),
+                site.lines.first as i64,
+                site.lines.last as i64,
+                site.start as i64,
+                site.end as i64,
+            );
+            // A candidate span takes over the lowest unclaimed live ID at the same location.
+            let reused = self.staged.as_ref().and_then(|staging| {
+                staging
+                    .live_spans
+                    .borrow_mut()
+                    .get_mut(&location)
+                    .and_then(Vec::pop)
+            });
+            self.tx
+                .prepare_cached(
+                    "INSERT INTO spans(id,node_id,kind,first_line,last_line,first_byte,end_byte) VALUES(?,?,?,?,?,?,?)",
+                )?
+                .execute(params![
+                    reused,
+                    location.0,
+                    location.1,
+                    location.2,
+                    location.3,
+                    location.4,
+                    location.5,
+                ])?;
+        }
+        Ok(id)
+    }
+
+    /// Insert a candidate node once per ref, keeping the live ID of the same ref. A new ref
+    /// gets the next ID after the reserved sequence row.
+    fn staged_node(&self, staging: &Staging, row: &Node<'_>) -> Result<i64> {
+        if let Some(&id) = staging.nodes.borrow().get(row.reference) {
+            return Ok(id);
+        }
+        let file = row.file;
+        let live = staging.live_nodes.get(row.reference).copied();
+        let inserted = self
+            .tx
+            .prepare_cached(
+                "INSERT INTO temp.nodes(id,ref,kind,repo,rev,path,language,symbol_key,title,body)
+                 VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(ref) DO NOTHING",
+            )?
+            .execute(params![
+                live,
                 row.reference,
                 row.kind,
                 file.map(|f| &f.repo),
@@ -206,44 +394,32 @@ impl Writer<'_> {
                 row.key,
                 row.title,
                 row.body
-            ],
-            |row| row.get(0),
-        )?;
-        let mut order = self.declaration_order.borrow_mut();
-        let ordinal = order.len();
-        order.entry(id).or_insert(ordinal);
-        if let Some(role) = row.role {
-            self.tx
-                .prepare_cached("INSERT OR IGNORE INTO node_roles(node_id,role) VALUES(?,?)")?
-                .execute(params![id, role])?;
-        }
-        if let Some(site) = row.site {
-            let sql = if self.staged {
-                "INSERT INTO spans(id,node_id,kind,first_line,last_line,first_byte,end_byte) VALUES(
-                   (SELECT old.id FROM main.spans old WHERE old.node_id=?1 AND old.kind=?2 AND
-                        old.first_line=?3 AND old.last_line=?4 AND old.first_byte=?5 AND old.end_byte=?6
-                        AND NOT EXISTS (SELECT 1 FROM temp.spans n WHERE n.id=old.id)
-                    ORDER BY old.id LIMIT 1),?1,?2,?3,?4,?5,?6)"
-            } else {
-                "INSERT INTO spans(node_id,kind,first_line,last_line,first_byte,end_byte) VALUES(?,?,?,?,?,?)"
-            };
-            self.tx.prepare_cached(sql)?.execute(params![
-                id,
-                row.kind,
-                site.lines.first as i64,
-                site.lines.last as i64,
-                site.start as i64,
-                site.end as i64,
             ])?;
-        }
+        let id = if inserted == 1 {
+            live.unwrap_or_else(|| self.tx.last_insert_rowid())
+        } else {
+            // Another writer staged this ref first; its row stands, as with an upsert.
+            self.tx
+                .prepare_cached("SELECT id FROM temp.nodes WHERE ref=?")?
+                .query_row([row.reference], |found| found.get(0))?
+        };
+        staging
+            .nodes
+            .borrow_mut()
+            .insert(row.reference.to_owned(), id);
         Ok(id)
     }
 
     /// Keep a typed edge only when both targets and its evidence are available.
     fn edge(&self, src: i64, dst: i64, kind: &str, confidence: f64, evidence: &str) -> Result<()> {
         if src != dst {
-            self.tx.prepare_cached("INSERT OR IGNORE INTO edges(src,dst,type,confidence,evidence) VALUES(?,?,?,?,?)")?
-                .execute(params![src,dst,kind,confidence,evidence])?;
+            self.pending.edges.borrow_mut().push(PendingEdge {
+                src,
+                kind: kind.to_owned(),
+                dst,
+                evidence: evidence.to_owned(),
+                confidence,
+            });
         }
         Ok(())
     }
@@ -257,9 +433,90 @@ impl Writer<'_> {
         evidence: &str,
         reason: &str,
     ) -> Result<()> {
-        self.tx.prepare_cached("INSERT OR IGNORE INTO unresolved_links(owner,type,target,evidence,reason) VALUES(?,?,?,?,?)")?
-            .execute(params![node,kind,target,evidence,reason])?;
+        self.pending
+            .unresolved
+            .borrow_mut()
+            .push(PendingUnresolved {
+                owner: node,
+                kind: kind.to_owned(),
+                target: target.to_owned(),
+                evidence: evidence.to_owned(),
+                reason: reason.to_owned(),
+            });
         Ok(())
+    }
+
+    /// Finish the buffered roles, edges and unresolved observations once all nodes exist.
+    /// Rows are deduplicated by key with the first observation kept, as `INSERT OR IGNORE`
+    /// in observation order would. A staged refresh keeps them for publication to merge from
+    /// memory and stages only the commit `changes` edges that work links read back; a direct
+    /// index writes them all in key order in multi-row statements.
+    fn flush(&self) -> Result<Option<CandidateRows>> {
+        let mut roles = std::mem::take(&mut *self.pending.roles.borrow_mut());
+        // Rows the table's checks reject are skipped, as `OR IGNORE` skips them.
+        roles.retain(|(_, role)| {
+            matches!(
+                role.as_str(),
+                "production" | "test" | "doc" | "commit" | "report"
+            )
+        });
+        roles.sort();
+        roles.dedup();
+        let mut edges = std::mem::take(&mut *self.pending.edges.borrow_mut());
+        edges.retain(|edge| edge.confidence > 0.0 && edge.confidence <= 1.0);
+        edges.sort_by(|a, b| a.key().cmp(&b.key()));
+        edges.dedup_by(|later, first| later.key() == first.key());
+        let mut unresolved = std::mem::take(&mut *self.pending.unresolved.borrow_mut());
+        unresolved.sort_by(|a, b| a.key().cmp(&b.key()));
+        unresolved.dedup_by(|later, first| later.key() == first.key());
+        if self.staged.is_some() {
+            let changes: Vec<&PendingEdge> =
+                edges.iter().filter(|edge| edge.kind == "changes").collect();
+            insert_rows(
+                self.tx,
+                "INSERT OR IGNORE INTO edges(src,type,dst,evidence,confidence) VALUES",
+                5,
+                &changes,
+                |edge| edge_values(edge),
+            )?;
+            return Ok(Some(CandidateRows {
+                roles,
+                edges,
+                unresolved,
+                live: self.live.take(),
+            }));
+        }
+        insert_rows(
+            self.tx,
+            "INSERT OR IGNORE INTO node_roles(node_id,role) VALUES",
+            2,
+            &roles,
+            |(node, role)| [node as &dyn rusqlite::ToSql, role].into_iter(),
+        )?;
+        insert_rows(
+            self.tx,
+            "INSERT OR IGNORE INTO edges(src,type,dst,evidence,confidence) VALUES",
+            5,
+            &edges,
+            edge_values,
+        )?;
+        insert_rows(
+            self.tx,
+            "INSERT OR IGNORE INTO unresolved_links(owner,type,target,evidence,reason) VALUES",
+            5,
+            &unresolved,
+            |row| {
+                [
+                    &row.owner as &dyn rusqlite::ToSql,
+                    &row.kind,
+                    &row.target,
+                    &row.evidence,
+                    &row.reason,
+                ]
+                .into_iter()
+            },
+        )?;
+        Ok(None)
     }
 
     /// Match the independent FTS/embedding representation to its graph node.
@@ -328,107 +585,168 @@ pub fn index_with_progress(
     progress: &(dyn Fn(IndexStage, usize) + Sync),
     ready: impl FnOnce(&[Chunk]) -> Result<Vec<Change>>,
 ) -> Result<ChunkLinks> {
+    let staged: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name='graph_sequence')",
+        [],
+        |row| row.get(0),
+    )?;
+    // A staged refresh leaves the live graph untouched until publication, so a reader on its
+    // own connection sees the same rows. Identity maps and the rows publication compares
+    // with are read there while the files parse.
+    let reader = || {
+        tx.path()
+            .filter(|path| staged && !path.is_empty())
+            .and_then(|path| crate::store::readable(Path::new(path)).ok())
+    };
+    let identities = reader().map(|conn| std::thread::spawn(move || Staging::load(&conn)));
+    let live = reader().map(|conn| std::thread::spawn(move || LiveRows::load(&conn)));
     let mut writer = Writer {
         tx,
         bindings: ChunkLinks::default(),
         declaration_order: std::cell::RefCell::default(),
-        staged: tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name='graph_sequence')",
-            [],
-            |row| row.get(0),
-        )?,
+        pending: Pending::default(),
+        live: std::cell::Cell::new(live),
+        staged: None,
     };
     let mut graph = Index::default();
     let files = &batch.files;
-    let started = Instant::now();
-    let parsed = std::sync::atomic::AtomicUsize::new(0);
-    let prepared: Vec<_> = files
-        .par_iter()
+    let primary: Vec<bool> = files
+        .iter()
         .map(|file| {
-            let analysis = analyze(file, languages);
-            let done = parsed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            progress(IndexStage::Parse, done);
-            analysis
+            batch
+                .revisions
+                .get(&file.repo)
+                .and_then(|revs| revs.first())
+                == Some(&file.rev)
         })
-        .collect::<Result<_>>()?;
-    writer
-        .bindings
-        .1
-        .push(("language_parse", started.elapsed().as_secs_f64()));
-    let started = Instant::now();
-    for (i, (file, (plugin, language, facts, extras))) in files.iter().zip(prepared).enumerate() {
-        let primary = batch
-            .revisions
-            .get(&file.repo)
-            .and_then(|revs| revs.first())
-            == Some(&file.rev);
-        graph.paths.insert((&file.repo, &file.rev, &file.path), i);
-        if primary {
-            graph.primary.insert((&file.repo, &file.path), i);
-            graph
-                .unique_paths
-                .entry(&file.path)
-                .and_modify(|f| *f = None)
-                .or_insert(Some(i));
+        .collect();
+    std::thread::scope(|scope| {
+        let started = Instant::now();
+        let parsed = std::sync::atomic::AtomicUsize::new(0);
+        let prepared: Vec<_> = files
+            .par_iter()
+            .map(|file| {
+                let analysis = analyze(file, languages);
+                let done = parsed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                progress(IndexStage::Parse, done);
+                analysis
+            })
+            .collect::<Result<_>>()?;
+        writer
+            .bindings
+            .1
+            .push(("language_parse", started.elapsed().as_secs_f64()));
+        if staged {
+            writer.staged = Some(match identities.map(std::thread::JoinHandle::join) {
+                Some(Ok(Ok(staging))) => staging,
+                // The background read is an optimization; read on the writer instead.
+                _ => Staging::load(tx)?,
+            });
         }
-        graph
-            .directories
-            .entry((
-                &file.repo,
-                Path::new(&file.path).parent().unwrap_or(Path::new("")),
-            ))
-            .or_default()
-            .push(i);
-        graph.files.push(File {
-            file,
-            plugin,
-            language,
-            facts,
-            extras,
-            primary,
-            node: 0,
-            symbols: Vec::new(),
+        // Protocol extraction reads only the files, so it runs while the parsed files are
+        // declared and linked, which mostly waits on single-threaded SQLite writes.
+        let observing = scope.spawn(|| {
+            let started = Instant::now();
+            let observed = contracts::observe(files, &primary, protocols);
+            (observed, started.elapsed().as_secs_f64())
         });
-    }
+        let started = Instant::now();
+        for (i, (file, (plugin, language, facts, extras))) in files.iter().zip(prepared).enumerate()
+        {
+            let primary = primary[i];
+            graph.paths.insert((&file.repo, &file.rev, &file.path), i);
+            if primary {
+                graph.primary.insert((&file.repo, &file.path), i);
+                graph
+                    .unique_paths
+                    .entry(&file.path)
+                    .and_modify(|f| *f = None)
+                    .or_insert(Some(i));
+            }
+            graph
+                .directories
+                .entry((
+                    &file.repo,
+                    Path::new(&file.path).parent().unwrap_or(Path::new("")),
+                ))
+                .or_default()
+                .push(i);
+            graph.files.push(File {
+                file,
+                plugin,
+                language,
+                facts,
+                extras,
+                primary,
+                node: 0,
+                symbols: Vec::new(),
+            });
+        }
 
-    for i in 0..graph.files.len() {
-        graph.declare_file(i, &mut writer, &mut batch.chunks)?;
-        progress(IndexStage::Declare, i + 1);
-    }
-    graph.bind_prose(&mut writer, &batch.chunks)?;
-    writer
-        .bindings
-        .1
-        .push(("declare", started.elapsed().as_secs_f64()));
-    let changes = ready(&batch.chunks)?;
-    let started = Instant::now();
-    graph.links(&writer, redactor)?;
-    writer
-        .bindings
-        .1
-        .push(("syntax_links", started.elapsed().as_secs_f64()));
-    let started = Instant::now();
-    graph.mentions(&writer, &batch.chunks)?;
-    writer
-        .bindings
-        .1
-        .push(("mentions", started.elapsed().as_secs_f64()));
-    let started = Instant::now();
-    if !batch.changes.is_empty() {
-        graph.history(&writer, &batch.changes, languages)?;
-    }
-    graph.history(&writer, &changes, languages)?;
-    writer
-        .bindings
-        .1
-        .push(("history_graph", started.elapsed().as_secs_f64()));
-    let started = Instant::now();
-    graph.contracts(&writer, protocols, redactor)?;
-    writer
-        .bindings
-        .1
-        .push(("protocols", started.elapsed().as_secs_f64()));
-    Ok(writer.bindings)
+        for i in 0..graph.files.len() {
+            graph.declare_file(i, &mut writer, &mut batch.chunks)?;
+            progress(IndexStage::Declare, i + 1);
+        }
+        graph.bind_prose(&mut writer, &batch.chunks)?;
+        writer
+            .bindings
+            .1
+            .push(("declare", started.elapsed().as_secs_f64()));
+        let changes = ready(&batch.chunks)?;
+        let graph = &graph;
+        let completed = std::thread::scope(|inner| -> Result<_> {
+            // Protocol endpoints need only the finished declarations, so they are completed
+            // while the links and history are written.
+            let completing = inner.spawn(|| {
+                let (observed, extract_seconds) = observing.join().ok()?;
+                let started = Instant::now();
+                let endpoints = graph.protocol_endpoints(protocols, observed);
+                Some((endpoints, extract_seconds, started.elapsed().as_secs_f64()))
+            });
+            let started = Instant::now();
+            graph.links(&writer, redactor)?;
+            writer
+                .bindings
+                .1
+                .push(("syntax_links", started.elapsed().as_secs_f64()));
+            let started = Instant::now();
+            graph.mentions(&writer, &batch.chunks)?;
+            writer
+                .bindings
+                .1
+                .push(("mentions", started.elapsed().as_secs_f64()));
+            let started = Instant::now();
+            if !batch.changes.is_empty() {
+                graph.history(&writer, &batch.changes, languages)?;
+            }
+            graph.history(&writer, &changes, languages)?;
+            writer
+                .bindings
+                .1
+                .push(("history_graph", started.elapsed().as_secs_f64()));
+            Ok(completing.join().ok().flatten())
+        })?;
+        let (endpoints, extract_seconds, bind_seconds) =
+            completed.ok_or_else(|| anyhow::anyhow!("protocol detection panicked"))?;
+        writer
+            .bindings
+            .1
+            .push(("protocol_extract", extract_seconds));
+        writer.bindings.1.push(("protocol_bind", bind_seconds));
+        let started = Instant::now();
+        graph.contracts(&writer, redactor, endpoints)?;
+        writer
+            .bindings
+            .1
+            .push(("protocols", started.elapsed().as_secs_f64()));
+        let started = Instant::now();
+        writer.bindings.2 = writer.flush()?;
+        writer
+            .bindings
+            .1
+            .push(("graph_rows", started.elapsed().as_secs_f64()));
+        Ok(writer.bindings)
+    })
 }
 
 type Analysis<'a> = (

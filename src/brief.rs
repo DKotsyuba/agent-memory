@@ -6,6 +6,7 @@
 //! hook never fails.
 
 use std::{
+    collections::BTreeMap,
     fs::{self, DirBuilder, OpenOptions},
     io::{self, IsTerminal, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -34,6 +35,8 @@ pub(crate) const DEFAULT: u32 = DEFAULT_BUDGET as u32;
 const HOOK_DEADLINE: Duration = Duration::from_millis(1800);
 /// Largest host JSON read from stdin.
 const INPUT_BYTES: u64 = 1024 * 1024;
+/// Largest session state file read; it holds one digest per workspace.
+const STATE_BYTES: u64 = 16 * 1024;
 /// Session state older than this is deleted.
 const STATE_DAYS: u64 = 7;
 /// Most state files inspected per prune.
@@ -69,13 +72,21 @@ pub(crate) enum HookCommand {
         #[arg(long, value_enum, default_value = "claude")]
         host: Host,
     },
+    /// Suggest `memory_search` once per session and workspace when a tool event shows a grep
+    /// of an indexed repository, and note such greps in the workspace's miss log. Reads the
+    /// hook JSON from stdin; never blocks the tool and never fails.
+    Search {
+        /// Host harness; both consume the same `additionalContext` envelope.
+        #[arg(long, value_enum, default_value = "claude")]
+        host: Host,
+    },
 }
 
 /// The caller's workspace selection, owned so a hook worker thread can hold it.
 #[derive(Clone)]
 pub(crate) struct Select {
-    root: Option<PathBuf>,
-    index_dir: Option<PathBuf>,
+    pub(crate) root: Option<PathBuf>,
+    pub(crate) index_dir: Option<PathBuf>,
     pub(crate) workspace: Option<String>,
     pub(crate) service_config: Option<PathBuf>,
 }
@@ -165,19 +176,55 @@ pub(crate) fn cli(
     Ok(())
 }
 
-/// What the host sends on stdin; prompt text is never read.
+/// What the host sends on stdin; prompt text and tool results are never read.
 #[derive(Default, Deserialize)]
-struct Input {
-    cwd: Option<String>,
-    session_id: Option<String>,
-    hook_event_name: Option<String>,
+pub(crate) struct Input {
+    pub(crate) cwd: Option<String>,
+    pub(crate) session_id: Option<String>,
+    pub(crate) hook_event_name: Option<String>,
+    pub(crate) tool_name: Option<String>,
+    pub(crate) tool_input: Option<serde_json::Value>,
 }
+
+/// Read the hook JSON from stdin when it is piped; anything else is an empty input.
+pub(crate) fn read_input() -> Input {
+    let mut bytes = Vec::new();
+    let stdin = io::stdin();
+    if !stdin.is_terminal() {
+        let _ = stdin.lock().take(INPUT_BYTES).read_to_end(&mut bytes);
+    }
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+/// The directory of the event, or `None` when it cannot be determined.
+pub(crate) fn input_cwd(input: &Input, select: &Select) -> Option<PathBuf> {
+    let cwd = match input.cwd.as_deref().filter(|cwd| !cwd.is_empty()) {
+        Some(cwd) => PathBuf::from(cwd),
+        None => select
+            .root
+            .clone()
+            .map_or_else(std::env::current_dir, Ok)
+            .ok()?,
+    };
+    cwd.canonicalize().ok()
+}
+
+/// The state file of a session that carries a usable id.
+pub(crate) fn input_session(host: Host, input: &Input) -> Option<PathBuf> {
+    input
+        .session_id
+        .as_deref()
+        .and_then(|id| session_file(host, id))
+}
+
+/// Counts digests last printed in one session, keyed by workspace name.
+type Shown = BTreeMap<String, String>;
 
 /// One context block ready for the host, and the state to record once it is printed.
 struct Delivery {
     event: &'static str,
     text: String,
-    record: Option<(PathBuf, String)>,
+    record: Option<(PathBuf, Shown)>,
 }
 
 /// `agent-memory hook context`: always exits successfully, printing at most one envelope.
@@ -201,33 +248,17 @@ pub(crate) fn hook(cli: &Cli, host: Host) {
     if writeln!(stdout, "{envelope}")
         .and_then(|()| stdout.flush())
         .is_ok()
-        && let Some((path, digest)) = delivery.record
+        && let Some((path, shown)) = delivery.record
     {
-        let _ = remember(&path, &digest);
+        let _ = remember(&path, &shown);
     }
 }
 
 /// Decide what the hook event needs, on the worker thread.
 fn deliver(select: &Select, host: Host) -> Option<Delivery> {
-    let mut bytes = Vec::new();
-    let stdin = io::stdin();
-    if !stdin.is_terminal() {
-        let _ = stdin.lock().take(INPUT_BYTES).read_to_end(&mut bytes);
-    }
-    let input: Input = serde_json::from_slice(&bytes).unwrap_or_default();
-    let cwd = input
-        .cwd
-        .filter(|cwd| !cwd.is_empty())
-        .map(PathBuf::from)
-        .map_or_else(
-            || select.root.clone().map_or_else(std::env::current_dir, Ok),
-            Ok,
-        )
-        .ok()?;
-    let session = input
-        .session_id
-        .as_deref()
-        .and_then(|id| session_file(host, id));
+    let input = read_input();
+    let cwd = input_cwd(&input, select)?;
+    let session = input_session(host, &input);
     match input.hook_event_name.as_deref() {
         Some("SessionStart") => {
             // The context was just reset, so the counts line is due again at the next prompt.
@@ -235,10 +266,12 @@ fn deliver(select: &Select, host: Host) -> Option<Delivery> {
                 let _ = fs::remove_file(path);
             }
             let page = fetch(select, &cwd, &BriefArgs::default()).ok()??;
+            // An overview is made of the counts lines themselves: they were just shown.
+            let shown = overview_shown(&page).unwrap_or_default();
             (!page.text.is_empty()).then_some(Delivery {
                 event: "SessionStart",
                 text: page.text,
-                record: None,
+                record: session.map(|path| (path, shown)),
             })
         }
         None | Some("UserPromptSubmit") => {
@@ -247,27 +280,45 @@ fn deliver(select: &Select, host: Host) -> Option<Delivery> {
                 counts: Some(true),
             };
             let page = fetch(select, &cwd, &args).ok()??;
-            let digest = page.data.as_ref()?.get("digest")?.as_str()?.to_owned();
             if page.text.is_empty() {
                 return None;
             }
-            if let Some(path) = &session
-                && last_shown(path).as_deref() == Some(digest.as_str())
-            {
-                return None;
-            }
+            let shown = session.as_deref().map(last_shown).unwrap_or_default();
+            let (text, state) = changed(&page, &shown)?;
             Some(Delivery {
                 event: "UserPromptSubmit",
-                text: page.text,
-                record: session.map(|path| (path, digest)),
+                text,
+                record: session.map(|path| (path, state)),
             })
         }
         Some(_) => None,
     }
 }
 
+/// The per-workspace digests of an overview page; `None` for any other page.
+pub(crate) fn overview_shown(page: &Page) -> Option<Shown> {
+    let data = page.data.as_ref()?;
+    if !data
+        .get("overview")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    data.get("workspaces")?
+        .as_array()?
+        .iter()
+        .map(|entry| {
+            Some((
+                entry.get("workspace")?.as_str()?.to_owned(),
+                entry.get("digest")?.as_str()?.to_owned(),
+            ))
+        })
+        .collect()
+}
+
 /// `$XDG_STATE_HOME` or `~/.local/state`, then `agent-memory/hooks`.
-fn state_dir() -> Option<PathBuf> {
+pub(crate) fn state_dir() -> Option<PathBuf> {
     let absolute = |name: &str| {
         std::env::var_os(name)
             .map(PathBuf::from)
@@ -279,17 +330,18 @@ fn state_dir() -> Option<PathBuf> {
 }
 
 /// The state file of a session.
-fn session_file(host: Host, id: &str) -> Option<PathBuf> {
+pub(crate) fn session_file(host: Host, id: &str) -> Option<PathBuf> {
     Some(state_dir()?.join(session_name(host, id)?))
 }
 
 /// The state file name of a session. A plain identifier is the name itself; anything else is
 /// hashed so a host-supplied id can never leave the directory.
-fn session_name(host: Host, id: &str) -> Option<String> {
+pub(crate) fn session_name(host: Host, id: &str) -> Option<String> {
     if id.trim().is_empty() || id.len() > 1024 {
         return None;
     }
     let plain = id.len() <= 128
+        && id != crate::nudge::MISSES
         && !id.starts_with('.')
         && id
             .bytes()
@@ -302,23 +354,65 @@ fn session_name(host: Host, id: &str) -> Option<String> {
     Some(format!("h-{}", &hex[..32]))
 }
 
-/// The counts digest last shown in the session.
-fn last_shown(path: &Path) -> Option<String> {
-    let mut file = OpenOptions::new()
+/// The counts text to print for this prompt, and the state to remember. A workspace line is
+/// included only when its digest differs from the last line printed for that workspace in
+/// the session, so a move between an overview and one of its workspaces does not repeat an
+/// unchanged line. `None` when every line is unchanged.
+fn changed(page: &Page, shown: &Shown) -> Option<(String, Shown)> {
+    let data = page.data.as_ref()?;
+    let mut state = shown.clone();
+    if overview_shown(page).is_some() {
+        let mut text = String::new();
+        for entry in data["workspaces"].as_array()? {
+            let workspace = entry["workspace"].as_str()?;
+            let digest = entry["digest"].as_str()?;
+            if shown.get(workspace).map(String::as_str) != Some(digest) {
+                text.push_str(entry["text"].as_str()?);
+            }
+            state.insert(workspace.to_owned(), digest.to_owned());
+        }
+        if text.is_empty() {
+            return None;
+        }
+        text.push_str("More: memory_brief(workspace=<name>)\n");
+        Some((text, state))
+    } else {
+        let workspace = data.get("workspace")?.as_str()?;
+        let digest = data.get("digest")?.as_str()?;
+        if shown.get(workspace).map(String::as_str) == Some(digest) {
+            return None;
+        }
+        state.insert(workspace.to_owned(), digest.to_owned());
+        Some((page.text.clone(), state))
+    }
+}
+
+/// The counts digests last shown in the session.
+fn last_shown(path: &Path) -> Shown {
+    let Some(mut file) = OpenOptions::new()
         .read(true)
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(path)
-        .ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
+        .ok()
+    else {
+        return Shown::new();
+    };
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Shown::new();
     }
     let mut text = String::new();
-    (&mut file).take(64).read_to_string(&mut text).ok()?;
-    Some(text.trim().to_owned())
+    if (&mut file)
+        .take(STATE_BYTES)
+        .read_to_string(&mut text)
+        .is_err()
+    {
+        return Shown::new();
+    }
+    serde_json::from_str(&text).unwrap_or_default()
 }
 
-/// Record the shown digest in a private file and prune sessions older than a week.
-fn remember(path: &Path, digest: &str) -> io::Result<()> {
+/// Record the shown digests in a private file and prune sessions older than a week.
+fn remember(path: &Path, shown: &Shown) -> io::Result<()> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     let meta = fs::symlink_metadata(dir)?;
@@ -329,7 +423,16 @@ fn remember(path: &Path, digest: &str) -> io::Result<()> {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     prune(dir);
-    let mut file = OpenOptions::new()
+    let mut file = private_file(path)?;
+    file.write_all(&serde_json::to_vec(shown)?)
+}
+
+/// Create (or truncate) a private state file for writing, refusing a shared or foreign state
+/// directory and a symlink in place of the file.
+pub(crate) fn private_file(path: &Path) -> io::Result<fs::File> {
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    private_dir(dir)?;
+    let file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
@@ -339,16 +442,35 @@ fn remember(path: &Path, digest: &str) -> io::Result<()> {
     if !file.metadata()?.is_file() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    file.write_all(digest.as_bytes())
+    Ok(file)
 }
 
-/// Delete regular state files not changed for [`STATE_DAYS`] days.
+/// Make sure the private state directory exists and belongs to this user alone, and prune it.
+/// A shared or foreign directory is refused.
+pub(crate) fn private_dir(dir: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o077 != 0
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    prune(dir);
+    Ok(())
+}
+
+/// Delete regular state files not changed for [`STATE_DAYS`] days, except the miss log,
+/// which a pruning hook never rewrites and which keeps its own bound.
 fn prune(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     let limit = Duration::from_secs(STATE_DAYS * 86_400);
     for entry in entries.flatten().take(PRUNE_ENTRIES) {
+        if entry.file_name() == crate::nudge::MISSES {
+            continue;
+        }
         let old = entry
             .metadata()
             .ok()
@@ -388,29 +510,42 @@ mod tests {
         assert_eq!(session_name(Host::Claude, &"x".repeat(2000)), None);
     }
 
+    fn shown(pairs: &[(&str, &str)]) -> Shown {
+        pairs
+            .iter()
+            .map(|(workspace, digest)| ((*workspace).to_owned(), (*digest).to_owned()))
+            .collect()
+    }
+
     #[test]
-    fn remembered_digest_is_private_and_old_sessions_are_pruned() -> io::Result<()> {
+    fn remembered_digests_are_private_and_old_sessions_are_pruned() -> io::Result<()> {
         let base = tempfile::tempdir()?;
         let dir = base.path().join("agent-memory/hooks");
         let current = dir.join("current");
-        remember(&current, "0123456789abcdef")?;
-        assert_eq!(last_shown(&current).as_deref(), Some("0123456789abcdef"));
+        remember(&current, &shown(&[("atlas", "0123456789abcdef")]))?;
+        assert_eq!(
+            last_shown(&current),
+            shown(&[("atlas", "0123456789abcdef")])
+        );
         assert_eq!(fs::metadata(&current)?.mode() & 0o777, 0o600);
         assert_eq!(fs::metadata(&dir)?.mode() & 0o777, 0o700);
         // An old session goes at the next write; a recent one stays.
         let old = dir.join("old");
-        remember(&old, "aaaaaaaaaaaaaaaa")?;
+        remember(&old, &shown(&[("atlas", "aaaaaaaaaaaaaaaa")]))?;
         let aged = SystemTime::now() - Duration::from_secs(8 * 86_400);
         fs::File::options()
             .write(true)
             .open(&old)?
             .set_modified(aged)?;
-        remember(&current, "bbbbbbbbbbbbbbbb")?;
+        remember(&current, &shown(&[("atlas", "bbbbbbbbbbbbbbbb")]))?;
         assert!(!old.exists() && current.exists());
-        assert_eq!(last_shown(&current).as_deref(), Some("bbbbbbbbbbbbbbbb"));
+        assert_eq!(
+            last_shown(&current),
+            shown(&[("atlas", "bbbbbbbbbbbbbbbb")])
+        );
         // A shared directory is refused.
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755))?;
-        assert!(remember(&current, "cccccccccccccccc").is_err());
+        assert!(remember(&current, &shown(&[("atlas", "cccccccccccccccc")])).is_err());
         Ok(())
     }
 
@@ -423,9 +558,117 @@ mod tests {
         fs::create_dir_all(&dir)?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         std::os::unix::fs::symlink(&target, dir.join("s"))?;
-        assert!(remember(&dir.join("s"), "dddddddddddddddd").is_err());
+        assert!(remember(&dir.join("s"), &shown(&[("atlas", "dddddddddddddddd")])).is_err());
         assert_eq!(fs::read_to_string(&target)?, "keep");
-        assert_eq!(last_shown(&dir.join("s")), None);
+        assert!(last_shown(&dir.join("s")).is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn a_legacy_plain_digest_state_file_reads_as_unshown() -> io::Result<()> {
+        let base = tempfile::tempdir()?;
+        let dir = base.path().join("agent-memory/hooks");
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        fs::write(dir.join("s"), "0123456789abcdef")?;
+        assert!(last_shown(&dir.join("s")).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn changed_lines_track_each_workspace_of_an_overview() -> io::Result<()> {
+        let entry = |workspace: &str, digest: &str, text: &str| serde_json::json!({"workspace": workspace, "digest": digest, "text": text});
+        let overview = Page {
+            text: String::new(),
+            cursor: None,
+            data: Some(serde_json::json!({
+                "overview": true,
+                "digest": "combined",
+                "workspaces": [
+                    entry("atlas", "a1", "Memory \u{b7} atlas: tasks\n"),
+                    entry("zephyr", "z1", "Memory \u{b7} zephyr: tasks\n"),
+                ],
+            })),
+        };
+        // Nothing shown yet: both lines and the hint.
+        let Some((text, state)) = changed(&overview, &Shown::new()) else {
+            return Err(io::Error::other("all lines changed"));
+        };
+        assert_eq!(
+            text,
+            "Memory \u{b7} atlas: tasks\nMemory \u{b7} zephyr: tasks\nMore: memory_brief(workspace=<name>)\n"
+        );
+        assert_eq!(state, shown(&[("atlas", "a1"), ("zephyr", "z1")]));
+        // Nothing changed: nothing is printed.
+        assert_eq!(changed(&overview, &state), None);
+        // One workspace changed: only its line, but both digests stay current.
+        let mut stale = state.clone();
+        stale.insert("atlas".to_owned(), "a0".to_owned());
+        let Some((text, state)) = changed(&overview, &stale) else {
+            return Err(io::Error::other("atlas changed"));
+        };
+        assert_eq!(
+            text,
+            "Memory \u{b7} atlas: tasks\nMore: memory_brief(workspace=<name>)\n"
+        );
+        assert_eq!(state, shown(&[("atlas", "a1"), ("zephyr", "z1")]));
+        // A workspace page is compared by its own name, so an unchanged workspace line is not
+        // repeated after an overview.
+        let single = Page {
+            text: "Memory \u{b7} atlas: tasks\n".to_owned(),
+            cursor: None,
+            data: Some(serde_json::json!({"workspace": "atlas", "digest": "a1"})),
+        };
+        assert_eq!(changed(&single, &state), None);
+        let mut other = state.clone();
+        other.remove("atlas");
+        let Some((text, state)) = changed(&single, &other) else {
+            return Err(io::Error::other("atlas not shown yet"));
+        };
+        assert_eq!(text, single.text);
+        assert_eq!(state, shown(&[("atlas", "a1"), ("zephyr", "z1")]));
+        Ok(())
+    }
+
+    #[test]
+    fn changed_lines_require_page_data() {
+        let page = Page {
+            text: "text".to_owned(),
+            cursor: None,
+            data: None,
+        };
+        assert_eq!(changed(&page, &Shown::new()), None);
+    }
+
+    /// note-85: an overview shown at `SessionStart` counts as shown, so the next prompt in
+    /// one of its workspaces does not repeat an unchanged line.
+    #[test]
+    fn an_overview_is_shown_once_per_session_across_event_kinds() {
+        let entry = |workspace: &str, digest: &str, text: &str| serde_json::json!({"workspace": workspace, "digest": digest, "text": text});
+        let overview = Page {
+            text: "Memory \u{b7} atlas: tasks\n".to_owned(),
+            cursor: None,
+            data: Some(serde_json::json!({
+                "overview": true,
+                "workspaces": [entry("atlas", "a1", "Memory \u{b7} atlas: tasks\n")],
+            })),
+        };
+        let single = Page {
+            text: "Memory \u{b7} atlas: tasks\n".to_owned(),
+            cursor: None,
+            data: Some(serde_json::json!({"workspace": "atlas", "digest": "a1"})),
+        };
+        // What SessionStart delivers records every digest of the overview.
+        let shown = overview_shown(&overview).unwrap_or_default();
+        assert_eq!(
+            shown,
+            super::tests::shown(&[("atlas", "a1")])
+                .into_iter()
+                .collect::<Shown>()
+        );
+        assert_eq!(changed(&single, &shown), None, "the line was just shown");
+        assert_eq!(changed(&overview, &shown), None);
+        // A full brief of one workspace records nothing: it carries no counts line.
+        assert_eq!(overview_shown(&single), None);
     }
 }

@@ -237,33 +237,51 @@ pub fn import_vectors(
     Ok(())
 }
 
-/// Fan one verified vector out to staged chunks with an identical embedding input.
-pub fn copy_duplicates(tx: &Transaction<'_>, model_id: &str) -> Result<usize> {
+/// Fan one verified vector out to the `targets` staged without one whose embedding input is
+/// identical. The vector comes from the lowest live chunk ID with that input, and chunks that
+/// already hold a vector keep it.
+pub fn copy_duplicates(tx: &Transaction<'_>, model_id: &str, targets: &[i64]) -> Result<usize> {
+    tx.execute_batch("CREATE TEMP TABLE duplicate_targets(id INTEGER PRIMARY KEY);")?;
+    {
+        let mut insert = tx.prepare_cached("INSERT OR IGNORE INTO duplicate_targets VALUES(?)")?;
+        for id in targets {
+            insert.execute([id])?;
+        }
+    }
     let copied = tx.execute(
-        "WITH representatives AS MATERIALIZED(
-           SELECT c.input_digest,min(c.id) AS id
-           FROM live_chunks live JOIN chunks c ON c.id=live.id
-           JOIN embeddings e ON e.chunk_id=c.id AND e.model_id=?1
-           GROUP BY c.input_digest
-         )
-         INSERT OR IGNORE INTO embeddings(chunk_id,model_id,dimensions,vector)
-           SELECT c.id,e.model_id,e.dimensions,e.vector FROM representatives r
-           JOIN chunks c ON c.input_digest=r.input_digest JOIN live_chunks live ON live.id=c.id
-           JOIN embeddings e ON e.chunk_id=r.id AND e.model_id=?1 WHERE c.id<>r.id",
+        "INSERT OR IGNORE INTO embeddings(chunk_id,model_id,dimensions,vector)
+         SELECT target.id,e.model_id,e.dimensions,e.vector
+         FROM duplicate_targets target JOIN chunks c ON c.id=target.id
+         JOIN embeddings e ON e.model_id=?1 AND e.chunk_id=(
+           SELECT min(r.id) FROM chunks r JOIN live_chunks live ON live.id=r.id
+           JOIN embeddings re ON re.chunk_id=r.id AND re.model_id=?1
+           WHERE r.input_digest=c.input_digest)
+         WHERE e.chunk_id<>target.id",
         [model_id],
     )?;
+    tx.execute_batch("DROP TABLE duplicate_targets;")?;
     Ok(copied)
 }
 
-/// Prune obsolete refs and unverified models before commit.
-pub fn finish(tx: &Transaction<'_>, model_id: Option<&str>) -> Result<crate::graph::GraphDelta> {
-    let delta = crate::graph::publication::publish(tx)?;
+/// Publish the candidate graph and prune obsolete refs and unverified models before commit.
+/// `links` carries the candidate rows the indexer kept in memory.
+pub fn finish(
+    tx: &Transaction<'_>,
+    model_id: Option<&str>,
+    links: &mut crate::graph::ChunkLinks,
+) -> Result<crate::graph::GraphDelta> {
+    let delta = crate::graph::publication::publish(tx, links.take_rows())?;
+    // Both deletes find their rows through narrow indexes instead of scanning wide rows.
     tx.execute(
-        "DELETE FROM chunks WHERE id NOT IN(SELECT id FROM live_chunks)",
+        "DELETE FROM chunks WHERE id IN(
+           SELECT c.id FROM chunks c WHERE c.id NOT IN(SELECT id FROM live_chunks))",
         [],
     )?;
     if let Some(model) = model_id {
-        tx.execute("DELETE FROM embeddings WHERE model_id<>?", [model])?;
+        tx.execute(
+            "DELETE FROM embeddings WHERE model_id<?1 OR model_id>?1",
+            [model],
+        )?;
     } else {
         tx.execute("DELETE FROM embeddings", [])?;
     }
@@ -318,7 +336,7 @@ mod tests {
         let (ids, missing, reused) = stage(&tx, &chunk("aaaaaaa"), Some("test-model"))?;
         assert_eq!((missing, reused), (vec![0], 0));
         write_vectors(&tx, "test-model", ids.iter().copied(), &[vec![1.0, 2.0]])?;
-        finish(&tx, Some("test-model"))?;
+        finish(&tx, Some("test-model"), &mut Default::default())?;
         tx.commit()?;
         let tx = begin(&mut conn)?;
         prepare_vectors(&tx, "test-model")?;
@@ -326,10 +344,45 @@ mod tests {
         assert_eq!(ids, after);
         assert!(missing.is_empty());
         assert_eq!(reused, 1);
-        finish(&tx, Some("test-model"))?;
+        finish(&tx, Some("test-model"), &mut Default::default())?;
         assert_eq!(store::lexical(&tx, "original", 5)?, after);
         assert!(store::by_ref(&tx, "repo@aaaaaaa:src/lib.rs:1-1")?.is_none());
         tx.commit()?;
+        Ok(())
+    }
+
+    /// A vector is copied only to the named targets that share an embedded input, from the
+    /// lowest live chunk holding one.
+    #[test]
+    fn duplicate_vectors_reach_only_targets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut conn = store::writable(&dir.path().join("duplicates.sqlite"))?;
+        let rows: Vec<_> = ["a.rs", "b.rs", "c.rs"]
+            .into_iter()
+            .flat_map(|path| {
+                chunks(
+                    Origin::GitFile {
+                        repo: "repo",
+                        rev: "aaaaaaa",
+                        path,
+                        kind: FileKind::Code,
+                    },
+                    None,
+                    "same title",
+                    "pub fn same() {}",
+                )
+            })
+            .collect();
+        let tx = begin(&mut conn)?;
+        let (ids, missing, _) = stage(&tx, &rows, Some("test-model"))?;
+        assert_eq!(missing.len(), 3);
+        write_vectors(&tx, "test-model", [ids[0]].into_iter(), &[vec![1.0, 2.0]])?;
+        assert_eq!(copy_duplicates(&tx, "test-model", &[ids[1]])?, 1);
+        let vectors: Vec<i64> = tx
+            .prepare("SELECT chunk_id FROM embeddings ORDER BY chunk_id")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(vectors, vec![ids[0], ids[1]]);
         Ok(())
     }
 }

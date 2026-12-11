@@ -136,6 +136,9 @@ pub fn render(snap: &Snapshot, seq: i64) -> Projection {
         };
         body.push_str(&format!("{name}: {text}\n"));
     }
+    if let Some(external_id) = &snap.external_id {
+        body.push_str(&format!("external_id: {external_id}\n"));
+    }
     if !snap.labels.is_empty() {
         body.push_str(&format!("labels: {}\n", snap.labels.join(", ")));
     }

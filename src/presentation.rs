@@ -228,8 +228,12 @@ pub(crate) fn show_navigation(
 const ANSWER_BYTES: usize = 4400;
 /// Leading seeds whose source windows compete for evidence slots.
 const EVIDENCE_CANDIDATES: usize = 8;
-/// Distinct refs given numbered source lines on one page.
-const EVIDENCE_REFS: usize = 5;
+/// Distinct refs given numbered source lines on one page, beyond reserved facet seeds that
+/// leave room for one more. Three longer windows showed more gold lines in fewer bytes than
+/// five shorter ones on the development set.
+const EVIDENCE_REFS: usize = 3;
+/// Most bytes the numbered windows of one page share.
+const WINDOW_BYTES: usize = 2400;
 /// Referenced constant and callee definitions attached to one page.
 const DEFINITIONS: usize = 3;
 
@@ -248,8 +252,6 @@ pub(crate) type SourceLoader<'a> = dyn FnMut(&[String]) -> Result<Vec<Option<Evi
 
 /// One seed listed on the answer page.
 struct Seed<'a> {
-    /// Position in the query result hits.
-    hit: usize,
     /// Copyable ref frozen to the indexed revision.
     reference: String,
     row: &'a agent_memory_core::search::RankedHit,
@@ -313,7 +315,7 @@ pub(crate) fn evidence_search(
         + 300
         + query.len().min(300)
         + 4 * 72;
-    let mut room = ANSWER_BYTES.saturating_sub(fixed).clamp(900, 3400);
+    let mut room = ANSWER_BYTES.saturating_sub(fixed).clamp(900, WINDOW_BYTES);
 
     let mut shown: Vec<Shown> = Vec::new();
     for (k, &source) in order.iter().enumerate() {
@@ -402,7 +404,6 @@ pub(crate) fn evidence_search(
     footer(
         &mut out,
         &FooterInputs {
-            result,
             seeds: &seeds,
             shown: &shown,
             sources: &sources,
@@ -429,7 +430,6 @@ fn list_seeds<'a>(result: &'a QueryResult, labels: &Labels) -> Vec<Seed<'a>> {
         .filter_map(|(hit, row)| {
             let reference = labels.canonical(&row.hit.reference);
             agent_memory_core::reference::openable(&reference).then(|| Seed {
-                hit,
                 reference,
                 row,
                 facet: result.facets.iter().position(|seed| *seed == Some(hit)),
@@ -451,7 +451,8 @@ fn seed_query(seed: &Seed<'_>, facets: &[FacetView<'_>], query: &str) -> String 
 }
 
 /// Choose distinct sources for evidence: reserved facet seeds first, then substantive
-/// windows in rank order, then matched windows until three refs carry source lines.
+/// windows in rank order up to [`EVIDENCE_REFS`] (one more than the facet seeds), then
+/// matched windows until three refs carry source lines.
 fn evidence_order(
     seeds: &[Seed<'_>],
     owners: &[usize],
@@ -482,8 +483,9 @@ fn evidence_order(
             chosen.push(source);
         }
     }
+    let limit = EVIDENCE_REFS.max(chosen.len() + 1);
     for (source, found) in excerpts.iter().enumerate() {
-        if chosen.len() >= EVIDENCE_REFS {
+        if chosen.len() >= limit {
             break;
         }
         if found.first().is_some_and(|excerpt| excerpt.substantive) && distinct(&chosen, source) {
@@ -613,7 +615,19 @@ fn related_lines(
             )
         );
         let suggest = topical && behavioral && !test_path(&reference);
-        rows.push((format!("{} {reference}\n", row.edge), reference, suggest));
+        // Name a related declaration so the reader can tell which ref to open.
+        let name = (row.kind == "symbol")
+            .then(|| row.title.rsplit_once(" (")?.0.rsplit(' ').next())
+            .flatten()
+            .filter(|name| {
+                (1..=60).contains(&name.len())
+                    && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+            });
+        let line = match name {
+            Some(name) => format!("{} `{name}` {reference}\n", row.edge),
+            None => format!("{} {reference}\n", row.edge),
+        };
+        rows.push((line, reference, suggest));
     }
     rows.sort_by_key(|row| !row.2);
     rows.truncate(2);
@@ -1021,7 +1035,6 @@ fn bridge(
 
 /// Everything the footer needs to report shown and missing evidence.
 struct FooterInputs<'a> {
-    result: &'a QueryResult,
     seeds: &'a [Seed<'a>],
     shown: &'a [Shown],
     sources: &'a [EvidenceSource],
@@ -1082,20 +1095,34 @@ fn footer(out: &mut String, page: &FooterInputs<'_>) -> Result<()> {
         };
         writeln!(out, "Already shown: {}{definitions}.", parts.join("; "))?;
     }
+    // An excerpt cut short by the page budget points at the full range in one call.
+    let truncated = partial.iter().find_map(|&at| {
+        let seed = &page.seeds[at - 1];
+        FileRef::parse(&seed.reference)
+            .ok()
+            .and_then(|file| file.lines)
+            .map(|_| seed)
+    });
+    if let Some(seed) = truncated {
+        writeln!(
+            out,
+            "Nearby lines: memory_show {} full=true",
+            seed.reference
+        )?;
+    }
+    // A facet is answered when any substantive block on the page covers it, not only the
+    // block of the seed reserved for it.
     let weak: Vec<usize> = page
         .facets
         .iter()
         .enumerate()
-        .filter(|(at, facet)| {
-            let reserved = page.result.facets.get(*at).copied().flatten();
-            let item = reserved
-                .and_then(|hit| page.seeds.iter().position(|seed| seed.hit == hit))
-                .and_then(|seed| page.shown.iter().find(|item| item.seed == seed));
-            !item.is_some_and(|item| {
+        .filter(|(_, facet)| {
+            let terms = query_terms(facet.query);
+            !page.shown.iter().any(|item| {
                 let seed = &page.seeds[item.seed];
                 let located = format!("{}\n{}", seed.row.hit.title, item.text);
                 item.substantive
-                    && coverage(&located, &query_terms(facet.query)) >= 0.5
+                    && coverage(&located, &terms) >= 0.5
                     && facet.symbol.is_none_or(|symbol| located.contains(symbol))
             })
         })

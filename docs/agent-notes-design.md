@@ -189,13 +189,18 @@ vocabulary:
 
 | Category | Allowed link kinds |
 |---|---|
-| fact | `about` (code/file/symbol/path_glob), `source` (report/pool/commit), `see` (note) |
-| decision | `affects` (code/file/symbol/path_glob), `decided_in` (report/pool), `implemented_by` (commit), `see` (note) |
-| convention | `applies_to` (path_glob/file/symbol), `example` (code), `see` (note) |
-| gotcha | `triggered_by` (code/symbol), `fixed_by` (commit), `seen_in` (report), `see` (note) |
+| fact | `about` (code/file/symbol/path_glob), `source` (report/pool/commit/code/file), `see` (note/code/file) |
+| decision | `affects` (code/file/symbol/path_glob), `decided_in` (report/pool/code/file), `implemented_by` (commit), `see` (note/code/file) |
+| convention | `applies_to` (path_glob/file/symbol), `example` (code), `see` (note/code/file) |
+| gotcha | `triggered_by` (code/symbol), `fixed_by` (commit), `seen_in` (report), `see` (note/code/file) |
 | howto | `uses` (code/file), `verified_by` (report), `requires` (note) |
-| todo | `touches` (code/file/symbol), `from` (report/pool), `done_by` (commit), `see` (note) |
-| task | `touches` (code/file/symbol), `from` (report/pool), `done_by` (commit), `blocked_by` (note), `see` (note) |
+| todo | `touches` (code/file/symbol), `from` (report/pool/code/file), `done_by` (commit), `see` (note/code/file) |
+| task | `touches` (code/file/symbol), `from` (report/pool/code/file), `done_by` (commit), `blocked_by` (note), `see` (note/code/file) |
+
+0.8.11: record and related-reading kinds (`decided_in`, `source`, `from`, `see`) also accept
+repository files and spans, so a decision can link to its ADR or a report file. Those
+targets are anchored and checked on refresh exactly like code anchors (§7). The matrix is
+the `CATEGORIES` table in `notes/mod.rs`; tool descriptions and refusals are generated from it.
 
 Targets must resolve when the note is written. A code ref has to exist in the served snapshot, a
 symbol has to match `nodes.symbol_key`, and a report has to exist in the archive. Unresolved refs
@@ -392,6 +397,20 @@ label. Notes have no source lines, so the search page renders them as
 
 In code queries (`prefer_code`), production code keeps tier 0, so a note never displaces the code
 it describes. The note appears as related context instead, see §6.4.
+
+### 6.1.1 Status questions and archived documents (0.8.x)
+
+A **status question** carries an issue or merge request id (`!386`, `#123`, `AB-225`) or a status
+word (`status`, `progress`, `state`, `done`, `blocked`, `remaining`, "where are we") without
+naming code to find. Rationale questions are never status questions. For one, live `task`,
+`decision` and open `todo` notes get ×2.5, ×2.2 and ×1.6 and join tier 0, and Run/Pool report
+sections dated within 90 days of the newest indexed report get ×2.0 and join tier 0 too. Both
+therefore rank above documentation, which stays in tier 1. Unverified notes keep tier 4 and code
+keeps its tier. Every other question ranks as before.
+
+For every question, a documentation chunk whose path has an `archive`, `archives`, `archived` or
+`old` directory component gets ×0.6 and is held at tier 2 or below. Code under such a path is not
+affected.
 
 ### 6.3 Fresh lane
 
@@ -663,7 +682,25 @@ in the orchestrator and CLI. Undo buttons wait until Hub has an authenticated wr
   variants, so an older resident replies `invalid resident request`, which the MCP front end maps
   to "notes need a newer agent-memory resident".
 - **In-process fallback** (service UID with the resident down) is read-only: notes are readable
-  through the projection and writes fail with `unavailable`.
+  through the projection and writes fail with `notes_unavailable`. Since 0.8.11 every fallback
+  reply and the write refusal start with the reason (`Read-only fallback: no agent-memory
+  resident listens at <socket>; …`). The MCP falls back only when nothing listens on the socket
+  (or, for reads, when the resident answers with another socket protocol, named as such); a
+  reachable resident of another package version is still used, with the mismatch named.
+- **Version handshake (0.8.11)**: a request carries `client` (the package version) and each
+  result page carries `service` (the resident's). Both are optional fields where released
+  receivers ignore unknown fields; the `Response` envelope rejects unknown fields in released
+  clients and never changes. On a mismatch every MCP reply starts with `agent-memory MCP is
+  outdated (client X, service Y): restart the MCP server or the session` (or `agent-memory
+  service is outdated …` when the resident is older; a resident without `service` is older
+  than 0.8.11). An error reply has no page, so the MCP uses the last version it saw, or asks
+  once with `status`. A request without `client` comes from an MCP older than 0.8.11; the
+  resident starts its note write replies with the outdated line for it.
+- **`notes.sqlite` v3 (0.8.11)**: `notes.external_id TEXT` plus the partial unique index
+  `note_live_external(workspace, external_id COLLATE NOCASE)` over live notes. Version 1 and 2
+  stores migrate in place on the first writable open; a read-only open of an older store
+  first runs that migration (only the store owner opens it directly). Journal snapshots
+  written before v3 read with no `external_id`.
 - **Index lifecycle**: `unregister --delete-index` would delete `.agent-memory/notes.sqlite`. It now
   requires `--include-notes`, or else it keeps `notes.sqlite` and deletes the rest (phase 2).
 - **No export**: notes never leave memory (R8). There is no `notes export` and no Git sync.

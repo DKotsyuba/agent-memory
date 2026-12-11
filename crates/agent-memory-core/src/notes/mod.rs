@@ -165,8 +165,13 @@ impl Category {
 }
 
 const ABOUT: &[TargetType] = &[Code, File, Symbol, PathGlob];
-const RECORD: &[TargetType] = &[Report, Pool];
+/// Where something was decided or came from: an archived Run report or Pool record, or a
+/// repository document such as an ADR or a report file (`repo@rev:path[:A-B]`).
+const RECORD: &[TargetType] = &[Report, Pool, Code, File];
 const NOTE: &[TargetType] = &[Note];
+/// Related reading: another note or a repository file or span. File and span targets are
+/// anchored and checked for staleness like code anchors.
+const SEE: &[TargetType] = &[Note, Code, File];
 
 /// The category set. Adding a category is one entry here plus its `note_<name>` extension
 /// table in the schema migration.
@@ -176,8 +181,8 @@ pub const CATEGORIES: &[Category] = &[
         fields: &[text("source_hint", false)],
         links: &[
             ("about", ABOUT),
-            ("source", &[Report, Pool, Commit]),
-            ("see", NOTE),
+            ("source", &[Report, Pool, Commit, Code, File]),
+            ("see", SEE),
         ],
         rationale: 1.30,
     },
@@ -198,7 +203,7 @@ pub const CATEGORIES: &[Category] = &[
             ("affects", ABOUT),
             ("decided_in", RECORD),
             ("implemented_by", &[Commit]),
-            ("see", NOTE),
+            ("see", SEE),
         ],
         rationale: 1.65,
     },
@@ -208,7 +213,7 @@ pub const CATEGORIES: &[Category] = &[
         links: &[
             ("applies_to", &[PathGlob, File, Symbol]),
             ("example", &[Code]),
-            ("see", NOTE),
+            ("see", SEE),
         ],
         rationale: 1.65,
     },
@@ -224,7 +229,7 @@ pub const CATEGORIES: &[Category] = &[
             ("triggered_by", &[Code, Symbol]),
             ("fixed_by", &[Commit]),
             ("seen_in", &[Report]),
-            ("see", NOTE),
+            ("see", SEE),
         ],
         rationale: 1.30,
     },
@@ -250,7 +255,7 @@ pub const CATEGORIES: &[Category] = &[
             ("touches", &[Code, File, Symbol]),
             ("from", RECORD),
             ("done_by", &[Commit]),
-            ("see", NOTE),
+            ("see", SEE),
         ],
         rationale: 1.0,
     },
@@ -283,7 +288,7 @@ pub const CATEGORIES: &[Category] = &[
             ("from", RECORD),
             ("done_by", &[Commit]),
             ("blocked_by", NOTE),
-            ("see", NOTE),
+            ("see", SEE),
         ],
         rationale: 1.0,
     },
@@ -301,6 +306,89 @@ pub fn category_names() -> String {
         .map(|category| category.name)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The default size limits of a note, as one help phrase.
+pub fn limits_help() -> String {
+    let limits = Limits::default();
+    format!(
+        "title ≤{} chars, body ≤{} bytes, labels ≤{}, links ≤{}",
+        limits.title_max_chars, limits.body_max_bytes, limits.max_labels, limits.max_links
+    )
+}
+
+/// Accepted link target spellings of each target family, in [`TargetType`] order.
+const TARGET_SPELLING: [(&str, &str); 8] = [
+    ("code", "repo@rev:path:A-B"),
+    ("file", "repo@rev:path"),
+    ("symbol", "symbol:<key>"),
+    ("commit", "repo@<sha>"),
+    ("path_glob", "repo:<glob>"),
+    ("report", "ag-…"),
+    ("pool", "pool-…"),
+    ("note", "note-N"),
+];
+
+/// How to write each link target family: `code repo@rev:path:A-B · file repo@rev:path · …`.
+pub fn target_help() -> String {
+    TARGET_SPELLING
+        .iter()
+        .map(|(family, spelling)| format!("{family} {spelling}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn field_help(field: &FieldSpec) -> String {
+    match field.kind {
+        FieldKind::Text => field.name.to_owned(),
+        FieldKind::Choice(values) => match field.default {
+            Some(default) => format!(
+                "{name}={values} (default {default})",
+                name = field.name,
+                values = values.join("|")
+            ),
+            None => format!("{}={}", field.name, values.join("|")),
+        },
+        FieldKind::NoteRef(wanted) => {
+            format!("{name}=note-N of a {wanted} note", name = field.name)
+        }
+    }
+}
+
+/// The fields and link kinds every category accepts, derived from [`CATEGORIES`], as compact
+/// help for the note tools: `fact: source_hint; links about(code|file|…) source(…) see(note). …`.
+/// Target families are named as the writer stores them; [`target_help`] spells each out.
+pub fn shape_help() -> String {
+    CATEGORIES
+        .iter()
+        .map(|category| {
+            let fields = category
+                .fields
+                .iter()
+                .map(field_help)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let links = category
+                .links
+                .iter()
+                .map(|(kind, targets)| {
+                    let names: Vec<_> = targets.iter().map(|t| t.as_str()).collect();
+                    format!("{kind}({})", names.join("|"))
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "{name}: {fields}; links {links}.",
+                name = category.name,
+                fields = if fields.is_empty() {
+                    "no fields"
+                } else {
+                    &fields
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Lifecycle state of a note.

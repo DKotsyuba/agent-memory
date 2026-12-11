@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 const APPLICATION_ID: i32 = 0x414D_4E54; // AMNT
-const VERSION: i32 = 2;
+const VERSION: i32 = 3;
 
 /// The notes store that belongs to a workspace index.
 pub fn path_for(index: &Path) -> PathBuf {
@@ -46,6 +46,10 @@ pub fn open_writable(path: &Path) -> Result<Connection> {
 }
 
 /// Open an existing store read-only. Returns `None` when no note was ever written.
+///
+/// A store of an older schema version is first upgraded in place through a short writable
+/// open, because the readers select columns added by later versions (`external_id`, v3).
+/// Only the store owner reads it directly; other users go through the resident.
 pub fn open_readable(path: &Path) -> Result<Option<Connection>> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -53,22 +57,30 @@ pub fn open_readable(path: &Path) -> Result<Option<Connection>> {
         Ok(_) => {}
     }
     crate::store::private_file(path)?;
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    conn.busy_timeout(Duration::from_secs(5))?;
-    let identity: i32 = conn.pragma_query_value(None, "application_id", |row| row.get(0))?;
-    let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if identity == 0 && version == 0 {
-        // Created but not yet migrated by a concurrent writer.
-        return Ok(None);
+    let mut upgraded = false;
+    loop {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let identity: i32 = conn.pragma_query_value(None, "application_id", |row| row.get(0))?;
+        let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if identity == 0 && version == 0 {
+            // Created but not yet migrated by a concurrent writer.
+            return Ok(None);
+        }
+        ensure!(
+            identity == APPLICATION_ID && (1..=VERSION).contains(&version),
+            "notes store schema is unsupported (version {version})"
+        );
+        if version == VERSION || upgraded {
+            return Ok(Some(conn));
+        }
+        drop(conn);
+        drop(open_writable(path).context("upgrade the notes store schema")?);
+        upgraded = true;
     }
-    ensure!(
-        identity == APPLICATION_ID && (1..=VERSION).contains(&version),
-        "notes store schema is unsupported (version {version})"
-    );
-    Ok(Some(conn))
 }
 
 fn migrate(conn: &mut Connection) -> Result<()> {
@@ -82,11 +94,16 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             ensure!(objects == 0, "database belongs to another application");
             tx.execute_batch(include_str!("schema.sql"))?;
             tx.execute_batch(include_str!("v2.sql"))?;
+            tx.execute_batch(include_str!("v3.sql"))?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
-        (APPLICATION_ID, 1) => {
-            tx.execute_batch(include_str!("v2.sql"))?;
+        (APPLICATION_ID, version @ 1..VERSION) => {
+            // Each step is additive; existing rows keep their values (external_id is NULL).
+            if version < 2 {
+                tx.execute_batch(include_str!("v2.sql"))?;
+            }
+            tx.execute_batch(include_str!("v3.sql"))?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
         (APPLICATION_ID, VERSION) => {}

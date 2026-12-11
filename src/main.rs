@@ -3,11 +3,13 @@
 mod brief;
 mod build;
 mod config;
+mod duplicates;
 mod eval;
 mod follow;
 mod history_cache;
 mod human;
 mod notes;
+mod nudge;
 mod presentation;
 mod progress;
 mod registration;
@@ -25,6 +27,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
+use duplicates::Mode;
 use serde::Serialize;
 
 use agent_memory_core::{
@@ -316,6 +319,29 @@ enum Operation {
         #[arg(long)]
         counts: bool,
     },
+    /// Report duplicate code blocks across the files and repositories of the workspace:
+    /// identical once comments and whitespace are removed, ranked by duplicated lines, with
+    /// refs and a one-line hint. Changes nothing. Through the resident when the index is
+    /// private. `--json` prints every group with all of its refs.
+    Duplicates {
+        /// Minimum lines of one duplicated block.
+        #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u32).range(2..=200))]
+        min_lines: u32,
+        /// Only blocks that appear in two or more repositories.
+        #[arg(long)]
+        cross_repo: bool,
+        /// exact: lines equal once comments and whitespace are removed. renamed: also
+        /// identifiers and literals (names read as placeholders). near: functions that
+        /// differ in a few lines (at least `--similarity` alike), beside the exact blocks.
+        #[arg(long, value_enum, default_value_t = Mode::Exact)]
+        mode: Mode,
+        /// Near mode only: likeness of two blocks in percent, 50 through 100.
+        #[arg(long, default_value_t = 80, value_parser = clap::value_parser!(u32).range(50..=100))]
+        similarity: u32,
+        /// Continue from the cursor printed by an earlier page.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
     /// Host hook entry points for Claude Code and Codex. They never fail the hook.
     Hook {
         #[command(subcommand)]
@@ -398,12 +424,20 @@ struct QueryResult {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     // Hooks run blindly: every outcome exits successfully.
-    if let Operation::Hook {
-        command: brief::HookCommand::Context { host },
-    } = &cli.command
-    {
-        brief::hook(&cli, *host);
-        return ExitCode::SUCCESS;
+    match &cli.command {
+        Operation::Hook {
+            command: brief::HookCommand::Context { host },
+        } => {
+            brief::hook(&cli, *host);
+            return ExitCode::SUCCESS;
+        }
+        Operation::Hook {
+            command: brief::HookCommand::Search { host },
+        } => {
+            nudge::hook(&cli, *host);
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
     }
     let result = if matches!(
         cli.command,
@@ -551,6 +585,22 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
     }
     if let Operation::Notes { command } = &cli.command {
         return notes::cli(out, &workspace, command, cli.json);
+    }
+    if let Operation::Duplicates {
+        min_lines,
+        cross_repo,
+        mode,
+        similarity,
+        cursor,
+    } = &cli.command
+    {
+        return duplicates::cli(
+            &cli,
+            out,
+            &workspace,
+            &duplicates::args(*min_lines, *cross_repo, *mode, *similarity),
+            cursor.as_deref(),
+        );
     }
     let state_dir = workspace
         .db
@@ -758,6 +808,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
         | Operation::Forget { .. }
         | Operation::Notes { .. }
         | Operation::Brief { .. }
+        | Operation::Duplicates { .. }
         | Operation::Hook { .. }
         | Operation::Serve { .. }
         | Operation::Mcp { .. }
@@ -1453,6 +1504,7 @@ fn resident_read(command: &Operation) -> bool {
             | Operation::Show { .. }
             | Operation::Trace { .. }
             | Operation::Pack { .. }
+            | Operation::Duplicates { .. }
     )
 }
 
