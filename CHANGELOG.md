@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.13
 
 - Agent notes, hooks:
   - Fixed: `agent-memory hook search` printed nothing on a shared host, where `.agent-memory` belongs to the memory service and the hook's user cannot read it, because it looked for the index file itself. When the local look finds nothing it now asks the resident over its socket (`status`, within the same 1.8 s budget), as `hook context` does; an unreachable resident means silence. The resident's `status` result names the member repository of the selected directory as `repo`, so the hint can name it; older residents omit it and the hint stays generic.
