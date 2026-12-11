@@ -548,7 +548,10 @@ command of a shell tool) over files inside an indexed repository, it prints one 
 suggesting `memory_search` (and `memory_show` for nearby lines): at most once per
 session and workspace, as context only, never blocking the tool. Paths outside every
 indexed repository, a workspace without an index, a plain `grep` of standard input and
-a session without an id stay silent. The same greps feed a local miss log,
+a session without an id stay silent. When `.agent-memory` belongs to the memory service
+and the hook's user cannot read it, the resident decides over its socket, as for `hook
+context`: without a reachable resident the hook stays silent. The same greps feed a local
+miss log,
 `agent-memory/hooks/misses.jsonl` under `$XDG_STATE_HOME` (default `~/.local/state`):
 the hook's own per-user state directory, writable where the workspace's `.agent-memory`
 belongs to the memory service user. One JSON record per nudge, and per grep that

@@ -679,6 +679,54 @@ pub(super) fn brief(
         })
 }
 
+/// The workspace the resident serves for `path`, and the member repository containing it.
+/// For a caller who cannot read `.agent-memory`: the resident selects the directory as it
+/// does for every read, so the answer tells whether memory indexes it. `None` means no
+/// resident answers, it does not serve the directory, or the reply is unusable.
+pub(super) fn serves(
+    select: &crate::brief::Select,
+    path: &Path,
+) -> Result<Option<(String, Option<String>)>> {
+    let settings = config::resident_settings(select.service_config.as_deref())?;
+    let socket = settings.socket.clone().unwrap_or_else(default_socket);
+    ensure!(
+        socket.is_absolute() && !socket.components().any(|part| part == Component::ParentDir),
+        "resident socket must be an absolute path without parent traversal"
+    );
+    let request = Request {
+        version: VERSION,
+        selection: Selection {
+            workspace: select.workspace.clone(),
+            cwd: Some(path.to_path_buf()),
+        },
+        client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
+        cursor: None,
+        method: Method::Status,
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            match call(&settings, &socket, &request).await {
+                Ok(page) => Ok(page.data.and_then(|data| {
+                    let workspace = data.get("workspace")?.as_str()?.to_owned();
+                    let repo = data
+                        .get("repo")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|repo| !repo.is_empty())
+                        .map(str::to_owned);
+                    Some((workspace, repo))
+                })),
+                Err(ExchangeError::Absent) => anyhow::bail!(
+                    "the project's index is private to the memory service and no resident \
+                     answers at {}. Start the service, or run this as the service user",
+                    socket.display()
+                ),
+                Err(other) => Err(explain(other, path, &socket)),
+            }
+        })
+}
+
 /// Reads a workspace's status page from the resident.
 struct Poller {
     settings: config::ResidentSettings,
@@ -1617,7 +1665,11 @@ fn read_worker(
             Ok(ready) => ready,
             // Before the first build only status can answer, with the build's progress.
             Err(_) if matches!(request.method, Method::Status) => {
-                let _ = reply.send(unbuilt_status(target, refresh));
+                let _ = reply.send(unbuilt_status(
+                    target,
+                    refresh,
+                    request.selection.cwd.as_deref(),
+                ));
                 continue;
             }
             Err(error) => {
@@ -1730,7 +1782,7 @@ fn read_worker(
 }
 
 /// Status page for a workspace whose index has no completed build yet.
-fn unbuilt_status(target: &Target, state: &WorkspaceState) -> Result<Page> {
+fn unbuilt_status(target: &Target, state: &WorkspaceState, cwd: Option<&Path>) -> Result<Page> {
     let service = state.report();
     let mut page = paginate(
         format!(
@@ -1739,7 +1791,11 @@ fn unbuilt_status(target: &Target, state: &WorkspaceState) -> Result<Page> {
         ),
         None,
     )?;
-    page.data = Some(serde_json::json!({"workspace": target.workspace.name, "service": service}));
+    let mut data = serde_json::json!({"workspace": target.workspace.name, "service": service});
+    if let Some(repo) = cwd.and_then(|cwd| target.workspace.repo_of(cwd)) {
+        data["repo"] = repo.into();
+    }
+    page.data = Some(data);
     Ok(page)
 }
 
@@ -3049,6 +3105,13 @@ fn render<'a>(
         Method::Status => {
             writeln!(text, "Workspace {}\nService {status}", workspace.name)?;
             let mut data = serde_json::json!({"workspace": workspace.name, "service": status});
+            // The member repository of the selected directory, for callers who cannot read
+            // the workspace configuration.
+            if let Some(cwd) = request.selection.cwd.as_deref()
+                && let Some(repo) = workspace.repo_of(cwd)
+            {
+                data["repo"] = repo.into();
+            }
             match store::meta(conn, "last_build")? {
                 Some(report) => {
                     let mut report: serde_json::Value = serde_json::from_str(&report)?;

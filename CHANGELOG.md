@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Agent notes, hooks:
+  - Fixed: `agent-memory hook search` printed nothing on a shared host, where `.agent-memory` belongs to the memory service and the hook's user cannot read it, because it looked for the index file itself. When the local look finds nothing it now asks the resident over its socket (`status`, within the same 1.8 s budget), as `hook context` does; an unreachable resident means silence. The resident's `status` result names the member repository of the selected directory as `repo`, so the hint can name it; older residents omit it and the hint stays generic.
+
 ## 0.8.12
 
 - Refresh speed (an incremental refresh of the agent-mcp workspace, 1721 files, 105k chunks, one changed repository): 27.5 s → 9.0 s build time (median of three paired release runs on a private copy of the live index; process wall time 28.1 → 9.4 s). Every graph table, chunk binding, vector, refresh stamp and `graph_delta` stays byte-identical to the previous build, so the published graph and its row identities do not change. Peak memory during a refresh rises from about 0.73 to 1.24 GB because the candidate and live child rows are held in memory.

@@ -359,12 +359,13 @@ fn cwd_workspace(workspace: &config::Workspace) -> Hit {
 /// The indexed repository of a workspace that contains `path`, when the index exists.
 fn hit(select: &Select, cwd: &Path, path: &Path) -> Option<Hit> {
     let path = resolve(cwd, path);
+    local_hit(select, cwd, &path).or_else(|| resident_hit(select, &path))
+}
+
+/// The decision of a caller who can read the workspace: its configuration and the index file.
+fn local_hit(select: &Select, cwd: &Path, path: &Path) -> Option<Hit> {
     // Workspace discovery walks directories: a file is looked up from its own directory.
-    let start = if path.is_dir() {
-        path.as_path()
-    } else {
-        path.parent()?
-    };
+    let start = if path.is_dir() { path } else { path.parent()? };
     let discover = |start: &Path| {
         config::discover(
             Some(start),
@@ -374,20 +375,40 @@ fn hit(select: &Select, cwd: &Path, path: &Path) -> Option<Hit> {
         .ok()
     };
     let workspace = discover(start)
-        .or_else(|| discover(cwd).filter(|workspace| workspace.repo_of(&path).is_some()))?;
-    if !workspace.db.try_exists().ok()? {
+        .or_else(|| discover(cwd).filter(|workspace| workspace.repo_of(path).is_some()))?;
+    // The index file is only readable by its owner: a failure to tell counts as absent, and
+    // the resident decides.
+    if workspace.db.try_exists().ok() != Some(true) {
         return None;
     }
     let inside = workspace
         .root
         .canonicalize()
         .is_ok_and(|root| path.starts_with(&root));
-    let repo = workspace.repo_of(&path).map(str::to_owned);
+    let repo = workspace.repo_of(path).map(ToOwned::to_owned);
     if !inside && repo.is_none() {
         return None;
     }
     Some(Hit {
         workspace: workspace.name,
+        repo,
+        indexed: true,
+    })
+}
+
+/// The decision for a caller who cannot read `.agent-memory`, which belongs to the memory
+/// service on a shared host: the resident answers as it does for `hook context`, selecting
+/// the directory among the workspaces it serves. Unreachable, or serving nothing there, is
+/// silence. No private file is read.
+fn resident_hit(select: &Select, path: &Path) -> Option<Hit> {
+    if select.index_dir.is_some() {
+        return None;
+    }
+    // The resident canonicalizes the directory, so a file is looked up from its own.
+    let dir = if path.is_dir() { path } else { path.parent()? };
+    let (workspace, repo) = crate::resident::serves(select, dir).ok()??;
+    Some(Hit {
+        workspace,
         repo,
         indexed: true,
     })

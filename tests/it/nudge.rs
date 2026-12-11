@@ -452,6 +452,207 @@ fn a_grep_reported_by_both_tool_events_is_logged_once() -> Result<()> {
     Ok(())
 }
 
+/// `Unlock` restores a state directory so the temp dir can be removed.
+struct Unlock(PathBuf);
+
+impl Drop for Unlock {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// On a shared host `.agent-memory` belongs to the memory service: the hook user can neither
+/// list it nor read the index, so a local look finds nothing. The resident decides instead,
+/// as it does for `hook context`; without one the hook stays silent.
+#[test]
+fn a_private_workspace_is_decided_by_the_resident() -> Result<()> {
+    use std::{
+        io::{BufRead, BufReader},
+        os::unix::net::UnixListener,
+    };
+    let (project, outside) = indexed()?;
+    let state = project.base.join("state");
+    let root = project.root.as_path();
+    let socket_dir = project.base.join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    fs::write(
+        &project.service,
+        format!(
+            "[service]\nsocket = {:?}\n",
+            socket.to_str().unwrap_or_default()
+        ),
+    )?;
+
+    // The real resident selects a member directory it serves and names the workspace.
+    let server = super::brief::Server(
+        project
+            .memory()
+            .args(["serve", "--refresh-seconds", "1", "--socket"])
+            .arg(&socket)
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !socket.exists() {
+        ensure!(Instant::now() < deadline, "resident did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut stream = std::os::unix::net::UnixStream::connect(&socket)?;
+    writeln!(
+        stream,
+        "{}",
+        json!({"version":1,"selection":{"cwd":root.join("src")},"method":"status"})
+    )?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line)?;
+    let status: Value = serde_json::from_str(&line)?;
+    assert_eq!(status["result"]["data"]["workspace"], "atlas", "{status}");
+    assert!(
+        status["result"]["data"]["workspace"] == "atlas"
+            && status["result"]["data"]
+                .get("repo")
+                .is_none_or(|repo| { repo.as_str().is_some_and(|repo| !repo.is_empty()) }),
+        "the status names the workspace, and a member when there is one: {status}"
+    );
+    drop(server);
+
+    // The index is private: the caller cannot even look inside the state directory.
+    let private = project.root.join(".agent-memory");
+    let _unlock = Unlock(private.clone());
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o000))?;
+    assert!(
+        project
+            .root
+            .join(".agent-memory/config.toml")
+            .metadata()
+            .is_err(),
+        "the fixture hides the workspace from the hook"
+    );
+
+    // A resident that answers for the member directory only, on a socket of its own.
+    let socket = socket_dir.join("f");
+    fs::write(
+        &project.service,
+        format!(
+            "[service]\nsocket = {:?}\n",
+            socket.to_str().unwrap_or_default()
+        ),
+    )?;
+    let listener = UnixListener::bind(&socket)?;
+    let inside = root.join("src");
+    let inside_of_reply = inside.clone();
+    let seen = std::thread::spawn(move || -> Result<Vec<Value>> {
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept()?;
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line)?;
+            let request: Value = serde_json::from_str(&line)?;
+            seen.push(request.clone());
+            let reply = if request["selection"]["cwd"].as_str() == inside_of_reply.to_str() {
+                json!({"version":1,"result":{"text":"Workspace atlas\n","cursor":null,
+                    "data":{"workspace":"atlas","service":"ready","repo":"lib"}}})
+            } else {
+                json!({"version":1,"error":"invalid_workspace"})
+            };
+            writeln!(stream, "{reply}")?;
+        }
+        Ok(seen)
+    });
+    let grep = json!({"command":"rg -n 'LIMIT' src"});
+    let out = search(
+        &project,
+        "claude",
+        &event(root, "s-1", "PreToolUse", "Bash", grep.clone()),
+        &state,
+    )?;
+    assert!(
+        hint(&out, "PreToolUse")?.contains("targets lib, which"),
+        "{out}"
+    );
+    let log = misses(&state)?;
+    ensure!(log.len() == 1, "{log:?}");
+    assert_eq!(log[0]["workspace"], "atlas");
+    assert_eq!(log[0]["repo"], "lib");
+    assert_eq!(log[0]["indexed"], true);
+    // The session was nudged: later events print nothing.
+    assert_eq!(
+        search(
+            &project,
+            "claude",
+            &event(root, "s-1", "PreToolUse", "Bash", grep.clone()),
+            &state
+        )?,
+        ""
+    );
+    assert_eq!(
+        search(
+            &project,
+            "claude",
+            &event(root, "s-1", "PostToolUse", "Bash", grep),
+            &state
+        )?,
+        ""
+    );
+    // A path the resident does not serve stays silent.
+    let file = outside.join("x.log");
+    assert_eq!(
+        search(
+            &project,
+            "claude",
+            &event(
+                root,
+                "s-1",
+                "PreToolUse",
+                "Bash",
+                json!({"command": format!("grep -n LIMIT '{}'", file.display())})
+            ),
+            &state
+        )?,
+        ""
+    );
+    assert_eq!(misses(&state)?.len(), 1);
+    let seen = seen
+        .join()
+        .map_err(|_| anyhow::anyhow!("fake resident panicked"))??;
+    for request in &seen {
+        ensure!(request["method"] == "status", "{request}");
+    }
+    assert_eq!(seen[0]["selection"]["cwd"], json!(inside));
+    assert_eq!(seen[3]["selection"]["cwd"], json!(outside));
+
+    // No resident: silence, though the index exists.
+    let gone = project.base.join("gone");
+    fs::create_dir(&gone)?;
+    fs::set_permissions(&gone, fs::Permissions::from_mode(0o700))?;
+    fs::write(
+        &project.service,
+        format!(
+            "[service]\nsocket = {:?}\n",
+            gone.join("s").to_str().unwrap_or_default()
+        ),
+    )?;
+    assert_eq!(
+        search(
+            &project,
+            "claude",
+            &event(
+                root,
+                "s-2",
+                "PreToolUse",
+                "Bash",
+                json!({"command":"rg -n LIMIT src"})
+            ),
+            &state
+        )?,
+        ""
+    );
+    assert_eq!(misses(&state)?.len(), 1);
+    Ok(())
+}
+
 /// Without a session id nothing is tracked, so nothing is nudged; garbage and foreign input
 /// never fail the hook.
 #[test]
