@@ -186,5 +186,43 @@ fn duplicates_report_ranks_copies_across_repositories() -> Result<()> {
         run(&["duplicates", "--min-lines", "200"])?,
         "No duplicate blocks of 200+ lines in 6 files.\n"
     );
+
+    // The modes name themselves; these blocks are all exact, so near adds no group.
+    assert_eq!(
+        run(&["duplicates", "--mode", "renamed"])?.lines().next(),
+        Some(
+            "Duplicates of workspace family: 2 groups, 1 across repositories; blocks of 6+ lines (renamed mode: names and literals ignored); 6 files compared."
+        )
+    );
+    let near = run(&["duplicates", "--mode", "near"])?;
+    assert!(
+        near.starts_with(
+            "Duplicates of workspace family: 2 groups, 1 across repositories; blocks of 6+ lines (near mode: names and literals ignored); 6 files compared."
+        ) && !near.contains("similar,"),
+        "{near}"
+    );
+    let near = json(&["duplicates", "--mode", "near", "--similarity", "90"])?;
+    assert_eq!(near["mode"], "near", "{near}");
+    assert_eq!(
+        (
+            near["groups"].as_array().map(Vec::len),
+            near["files"].as_u64()
+        ),
+        (Some(2), Some(6)),
+        "{near}"
+    );
+    // The exact pass reports them: no similarity, no differing lines.
+    assert!(near["groups"][0].get("similarity").is_none(), "{near}");
+    assert_eq!(near["groups"][0]["differing"], 0, "{near}");
+    let exact = json(&["duplicates"])?;
+    assert_eq!(exact["mode"], "exact", "{exact}");
+    assert!(
+        !memory()
+            .args(["duplicates", "--mode", "near", "--similarity", "49"])
+            .output()?
+            .status
+            .success(),
+        "similarities below 50 are refused"
+    );
     Ok(())
 }

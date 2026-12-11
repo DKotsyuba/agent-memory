@@ -5,7 +5,7 @@
 use std::io::Write;
 
 use agent_memory_core::{
-    duplicates::{self, DEFAULT_MIN_LINES, Options},
+    duplicates::{self, DEFAULT_MIN_LINES, DEFAULT_SIMILARITY, Mode as CoreMode, Options},
     store,
 };
 use agent_memory_mcp::{DuplicatesArgs, Page};
@@ -13,6 +13,24 @@ use anyhow::Result;
 use serde_json::{Value, json};
 
 use crate::{Cli, config::Workspace, resident};
+
+/// `--mode` of the command line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Mode {
+    Exact,
+    Renamed,
+    Near,
+}
+
+impl From<Mode> for CoreMode {
+    fn from(mode: Mode) -> Self {
+        match mode {
+            Mode::Exact => Self::Exact,
+            Mode::Renamed => Self::Renamed,
+            Mode::Near => Self::Near,
+        }
+    }
+}
 
 /// One bounded page of the report: whole groups, as many as fit in a page. The structured
 /// result of a page lists the groups it prints.
@@ -27,6 +45,8 @@ pub(crate) fn page(
             usize::try_from(lines).unwrap_or(usize::MAX)
         }),
         cross_repo: args.cross_repo.unwrap_or(false),
+        mode: args.mode.unwrap_or_default(),
+        similarity: args.similarity.unwrap_or(DEFAULT_SIMILARITY),
     };
     let report = duplicates::find(conn, &options)?;
     let (mut text, groups, footer) = report.parts(workspace);
@@ -48,6 +68,7 @@ pub(crate) fn page(
         "groups": shown,
         "cross_repo": report.cross_repo,
         "min_lines": report.min_lines,
+        "mode": report.mode,
         "cross_only": report.cross_only,
         "files": report.files,
         "boilerplate": report.boilerplate,
@@ -57,10 +78,17 @@ pub(crate) fn page(
 }
 
 /// The arguments of the CLI command as the resident's method arguments.
-pub(crate) fn args(min_lines: u32, cross_repo: bool) -> DuplicatesArgs {
+pub(crate) fn args(
+    min_lines: u32,
+    cross_repo: bool,
+    mode: Mode,
+    similarity: u32,
+) -> DuplicatesArgs {
     DuplicatesArgs {
         min_lines: Some(u64::from(min_lines)),
         cross_repo: Some(cross_repo),
+        mode: Some(mode.into()),
+        similarity: Some(u64::from(similarity)),
     }
 }
 
@@ -125,7 +153,7 @@ pub(super) fn method(
 
 #[cfg(test)]
 mod tests {
-    use super::{args, page};
+    use super::{DEFAULT_SIMILARITY, Mode, args, page};
     use agent_memory_core::{
         chunk::{Origin, chunks},
         classify::FileKind,
@@ -177,7 +205,7 @@ mod tests {
     fn every_page_of_a_long_report_fits_a_frame() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let conn = index(&temp.path().join("duplicates.sqlite"))?;
-        let args = args(6, false);
+        let args = args(6, false, Mode::Exact, DEFAULT_SIMILARITY as u32);
         let mut cursor = None;
         let mut seen = Vec::new();
         let mut pages = 0;

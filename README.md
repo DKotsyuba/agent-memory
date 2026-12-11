@@ -545,9 +545,29 @@ Duplicates of workspace atlas: 2 groups, 1 across repositories; blocks of 6+ lin
 ```
 
 Groups are ranked by total duplicated lines. The same text is the socket method
-`duplicates` and the MCP tool `memory_duplicates` (`min_lines`, `cross_repo`); a long
+`duplicates` that the CLI uses; it is a CLI-only tool, not offered as an MCP tool. A long
 report ends in a cursor for the next page (pages end between two groups, and the structured
 result of a page lists its groups), and `--json` prints every group with all refs.
+
+`--mode renamed` also finds blocks that differ only in identifier names and literals.
+`--mode near` adds functions that differ in a few lines: at least `--similarity` percent
+alike (default 80) after renaming, each group with its similarity and the lines that
+differ:
+
+```
+Duplicates of workspace atlas: 3 groups, 1 across repositories; blocks of 6+ lines (near mode: names and literals ignored); 6 files compared.
+1. 2 copies, 25 lines duplicated in total, cross-repo
+   ...
+2. 2 copies, 48 lines duplicated in total, in repo alpha, 91% similar, 2 lines differ
+   24 lines  alpha@a1b2c3d:src/weight.rs:1-24
+   24 lines  alpha@a1b2c3d:src/mass.rs:1-24
+   Hint: near mode: same code up to a few lines; compare the two and extract one function, or accept the copy.
+```
+
+The mode is the `mode` argument of that socket method
+(`exact`, `renamed`, `near`; `similarity` in percent). Near mode compares whole brace
+blocks, so a short function where one of six lines differs is less alike than a long one;
+raise `min_lines` to see only functions large enough, or lower `--similarity` to 50.
 
 `agent-memory hook context --host claude|codex` wires this into a host without shell glue.
 It reads the hook JSON from stdin (`cwd`, `session_id`, `hook_event_name`) and prints the

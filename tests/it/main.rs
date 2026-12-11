@@ -1141,12 +1141,6 @@ fn mcp_evidence_honors_budgets_ranges_and_typed_errors() -> Result<()> {
     assert!(!ranged.contains("\nLinks"));
     let whole = read(tool("memory_show", json!({"reference":file,"full":true}))?)?;
     assert!(whole.contains("    1  intro 1\n"));
-    // The duplicates report is served by the resident through its MCP tool.
-    let duplicates = read(tool("memory_duplicates", json!({"min_lines": 4}))?)?;
-    assert!(
-        duplicates.starts_with("No duplicate blocks of 4+ lines"),
-        "{duplicates}"
-    );
     let faceted = read(tool(
         "memory_search",
         json!({"query":"relevant marker","facets":["explicit start",{"query":"trailing evidence","symbol":"trailing"}]}),

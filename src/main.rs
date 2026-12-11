@@ -27,6 +27,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
+use duplicates::Mode;
 use serde::Serialize;
 
 use agent_memory_core::{
@@ -329,6 +330,14 @@ enum Operation {
         /// Only blocks that appear in two or more repositories.
         #[arg(long)]
         cross_repo: bool,
+        /// exact: lines equal once comments and whitespace are removed. renamed: also
+        /// identifiers and literals (names read as placeholders). near: functions that
+        /// differ in a few lines (at least `--similarity` alike), beside the exact blocks.
+        #[arg(long, value_enum, default_value_t = Mode::Exact)]
+        mode: Mode,
+        /// Near mode only: likeness of two blocks in percent, 50 through 100.
+        #[arg(long, default_value_t = 80, value_parser = clap::value_parser!(u32).range(50..=100))]
+        similarity: u32,
         /// Continue from the cursor printed by an earlier page.
         #[arg(long)]
         cursor: Option<String>,
@@ -580,6 +589,8 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
     if let Operation::Duplicates {
         min_lines,
         cross_repo,
+        mode,
+        similarity,
         cursor,
     } = &cli.command
     {
@@ -587,7 +598,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             &cli,
             out,
             &workspace,
-            &duplicates::args(*min_lines, *cross_repo),
+            &duplicates::args(*min_lines, *cross_repo, *mode, *similarity),
             cursor.as_deref(),
         );
     }

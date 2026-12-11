@@ -581,9 +581,16 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
         Operation::Duplicates {
             min_lines,
             cross_repo,
+            mode,
+            similarity,
             cursor,
         } => (
-            Method::Duplicates(crate::duplicates::args(*min_lines, *cross_repo)),
+            Method::Duplicates(crate::duplicates::args(
+                *min_lines,
+                *cross_repo,
+                *mode,
+                *similarity,
+            )),
             cursor.clone(),
             false,
         ),
