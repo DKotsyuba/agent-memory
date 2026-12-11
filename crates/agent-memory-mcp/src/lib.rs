@@ -530,6 +530,18 @@ pub struct BriefArgs {
     pub counts: Option<bool>,
 }
 
+/// `memory_duplicates`: duplicate code blocks of the workspace's index. The workspace and
+/// directory come from the request's selection.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DuplicatesArgs {
+    /// Minimum lines of one duplicated block, 2 through 200 (default 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_lines: Option<u64>,
+    /// Only blocks that appear in two or more repositories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_repo: Option<bool>,
+}
+
 /// Stop serving a registered project.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct UnregisterArgs {
@@ -573,6 +585,8 @@ pub enum Method {
     NoteList(NoteListArgs),
     /// The project memory brief. Reads `notes.sqlite` only.
     Brief(BriefArgs),
+    /// Duplicate code blocks across files and repositories. Report only.
+    Duplicates(DuplicatesArgs),
     /// Soft-delete a note.
     NoteForget(NoteForgetArgs),
     /// Merge near duplicates (vacuum).
@@ -1519,6 +1533,15 @@ impl Memory {
                 }),
             ),
             definition(
+                "memory_duplicates",
+                "Find duplicate code in the workspace, across files and repositories, and report it: groups of blocks that are identical once comments and whitespace are removed (default 6+ lines), largest total first, each with refs repo@commit:path:A-B to read with memory_show. Read-only; it never edits code. cross_repo: only blocks shared by two or more repositories. Tests, vendored and generated files are left out. Use it to see what could be shared before refactoring.",
+                &[],
+                json!({
+                    "min_lines":{"type":"integer","minimum":2,"maximum":200,"default":6},
+                    "cross_repo":{"type":"boolean","default":false}
+                }),
+            ),
+            definition(
                 "memory_note_add",
                 format!(
                     "Save what the next agent would otherwise rediscover. Call it when you find non-obvious behaviour or a trap (gotcha), learn a fact about the project, make or receive a decision, follow a project rule (convention), verify a procedure (howto), notice tech debt (todo), record an owner wish or idea as a task with status backlog, or take on a work item (task, status open once decided) — and before you finish a task. One atomic claim per note; link the code with refs copied from memory_search. Secrets are redacted; exact duplicates are merged. Use state unverified when unsure. {shape}",
@@ -1685,6 +1708,7 @@ impl ServerHandler for Memory {
             ("full", "boolean"),
             ("counts", "boolean"),
             ("graph", "boolean"),
+            ("cross_repo", "boolean"),
             ("links", "boolean"),
             ("refs", "array of strings"),
             ("seen", "array of strings"),
@@ -1769,6 +1793,7 @@ impl ServerHandler for Memory {
             "memory_note_supersede" => read!(NoteSupersede, NoteSupersedeArgs),
             "memory_note_list" => read!(NoteList, NoteListArgs),
             "memory_brief" => read!(Brief, BriefArgs),
+            "memory_duplicates" => read!(Duplicates, DuplicatesArgs),
             "memory_note_forget" => read!(NoteForget, NoteForgetArgs),
             "memory_note_review" => read!(NoteReview, NoteReviewArgs),
             "memory_note_undo" => read!(NoteUndo, NoteUndoArgs),
@@ -2210,6 +2235,33 @@ mod tests {
         };
         assert_eq!(args, BriefArgs::default());
         assert!(Profile::Default.offers("memory_brief"));
+        Ok(())
+    }
+
+    /// The duplicates report is a read method of the index lane, not a note method.
+    #[test]
+    fn duplicates_wire_shape() -> Result<()> {
+        let method: Method = serde_json::from_value(serde_json::json!({
+            "method": "duplicates", "arguments": {"min_lines": 12, "cross_repo": true}
+        }))?;
+        assert!(!method.writes_notes() && !method.is_note_method());
+        assert_eq!(
+            serde_json::to_value(&method)?,
+            serde_json::json!({"method":"duplicates","arguments":{"min_lines":12,"cross_repo":true}})
+        );
+        let bare: Method =
+            serde_json::from_value(serde_json::json!({"method": "duplicates", "arguments": {}}))?;
+        let Method::Duplicates(args) = bare else {
+            anyhow::bail!("wrong method");
+        };
+        assert_eq!(args, DuplicatesArgs::default());
+        assert!(Profile::Default.offers("memory_duplicates"));
+        assert!(
+            !Profile::Vacuum {
+                batch: "b-1".into()
+            }
+            .offers("memory_duplicates")
+        );
         Ok(())
     }
 }

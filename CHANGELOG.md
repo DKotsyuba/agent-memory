@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.14
+
+- `agent-memory duplicates [--workspace W] [--min-lines N] [--cross-repo]` reports duplicate code blocks of the indexed snapshot without changing anything: blocks of at least 6 lines (2 to 200) that are identical once comments and whitespace are removed, across files and repositories; tests, vendor and generated files are not compared. Groups are ranked by total duplicated lines, each copy is a `repo@rev:path:A-B` ref, and a line says whether the group crosses repositories. The same text is the socket method `duplicates` and the read-only MCP tool `memory_duplicates` (`min_lines`, `cross_repo`); long reports are paginated with a cursor, and `--json` prints every group.
+- Evaluation: an independent 30-question held-out set 2 (`docs/eval/heldout-2.json`), and a diagnosis of the Q9 retrieval miss in `docs/quality-plan-2026-12.md`.
+
 ## 0.8.13
 
 - Agent notes, hooks:

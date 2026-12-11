@@ -3,6 +3,7 @@
 pub mod archive;
 pub mod chunk;
 pub mod classify;
+pub mod duplicates;
 pub mod embedding;
 pub mod graph;
 pub mod language;

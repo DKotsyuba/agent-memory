@@ -578,6 +578,15 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
             cursor.clone(),
             false,
         ),
+        Operation::Duplicates {
+            min_lines,
+            cross_repo,
+            cursor,
+        } => (
+            Method::Duplicates(crate::duplicates::args(*min_lines, *cross_repo)),
+            cursor.clone(),
+            false,
+        ),
         _ => bail!("this command cannot run through the resident"),
     };
     let settings = config::resident_settings(cli.service_config.as_deref())?;
@@ -3140,6 +3149,14 @@ fn render<'a>(
                 page.data = Some(data);
             }
             return Ok(page);
+        }
+        Method::Duplicates(args) => {
+            return crate::duplicates::method(
+                &args,
+                request.cursor.as_deref(),
+                conn,
+                &workspace.name,
+            );
         }
         Method::NoteList(args) => {
             return crate::notes::list_method(args, request.cursor.as_deref(), workspace);
