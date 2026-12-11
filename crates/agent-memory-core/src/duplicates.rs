@@ -681,6 +681,17 @@ pub fn find(conn: &Connection, options: &Options) -> Result<Report> {
 impl Report {
     /// The report as text: one header line, then one heading, its refs and a hint per group.
     pub fn text(&self, workspace: &str) -> String {
+        let (mut out, groups, footer) = self.parts(workspace);
+        for group in &groups {
+            out.push_str(group);
+        }
+        out.push_str(&footer);
+        out
+    }
+
+    /// The report as the text before the first group, the text of every shown group (a
+    /// page ends between two of them) and the closing line.
+    pub fn parts(&self, workspace: &str) -> (String, Vec<String>, String) {
         use std::fmt::Write as _;
         let mut out = String::new();
         if self.groups.is_empty() {
@@ -695,7 +706,7 @@ impl Report {
                 },
                 self.files
             );
-            return out;
+            return (out, Vec::new(), String::new());
         }
         let _ = writeln!(
             out,
@@ -706,40 +717,39 @@ impl Report {
             self.min_lines,
             self.files
         );
+        let mut texts = Vec::with_capacity(self.groups.len().min(SHOWN_GROUPS));
         for (index, group) in self.groups.iter().take(SHOWN_GROUPS).enumerate() {
             let scope = if group.cross_repo {
                 "cross-repo".to_owned()
             } else {
                 format!("in repo {}", group.copies[0].repo)
             };
+            let mut text = String::new();
             let _ = writeln!(
-                out,
+                text,
                 "{}. {} copies, {} lines duplicated in total, {scope}",
                 index + 1,
                 group.copies.len(),
                 group.total
             );
             for copy in group.copies.iter().take(SHOWN_REFS) {
-                let _ = writeln!(out, "   {} lines  {}", copy.lines, copy.reference);
+                let _ = writeln!(text, "   {} lines  {}", copy.lines, copy.reference);
             }
             if group.copies.len() > SHOWN_REFS {
-                let _ = writeln!(out, "   … {} more copies", group.copies.len() - SHOWN_REFS);
+                let _ = writeln!(text, "   … {} more copies", group.copies.len() - SHOWN_REFS);
             }
-            let _ = writeln!(out, "   Hint: {}.", group.hint());
+            let _ = writeln!(text, "   Hint: {}.", group.hint());
+            texts.push(text);
         }
+        let mut footer = String::new();
         if self.groups.len() > SHOWN_GROUPS {
             let _ = writeln!(
-                out,
+                footer,
                 "… {} more groups; raise min_lines to see the largest only.",
                 self.groups.len() - SHOWN_GROUPS
             );
         }
-        out
-    }
-
-    /// The report as JSON: every group with all of its refs.
-    pub fn data(&self) -> serde_json::Value {
-        serde_json::to_value(self).unwrap_or(serde_json::Value::Null)
+        (out, texts, footer)
     }
 }
 
@@ -923,7 +933,13 @@ mod tests {
             text.contains("cross-repo") && text.contains("in repo alpha"),
             "{text}"
         );
-        assert_eq!(report.data()["groups"].as_array().map(Vec::len), Some(2));
+        let (header, groups, footer) = report.parts("ws");
+        assert_eq!(groups.len(), 2, "every group is its own page unit");
+        assert_eq!(
+            format!("{header}{}{footer}", groups.concat()),
+            text,
+            "the text is header, groups and footer"
+        );
         Ok(())
     }
 }

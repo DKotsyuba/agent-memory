@@ -3,6 +3,7 @@
 ## 0.8.14
 
 - `agent-memory duplicates [--workspace W] [--min-lines N] [--cross-repo]` reports duplicate code blocks of the indexed snapshot without changing anything: blocks of at least 6 lines (2 to 200) that are identical once comments and whitespace are removed, across files and repositories; tests, vendor and generated files are not compared. Groups are ranked by total duplicated lines, each copy is a `repo@rev:path:A-B` ref, and a line says whether the group crosses repositories. The same text is the socket method `duplicates` and the read-only MCP tool `memory_duplicates` (`min_lines`, `cross_repo`); long reports are paginated with a cursor, and `--json` prints every group.
+  - Fix: the first page of a long report carried every group in its structured result and exceeded the socket frame limit ("invalid socket frame"). A page now ends between two groups, lists only the groups it prints (`more` says whether a next page exists), and local `--json` reads the pages one by one.
 
 ## 0.8.12
 
