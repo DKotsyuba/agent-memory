@@ -130,3 +130,78 @@ meets the plan target.
   question the `publish` callee now reads ``calls `publish` …``. The Q9 "startup clock
   origin" could not be located without the original question or answer key. It remains
   open.
+- **Note-28, Q9 "startup clock origin" (2026-12-11, branch fix/mem-q9).** Diagnosed on a
+  private copy of the live index with 0.8.12; no code change, see section 4.
+
+## 4. Q9 "startup clock origin": why search misses it
+
+The original benchmark wording and key are not in this repository, so three readings of the
+phrase were checked. The one with code behind it is the startup clock of an agent-run
+**managed service**: its origin is `managed_service_generations.created_at`, and the
+readiness timeout is `now() - created_at >= startup_timeout_seconds`. True answer refs at
+`agent-run@799bffb4139d`:
+
+- `crates/agent-run-store/src/managed_services.rs:202-215`: the `Create` action inserts the
+  row with `created_at = at` (the origin is established here).
+- `crates/agent-run-core/src/managed_services.rs:50-51`: `created_at`, "Admission time of
+  this generation, in Unix seconds".
+- `crates/agent-run-core/src/managed_services.rs:761` and `:698`, `:948-949`: the timeout
+  and probe budget are measured from it.
+
+Two neighbours use the same words for other things and compete for the same query:
+`crates/agent-run-store/src/lib.rs:855-899` (`startup_deadline_at = at + deadline_seconds`,
+the execution startup owner) and `crates/agent-run-platform/src/process.rs:283-332` (`BootClock`,
+`boot_clock`, `read_boot_clock`: boot time and tick rate behind process birth times).
+
+### Reproduction
+
+Three Q9-like questions with gold on the refs above, run with `agent-memory eval` on the
+private index:
+
+| Question | Gold file rank | Gold lines in the answer page |
+|---|---|---|
+| "Where is a managed service's startup clock origin established?" | 6 | 0 / 21 |
+| "the startup clock origin" | not in the top 10 | 0 / 7 |
+| "startup clock origin: which timestamp a service's startup timeout is measured from" | not in the top 10 | 0 / 9 |
+
+### Causes, in order of weight
+
+1. **Query vocabulary.** The code never says "clock" or "origin". It says `created_at`,
+   "Admission time" and `startup_timeout_seconds`. The phrase belongs to the benchmark and
+   to notes, not to the source, so neither the lexical nor the vector match is strong. This
+   is the main cause and it is not a ranking defect.
+2. **Transcripts quoting the phrase.** For the two keyword forms the first two seeds are
+   agent-turn chunks `ag-turn-194efc…` and `ag-turn-970b743…`, then `note-28`: earlier
+   memory sessions that contain the words "startup clock origin". A bare keyword query is
+   not a `code_query`, so production code gets no tier over them, and an orchestrator turn
+   gets the 1.10 multiplier (`search.rs`, `retrieve`). Each replay of the question adds
+   more such chunks.
+3. **Equal-weight fusion on common words.** The lexical expression is an OR of the terms.
+   For the natural question the five seeds above the gold are exact-word matches:
+   `current_unix_millis` (agent-bridge `bridge-core/src/service.rs:2238-2243`, "clock"),
+   `ClaimStartup` (`ops/payload.rs:385-396`, "startup"), `BootClock` and `boot_clock`
+   (`process.rs:283-290`, `:325-332`), and an unrelated `managed_state.rs:1408-1536`
+   ("managed"). The right chunk arrives sixth, outside the default page of three refs.
+4. Not chunking, not a missing symbol: the gold spans are indexed as their own refs and
+   rank when found.
+
+### What was tried
+
+Semantic weight 1.2 instead of 1.0 for plain-language code questions (`prefer_code` and no
+identifier in the query), one line in `search.rs`. Result on the same index: the gold left
+the top 10 for the natural question, and DEV fell (file hit@5 0.800 → 0.775, hit@10 0.950
+→ 0.925, span hit@10 0.725 → 0.675, answer gold lines 149 → 144; chain hops covered 4 → 5).
+Reverted. The DEV set does not distinguish the two weights at the noise level, so this
+direction has no support.
+
+### Proposal
+
+| # | Step | Where | New dependency |
+|---|---|---|---|
+| 1 | Get the original Q9 wording and key from the benchmark and confirm which reading is meant (managed service `created_at`, execution `startup_deadline_at`, or `BootClock`). Until then no change can be verified. | benchmark owner | none |
+| 2 | Add a Q9 case to the held-out draft with `symbol` and `anchor_rev`, and write it in words the code uses as well as in the benchmark's words. | `docs/eval` | none |
+| 3 | Stop transcripts from leading a bare keyword query: for a query that is neither a rationale, status nor notes query, put conversational turn roles below the tier of code and documents, and drop their 1.10 multiplier. Untested. It changes history search, so it needs the frozen held-out set and a check that replay questions which are answered by turns still pass. | `search.rs` `retrieve` | none |
+| 4 | Map the question onto code vocabulary before retrieval (a small curated noun-to-identifier table per workspace, or a model-written facet). A general solution needs a language model call per query, which is a new dependency and adds latency. | query side | table: none; model: yes |
+
+Recommended order: 1, then 2, then 3 measured on 2. Step 4 only if the benchmark shows
+that vocabulary, not ranking, costs most questions.
