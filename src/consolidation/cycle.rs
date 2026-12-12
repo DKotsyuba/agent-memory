@@ -207,6 +207,14 @@ pub(crate) fn prepare(
         )
         .optional()?
         .unwrap_or_default();
+    // A large initial import must not keep recent conversations behind the
+    // entire backlog. Preserve the owner/source rotation independently.
+    let mix = owners
+        .iter()
+        .chain(&others)
+        .map(|(_, size)| size + 1)
+        .sum::<usize>()
+        > max_bytes.saturating_sub(overhead);
     let mut batch = Vec::new();
     let mut streaks = Vec::new();
     loop {
@@ -216,6 +224,12 @@ pub(crate) fn prepare(
         let remaining = max_bytes.saturating_sub(bytes).saturating_sub(separator);
         let mut take = |owner| {
             let queue = if owner { &mut owners } else { &mut others };
+            if mix
+                && batch.len() % 3 == 1
+                && queue.back().is_some_and(|(_, size)| *size <= remaining)
+            {
+                return queue.pop_back();
+            }
             queue.front().filter(|(_, size)| *size <= remaining)?;
             queue.pop_front()
         };
@@ -235,17 +249,30 @@ pub(crate) fn prepare(
         return Ok(Value::Null);
     }
 
-    let mut request = json!({"id": id, "events": batch});
-    while let Err(error) = briefing::build(&request) {
-        let batch = request["events"]
-            .as_array_mut()
-            .context("missing cycle events")?;
-        if batch.len() == 1 {
-            return Err(error).context("cannot brief the first eligible consolidation event");
+    // Trim in selection order, then freeze the chronological presentation.
+    // Rebuild after sorting because ordinal substitutions affect the byte count.
+    let request = loop {
+        let mut ordered = batch.clone();
+        if mix {
+            ordered.sort_by(|a, b| {
+                a["at"]
+                    .as_i64()
+                    .cmp(&b["at"].as_i64())
+                    .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+            });
         }
-        batch.pop();
-        streaks.pop();
-    }
+        let request = json!({"id": id, "events": ordered});
+        match briefing::build(&request) {
+            Ok(_) => break request,
+            Err(error) if batch.len() == 1 => {
+                return Err(error).context("cannot brief the first eligible consolidation event");
+            }
+            Err(_) => {
+                batch.pop();
+                streaks.pop();
+            }
+        }
+    };
     let owner_streak = streaks.last().context("missing cycle owner streak")?;
     tx.execute(
         "INSERT INTO consolidation_cycles (workspace, principal, id, day, owner_streak)
@@ -626,6 +653,24 @@ mod tests {
             )?
             .is_null()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn large_import_advances_old_history_and_includes_recent_messages() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let scope = scope("project", "owner");
+        let events: Vec<_> = (0..8)
+            .map(|i| event(&format!("row-{i}"), i, false))
+            .collect();
+        let budget = serde_json::to_vec(&json!({"id":"0".repeat(32),"events":&events[..3]}))?.len();
+        let first = prepare(&mut db, &scope, &events, "2026-12-11", budget)?;
+        assert_eq!(first["events"], json!([events[0], events[1], events[7]]));
+        let id = request_id(&first)?;
+        assert_eq!(first, exact(&db, &scope, &events, id)?);
+        complete(&mut db, &scope, id, &events, &json!([]))?;
+        let second = prepare(&mut db, &scope, &events, "2026-12-12", budget)?;
+        assert_eq!(second["events"], json!([events[2], events[3], events[6]]));
         Ok(())
     }
 

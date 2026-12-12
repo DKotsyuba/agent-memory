@@ -692,6 +692,9 @@ impl Store<'_> {
         #[cfg(not(feature = "source-run"))]
         let run_home = None;
         crate::notes::Caller {
+            scheduler: true,
+            #[cfg(target_os = "linux")]
+            peer: None,
             uid,
             owner: uid,
             run_home,

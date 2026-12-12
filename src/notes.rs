@@ -2,6 +2,9 @@
 //! verification, and the `notes` CLI. The store, validation, journal and projection live in
 //! `agent_memory_core::notes`.
 
+#[cfg(target_os = "linux")]
+pub(crate) mod launch;
+
 use std::path::Path;
 
 use agent_memory_core::{
@@ -47,6 +50,11 @@ pub(crate) struct Inputs<'a> {
     pub owner: u32,
     /// Agent Run state directory when the workspace's Run source is enabled.
     pub run_home: Option<&'a Path>,
+    /// Only the in-process scheduler can open and bind its own batches.
+    pub scheduler: bool,
+    /// Kernel process identity captured before queuing a vacuum mutation.
+    #[cfg(target_os = "linux")]
+    pub peer: Option<launch::Process>,
 }
 
 /// The resident's single writer of one workspace's notes store. The mutex serializes
@@ -72,6 +80,9 @@ impl Writer {
                 uid: caller.uid,
                 owner: caller.owner,
                 run_home: caller.run_home,
+                scheduler: caller.scheduler,
+                #[cfg(target_os = "linux")]
+                peer: caller.peer,
             };
             execute(method, None, &inputs, Some(conn))
         })
@@ -98,6 +109,9 @@ impl Writer {
                 uid: caller.uid,
                 owner: caller.owner,
                 run_home: caller.run_home,
+                scheduler: caller.scheduler,
+                #[cfg(target_os = "linux")]
+                peer: caller.peer,
             };
             let hint = AuthorHint {
                 session_id: Some(CONSOLIDATION_SESSION.into()),
@@ -210,6 +224,11 @@ pub(crate) struct Caller<'a> {
     pub owner: u32,
     /// Agent Run state directory when the workspace's Run source is enabled.
     pub run_home: Option<&'a Path>,
+    /// Only the in-process scheduler can open and bind its own batches.
+    pub scheduler: bool,
+    /// Kernel process identity captured before queuing a vacuum mutation.
+    #[cfg(target_os = "linux")]
+    pub peer: Option<launch::Process>,
 }
 
 /// Answer one note method. Validation, quota and conflict failures are returned as a page
@@ -267,7 +286,7 @@ fn run(
         method => {
             let hint = hint_of(&method).cloned().unwrap_or_default();
             let mut author = author(Some(&hint), inputs);
-            let batch = join_batch(&tx, &method, &hint, &mut author, now)?;
+            let batch = join_batch(&tx, &method, &hint, &mut author, now, inputs)?;
             let ctx = Context {
                 redactor: inputs.redactor,
                 index: index.as_ref(),
@@ -308,7 +327,10 @@ fn join_batch(
     hint: &AuthorHint,
     author: &mut Author,
     now: i64,
+    inputs: &Inputs<'_>,
 ) -> Result<Option<String>> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = inputs;
     let Some(batch) = hint.batch.as_deref() else {
         return match method {
             Method::NoteMerge(_) | Method::NoteTriage(_) => Err(NoteError::forbidden(
@@ -319,27 +341,42 @@ fn join_batch(
             _ => Ok(None),
         };
     };
-    let resolved;
-    let batch = if batch == vacuum::OPEN_BATCH {
-        let Some((id, execution)) = vacuum::current(tx)? else {
-            return Err(NoteError::forbidden("no vacuum batch of this workspace is open").into());
-        };
-        // Once the scheduler has bound the batch to the agent it started, only that agent
-        // may join it through `--batch open`.
-        if let Some(execution) = execution {
-            let caller = author.id.as_deref().or(hint.agent_id.as_deref());
-            if caller != Some(execution.as_str()) {
-                return Err(NoteError::forbidden(format!(
-                    "the open vacuum batch {id} belongs to Run execution {execution}"
-                ))
-                .into());
-            }
-        }
-        resolved = id;
-        resolved.as_str()
-    } else {
-        batch
+    let Some((id, execution)) = vacuum::current(tx)? else {
+        return Err(NoteError::forbidden("no vacuum batch of this workspace is open").into());
     };
+    if batch != vacuum::OPEN_BATCH && batch != id {
+        return Err(NoteError::forbidden("not the current vacuum batch").into());
+    }
+    let scheduled = scheduled_batch(tx, &id)?;
+    if (scheduled || batch == vacuum::OPEN_BATCH)
+        && let Some(execution) = execution
+    {
+        let denied = || NoteError::forbidden("the caller does not own this vacuum execution");
+        #[cfg(target_os = "linux")]
+        if scheduled {
+            #[cfg(feature = "source-run")]
+            let current = crate::resident::reloaded(inputs.workspace).map_err(|_| denied())?;
+            #[cfg(feature = "source-run")]
+            let home = current.run.home.as_path();
+            #[cfg(not(feature = "source-run"))]
+            let home = inputs.run_home.ok_or_else(denied)?;
+            let peer = inputs.peer.ok_or_else(denied)?;
+            let (launch, model) =
+                launch::verify(home, &execution, peer, inputs.uid).map_err(|_| denied())?;
+            author.launch = Some(launch);
+            author.id = Some(execution.clone());
+            author.model = Some(model);
+            author.verified = true;
+        }
+        if author.id.as_deref().or(hint.agent_id.as_deref()) != Some(execution.as_str()) {
+            return Err(denied().into());
+        }
+    } else if scheduled {
+        return Err(
+            NoteError::forbidden("wait for the scheduler to bind this vacuum batch").into(),
+        );
+    }
+    let batch = id.as_str();
     let ids;
     let (action, reason) = match method {
         Method::NoteUpdate(args) => (
@@ -383,7 +420,7 @@ fn join_batch(
     }
     let admitted = vacuum::admit(tx, batch, now)?;
     vacuum::check(tx, &admitted, action, now)?;
-    if let Some(execution) = hint.agent_id.as_deref().or(hint.launch_id.as_deref()) {
+    if !scheduled && let Some(execution) = hint.agent_id.as_deref().or(hint.launch_id.as_deref()) {
         vacuum::bind_execution(tx, batch, execution)?;
     }
     // The batch budget bounds the vacuum, so hourly quotas do not apply to it.
@@ -559,6 +596,12 @@ fn undo_batch(conn: &Connection, target: &UndoTarget) -> Result<Option<String>> 
     })
 }
 
+/// Manual batches can carry a launch identifier for attribution. Only the resident
+/// writes this marker when forcing a consolidation batch, before contacting Run.
+fn scheduled_batch(tx: &Connection, batch: &str) -> Result<bool> {
+    Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM note_batches WHERE id=? AND kind='vacuum' AND actor_id='resident-consolidation')", [batch], |row| row.get(0))?)
+}
+
 /// `note_vacuum`: plan, open (`apply`) or close a vacuum batch for the launcher.
 fn vacuum_method(
     tx: &rusqlite::Transaction<'_>,
@@ -585,6 +628,9 @@ fn vacuum_method(
                 plan.work.len()
             );
             if let Some(batch) = &plan.batch_id {
+                if inputs.scheduler && args.force {
+                    tx.execute("UPDATE note_batches SET actor_id='resident-consolidation' WHERE id=? AND kind='vacuum'", [batch])?;
+                }
                 text.push_str(&format!(
                     "opened {batch}: model {} effort {}, {} actions, {} minutes\nmcp args: {}\n",
                     plan.model,
@@ -605,6 +651,12 @@ fn vacuum_method(
                 .batch
                 .as_deref()
                 .ok_or_else(|| NoteError::invalid("batch", "name the vacuum batch to close"))?;
+            if !inputs.scheduler && scheduled_batch(tx, batch)? {
+                return Err(NoteError::forbidden(
+                    "only the scheduler closes its consolidation batch",
+                )
+                .into());
+            }
             let closed = vacuum::close(
                 tx,
                 batch,
@@ -627,6 +679,11 @@ fn vacuum_method(
                 )
                 .into());
             };
+            if !inputs.scheduler && scheduled_batch(tx, batch)? {
+                return Err(
+                    NoteError::forbidden("only the scheduler binds its vacuum execution").into(),
+                );
+            }
             vacuum::bind_execution(tx, batch, execution)?;
             Ok(Page {
                 text: format!("{batch}: bound to {execution}\n"),
@@ -1130,6 +1187,9 @@ mod tests {
                     uid: 1001,
                     owner: 1000,
                     run_home: None,
+                    scheduler: false,
+                    #[cfg(target_os = "linux")]
+                    peer: None,
                 },
             )
         };

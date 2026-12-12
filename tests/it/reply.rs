@@ -378,6 +378,15 @@ fn the_default_server_sends_text_only_and_paginates_from_the_text() -> Result<()
         );
     }
 
+    for limit in [0, 21, 30, 100] {
+        let invalid = client.raw("memory_note_list", json!({"limit":limit}))?;
+        assert_eq!(invalid["error"]["code"], -32602);
+        assert!(
+            invalid["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("1 through 20"))
+        );
+    }
     // Page one names the cursor; the same call plus that cursor returns the rest.
     let first = client.raw("memory_note_list", json!({"limit":2}))?;
     ensure!(first["result"]["structuredContent"].is_null(), "{first}");

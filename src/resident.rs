@@ -1491,13 +1491,14 @@ impl Resident {
 
     /// Answer a note method on the blocking pool. Writes go to `notes.sqlite` only, so they
     /// never wait for a running build; the projection lane is woken afterwards.
-    async fn notes(&self, request: Request, uid: u32, owner: u32) -> Result<Page> {
+    async fn notes(&self, request: Request, peer: Peer, owner: u32) -> Result<Page> {
         let writes = request.method.writes_notes();
         let target = Arc::clone(&self.target);
         let writer = Arc::clone(&self.notes);
-        let page =
-            tokio::task::spawn_blocking(move || note_method(&target, &writer, request, uid, owner))
-                .await??;
+        let page = tokio::task::spawn_blocking(move || {
+            note_method(&target, &writer, request, peer, owner)
+        })
+        .await??;
         if writes
             && page
                 .data
@@ -2200,7 +2201,7 @@ impl Drop for Running<'_> {
 }
 
 /// Read the workspace's config again from its state directory.
-fn reloaded(workspace: &config::Workspace) -> Result<config::Workspace> {
+pub(crate) fn reloaded(workspace: &config::Workspace) -> Result<config::Workspace> {
     let data = workspace
         .db
         .parent()
@@ -2965,7 +2966,7 @@ async fn handle(
             }
             return served
                 .select(&request.selection)?
-                .notes(request, uid, access.owner)
+                .notes(request, peer, access.owner)
                 .await;
         }
         match request.method {
@@ -3204,7 +3205,7 @@ fn note_method(
     target: &Target,
     writer: &crate::notes::Writer,
     request: Request,
-    uid: u32,
+    peer: Peer,
     owner: u32,
 ) -> Result<Page> {
     ensure!(request.version == VERSION, "unsupported resident protocol");
@@ -3251,7 +3252,12 @@ fn note_method(
         },
         request.method,
         crate::notes::Caller {
-            uid,
+            scheduler: false,
+            uid: peer.uid,
+            #[cfg(target_os = "linux")]
+            peer: peer
+                .pid
+                .and_then(|pid| crate::notes::launch::Process::read(pid).ok()),
             owner,
             run_home,
         },

@@ -272,6 +272,8 @@ One launch then runs as follows.
 - **Prepare.** The archive freezes one cycle for the day: uncovered visible
   events in time order, at most 256 events and 24 KiB, preferring primary
   owner events and reserving every third opportunity for other sources. A
+  large import also selects from the newest end once per three picks when
+  the recent row fits, while continuing to drain older records. Each
   scope keeps one unfinished cycle and replays it unchanged on later days. An
   empty or already completed day returns nothing and starts no model.
 - **Admit.** The quota check runs after freezing evidence and before opening the notes batch.
@@ -298,6 +300,8 @@ One launch then runs as follows.
   day. An agent with no successful sealed summary completes nothing.
 
 ### Scoped credit policy
+
+On Linux, scheduled consolidation writes require a live parent chain to the bound Run attempt. The resident verifies the socket peer, launch UID, boot, namespace, process start time, and active ownership in the configured Run database. Keep the resident and worker in the same PID namespace with readable process metadata. Missing proof denies the write. Manual batches and notes-only scheduling retain their original attribution rules.
 
 The Run provider binding label `native` must resolve to the global Quota account `codex-native`. Verify this mapping before enabling the scheduler.
 

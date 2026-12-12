@@ -363,7 +363,8 @@ fn brief(plan: &Plan, batch: &str) -> String {
     );
     let _ = writeln!(out, "Rules:");
     for rule in [
-        "Check a note against the code with memory_show before you change or judge it.",
+        "Read each note with memory_show before judging it. Check code using exact references from memory_search, never guessed paths. Do not treat missing code as a contradiction.",
+        "Use memory_note_list with at most 20 items per page and follow its next cursor with unchanged filters.",
         "Near duplicates (why: similar): merge them into one tighter note with memory_note_merge (same category only; the survivor must be live).",
         "Stale notes: if the claim still holds, re-anchor with memory_note_triage action reanchor and the current ref; if the code change is irrelevant to the claim, action unstale.",
         "When the code contradicts a note, or its provenance is thin, use memory_note_triage action move_unverified with the reason. When in doubt, move to unverified with a reason.",
@@ -392,7 +393,7 @@ fn brief(plan: &Plan, batch: &str) -> String {
     }
     let _ = writeln!(
         out,
-        "\nFinish with one line per change, `<tool> note-N: <reason>`, then one summary line with the counts. Stop when the list is done or the budget is used."
+        "\nFor a consolidation task, follow only the appendix JSON finish format. Otherwise finish with one line per change, `<tool> note-N: <reason>`, then one summary line with the counts. Stop when the list is done or the budget is used."
     );
     out
 }

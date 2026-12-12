@@ -1772,7 +1772,7 @@ impl Memory {
             ),
             definition(
                 "memory_note_list",
-                "List notes of one category or all: filter by state (active default, unverified, stale, superseded, forgotten, all), status (decision/todo/task), assignee, parent task, label, author, repo, ref (anchored in a file or span), external_id (exact tracker id such as AB-225) or query. A reply with more pages ends in the line `Next cursor: <value>`: pass that value as cursor with the same arguments.",
+                "List notes of one category or all (limit 1–20 per page): filter by state (active default, unverified, stale, superseded, forgotten, all), status (decision/todo/task), assignee, parent task, label, author, repo, ref (anchored in a file or span), external_id (exact tracker id such as AB-225) or query. A reply with more pages ends in the line `Next cursor: <value>`: pass that value as cursor with the same arguments.",
                 &[],
                 json!({
                     "category": category_schema(&self.categories),
@@ -1913,6 +1913,15 @@ impl ServerHandler for Memory {
                     None,
                 ));
             }
+        }
+        if request.name == "memory_note_list"
+            && let Some(limit) = value.get("limit").filter(|item| !item.is_null())
+            && !limit.as_u64().is_some_and(|n| (1..=20).contains(&n))
+        {
+            return Err(ErrorData::invalid_params(
+                "Invalid limit. Choose 1 through 20 and use the next cursor with the same filters.",
+                None,
+            ));
         }
         let required = match request.name.as_ref() {
             "memory_search" => &["query"][..],

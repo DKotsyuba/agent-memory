@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.33
+
+- Include recent messages alongside older evidence when a backlog exceeds the daily budget.
+- Verify scheduled consolidation writes against the live Run process and its active attempt, including clients without launch environment variables.
+- Explain the note page bound on invalid requests and keep the nightly reply format unambiguous.
+
 ## 0.8.32
 
 - Use the provider-local native binding for scheduled consolidation and require a plain, verifiable finish payload.
