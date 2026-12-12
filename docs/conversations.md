@@ -224,15 +224,18 @@ principal. Binding fields marked `mixed` or `consolidation` are excluded.
   The route is `run:<store>:<execution>` or `pool:<store>:<pool>` with
   colon-free IDs. Event time and kind must equal the row. Run kinds are
   `task`, `user`, `assistant`, `orchestrator`, `bridge_send`, `notice`,
-  `risk`, `question`, `blocker`, `finish` and `pool_message`. Pool kinds are
+  `risk`, `question`, `blocker`, `finish`, `pool_message` and `bridge_delivery`.
+  A delivery needs a verified agent sender and one enrolled primary recipient
+  matching its exact canonical address. Pool kinds are
   `input`, `output`, `message`, `direct_message`, `owner_message`,
   `membership`, `decision` and `status`. Every recipient needs a distinct
   address. Rows with an owner actor or a `mirror_of` link are not admitted.
 - **Identity.** A projected event ID is `corr:` plus 32 hex characters derived
   from the workspace, source, store, container and wire event ID. A relay
   named by `mirror_of` shares the ID of its original.
-- **Text limits.** Message text above 32 KiB is a coverage gap, not a
-  truncated event.
+- **Text limits.** The 32 KiB bound applies to each correspondence row.
+  Split longer journal messages into independently pinned rows before import.
+  Native capture and the full-message reader have separate limits.
 - **Visibility after admission.** Reads re-check the current policy. Removing
   or replacing a pin, revoking an audience endpoint, or dropping the stream
   hides the stored rows without deleting them. Projected rows stored without
@@ -419,13 +422,11 @@ database and journal stay inside the resident.
   only through the nightly Agent Run path. Lexical retrieval and capture work
   without it.
 - `[embedding]` takes `base_url`, `host`, `model` and `dimensions`.
-  Daily indexing and semantic queries require an available OpenAI-compatible
-  embedding plugin and connectivity. The shipped units block network provider
-  calls. Enabling the configuration alone is insufficient. Leave the section
-  absent to keep archive and query text local. Disabling it stops use of
-  embeddings. Use `clear_vectors` to remove previously stored vectors. The
-  shipped units deny IP traffic, so embeddings need a different, separately
-  reviewed unit.
+  For local indexing use the [offline encoder](../packaging/encoder/README.md)
+  over a Unix socket. It works with IP traffic disabled. A remote
+  OpenAI-compatible provider requires separate network permissions and
+  approval to share the scoped text. Omit the section to disable embedding
+  work and semantic queries. Use `clear_vectors` to remove stored vectors.
 - Native capture covers supported visible Codex and Claude Code JSONL records
   from explicit hooks. Native OpenCode, arbitrary tools, attachments and hidden
   reasoning are outside this capture path. Run and Pool coverage depends on the
