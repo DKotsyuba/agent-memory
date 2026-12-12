@@ -327,6 +327,29 @@ fn notes_are_written_found_listed_superseded_forgotten_and_undone() -> Result<()
     );
     ensure!(page.contains("[note:fact]"), "{page}");
 
+    // A repo facet naming no member repository says so before the results, once per repo.
+    let (page, _) = owner.call(
+        "memory_search",
+        json!({"query":"upload retry","facets":[
+            {"query":"retry budget","repo":"zephyr"},
+            {"query":"retry clamp","repo":"zephyr"},
+            {"query":"upload latency","repo":"nimbus"}
+        ]}),
+    )?;
+    ensure!(
+        page.starts_with(
+            "zephyr is not indexed in workspace atlas\nnimbus is not indexed in workspace atlas\n"
+        ),
+        "{page}"
+    );
+    ensure!(page.matches("zephyr is not indexed").count() == 1, "{page}");
+    // A member repository is not called out.
+    let (page, _) = owner.call(
+        "memory_search",
+        json!({"query":"upload retry","facets":[{"query":"retry budget","repo":"atlas"}]}),
+    )?;
+    ensure!(!page.contains("is not indexed in workspace"), "{page}");
+
     // Code pages mention notes attached to the shown code unless the note is a seed itself.
     let (page, _) = owner.call("memory_search", json!({"query":"saturating_mul"}))?;
     ensure!(
@@ -827,10 +850,46 @@ fn a_scripted_vacuum_agent_tidies_notes_within_budget_and_one_undo_restores_them
         merged["action"] == "merged" && merged["batch"] == batch.as_str(),
         "{merged}"
     );
-    let (_, moved) = agent.call(
+    // `--batch open`, the fixed arguments of a Run MCP catalog entry, joins the open batch;
+    // once the batch is bound to a Run execution no other execution may join it.
+    let open_args: Vec<String> = args
+        .iter()
+        .map(|arg| {
+            if *arg == batch {
+                "open".to_owned()
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+    let open_agent = |id: &str| {
+        Client::start(
+            memory()
+                .args(&open_args)
+                .arg("--structured")
+                .arg("--socket")
+                .arg(&socket)
+                .env("AGENT_RUN_AGENT_ID", id),
+        )
+    };
+    let mut intruder = open_agent("ag-20261210-000000-intruder01")?;
+    ensure!(
+        refused(
+            &mut intruder,
+            "memory_note_triage",
+            json!({"id":stale,"action":"unstale","reason":"only a comment changed"})
+        )? == "note_forbidden",
+        "another execution may not join the bound batch"
+    );
+    let mut opened = open_agent("ag-20261210-000000-vacuum0001")?;
+    let (_, moved) = opened.call(
         "memory_note_triage",
         json!({"id":wrong,"action":"move_unverified","reason":"upload_retry_budget shows retries exist"}),
     )?;
+    ensure!(
+        moved["batch"] == batch.as_str(),
+        "joined the open batch: {moved}"
+    );
     ensure!(moved["state"] == "unverified", "{moved}");
     ensure!(
         refused(
@@ -952,5 +1011,409 @@ fn a_scripted_vacuum_agent_tidies_notes_within_budget_and_one_undo_restores_them
         |r| r.get(0),
     )?;
     ensure!(execution == "ag-20261210-000000-vacuum0001");
+    Ok(())
+}
+
+/// One NDJSON request to a resident socket and its parsed response.
+fn socket_call(socket: &Path, request: &Value) -> Result<Value> {
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+    writeln!(stream, "{request}")?;
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line)?;
+    Ok(serde_json::from_str(&line)?)
+}
+
+/// A stand-in resident answering by method: `status` as a newer release, `search` as a
+/// release before the version handshake, `note_add` with a refusal.
+fn fake_resident(socket: &Path) -> Result<()> {
+    let listener = std::os::unix::net::UnixListener::bind(socket)?;
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut line = String::new();
+            if BufReader::new(&stream).read_line(&mut line).is_err() {
+                continue;
+            }
+            let request: Value = serde_json::from_str(&line).unwrap_or_default();
+            let response = match request["method"].as_str() {
+                Some("status") => {
+                    json!({"version":1,"result":{"text":"Workspace x\n","cursor":null,"service":"99.0.0"}})
+                }
+                Some("search") => json!({"version":1,"result":{"text":"old page\n","cursor":null}}),
+                _ => json!({"version":1,"error":"request_unavailable"}),
+            };
+            let _ = writeln!(stream, "{response}");
+        }
+    });
+    Ok(())
+}
+
+/// 0.8.11 agent feedback end to end: decisions link to repository files, tracker ids are
+/// unique, listed exactly and found by search, every reply names a version mismatch, an
+/// MCP older than the handshake is told so by the resident, and a read-only fallback says why.
+#[test]
+fn versions_fallback_reasons_file_links_and_external_ids() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("atlas");
+    fs::create_dir_all(root.join("docs/adr"))?;
+    let socket_dir = temp.path().join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    let service = temp.path().join("config.toml");
+    fs::write(&service, "")?;
+    fs::write(
+        root.join("docs/adr/0001-export.md"),
+        "# ADR 1: Export format\n\nExports use CSV because every consumer reads it.\n",
+    )?;
+    fs::write(root.join("README.md"), "# Atlas\n\nExports data as CSV.\n")?;
+    git(&root, &["init", "-q", "-b", "main"])?;
+    git(&root, &["add", "."])?;
+    git(&root, &["commit", "-q", "-m", "Add export ADR"])?;
+    git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    let memory = || {
+        let mut command = memory_bin();
+        command
+            .current_dir(&root)
+            .arg("--service-config")
+            .arg(&service);
+        for name in IDENTITY {
+            command.env_remove(name);
+        }
+        command
+    };
+    execute(memory().arg("init"))?;
+    execute(memory().args(["build", "--bm25"]))?;
+
+    // No resident: reads come from the local index and say why; writes say why they fail.
+    let mut alone = Client::start(memory().args(["mcp", "--socket"]).arg(&socket))?;
+    let (page, _) = alone.call("memory_search", json!({"query":"export format"}))?;
+    ensure!(
+        page.starts_with(&format!(
+            "Read-only fallback: no agent-memory resident listens at {}",
+            socket.display()
+        )),
+        "{page}"
+    );
+    let refused = alone.raw(
+        "memory_note_add",
+        json!({"category":"fact","title":"t","body":"b"}),
+    )?;
+    let text = refused["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    ensure!(refused["result"]["isError"] == true, "{refused}");
+    ensure!(
+        text.starts_with("Read-only fallback: no agent-memory resident listens at")
+            && text.contains("\nNote writes need the agent-memory resident"),
+        "{text}"
+    );
+    drop(alone);
+
+    let mut server = Process(
+        memory()
+            .args(["serve", "--refresh-seconds", "60", "--socket"])
+            .arg(&socket)
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !socket.exists() {
+        ensure!(
+            Instant::now() < deadline && server.0.try_wait()?.is_none(),
+            "resident did not start"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut owner = Client::start(
+        memory()
+            .args(["mcp", "--structured", "--socket"])
+            .arg(&socket),
+    )?;
+
+    // A decision links to its ADR file and a README span.
+    let (text, decision) = owner.call(
+        "memory_note_add",
+        json!({
+            "category":"decision",
+            "title":"Exports use CSV",
+            "body":"CSV is the export format; every consumer reads it.",
+            "links":[
+                {"kind":"decided_in","target":"atlas@origin/main:docs/adr/0001-export.md"},
+                {"kind":"see","target":"atlas@origin/main:README.md:3-3"}
+            ]
+        }),
+    )?;
+    ensure!(!text.contains("outdated"), "{text}");
+    ensure!(decision["links"][0]["target_type"] == "file", "{decision}");
+    ensure!(decision["links"][1]["target_type"] == "code", "{decision}");
+    ensure!(
+        decision["links"][0]["anchor_digest"].is_string(),
+        "{decision}"
+    );
+
+    // Tracker ids: stored, unique among live notes, listed exactly, found by search.
+    let (_, task) = owner.call(
+        "memory_note_add",
+        json!({
+            "category":"task","title":"Ship the CSV export","body":"Wire the exporter.",
+            "external_id":"AB-225","fields":{"status":"open"}
+        }),
+    )?;
+    let task_ref = note_ref(&task)?;
+    let second = owner.raw(
+        "memory_note_add",
+        json!({"category":"task","title":"Export again","body":"Same issue.","external_id":"ab-225"}),
+    )?;
+    ensure!(second["result"]["isError"] == true, "{second}");
+    let text = second["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    ensure!(
+        text.starts_with(&format!(
+            "note_conflict: external_id: live {task_ref} already has this external_id"
+        )),
+        "{text}"
+    );
+    let (listed, list) = owner.call("memory_note_list", json!({"external_id":"ab-225"}))?;
+    ensure!(
+        list["total"] == 1 && list["items"][0]["id"] == task_ref,
+        "{list}"
+    );
+    ensure!(listed.contains("· AB-225 ·"), "{listed}");
+    let (page, _) = owner.call("memory_search", json!({"query":"AB-225"}))?;
+    ensure!(
+        page.starts_with(&format!(
+            "External id AB-225: {task_ref} task · open · Ship the CSV export"
+        )),
+        "{page}"
+    );
+
+    // The resident reports its version on every result page.
+    let version = env!("CARGO_PKG_VERSION");
+    let status = socket_call(
+        &socket,
+        &json!({"version":1,"selection":{"workspace":"atlas"},"cursor":null,
+                "client":version,"method":"status"}),
+    )?;
+    ensure!(status["result"]["service"] == version, "{status}");
+    // An MCP older than the handshake (no client version) is told so on its note writes.
+    let old = socket_call(
+        &socket,
+        &json!({"version":1,"selection":{"workspace":"atlas"},"cursor":null,
+                "method":"note_add","arguments":{"category":"fact","title":"Old client",
+                "body":"Written by an MCP before 0.8.11.","author":{"client":"old/1"}}}),
+    )?;
+    let text = old["result"]["text"].as_str().unwrap_or_default();
+    ensure!(
+        text.starts_with(&format!(
+            "agent-memory MCP is outdated (client older than 0.8.11, service {version}): restart the MCP server or the session\n"
+        )),
+        "{old}"
+    );
+    drop(owner);
+    drop(server);
+
+    // Against another release every reply names the mismatch, errors included.
+    let fake_dir = temp.path().join("fake");
+    fs::create_dir(&fake_dir)?;
+    fs::set_permissions(&fake_dir, fs::Permissions::from_mode(0o700))?;
+    let fake = fake_dir.join("s");
+    fake_resident(&fake)?;
+    let mut stale = Client::start(memory().args(["mcp", "--socket"]).arg(&fake))?;
+    let refused = stale.raw(
+        "memory_note_add",
+        json!({"category":"fact","title":"t","body":"b"}),
+    )?;
+    let text = refused["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    ensure!(
+        text.starts_with(&format!(
+            "agent-memory MCP is outdated (client {version}, service 99.0.0): restart the MCP server or the session\n"
+        )),
+        "{refused}"
+    );
+    let (page, _) = stale.call("memory_search", json!({"query":"export"}))?;
+    ensure!(
+        page.starts_with(&format!(
+            "agent-memory service is outdated (client {version}, service older than 0.8.11): restart the agent-memory service, then retry\nold page"
+        )),
+        "{page}"
+    );
+    Ok(())
+}
+
+/// Documents end to end: a large Markdown document is written through MCP with `mem:` links,
+/// projected per section, found by search as `note-N#slug`, read whole and by section,
+/// edited by section, listed as a backlink, and read through the Hub socket methods.
+#[test]
+fn documents_are_written_found_by_section_and_read_by_the_hub() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("atlas");
+    fs::create_dir_all(root.join("src"))?;
+    let socket_dir = temp.path().join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    let service = temp.path().join("config.toml");
+    fs::write(&service, "")?;
+    fs::write(
+        root.join("src/lib.rs"),
+        "//! Upload helpers.\n\n/// Retry budget for flaky uploads.\npub fn upload_retry_budget(attempts: u32) -> u32 {\n    attempts.saturating_mul(3).min(12)\n}\n",
+    )?;
+    git(&root, &["init", "-q", "-b", "main"])?;
+    git(&root, &["add", "."])?;
+    git(&root, &["commit", "-q", "-m", "Add upload helpers"])?;
+    git(&root, &["update-ref", "refs/remotes/origin/main", "HEAD"])?;
+    let memory = || {
+        let mut command = memory_bin();
+        command
+            .current_dir(&root)
+            .arg("--service-config")
+            .arg(&service);
+        for name in IDENTITY {
+            command.env_remove(name);
+        }
+        command
+    };
+    execute(memory().arg("init"))?;
+    execute(memory().args(["build", "--bm25"]))?;
+    let index = root.join(".agent-memory/index.sqlite");
+    let _server = Process(
+        memory()
+            .args(["serve", "--refresh-seconds", "1", "--socket"])
+            .arg(&socket)
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !socket.exists() {
+        ensure!(Instant::now() < deadline, "resident did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut client = Client::start(
+        memory()
+            .args(["mcp", "--structured", "--socket"])
+            .arg(&socket),
+    )?;
+    let (_, fact) = client.call(
+        "memory_note_add",
+        json!({"category":"fact","title":"Uploads clamp at twelve","body":"upload_retry_budget clamps to 12."}),
+    )?;
+    let fact_ref = note_ref(&fact)?;
+    let refusal = client.raw(
+        "memory_note_add",
+        json!({"category":"document","title":"Broken","body":"See [gone](mem:note-999).",
+               "fields":{"doc_kind":"plan","summary":"s"}}),
+    )?;
+    ensure!(
+        refusal["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains(
+                "note_unresolved_ref: body: link [gone](mem:note-999) on line 1: note-999 does not exist"
+            )),
+        "{refusal}"
+    );
+    // About 60 KB: larger than the classic 64 KiB frame once JSON-escaped with quotes.
+    let filler = "Filler \"quoted\" prose for the appendix.\n".repeat(1500);
+    let body = format!(
+        "Intro.\n\n# Background\n\nThe [budget](mem:atlas@origin/main:src/lib.rs:4-6) clamps; see [fact](mem:{fact_ref}) and [docs](https://example.org/retry).\n\n## Wombat rollout\n\nThe wombat importer adopts the clamp in phase two.\n\n# Appendix\n\n{filler}"
+    );
+    ensure!(body.len() > 60_000 && body.len() < 65_536, "{}", body.len());
+    let (text, doc) = client.call(
+        "memory_note_add",
+        json!({"category":"document","title":"Upload retry plan","body":body,
+               "fields":{"doc_kind":"plan","status":"current","summary":"How uploads adopt the retry clamp."}}),
+    )?;
+    ensure!(doc["action"] == "added", "{text}");
+    ensure!(
+        text.contains("body links: 2 mem: (checked), 1 web"),
+        "{text}"
+    );
+    let doc_ref = note_ref(&doc)?;
+    let section = format!("{doc_ref}#wombat-rollout");
+    projected(&index, &section, true)?;
+    let (page, _) = client.call("memory_search", json!({"query":"wombat importer rollout"}))?;
+    ensure!(
+        page.contains(&format!(
+            "[note:document] {section} Upload retry plan — Background › Wombat rollout"
+        )),
+        "{page}"
+    );
+    let (shown, _) = client.call("memory_show", json!({"reference": section}))?;
+    ensure!(
+        shown.contains("path: Background › Wombat rollout"),
+        "{shown}"
+    );
+    ensure!(shown.contains("phase two"), "{shown}");
+    let (whole, _) = client.call("memory_show", json!({"reference": doc_ref}))?;
+    ensure!(
+        whole.contains("summary: How uploads adopt the retry clamp."),
+        "{whole}"
+    );
+    ensure!(whole.contains("#wombat-rollout Wombat rollout"), "{whole}");
+    ensure!(
+        whole.contains("Next cursor: "),
+        "a long document pages: {whole}"
+    );
+    let (linked, _) = client.call("memory_show", json!({"reference": fact_ref}))?;
+    ensure!(
+        linked.contains(&format!(
+            "Linked from: {doc_ref} document \"Upload retry plan\""
+        )),
+        "{linked}"
+    );
+    let (updated, _) = client.call(
+        "memory_note_update",
+        json!({"id": doc_ref, "section": "wombat-rollout", "append": "Owner signed off."}),
+    )?;
+    ensure!(updated.contains("rev 2"), "{updated}");
+
+    let call = |method: &str, arguments: Value| {
+        socket_call(
+            &socket,
+            &json!({"version":1,"selection":{"workspace":"atlas"},"method":method,"arguments":arguments}),
+        )
+    };
+    let listed = call("document_list", json!({"kind":"plan","status":"current"}))?;
+    ensure!(
+        listed["result"]["data"]["items"][0]["id"] == doc_ref.as_str(),
+        "{listed}"
+    );
+    let got = call("document_get", json!({"id": doc_ref}))?;
+    let data = &got["result"]["data"];
+    ensure!(
+        data["markdown"]
+            .as_str()
+            .is_some_and(|m| m.contains("Owner signed off.") && m.len() > 60_000),
+        "{got}"
+    );
+    ensure!(
+        data["outline"].as_array().map(Vec::len) == Some(3),
+        "{data}"
+    );
+    ensure!(
+        data["revisions"].as_array().map(Vec::len) == Some(2),
+        "{data}"
+    );
+    ensure!(
+        data["links"].as_array().is_some_and(|links| links
+            .iter()
+            .any(|l| l["kind"] == "source" && l["label"] == "docs")),
+        "{data}"
+    );
+    let first = call("document_revision", json!({"id": doc_ref, "revision": 1}))?;
+    ensure!(
+        first["result"]["data"]["markdown"]
+            .as_str()
+            .is_some_and(|m| !m.contains("Owner signed off.")),
+        "{first}"
+    );
+    let missing = call("document_get", json!({"id": fact_ref}))?;
+    ensure!(
+        missing["result"]["data"]["error"]["code"] == "note_invalid",
+        "{missing}"
+    );
     Ok(())
 }

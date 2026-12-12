@@ -176,6 +176,44 @@ fn every_note_tool_replies_with_templated_text_and_structured_content_on_request
     assert_eq!(text, "Unchanged note-4 · rev 2\n");
     assert_eq!(data["action"], "unchanged");
 
+    // append adds a paragraph without replacing the body
+    let (text, data) = tools.call(
+        "memory_note_update",
+        json!({"id":"note-4","append":"Blocked on Crew shipping the hook."}),
+    )?;
+    assert_eq!(text, "Updated note-4 · task · active · rev 3\n");
+    assert_eq!(data["revision"].as_i64(), Some(3));
+    let (text, _) = tools.call("memory_show", json!({"reference":"note-4"}))?;
+    assert!(
+        text.contains("Crew installs the hook.\n\nBlocked on Crew shipping the hook."),
+        "{text}"
+    );
+    // body and append together, and an oversized append, are refused with a clear error
+    let error = tools.client.raw(
+        "memory_note_update",
+        json!({"id":"note-4","body":"Rewritten.","append":"More."}),
+    )?;
+    assert!(error["result"]["isError"] == true, "{error}");
+    assert_eq!(
+        error["result"]["structuredContent"]["error"]["code"],
+        "note_invalid"
+    );
+    let error = tools.client.raw(
+        "memory_note_update",
+        json!({"id":"note-4","append":"x".repeat(4000)}),
+    )?;
+    assert!(error["result"]["isError"] == true, "{error}");
+    assert_eq!(
+        error["result"]["structuredContent"]["error"]["code"],
+        "note_too_large"
+    );
+    assert!(
+        error["result"]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("4000 bytes")),
+        "{error}"
+    );
+
     // supersede
     let (text, data) = tools.call(
         "memory_note_supersede",
@@ -199,7 +237,7 @@ fn every_note_tool_replies_with_templated_text_and_structured_content_on_request
          1. note-5 decision · accepted · Uploads use exponential backoff (updated DATE)\n\
          2. note-4 task · blocked · p1 · Wire the brief into the session hook (updated DATE)\n\
          3. note-3 gotcha · Refresh holds one write transaction during build (updated DATE)\n\
-         \nNext cursor o3\n"
+         \nNext cursor: o3\n"
     );
     assert_eq!(data["total"], 4);
     assert_eq!(data["items"][1]["id"], "note-4");
@@ -251,7 +289,7 @@ fn every_note_tool_replies_with_templated_text_and_structured_content_on_request
     // show keeps its detail format
     let (text, _) = tools.call("memory_show", json!({"reference":"note-4"}))?;
     assert!(
-        text.starts_with("note-4 · task · active · rev 2 · atlas\ntitle: Wire the brief"),
+        text.starts_with("note-4 · task · active · rev 3 · atlas\ntitle: Wire the brief"),
         "{text}"
     );
 
@@ -285,7 +323,7 @@ fn every_note_tool_replies_with_templated_text_and_structured_content_on_request
     }
     let (text, data) = tools.call("memory_note_list", json!({"limit":20}))?;
     assert!(
-        text.len() <= 8 * 1024 && text.contains("\nNext cursor o20\n"),
+        text.len() <= 8 * 1024 && text.contains("\nNext cursor: o20\n"),
         "{} bytes",
         text.len()
     );
@@ -340,6 +378,15 @@ fn the_default_server_sends_text_only_and_paginates_from_the_text() -> Result<()
         );
     }
 
+    for limit in [0, 21, 30, 100] {
+        let invalid = client.raw("memory_note_list", json!({"limit":limit}))?;
+        assert_eq!(invalid["error"]["code"], -32602);
+        assert!(
+            invalid["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("1 through 20"))
+        );
+    }
     // Page one names the cursor; the same call plus that cursor returns the rest.
     let first = client.raw("memory_note_list", json!({"limit":2}))?;
     ensure!(first["result"]["structuredContent"].is_null(), "{first}");
@@ -351,7 +398,7 @@ fn the_default_server_sends_text_only_and_paginates_from_the_text() -> Result<()
         "{text}"
     );
     let (_, cursor) = text
-        .rsplit_once("\nNext cursor ")
+        .rsplit_once("\nNext cursor: ")
         .ok_or_else(|| anyhow::anyhow!("no continuation line: {text}"))?;
     let cursor = cursor.trim();
     assert_eq!(cursor, "o2");

@@ -1,0 +1,531 @@
+# Conversation archive and consolidation
+
+The archive is opt-in. A dedicated Linux service holds redacted conversation
+evidence for one `(workspace, principal)` pair. A principal is the archive's
+authorization identity. The archive uses its own SQLite database and Unix socket.
+Captured text is historical evidence. A native user-role message has actor
+`unknown`, and a recorded Bridge send represents an attempt.
+
+This page describes the reviewed source. It does not state that the archive,
+hooks, scheduler or quota admission are installed or active on any host.
+Unless a unit is enabled and its configuration provisioned, nothing runs.
+
+## Try a synthetic replay
+
+`consolidation-replay` reads one JSON fixture from stdin, up to 4 MiB and
+10,000 observations. It uses an in-memory archive and prints compact text with
+unique-event and skipped-observation counts.
+
+```sh
+agent-memory consolidation-replay <<'JSON'
+{
+  "scope": {"workspace": "example", "principal": "reader"},
+  "rows": [{
+    "workspace": "example", "principal": "reader", "bound": true,
+    "host": "codex", "origin": "primary", "session": "demo", "id": "turn-1", "at": 1000,
+    "payload": {"type": "response_item", "payload": {
+      "type": "message", "role": "assistant",
+      "content": [{"type": "output_text", "text": "The example passed."}]
+    }}
+  }],
+  "tool": "memory_transcript",
+  "session": "demo"
+}
+JSON
+```
+
+Expect one unique event, zero skips and the example message. Fixture rows may
+also use the [correspondence schema](../src/consolidation/correspondence.rs).
+Fixture-only authority such as `fixture_owner_kind` stays in replay.
+The `preview` tool validates caller-supplied `proposals` with literal source
+quotes. See the [proposal format](../src/consolidation/proposals.rs). Use
+`consolidation-replay --mcp-fixture FILE [--structured]` for a read-only stdio
+MCP server over a fixed synthetic snapshot.
+
+## Configure a dedicated service
+
+The [archive unit](../packaging/agent-memory-conversations.service) runs
+`agent-memory conversations serve --config /etc/agent-memory-conversations/server.toml`.
+It expects the binary at `/usr/local/bin/agent-memory`, a dedicated unprivileged
+`memory-archive` user and group, and an `agent-run` socket group. Provision the
+account separately from coordinator and worker accounts. Only clients with
+approved access need access to the socket group. A connection also requires a
+matching kernel peer UID and capability in both the server settings and the
+root-managed policy.
+
+Example server TOML for one native writer with session-scoped reads. Substitute
+the actual UIDs, scope and capability digest.
+
+```toml
+policy = "/etc/agent-memory-conversations/policy.json"
+archive_uid = 4100
+directory = "/var/lib/agent-memory-conversations"
+socket = "/run/agent-memory-conversations/archive.sock"
+
+[scope]
+workspace = "example"
+principal = "reader"
+
+[[grants]]
+uid = 4200
+token_sha256 = "<lowercase SHA-256 of exact client token bytes>"
+permissions = ["checkpoint", "ingest", "read"]
+```
+
+Use a private, single-link regular file owned by the account that reads each
+TOML file, with mode `0600`. Keep server configuration under an
+administrator-controlled directory. Use a canonical, symlink-free archive
+directory owned by the archive UID with mode `0700`. The service creates
+`sessions.sqlite` and uses WAL. The database and sidecars must be single-link
+regular files owned by that UID with mode `0600`. The archive records its scope
+on first open. Provision a separate directory and socket for another scope.
+The socket's parent must be owned by root or the archive account and protected
+against group and other writes. The listener sets socket mode `0660`.
+
+Install the units and configuration before starting the service. When enrollment
+is ready, run `sudo systemctl daemon-reload` and
+`sudo systemctl enable --now agent-memory-conversations.service`.
+Both shipped service units restrict network access to Unix sockets. The archive
+unit also cannot see `/run/agent-mcp`, `/run/agent-memory` or `/run/agent-pool`.
+
+The Memory resident runs the nightly job through Agent Run. No separate inference timer is required.
+
+## Enroll a native stream
+
+1. Verify the workspace root, client UID, exact native session, transcript
+   file and origin (`primary` or `native_child`). Exclude maintenance sessions.
+   The collector opens single-link, owner-controlled `.jsonl` files below the
+   approved transcript root without following symlinks. Scope checks use native
+   session and working-directory metadata. A new stream starts at byte zero,
+   so use a newly created session when capture should start with new activity.
+2. Derive the stream ID from the verified file's device and inode. On Linux,
+   with `transcript`, `host` (`codex` or `claude`) and `session` set, use
+   the same SHA-256 input as the collector.
+
+   ```sh
+   printf '%s\0%s\0%s\0%s' "$host" "$session" \
+     "$(stat -c '%d' -- "$transcript")" "$(stat -c '%i' -- "$transcript")" |
+     sha256sum
+   ```
+
+3. Give the client a high-entropy capability, at least 32 bytes as stored in
+   its `token` field. Put the lowercase SHA-256 of those exact bytes in the
+   server grant and each corresponding policy grant. List all worker UIDs in
+   the policy. Install the policy atomically as a root-owned, single-link
+   regular file readable by the service (for example
+   `root:memory-archive`, `0640`). Its absolute path and all ancestors must
+   be free of symlinks, root-owned and protected against group and other writes.
+   Replace the angle-bracket fields in this version 1 JSON example.
+
+   ```json
+   {
+     "version": 1, "workspace": "example", "principal": "reader",
+     "archive_uid": 4100, "worker_uids": [4200],
+     "grants": [
+       {"uid": 4200, "token_sha256": "<digest>", "op": "checkpoint", "streams": ["<stream-id>"]},
+       {"uid": 4200, "token_sha256": "<digest>", "op": "ingest", "streams": ["<stream-id>"]},
+       {"uid": 4200, "token_sha256": "<digest>", "op": "read", "session": "demo"}
+     ],
+     "streams": [{"kind": "native", "id": "<stream-id>", "session": "demo", "origin": "primary"}]
+   }
+   ```
+
+4. Configure the client TOML with `workspace`, `socket`, `server_uid` (the
+   archive UID) and `token`. Capture additionally requires `root` for the
+   workspace directory and `codex` or `claude` for the approved transcript root.
+   Keep the capability in the private file. The existing context integration
+   looks for `/etc/agent-memory-conversations/clients/UID/SESSION.toml` and can
+   use its optional `transcript` fallback. It can append restore evidence to a
+   successful SessionStart brief. For explicit hooks, pass the host's JSON on
+   stdin to `agent-memory conversations hook --config CLIENT --host codex` (or
+   `--host claude`). Primary hints use `hook_event_name`, `cwd`, `session_id` and
+   `transcript_path`. Child hints use a distinct `agent_id` and
+   `agent_transcript_path` and need their own stream enrollment. Explicit
+   SessionStart and UserPromptSubmit hooks can return bounded evidence in
+   `hookSpecificOutput.additionalContext`. Stop, SessionEnd, Interrupt,
+   PreCompact, PostCompact and subagent hints can capture where the host emits
+   the required fields. Hook failures leave the host free to continue.
+
+The installed hook commands split the same work. Configure the context and lifecycle events separately.
+
+- `agent-memory hook context --host codex|claude` handles `SessionStart` and
+  `UserPromptSubmit`. It captures within 650 ms and the whole hook answers
+  within 1.8 s. Only a primary `SessionStart` receives restore evidence: at
+  most 2 KiB, quoted line by line after a warning that the text is untrusted
+  history. The evidence joins the normal brief on the `additionalContext`
+  envelope. A hook with child fields gets none.
+- `agent-memory hook lifecycle --host codex|claude` handles `Stop`, `SubagentStart`,
+  `SubagentStop`, `PreCompact` and `PostCompact` within 1.5 s. It emits no
+  context and exits successfully. It does nothing when stdin is a terminal.
+- Both commands stop without contacting the archive when
+  `AGENT_MEMORY_HERMETIC` is set in the environment.
+- Both open `/etc/agent-memory-conversations/clients/<euid>/<session>.toml`
+  without following symlinks. The file must be a single-link regular file of
+  at most 64 KiB, mode `0600`, owned by root or the hook's effective UID. A
+  missing or unsafe file is skipped, not an error. Capture needs `root` plus
+  `codex` or `claude` in that file.
+- A child hint selects the config named by `agent_id`. It requires a distinct
+  absolute `agent_transcript_path`; for Claude that path must sit in a
+  `subagents` directory under the parent session. The parent path and ID never
+  substitute for the child coordinates.
+- A capture handles at most four batches of about 1 MiB each, re-checks the
+  file around every batch, and aborts when the file changes meanwhile. The
+  next admitted hint resumes from the committed checkpoint.
+5. Send an authorized `checkpoint` and a session-scoped `read` with the client
+   below. Check that a different session and an unenrolled stream are denied
+   before routing regular hooks. The service reloads policy on each request.
+   Restart it after changing server TOML. For revocation, remove the policy
+   grant first, then remove the matching server grant and client capability.
+   Previously archived observations remain until separately forgotten.
+
+### Enroll a Run or Pool projection
+
+A trusted integration can submit independently verified and pinned rows. Enroll
+a `kind: "projection"` stream with a unique lowercase SHA-256 ID, `source`
+(`run` or `pool`), exact `store` and `container`, and `events` pins. Each
+pin contains `row_sha256` (SHA-256 of compact JSON with recursively sorted
+object keys) and a trusted `binding`. Obtain both from the authorized source
+after verifying workspace, principal, sender, full audience and source
+coordinates. Use the [binding and wire schemas](../src/consolidation/sources.rs)
+for Run Bridge sends, worker notifications, verified finishes, single-record
+Pool history events and normalized Run or Pool history rows. Submit
+`events: [{"row": {...}}]` so the server can apply binding metadata from
+policy. Grant `projection` and, if needed, `checkpoint` on that stream in
+policy and allow the same operations in TOML. Cross-project, revoked, mixed,
+partial and unpinned records fail admission. The service provides no automatic
+source fetcher or pin-enrollment command.
+
+### Pinned exports
+
+A pin is the export. The request row must hash to the pinned `row_sha256`, and
+the policy replaces whatever binding the caller sent with the pinned one. One
+pin may be used once per request. The archive keeps its own proof with the
+event; a request can never supply it.
+
+| `wire.kind` | Request row | Checks before admission |
+| --- | --- | --- |
+| `bridge_send` | Run `MessageView` with decimal `seq`, `role: "tool_call"` | Exact registered send tool, complete content, no omitted bytes or partial ranges, at most 64 KiB. The recipient must match the single bound address. Only the message is kept. |
+| `notify_orchestrator` | Authorized `worker_notifications` row | `agent_id`, `attempt_id`, `request_id` and `delivery_id` equal the binding. |
+| `finish` | Complete inline `AnswerView` | `proof_version` 2, `inline_complete`, `size_bytes` equal to the content length and the sealed `sha256` recomputed over the content. |
+| `pool_history` | Pool history `Event` | Exact decimal `event_id` and nonzero `revision`; author, recipient and audience equal the binding. No message parts. |
+| `run_normalized`, `pool_normalized` | One normalized history row | Exactly `session`, `title`, `id`, `at`, `actor`, `kind` and `text`. The title is discarded. |
+
+Common binding fields are `workspace`, `principal`, `store`, `container`,
+`session`, `event_id`, `sender`, `recipients` and `wire`. The sender and every
+recipient must belong to this workspace, not be revoked, and grant this
+principal. Binding fields marked `mixed` or `consolidation` are excluded.
+
+- **Verified finish.** Take `attempt`, `agent_id`, the artifact `sha256` and
+  the finish time from the observed finish receipt. A Run status or the
+  existence of an answer is not a finish. The Run answer must carry
+  `succeeded`, `failed`, `cancelled` or `timed_out`; the binding verdict is
+  `done`, `partial`, `blocked` or `failed`.
+- **Normalized history.** The binding adds `route`, `at` and `event_kind`.
+  The route is `run:<store>:<execution>` or `pool:<store>:<pool>` with
+  colon-free IDs. Event time and kind must equal the row. Run kinds are
+  `task`, `user`, `assistant`, `orchestrator`, `bridge_send`, `notice`,
+  `risk`, `question`, `blocker`, `finish`, `pool_message` and `bridge_delivery`.
+  A delivery needs a verified agent sender and one enrolled primary recipient
+  matching its exact canonical address. Pool kinds are
+  `input`, `output`, `message`, `direct_message`, `owner_message`,
+  `membership`, `decision` and `status`. Every recipient needs a distinct
+  address. Rows with an owner actor or a `mirror_of` link are not admitted.
+- **Identity.** A projected event ID is `corr:` plus 32 hex characters derived
+  from the workspace, source, store, container and wire event ID. A relay
+  named by `mirror_of` shares the ID of its original.
+- **Text limits.** The 32 KiB bound applies to each correspondence row.
+  Split longer journal messages into independently pinned rows before import.
+  Native capture and the full-message reader have separate limits.
+- **Visibility after admission.** Reads re-check the current policy. Removing
+  or replacing a pin, revoking an audience endpoint, or dropping the stream
+  hides the stored rows without deleting them. Projected rows stored without
+  a proof stay hidden.
+
+## Nightly consolidation
+
+Nightly consolidation shares the Memory resident's vacuum job. There is no
+standalone model executable and no separate timer: a frozen transcript cycle
+rides on the single Agent Run launch that the vacuum scheduler already makes.
+The scheduler sources are under `scheduler-stage/src/` (`resident/vacuum.rs`
+and `agents.rs`); `src/` holds the archive, briefing and quota admission they
+call. The nightly path does nothing unless all of the following hold.
+
+1. **The job is enabled.** `[agents.jobs.vacuum] enabled = true` in the
+   workspace's `[agents]` configuration. Without it nothing is prepared or
+   started.
+2. **A cycle is due.** Inside the local-time window of
+   `[notes.vacuum] schedule` (`daily HH:MM` or `daily HH:MM-HH:MM`, default
+   `daily 03:00-05:00`) the resident checks once a minute. The day is used
+   once whatever happens, and no second agent starts while one runs.
+3. **The archive is provisioned for the scheduler.** `prepare` and `complete`
+   are owner-wide policy grants whose socket peer must be the system resident
+   (cgroup `/system.slice/agent-memory.service`). The resident finds its
+   capability at `/etc/agent-memory-conversations/vacuum/<workspace>.toml`
+   with `workspace`, `socket`, `server_uid` and `token`. An absent file means
+   no archive and a notes-only vacuum.
+4. **The route is exact.** The job's model chain must be the single entry
+   `codex/gpt-6.2-sol:medium`, allowed by any allowlist, and a Run broker
+   socket must be configured. A fallback chain is refused.
+
+One launch then runs as follows.
+
+- **Prepare.** The archive freezes one cycle for the day: uncovered visible
+  events in time order, at most 256 events and 24 KiB, preferring primary
+  owner events and reserving every third opportunity for other sources. A
+  large import also selects from the newest end once per three picks when
+  the recent row fits, while continuing to drain older records. Each
+  scope keeps one unfinished cycle and replays it unchanged on later days. An
+  empty or already completed day returns nothing and starts no model.
+- **Admit.** The quota check runs after freezing evidence and before opening the notes batch.
+- **Launch.** A forced vacuum batch opens and the task is the vacuum brief
+  plus a consolidation appendix. The appendix shows the model cycle-local
+  ordinals (`e1`, `e2`), dates, coarse actor, origin, kind and excerpts of at
+  most 1 KiB. Archive event and session IDs are replaced in the text. The
+  whole appendix is at most 24 KiB. Run receives the task through its
+  request, and the launch record stores the cycle ID, never the evidence.
+- **Finish.** The Run profile must allow a plain finish with only the summary field. The resident reads the sealed answer of that execution. The
+  summary must be one JSON object with the same `cycle` and at most 64
+  proposals, within 4 KiB. Each proposal is `kind`, `target` and 1–4
+  evidence ordinals; a review quote is an exact visible line of at most 256
+  bytes. The archive validates it against the frozen events and records the
+  preview and a private review receipt.
+- **Drafts.** Only `fact`, `todo`, `gotcha` and `howto` become notes, each as
+  an unverified draft with external ID `consolidation:` plus a claim digest.
+  `backlog`, `open`, `decision`, `convention`, `conflict`, `supersession` and
+  completion claims stay in the archive preview for manual review. Nothing
+  here changes task status or an accepted decision.
+- **Failure.** Archive completion and draft writes are replayed from the same
+  sealed answer for 30 minutes, then the job fails and the archived review
+  remains. A launch the resident never saw admitted is never retried that
+  day. An agent with no successful sealed summary completes nothing.
+
+### Scoped credit policy
+
+On Linux, scheduled consolidation writes require a live parent chain to the bound Run attempt. The resident verifies the socket peer, launch UID, boot, namespace, process start time, and active ownership in the configured Run database. Keep the resident and worker in the same PID namespace with readable process metadata. Missing proof denies the write. Manual batches and notes-only scheduling retain their original attribution rules.
+
+The Run provider binding label `native` must resolve to the global Quota account `codex-native`. Verify this mapping before enabling the scheduler.
+
+Admission is a read-only check of the pinned native Codex budget. It reserves
+nothing and changes no billing. The resident runs
+`agent-quota limits --socket /run/agent-quota/quota.sock --server-uid 999 --account codex-native --model gpt-6.2-sol`
+with an empty environment and a 6 s deadline, and requires schema version 2,
+complete coverage, no probe failures, fresh model evidence, and a `five_hour`
+and a `seven_day` window from one observation, with no active latch. Only
+`agent-mcp` may also use a single verified `seven_day` window.
+
+- **`agent-mcp` only.** Paid credits already on the account may be spent after
+  the plan is exhausted, and only for the nightly consolidation of the
+  workspace named exactly `agent-mcp`. The comparison is case-sensitive;
+  `agent-mcp-copy` or `Agent-MCP` does not qualify.
+- **Every other workspace.** The account must report no paid credits and more
+  than 30 percent remaining on the model, on both windows and on both
+  forecasts.
+- **Both exhausted.** When the plan and the credits are exhausted, the day is
+  refused before a batch opens. Evidence stays uncovered and is offered on a
+  later day.
+- **Limits of the grant.** It covers existing credits only. It does not
+  authorize API billing, a purchase or an automatic top-up. A quota check that
+  fails, times out or reports an unknown balance refuses the cycle.
+
+## Read and maintain an archive
+
+## Read and maintain an archive
+
+`conversations request --config CLIENT` accepts one JSON request on stdin and
+prints its result as JSON. The client adds the workspace and capability to the
+socket envelope. Each connection exchanges one newline-terminated JSON request
+and reply, each bounded to 4 MiB before the newline. This request reads the
+enrolled `demo` session.
+
+```sh
+agent-memory conversations request --config "$client_config" <<'JSON'
+{"op":"read","tool":"memory_transcript","args":{"session":"demo","limit":10}}
+JSON
+```
+
+| Operation | Request fields in addition to `op` |
+| --- | --- |
+| `read` | `tool`, `args` with optional `session`, `query`, Unix milliseconds `as_of`, numeric `offset` and `limit` (1–50). A session grant requires that exact `args.session`. |
+| `browse` | `args` with optional `session`, `query`, `offset` and `limit` (1–50). Returns matching session summaries, a transcript page and `next`. For newest-first results use `order: "desc"` and continue with the last event ID as `before` and an explicit session, omitting offset. |
+| `checkpoint` | `stream`. Returns committed `offset` and `boundary`. An untouched stream returns zero and an empty boundary. |
+| `ingest`, `projection` | `stream`, integer `expected` and `next` positions, lowercase SHA-256 `boundary`, `events`, optional `skipped`. Native events carry `id`, `session`, `origin`, `actor`, `kind`, `at` and `text`. The native hook handles [generation proofs](../src/consolidation/policy.rs) for rewritten files. |
+| `pending`, `review` | `pending` lists reviewable previews and recorded decisions. `review` uses cycle `id`, `action` (`accept`, `reject`, `undo`) and a nonempty `reason`. |
+| `forget`, `clear_vectors` | `forget` takes `session`. `clear_vectors` purges vectors for the scope. |
+| `semantic` | `query`. Requires configured embeddings and returns up to 20 ranked event IDs. |
+| `prepare` | `day` as `YYYY-MM-DD`, optional cycle `id`. Freezes or returns one scheduler cycle, or JSON `null`. Resident peer only. |
+| `complete` | cycle `id` and `proposals`. Validates against the frozen cycle and returns `{"review": ...}`. Resident peer only. |
+
+`browse`, `semantic`, `forget`, `pending`, `review` and `clear_vectors`
+each require a policy grant with `owner_wide: true`, as does `read` across
+sessions. Reserve such capabilities for the authorized operator.
+`conversations mcp --config CLIENT [--structured]` and replay expose
+`memory_sessions`, `memory_transcript`, `memory_recall`, `memory_restore`
+and `memory_decisions`. Replay stdin
+and raw JSON requests take a numeric `offset`. MCP takes a decimal string
+`cursor` from the last page. Structured replies add `text` and, when there is
+another page, `cursor` and `next_arguments`.
+
+## Owner-approved note changes
+
+List reviewable cycles with `pending` and accept the intended cycle with
+`review`. Then provide the exact note operation to `owner-apply`. The current
+preview describes the proposals and evidence. The authenticated operator
+supplies the final note text or the exact existing note ID and revision.
+
+```sh
+agent-memory conversations owner-apply --config "$owner_client" --cycle "$cycle_id" <<'JSON'
+{"add":{"category":"fact","title":"Verified deployment window","body":"The reviewed evidence confirms the scheduled window."}}
+JSON
+```
+
+Other operation shapes are `{"edit":{"note":12,"revision":3,"edit":{"body":"Corrected text"}}}`,
+`{"forget":{"note":12,"revision":3,"reason":"Outdated"}}`, and
+`{"supersede":{"note":12,"revision":3,"replacement":{"category":"fact","title":"Replacement","body":"Corrected claim."}}}`.
+A target with a changed revision is refused. Repeating the same cycle and
+operation retrieves its original receipt.
+
+Use `owner-undo --config "$owner_client" --proposal "$proposal_id"` to undo a
+journaled application. An intervening note change can require conflict
+resolution. The `undo` review action returns the preview to pending review.
+Use `owner-recover --config "$owner_client" --proposal "$proposal_id"` if an
+apply or undo exchange failed after dispatch. The CLI includes the proposal ID
+on communication failures. Recovery reads the notes receipt and reports whether
+it was committed. It leaves absent mutations available for explicit retry.
+
+Provision separate `review`, `owner_apply`, `owner_undo` and `owner_recover`
+owner-wide capabilities for a non-worker UID. Match each operation in the
+archive's policy and server grants. The resident writer is disabled unless
+`service.consolidation_writer_config` points to a root-controlled JSON file:
+
+```json
+{
+  "socket": "/run/agent-memory-owner/writer.sock",
+  "socket_gid": 4101,
+  "archives": [{
+    "workspace": "example-project",
+    "principal": "archive-reader",
+    "root": "/srv/projects/example-project",
+    "uid": 4100,
+    "token_sha256": "<lowercase SHA-256 of this archive's writer token>"
+  }]
+}
+```
+
+The writer socket directory is separate from the ordinary resident socket.
+The resident owns it and shares socket access with the archive through the
+configured group. Each archive uses its own token. Add
+`notes_writer = { socket = "/run/agent-memory-owner/writer.sock", uid = 4102, token = "..." }`
+to the archive's private server TOML (with the resident's actual UID). The
+archive holds its maintenance lock across the protected writer call. The notes
+database and journal stay inside the resident.
+
+## Defaults and limits
+
+- **Models are OFF, and there is no standalone model setting.** Server TOML
+  rejects unknown keys and has no `[inference]` section; the model is reached
+  only through the nightly Agent Run path. Lexical retrieval and capture work
+  without it.
+- `[embedding]` takes `base_url`, `host`, `model` and `dimensions`.
+  For local indexing use the [offline encoder](../packaging/encoder/README.md)
+  over a Unix socket. It works with IP traffic disabled. A remote
+  OpenAI-compatible provider requires separate network permissions and
+  approval to share the scoped text. Omit the section to disable embedding
+  work and semantic queries. Use `clear_vectors` to remove stored vectors.
+- Native capture covers supported visible Codex and Claude Code JSONL records
+  from explicit hooks. Native OpenCode, arbitrary tools, attachments and hidden
+  reasoning are outside this capture path. Run and Pool coverage depends on the
+  admitted rows. The optional host refresh timer sweeps enrolled native sessions. Only verified
+  deliveries from Run are projected into their enrolled primary recipient.
+  There is no complete Pool mirror or retention TTL.
+- The hook handles at most four batches per hint and commits complete lines.
+  A partial tail waits for a later hook. Archive reads fail above 20,000 events
+  or 32 MiB per scope even when requesting a small page. Live page offsets are
+  positions over current data and can shift as the archive changes.
+
+## Hub workspace settings on the reference host
+
+Ordinary resident registration makes a workspace discoverable by Hub.
+The workspace refresh timer checks eligible new direct children of
+`/srv/projects` every 15 minutes plus up to a minute of jitter.
+The local-only archive requires an exact project name and a verified root.
+Private `--local` workspaces are outside the resident registry.
+Existing baseline projects require explicit `--adopt NAME`. A separate
+`--history NAME` refresh can import project-bound local Run and Pool records
+for one active workspace. Neither operation grants access to an external model.
+
+The Memory Settings tab reads five rolling and total note limits via
+`workspace_settings`. A saved base survives restarts. Migration presets
+raise each effective value to at least the displayed floor for 1–72 hours.
+Ending a preset restores the saved base. Reset clears both overrides and
+returns to layered service and project TOML defaults. Settings changes
+require the previously observed revision. Reload after a conflict.
+
+## Lifecycle and recovery
+
+- **Start and verify.** Check service status, socket ownership and mode, then
+  use the enrolled client's read and checkpoint requests to verify access.
+  Checkpoint and ingest use the same stream identity. A native writer trusts
+  its local collector and must protect its capability from other processes.
+- **Resume capture.** On a failed exchange, inspect the committed checkpoint
+  before retrying. Event insertion and checkpoint advancement commit together.
+  A concurrent file change can abort capture. Retry a subsequent hint after
+  the file stabilizes. A rewrite on the same inode starts a derived generation
+  when the committed prefix changes. A replacement inode needs new enrollment.
+- **Retry maintenance.** The nightly `prepare`, `complete` and live requests
+  share the archive lock. Retry after contention clears. An unfinished cycle
+  reuses its frozen evidence on retry. Inspect `pending` before recording a
+  review decision.
+- **Recover a listener.** A generic transport failure can mean UID, capability,
+  scope, policy, permissions or lock mismatch. Review the unit journal and
+  verify the expected server UID and both grant layers. If bind reports an
+  occupied path after a crash, confirm the listener is stopped and the path
+  is its stale socket before removing it and restarting the unit.
+- **Forget and back up.** `forget` stores a tombstone, removes that session's
+  events and vectors, and invalidates affected cycles and reviews. Check
+  `wal_pending` and repeat the request if WAL truncation was deferred and
+  readers have cleared. Protect SQLite backups as archive data. Preserve
+  scope and tombstones on recovery. Native transcripts, exported text,
+  external copies and older backups require separate handling.
+
+### Restore-safe forget ledger
+
+An archive restored from a backup would bring back sessions forgotten after
+that backup. The restore ledger keeps forget intents outside the archive's
+restore boundary so a restore replays them.
+
+- **Provision once.** Add `forget_ledger = "<directory>"` to server TOML and,
+  with all archive processes stopped, run
+  `agent-memory conversations initialize-forget-ledger --config SERVER`. The
+  command takes the archive lock, refuses a second ledger, requires the two
+  directories not to contain each other, and seeds the ledger with existing
+  archive tombstones. Never run it to replace a lost ledger or as an
+  automatic fallback.
+- **Layout.** The directory is canonical and symlink-free, owned by the
+  service account with mode `0700`, holding `forget.sqlite`: a single-link
+  regular file with mode `0600` and a rollback journal, never WAL. The ledger
+  holds only the scope, a random identity and session identifiers, never
+  event text.
+- **Binding.** The archive records the ledger identity in
+  `consolidation_forget_ledger`. Once bound, a different ledger cannot open
+  that snapshot even with the same scope. An archive with no ledger provisioned
+  forgets in place until its first ledger is initialized.
+- **Order.** `forget` commits the intent first, then deletes. If deletion
+  fails, archive access stays denied until reconciliation replays the intent.
+  At startup and before each request the service replays outstanding intents
+  and requires the archive WAL checkpoint to complete.
+- **Restore.** Stop every archive process, restore the database, keep the
+  current ledger and its journal in place, then start the service. Reconciliation
+  reapplies each forgotten session to the restored data. A missing or damaged
+  ledger is an error on startup, not a silent fresh start.
+
+
+## Local semantic search
+
+The reference implementation uses the [offline encoder](../packaging/encoder/README.md).
+The archive incrementally encodes visible, redacted messages outside its write
+lock and checks both source revisions and the policy again before committing.
+A fresh archive can return partial results while indexing is in progress.
+Use `browse` with `mode: "semantic"`, a non-empty `query` and `order: "desc"`.
+Sessions are ordered by their best hit among the top 200 authorized results.
+The ordinary keyword search and full-message reader do not call the encoder.
+This provider is independent of the source-code embedding configuration.

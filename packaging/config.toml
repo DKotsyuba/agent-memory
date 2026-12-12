@@ -1,16 +1,19 @@
 # Copy to /etc/agent-memory/config.toml or select with AGENT_MEMORY_CONFIG.
 [service]
-workspaces = ["/home/pluto/projects/agent-mcp"]
+workspaces = ["/srv/projects/agent-mcp"]
 socket = "/run/agent-memory/memory.sock"
 socket_gid = 986
 socket_mode = 0o660
 socket_uid = 1003
 allowed_uids = [1000, 1001, 1002, 1003]
+# The one UID besides the service UID that may start the semantic duplicate check, normally
+# the Hub operator; it must be in allowed_uids. Unset: only the service UID may start it.
+# duplicate_check_uid = 1000
 refresh_seconds = 30
 # Seconds between `git fetch` runs of each member's remote base branch; 0 disables.
 fetch_seconds = 300
 # Projects under these prefixes can be added with `agent-memory init`. Empty disables it.
-register_roots = ["/home/pluto/projects"]
+register_roots = ["/srv/projects"]
 # Registrations live in $STATE_DIRECTORY (/var/lib/agent-memory) unless state_dir is set.
 # Set to true for a lexical-only deployment.
 bm25 = false

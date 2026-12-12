@@ -1,5 +1,8 @@
 //! Git-object source for documents, code, configuration, and commit history.
 
+mod branches;
+#[cfg(test)]
+mod branches_tests;
 mod detect;
 mod fetch;
 #[cfg(unix)]
@@ -7,11 +10,14 @@ mod history;
 #[cfg(test)]
 mod vanished;
 mod work;
+pub use branches::Discovery;
+use branches::Selection;
 pub use detect::{Checkout, checkout_kind, detect_base};
 pub use fetch::{fetch_base, remote_base};
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
     fs::{self, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
@@ -47,33 +53,44 @@ pub struct GitSource<'a> {
     pub index: Option<&'a Path>,
     /// Registered language plug-ins for optional language observations.
     pub languages: &'a [&'a dyn LanguagePlugin],
+    /// Discovery and bounds of active work branches indexed as overlays.
+    pub branches: &'a Discovery,
 }
 
 impl SourcePlugin for GitSource<'_> {
     fn stamp(&self) -> Result<Option<String>> {
-        let refs: Vec<_> = self
+        // The same overlay selection as `collect`, without reading trees: a commit, merge,
+        // removed worktree or idle transition changes it, an uncommitted edit does not.
+        let mut selections = self
             .repos
             .par_iter()
             .map(|repo| {
                 let base = revision(&repo.path, &repo.base_revision())
                     .with_context(|| format!("{}: resolve base {}", repo.name, repo.base()))?;
-                let mut out = format!("{}:{base}\n", repo.name);
-                for checkout in &repo.worktrees {
-                    // A vanished or unreadable worktree is skipped by the build, so it only
-                    // changes the stamp, which makes the next refresh retire its content.
-                    match revision(checkout, "HEAD") {
-                        Ok(head) => out.push_str(&head),
-                        Err(_) => {
-                            out.push_str("unavailable ");
-                            out.push_str(&checkout.display().to_string());
-                        }
-                    }
-                    out.push('\n');
-                }
-                Ok::<_, anyhow::Error>(out)
+                let mut warnings = Vec::new();
+                let overlays = branches::select(repo, &base, self.branches, None, &mut warnings)?;
+                Ok::<_, anyhow::Error>(Selection {
+                    repo,
+                    base,
+                    overlays,
+                    warnings,
+                })
             })
-            .collect::<Result<_>>()?;
-        Ok(Some(refs.join("")))
+            .collect::<Result<Vec<_>>>()?;
+        branches::cap(&mut selections, self.branches);
+        let mut out = String::from("git overlays v1\n");
+        for selection in &selections {
+            writeln!(out, "{}:{}", selection.repo.name, selection.base)?;
+            for overlay in &selection.overlays {
+                writeln!(
+                    out,
+                    "{} {}",
+                    overlay.head,
+                    overlay.name.as_deref().unwrap_or_default()
+                )?;
+            }
+        }
+        Ok(Some(out))
     }
 
     fn history(&self, commits: &[CommitSource], redactor: &Redactor) -> Result<Vec<Change>> {
@@ -118,18 +135,32 @@ impl SourcePlugin for GitSource<'_> {
     }
 
     fn collect(&self, redactor: &Redactor) -> Result<SourceBatch> {
-        let batches: Vec<_> = self
+        let planned: Vec<_> = self
             .repos
             .par_iter()
             .map(|repo| {
-                let mut batch = SourceBatch::default();
                 ensure!(
                     safe_identifier(redactor, &repo.name),
                     "repository name contains credential text"
                 );
-                self.repo(&mut batch, repo, redactor)
-                    .with_context(|| format!("snapshot {}", repo.name))?;
-                Ok::<_, anyhow::Error>(batch)
+                self.plan(repo, redactor)
+                    .with_context(|| format!("snapshot {}", repo.name))
+            })
+            .collect::<Result<_>>()?;
+        let (mut selections, primaries): (Vec<_>, Vec<_>) = planned.into_iter().unzip();
+        branches::cap(&mut selections, self.branches);
+        selections
+            .par_iter_mut()
+            .zip(primaries.par_iter())
+            .for_each(|(selection, primary)| self.changes(selection, primary, redactor));
+        branches::budget(&mut selections, self.branches);
+        let batches: Vec<_> = selections
+            .into_par_iter()
+            .zip(primaries)
+            .map(|(selection, primary)| {
+                let name = selection.repo.name.clone();
+                self.read(selection, &primary, redactor)
+                    .with_context(|| format!("snapshot {name}"))
             })
             .collect::<Result<_>>()?;
         let mut snapshot = SourceBatch::default();
@@ -166,118 +197,154 @@ impl GitSource<'_> {
         Some(kind)
     }
 
-    /// Pin the member's base and include only differing blobs and commits from HEADs not
-    /// merged into it.
-    fn repo(&self, snapshot: &mut SourceBatch, repo: &Repo, redactor: &Redactor) -> Result<()> {
+    /// Pin the member's base, read its tree and choose its overlays.
+    fn plan<'r>(
+        &self,
+        repo: &'r Repo,
+        redactor: &Redactor,
+    ) -> Result<(Selection<'r>, BTreeMap<String, Blob>)> {
         let base = revision(&repo.path, &repo.base_revision())
             .with_context(|| format!("resolve base {}", repo.base()))?;
         let primary = tree(&repo.path, &base, redactor, None, |path| {
             self.file_kind(repo, path)
         })?;
+        let mut warnings = Vec::new();
+        let overlays = branches::select(repo, &base, self.branches, Some(redactor), &mut warnings)?;
+        Ok((
+            Selection {
+                repo,
+                base,
+                overlays,
+                warnings,
+            },
+            primary,
+        ))
+    }
+
+    /// List each overlay's own changed files; an overlay whose changes cannot be read is
+    /// skipped whole with a warning.
+    fn changes(
+        &self,
+        selection: &mut Selection<'_>,
+        primary: &BTreeMap<String, Blob>,
+        redactor: &Redactor,
+    ) {
+        let repo = selection.repo;
+        let base = selection.base.as_str();
+        let mut warnings = Vec::new();
+        selection.overlays.retain_mut(|overlay| {
+            match self.overlay_files(repo, base, primary, &overlay.head, redactor) {
+                Ok(files) => {
+                    overlay.files = files;
+                    true
+                }
+                Err(error) => {
+                    warnings.push(redactor.text(&format!(
+                        "{}: skipped worktree {}: {error:#}",
+                        repo.name,
+                        overlay.path.display()
+                    )));
+                    false
+                }
+            }
+        });
+        selection.warnings.append(&mut warnings);
+    }
+
+    /// Classified blobs at `head` that the branch changed since it forked from the base and
+    /// that differ from the base copy. Files the branch did not touch stay base-only.
+    fn overlay_files(
+        &self,
+        repo: &Repo,
+        base: &str,
+        primary: &BTreeMap<String, Blob>,
+        head: &str,
+        redactor: &Redactor,
+    ) -> Result<BTreeMap<String, Blob>> {
+        let changed = branches::changed_paths(&repo.path, base, head)
+            .with_context(|| format!("read changes of {head}"))?;
+        let files = tree(&repo.path, head, redactor, None, |path| {
+            self.file_kind(repo, path)
+        })
+        .with_context(|| format!("read tree of {head}"))?;
+        Ok(files
+            .into_iter()
+            .filter(|(path, blob)| {
+                changed
+                    .as_ref()
+                    .is_none_or(|changed| changed.contains(path))
+                    && primary.get(path) != Some(blob)
+            })
+            .collect())
+    }
+
+    /// Read the base and admitted overlay blobs and the commits reachable from them. An
+    /// overlay whose blobs cannot be read is skipped whole with a warning.
+    fn read(
+        &self,
+        selection: Selection<'_>,
+        primary: &BTreeMap<String, Blob>,
+        redactor: &Redactor,
+    ) -> Result<SourceBatch> {
+        let Selection {
+            repo,
+            base,
+            overlays,
+            warnings,
+        } = selection;
+        let mut snapshot = SourceBatch {
+            warnings,
+            ..SourceBatch::default()
+        };
         let mut input = FileInput {
             objects: Objects::open(&repo.path)?,
             cached: self
                 .index
                 .and_then(|path| agent_memory_core::store::readable(path).ok()),
         };
-        let mut revisions = vec![base.clone()];
-        self.files(snapshot, repo, &base, primary.iter(), &mut input, redactor)?;
-        let common = common_dir(&repo.path)?;
-        for worktree in &repo.worktrees {
-            // A worktree that was removed or pruned, or whose HEAD no longer resolves, is
-            // skipped with a warning; it must never fail the member's snapshot.
-            let linked = match common_dir(worktree) {
-                Ok(dir) => dir,
-                Err(error) => {
-                    warn(snapshot, repo, worktree, &error, redactor);
-                    continue;
-                }
-            };
-            ensure!(
-                linked == common,
-                "{}: configured worktree {} belongs to another repository",
-                repo.name,
-                worktree.display()
-            );
+        self.files(
+            &mut snapshot,
+            repo,
+            &base,
+            primary.iter(),
+            &mut input,
+            redactor,
+        )?;
+        let mut revisions = vec![base];
+        for overlay in overlays {
             let mut staged = SourceBatch::default();
-            match self.linked(
-                &mut staged,
-                (repo, worktree),
-                (&base, &primary, &revisions),
-                &mut input,
-                redactor,
-            ) {
-                Ok(Some(head)) => {
+            match self
+                .files(
+                    &mut staged,
+                    repo,
+                    &overlay.head,
+                    overlay.files.iter(),
+                    &mut input,
+                    redactor,
+                )
+                .with_context(|| format!("read files of {}", overlay.head))
+            {
+                Ok(()) => {
                     snapshot.files.append(&mut staged.files);
-                    for (name, heads) in staged.worktrees {
-                        snapshot.worktrees.entry(name).or_default().extend(heads);
+                    if let Some(name) = overlay.name {
+                        snapshot
+                            .worktrees
+                            .entry(repo.name.clone())
+                            .or_default()
+                            .insert(overlay.head.clone(), name);
                     }
-                    revisions.push(head);
+                    revisions.push(overlay.head);
                 }
-                Ok(None) => {}
-                Err(error) => warn(snapshot, repo, worktree, &error, redactor),
+                Err(error) => snapshot.warnings.push(redactor.text(&format!(
+                    "{}: skipped worktree {}: {error:#}",
+                    repo.name,
+                    overlay.path.display()
+                ))),
             }
         }
-        self.commits(snapshot, repo, &revisions, self.commit_days, redactor)?;
+        self.commits(&mut snapshot, repo, &revisions, self.commit_days, redactor)?;
         snapshot.revisions.insert(repo.name.clone(), revisions);
-        Ok(())
-    }
-
-    /// Stage the files and name of one configured worktree whose HEAD is not merged into the
-    /// base. Returns the head to pin, or `None` when it adds nothing. Nothing reaches the
-    /// snapshot on failure, so the caller can skip the worktree whole.
-    fn linked(
-        &self,
-        staged: &mut SourceBatch,
-        (repo, worktree): (&Repo, &Path),
-        (base, primary, revisions): (&str, &BTreeMap<String, Blob>, &[String]),
-        input: &mut FileInput,
-        redactor: &Redactor,
-    ) -> Result<Option<String>> {
-        let head = revision(worktree, "HEAD")?;
-        if revisions.contains(&head) {
-            return Ok(None);
-        }
-        let status = git(worktree)
-            .args(["merge-base", "--is-ancestor", &head, base])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?;
-        match status.code() {
-            Some(0) => return Ok(None),
-            Some(1) => {}
-            _ => bail!(
-                "cannot determine whether {head} is merged into {base} ({status}) in {}",
-                worktree.display()
-            ),
-        }
-        let files = tree(worktree, &head, redactor, None, |path| {
-            self.file_kind(repo, path)
-        })
-        .with_context(|| format!("read tree of {head}"))?;
-        self.files(
-            staged,
-            repo,
-            &head,
-            files
-                .iter()
-                .filter(|(path, oid)| primary.get(*path) != Some(*oid)),
-            input,
-            redactor,
-        )
-        .with_context(|| format!("read files of {head}"))?;
-        if let Some(name) = worktree
-            .file_name()
-            .and_then(|part| part.to_str())
-            .filter(|name| safe_identifier(redactor, name))
-        {
-            staged
-                .worktrees
-                .entry(repo.name.clone())
-                .or_default()
-                .insert(head.clone(), name.into());
-        }
-        Ok(Some(head))
+        Ok(snapshot)
     }
 
     /// Read tracked text blobs by object ID through one Git process per repository.
@@ -429,21 +496,6 @@ pub(crate) fn git(path: &Path) -> Command {
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0");
     command
-}
-
-/// Record a skipped worktree in the build report instead of failing the refresh.
-fn warn(
-    snapshot: &mut SourceBatch,
-    repo: &Repo,
-    worktree: &Path,
-    error: &anyhow::Error,
-    redactor: &Redactor,
-) {
-    snapshot.warnings.push(redactor.text(&format!(
-        "{}: skipped worktree {}: {error:#}",
-        repo.name,
-        worktree.display()
-    )));
 }
 
 /// Peel a controlled revision to a full commit object ID.

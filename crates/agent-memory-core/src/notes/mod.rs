@@ -8,6 +8,7 @@
 pub mod brief;
 pub mod curate;
 mod db;
+pub mod document;
 pub mod project;
 pub mod read;
 pub mod stale;
@@ -16,6 +17,8 @@ pub mod write;
 
 #[cfg(test)]
 mod brief_tests;
+#[cfg(test)]
+mod document_tests;
 #[cfg(test)]
 mod stale_tests;
 #[cfg(test)]
@@ -51,6 +54,10 @@ pub struct FieldSpec {
     pub default: Option<&'static str>,
     /// Whether the value is part of the full-text `extra` column.
     pub searchable: bool,
+    /// Whether a new note must supply the field and an update may not clear it.
+    pub required: bool,
+    /// Longest accepted text value in characters, below the general field size limit.
+    pub max_chars: Option<usize>,
 }
 
 /// Link target families accepted by the writer.
@@ -73,6 +80,8 @@ pub enum TargetType {
     Pool,
     /// Another note: `note-N`.
     Note,
+    /// A web page linked from a document body (`http(s)://…`); stored, never resolved.
+    Url,
 }
 
 impl TargetType {
@@ -87,6 +96,7 @@ impl TargetType {
             Self::Report => "report",
             Self::Pool => "pool",
             Self::Note => "note",
+            Self::Url => "url",
         }
     }
 
@@ -101,6 +111,7 @@ impl TargetType {
             "report" => Self::Report,
             "pool" => Self::Pool,
             "note" => Self::Note,
+            "url" => Self::Url,
             _ => return None,
         })
     }
@@ -115,6 +126,8 @@ const fn text(name: &'static str, searchable: bool) -> FieldSpec {
         kind: Text,
         default: None,
         searchable,
+        required: false,
+        max_chars: None,
     }
 }
 
@@ -128,6 +141,8 @@ const fn choice(
         kind: Choice(values),
         default,
         searchable: false,
+        required: false,
+        max_chars: None,
     }
 }
 
@@ -165,8 +180,13 @@ impl Category {
 }
 
 const ABOUT: &[TargetType] = &[Code, File, Symbol, PathGlob];
-const RECORD: &[TargetType] = &[Report, Pool];
+/// Where something was decided or came from: an archived Run report or Pool record, or a
+/// repository document such as an ADR or a report file (`repo@rev:path[:A-B]`).
+const RECORD: &[TargetType] = &[Report, Pool, Code, File];
 const NOTE: &[TargetType] = &[Note];
+/// Related reading: another note or a repository file or span. File and span targets are
+/// anchored and checked for staleness like code anchors.
+const SEE: &[TargetType] = &[Note, Code, File];
 
 /// The category set. Adding a category is one entry here plus its `note_<name>` extension
 /// table in the schema migration.
@@ -176,8 +196,8 @@ pub const CATEGORIES: &[Category] = &[
         fields: &[text("source_hint", false)],
         links: &[
             ("about", ABOUT),
-            ("source", &[Report, Pool, Commit]),
-            ("see", NOTE),
+            ("source", &[Report, Pool, Commit, Code, File]),
+            ("see", SEE),
         ],
         rationale: 1.30,
     },
@@ -198,7 +218,7 @@ pub const CATEGORIES: &[Category] = &[
             ("affects", ABOUT),
             ("decided_in", RECORD),
             ("implemented_by", &[Commit]),
-            ("see", NOTE),
+            ("see", SEE),
         ],
         rationale: 1.65,
     },
@@ -208,7 +228,7 @@ pub const CATEGORIES: &[Category] = &[
         links: &[
             ("applies_to", &[PathGlob, File, Symbol]),
             ("example", &[Code]),
-            ("see", NOTE),
+            ("see", SEE),
         ],
         rationale: 1.65,
     },
@@ -224,7 +244,7 @@ pub const CATEGORIES: &[Category] = &[
             ("triggered_by", &[Code, Symbol]),
             ("fixed_by", &[Commit]),
             ("seen_in", &[Report]),
-            ("see", NOTE),
+            ("see", SEE),
         ],
         rationale: 1.30,
     },
@@ -250,7 +270,7 @@ pub const CATEGORIES: &[Category] = &[
             ("touches", &[Code, File, Symbol]),
             ("from", RECORD),
             ("done_by", &[Commit]),
-            ("see", NOTE),
+            ("see", SEE),
         ],
         rationale: 1.0,
     },
@@ -276,6 +296,8 @@ pub const CATEGORIES: &[Category] = &[
                 kind: NoteRef("task"),
                 default: None,
                 searchable: false,
+                required: false,
+                max_chars: None,
             },
         ],
         links: &[
@@ -283,9 +305,27 @@ pub const CATEGORIES: &[Category] = &[
             ("from", RECORD),
             ("done_by", &[Commit]),
             ("blocked_by", NOTE),
-            ("see", NOTE),
+            ("see", SEE),
         ],
         rationale: 1.0,
+    },
+    Category {
+        name: "document",
+        fields: &[
+            FieldSpec {
+                required: true,
+                ..choice("doc_kind", document::KINDS, None)
+            },
+            choice("status", document::STATUSES, Some("draft")),
+            FieldSpec {
+                required: true,
+                max_chars: Some(document::SUMMARY_MAX_CHARS),
+                ..text("summary", true)
+            },
+        ],
+        // `mentions` and `source` links are derived from the Markdown body, never given.
+        links: &[("about", ABOUT), ("see", SEE)],
+        rationale: 1.30,
     },
 ];
 
@@ -301,6 +341,111 @@ pub fn category_names() -> String {
         .map(|category| category.name)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The default size limits of a note, as one help phrase.
+pub fn limits_help() -> String {
+    let limits = Limits::default();
+    format!(
+        "title ≤{} chars, body ≤{} bytes (document ≤{}), labels ≤{}, links ≤{}",
+        limits.title_max_chars,
+        limits.body_max_bytes,
+        limits.document_body_max_bytes,
+        limits.max_labels,
+        limits.max_links
+    )
+}
+
+/// How document bodies link, as one help phrase for the note write tools.
+pub fn document_help() -> &'static str {
+    "Document body: Markdown; [text](mem:note-N), mem:note-N#section, mem:<code/commit/report ref> \
+     links are checked on save and become mentions (shown as backlinks on the target); \
+     http(s) links are kept as sources. Section slug: heading lowercased, spaces to -, \
+     punctuation dropped"
+}
+
+/// Accepted link target spellings of each target family, in [`TargetType`] order.
+const TARGET_SPELLING: [(&str, &str); 8] = [
+    ("code", "repo@rev:path:A-B"),
+    ("file", "repo@rev:path"),
+    ("symbol", "symbol:<key>"),
+    ("commit", "repo@<sha>"),
+    ("path_glob", "repo:<glob>"),
+    ("report", "ag-…"),
+    ("pool", "pool-…"),
+    ("note", "note-N"),
+];
+
+/// How to write each link target family: `code repo@rev:path:A-B · file repo@rev:path · …`.
+pub fn target_help() -> String {
+    TARGET_SPELLING
+        .iter()
+        .map(|(family, spelling)| format!("{family} {spelling}"))
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+fn field_help(field: &FieldSpec) -> String {
+    let text = field_values(field);
+    match (field.required, field.max_chars) {
+        (false, None) => text,
+        (true, None) => format!("{text} (required)"),
+        (false, Some(max)) => format!("{text} (≤{max} chars)"),
+        (true, Some(max)) => format!("{text} (required, ≤{max} chars)"),
+    }
+}
+
+fn field_values(field: &FieldSpec) -> String {
+    match field.kind {
+        FieldKind::Text => field.name.to_owned(),
+        FieldKind::Choice(values) => match field.default {
+            Some(default) => format!(
+                "{name}={values} (default {default})",
+                name = field.name,
+                values = values.join("|")
+            ),
+            None => format!("{}={}", field.name, values.join("|")),
+        },
+        FieldKind::NoteRef(wanted) => {
+            format!("{name}=note-N of a {wanted} note", name = field.name)
+        }
+    }
+}
+
+/// The fields and link kinds every category accepts, derived from [`CATEGORIES`], as compact
+/// help for the note tools: `fact: source_hint; links about(code|file|…) source(…) see(note). …`.
+/// Target families are named as the writer stores them; [`target_help`] spells each out.
+pub fn shape_help() -> String {
+    CATEGORIES
+        .iter()
+        .map(|category| {
+            let fields = category
+                .fields
+                .iter()
+                .map(field_help)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let links = category
+                .links
+                .iter()
+                .map(|(kind, targets)| {
+                    let names: Vec<_> = targets.iter().map(|t| t.as_str()).collect();
+                    format!("{kind}({})", names.join("|"))
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            format!(
+                "{name}: {fields}; links {links}.",
+                name = category.name,
+                fields = if fields.is_empty() {
+                    "no fields"
+                } else {
+                    &fields
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Lifecycle state of a note.
@@ -355,6 +500,8 @@ pub struct Limits {
     pub title_max_chars: usize,
     /// Maximum body size in bytes.
     pub body_max_bytes: usize,
+    /// Maximum Markdown body size of a `document` in bytes.
+    pub document_body_max_bytes: usize,
     /// Maximum size of one field value in bytes.
     pub field_max_bytes: usize,
     /// Maximum labels per note.
@@ -387,7 +534,9 @@ pub struct Limits {
 pub struct VacuumSettings {
     /// `false` makes `vacuum plan` never due (a forced apply still works).
     pub enabled: bool,
-    /// Schedule hint for the launcher, for example `daily 03:30`; memory does not run it.
+    /// Daily window of the resident's scheduler, `daily HH:MM` (one hour) or
+    /// `daily HH:MM-HH:MM`, local time. The scheduler runs only when the workspace enables
+    /// `[agents.jobs.vacuum]`; absent means `daily 03:00-05:00`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub schedule: Option<String>,
     /// Interval hint for the launcher instead of `schedule`.
@@ -395,10 +544,14 @@ pub struct VacuumSettings {
     pub interval_hours: Option<u32>,
     /// A batch is due only with at least this many work items.
     pub min_work: usize,
-    /// Model the launcher should run the vacuum agent with.
+    /// Model an external launcher of `notes vacuum apply` should use. The resident's own
+    /// scheduler takes its models from the workspace `[agents]` chain instead.
     pub model: String,
-    /// Reasoning effort for the vacuum agent.
+    /// Reasoning effort for an external launcher, like `model`.
     pub effort: String,
+    /// Agent Run profile the resident's scheduler starts the vacuum agent with; it selects
+    /// the memory MCP run as `agent-memory mcp --notes-profile vacuum --batch open`.
+    pub run_profile: String,
     /// Mutating tool calls per batch, enforced by the resident.
     pub max_actions: u32,
     /// Minutes after which the batch refuses mutations and closes.
@@ -416,9 +569,21 @@ impl Default for VacuumSettings {
             min_work: 10,
             model: "claude-haiku-5-5".into(),
             effort: "low".into(),
+            run_profile: "memory-vacuum".into(),
             max_actions: 60,
             max_minutes: 20,
             forget_after_days: 30,
+        }
+    }
+}
+
+impl Limits {
+    /// Maximum body size of a note of `category`.
+    pub fn body_max_for(&self, category: &str) -> usize {
+        if category == document::CATEGORY {
+            self.document_body_max_bytes
+        } else {
+            self.body_max_bytes
         }
     }
 }
@@ -429,6 +594,7 @@ impl Default for Limits {
             enabled: true,
             title_max_chars: 120,
             body_max_bytes: 4000,
+            document_body_max_bytes: 65_536,
             field_max_bytes: 1000,
             max_labels: 8,
             max_links: 16,

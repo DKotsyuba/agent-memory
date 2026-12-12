@@ -27,7 +27,8 @@ pub const SYMBOL_CHANGED: &str = "symbol-changed";
 pub const PATH_REMOVED: &str = "path-removed";
 /// The member repository left the workspace.
 pub const REPO_REMOVED: &str = "repo-removed";
-/// A worktree anchor whose worktree left the config and whose text is not in the base.
+/// A worktree anchor whose branch left the index and whose text is in neither the base nor
+/// another indexed branch.
 pub const BRANCH_GONE: &str = "branch-gone";
 /// A linked commit is no longer reachable from any indexed revision.
 pub const COMMIT_UNREACHABLE: &str = "commit-unreachable";
@@ -418,25 +419,23 @@ fn check_link(
                 .previous
                 .worktree_name(repo, rev)
                 .or_else(|| current.and_then(|names| names.get(rev)).map(String::as_str));
-            let candidates: Vec<&String> = current
+            let named = current
                 .into_iter()
                 .flatten()
-                .filter(|(_, checkout)| match name {
-                    Some(name) => checkout.as_str() == name,
-                    None => true,
-                })
-                .map(|(candidate, _)| candidate)
-                .collect();
-            if name.is_some() {
-                let Some(candidate) = candidates.first() else {
-                    return Ok(apply(link, Verdict::Gone(BRANCH_GONE), false));
-                };
+                .find(|(_, checkout)| name.is_some_and(|name| checkout.as_str() == name));
+            if let Some((candidate, _)) = named {
                 return Ok(match check_anchor(link, candidate, sources)? {
                     Some(verdict) => apply(link, verdict, false),
                     None => (link.clone(), None),
                 });
             }
-            for candidate in candidates {
+            // An unnamed anchor, or a branch that left the index (merged into another active
+            // branch or removed): follow the text into any current overlay.
+            for candidate in current
+                .into_iter()
+                .flatten()
+                .map(|(candidate, _)| candidate)
+            {
                 if let Some(verdict) = check_anchor(link, candidate, sources)?
                     && verdict.found()
                 {
@@ -484,7 +483,9 @@ fn check_link(
                 Ok((row, Some(SCOPE_EMPTY)))
             }
         }
-        TargetType::Report | TargetType::Pool | TargetType::Note => unchanged(None),
+        TargetType::Report | TargetType::Pool | TargetType::Note | TargetType::Url => {
+            unchanged(None)
+        }
     }
 }
 

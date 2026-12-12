@@ -1,0 +1,13 @@
+[Unit]
+Description=Local conversation encoder socket
+
+[Socket]
+ListenStream=/run/agent-memory-encoder/encoder.sock
+SocketUser=root
+SocketGroup=memory-archive
+SocketMode=0660
+DirectoryMode=0755
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

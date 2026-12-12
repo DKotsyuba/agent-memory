@@ -1,13 +1,20 @@
 //! Local project memory CLI.
 
+mod agents;
 mod brief;
 mod build;
 mod config;
+mod consolidation;
+mod dupes;
+mod duplicates;
 mod eval;
 mod follow;
 mod history_cache;
 mod human;
+mod limit_settings;
+mod limit_usage;
 mod notes;
+mod nudge;
 mod presentation;
 mod progress;
 mod registration;
@@ -25,6 +32,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
+use duplicates::Mode;
 use serde::Serialize;
 
 use agent_memory_core::{
@@ -62,9 +70,11 @@ struct Cli {
 /// Whether a workspace may send redacted text to the embedding provider.
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum Embeddings {
-    /// Use the service's embedding provider (the default when the service allows it).
+    /// Opt in: send redacted text to the service's embedding provider (unless the service
+    /// forces lexical builds).
     On,
-    /// Keep the workspace lexical: BM25 and graph only, no provider requests.
+    /// Keep the workspace lexical: BM25 and graph only, no provider requests. The default
+    /// for a new workspace.
     Off,
 }
 
@@ -174,12 +184,31 @@ enum NotesProfile {
 /// Local workspace actions.
 #[derive(Subcommand)]
 enum Operation {
+    /// Run a scoped conversation archive, hook or read-only client.
+    Conversations {
+        #[command(subcommand)]
+        action: consolidation::service::Action,
+    },
+    /// Replay a bounded synthetic conversation fixture from stdin without accessing live stores.
+    ConsolidationReplay {
+        /// Offer read-only MCP tools on a single synthetic fixture instead of reading stdin.
+        #[arg(long)]
+        mcp_fixture: Option<PathBuf>,
+        /// Include machine-readable pagination alongside compact text.
+        #[arg(long, requires = "mcp_fixture")]
+        structured: bool,
+    },
     /// Detect member repositories and their bases, then register the project with the
     /// resident service when it lies under a configured register root; otherwise create a
     /// private local .agent-memory directory and config. Running it again adds new members.
+    ///
+    /// A new workspace is lexical (BM25 and graph, no external embedding requests) unless
+    /// `--embeddings on` opts in. Running init again keeps the recorded choice unless
+    /// `--embeddings` is given.
     Init {
-        /// `off` records a lexical-only workspace (BM25 and graph, no embedding requests).
-        /// Omit to follow the service config.
+        /// `on` opts in to embeddings (redacted text goes to the configured provider);
+        /// `off` records a lexical-only workspace. Omit to keep an existing workspace's choice;
+        /// a new workspace then starts `off`.
         #[arg(long, value_enum)]
         embeddings: Option<Embeddings>,
         /// Create local state owned by the caller even under a register root.
@@ -316,6 +345,31 @@ enum Operation {
         #[arg(long)]
         counts: bool,
     },
+    /// Report duplicate code blocks across the files and repositories of the workspace:
+    /// identical once comments and whitespace are removed, ranked by duplicated lines, with
+    /// refs and a one-line hint. Changes nothing. Through the resident when the index is
+    /// private. `--json` prints every group with all of its refs.
+    Duplicates {
+        /// Minimum lines of one duplicated block (default 6), or of one compared function
+        /// in near mode (default 8).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(2..=200))]
+        min_lines: Option<u32>,
+        /// Only blocks that appear in two or more repositories.
+        #[arg(long)]
+        cross_repo: bool,
+        /// exact: lines equal once comments and whitespace are removed. renamed: also
+        /// identifiers and literals (names read as placeholders). near: whole functions of
+        /// code files that differ in a few lines (at least `--similarity` alike), without
+        /// the pairs the exact and renamed groups already cover.
+        #[arg(long, value_enum, default_value_t = Mode::Exact)]
+        mode: Mode,
+        /// Near mode only: likeness of two functions in percent, 50 through 100 (default 85).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(50..=100))]
+        similarity: Option<u32>,
+        /// Continue from the cursor printed by an earlier page.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
     /// Host hook entry points for Claude Code and Codex. They never fail the hook.
     Hook {
         #[command(subcommand)]
@@ -398,14 +452,37 @@ struct QueryResult {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     // Hooks run blindly: every outcome exits successfully.
-    if let Operation::Hook {
-        command: brief::HookCommand::Context { host },
+    match &cli.command {
+        Operation::Hook {
+            command: brief::HookCommand::Context { host },
+        } => {
+            brief::hook(&cli, *host);
+            return ExitCode::SUCCESS;
+        }
+        Operation::Hook {
+            command: brief::HookCommand::Lifecycle { host },
+        } => {
+            consolidation::hook_dispatch::lifecycle(host.name());
+            return ExitCode::SUCCESS;
+        }
+        Operation::Hook {
+            command: brief::HookCommand::Search { host },
+        } => {
+            nudge::hook(&cli, *host);
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
+    // The async MCP writer must acquire stdout on its own thread.
+    let result = if let Operation::Conversations { action } = &cli.command {
+        consolidation::service::run(action)
+    } else if let Operation::ConsolidationReplay {
+        mcp_fixture: Some(path),
+        structured,
     } = &cli.command
     {
-        brief::hook(&cli, *host);
-        return ExitCode::SUCCESS;
-    }
-    let result = if matches!(
+        consolidation::serve(path, *structured)
+    } else if matches!(
         cli.command,
         Operation::Serve { .. }
             | Operation::Mcp { .. }
@@ -447,6 +524,9 @@ fn main() -> ExitCode {
 
 /// Open only the selected workspace and write command output to the caller's stream.
 fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
+    if matches!(cli.command, Operation::ConsolidationReplay { .. }) {
+        return consolidation::replay(io::stdin().lock(), out);
+    }
     let root = cli.root.as_deref();
     let index = cli.index_dir.as_deref();
     let name = cli.workspace.as_deref();
@@ -551,6 +631,22 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
     }
     if let Operation::Notes { command } = &cli.command {
         return notes::cli(out, &workspace, command, cli.json);
+    }
+    if let Operation::Duplicates {
+        min_lines,
+        cross_repo,
+        mode,
+        similarity,
+        cursor,
+    } = &cli.command
+    {
+        return duplicates::cli(
+            &cli,
+            out,
+            &workspace,
+            &duplicates::args(*min_lines, *cross_repo, *mode, *similarity),
+            cursor.as_deref(),
+        );
     }
     let state_dir = workspace
         .db
@@ -751,13 +847,16 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 },
             )?;
         }
-        Operation::Init { .. }
+        Operation::Conversations { .. }
+        | Operation::ConsolidationReplay { .. }
+        | Operation::Init { .. }
         | Operation::Unregister { .. }
         | Operation::Status { .. }
         | Operation::GraphStats
         | Operation::Forget { .. }
         | Operation::Notes { .. }
         | Operation::Brief { .. }
+        | Operation::Duplicates { .. }
         | Operation::Hook { .. }
         | Operation::Serve { .. }
         | Operation::Mcp { .. }
@@ -813,7 +912,10 @@ fn render_show(
         .transpose()?
         .unwrap_or_default();
     // Notes live in the private store next to the index, not in the archive.
-    if let Some(id) = agent_memory_core::notes::parse_ref(reference) {
+    let section = agent_memory_core::notes::document::parse_section_ref(reference);
+    if let Some(id) =
+        agent_memory_core::notes::parse_ref(reference).or(section.as_ref().map(|(id, _)| *id))
+    {
         let conn = index.context("index unavailable")?;
         let path = conn
             .path()
@@ -823,7 +925,10 @@ fn render_show(
             Path::new(path),
         ))?
         .with_context(|| format!("unknown note {reference}"))?;
-        let text = agent_memory_core::notes::read::show(&notes, id, Some(&labels))?;
+        let text = match &section {
+            Some((_, slug)) => agent_memory_core::notes::document::show_section(&notes, id, slug)?,
+            None => agent_memory_core::notes::read::show(&notes, id, Some(&labels))?,
+        };
         out.write_all(text.as_bytes())?;
         if !text.ends_with('\n') {
             writeln!(out)?;
@@ -1453,6 +1558,7 @@ fn resident_read(command: &Operation) -> bool {
             | Operation::Show { .. }
             | Operation::Trace { .. }
             | Operation::Pack { .. }
+            | Operation::Duplicates { .. }
     )
 }
 

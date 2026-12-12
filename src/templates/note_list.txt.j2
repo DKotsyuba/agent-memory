@@ -1,5 +1,5 @@
 Notes · {{ scope }} · {{ range }} · {{ workspace }}
 {% for item in items %}
-{{ item.n }}. {{ item.id }} {{ item.category }}{% if item.status %} · {{ item.status }}{% endif %}{% if item.priority %} · {{ item.priority }}{% endif %} · {{ item.title }} (updated {{ item.updated }}){% if item.state %} · {{ item.state }}{% endif %}{% if item.stale %} · STALE {{ item.stale }}{% endif %}
+{{ item.n }}. {{ item.id }} {{ item.category }}{% if item.status %} · {{ item.status }}{% endif %}{% if item.priority %} · {{ item.priority }}{% endif %}{% if item.external_id %} · {{ item.external_id }}{% endif %} · {{ item.title }} (updated {{ item.updated }}){% if item.state %} · {{ item.state }}{% endif %}{% if item.stale %} · STALE {{ item.stale }}{% endif %}
 
 {% endfor %}

@@ -32,6 +32,8 @@ const SHORT_TITLE_CHARS: usize = 80;
 const FLOOR: usize = 2;
 const DECISION_DAYS: i64 = 7;
 const MORE: &str = "More: memory_note_list(category=…) / memory_search.";
+/// Shown once in the full brief, under the `Review:` line, only when stale notes are counted.
+pub const STALE_HINT: &str = "Stale: live notes whose anchored code changed since they were written. Triage with memory_note_list(state=stale), then re-anchor with memory_note_update add_links, or supersede or forget them.";
 
 /// Most items each section shows by default.
 const CAPS: [(&str, usize); 6] = [
@@ -268,6 +270,8 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         |r| r.get(0),
     )?;
     let review = review_line(unverified, stale, backlog);
+    // The stale hint belongs to the review line: both go together when the budget is tight.
+    let hint = (stale > 0).then_some(STALE_HINT);
     let scope = repo.unwrap_or("all repos");
     // The digest is fixed-width, so the header can be sized before the digest is known.
     let head = |digest: &str| {
@@ -278,7 +282,8 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
     };
     let tail = format!("{MORE}\n");
     let fixed = head(&"0".repeat(16)).len() + tail.len();
-    let review_bytes = review.as_ref().map_or(0, |line| line.len() + 1);
+    let review_bytes =
+        review.as_ref().map_or(0, |line| line.len() + 1) + hint.map_or(0, |hint| hint.len() + 1);
     let mut keep_review = review.is_some();
     let mut limit = TITLE_CHARS;
     let size = |sections: &[Section], keep_review: bool, limit: usize| {
@@ -339,6 +344,9 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
     if keep_review && let Some(line) = &review {
         let _ = writeln!(body, "{line}");
         hasher.update(format!("review {unverified} {stale} {backlog}"));
+        if let Some(hint) = hint {
+            let _ = writeln!(body, "{hint}");
+        }
         object.insert(
             "Review".to_owned(),
             json!([{"unverified": unverified, "stale": stale, "backlog": backlog}]),

@@ -270,12 +270,28 @@ pub(crate) fn build(
     };
     let mut store = store::writable(&workspace.db)?;
     let excluded = workspace.excluded_runs()?;
-    let stamp = stamp(workspace, provider, client.is_some(), plugins, &excluded)?;
+    // The provider probe is a network round trip; it runs while the sources are stamped.
+    let (stamp, probe, probe_seconds) = std::thread::scope(|scope| {
+        let probing = client.map(|client| {
+            scope.spawn(move || {
+                let started = Instant::now();
+                (Fingerprint::sample(client), started.elapsed().as_secs_f64())
+            })
+        });
+        let stamp = stamp(workspace, provider, client.is_some(), plugins, &excluded);
+        let probe = probing.map(|job| {
+            job.join()
+                .unwrap_or_else(|_| (Err(anyhow::anyhow!("embedding probe panicked")), 0.0))
+        });
+        let probe_seconds = probe.as_ref().map_or(0.0, |(_, seconds)| *seconds);
+        (stamp, probe.map(|(result, _)| result), probe_seconds)
+    });
+    let stamp = stamp?;
     let old_stamp = store::meta(&store, "refresh_stamp")?;
     let prior = store::meta(&store, "embedding_fingerprint")?
         .map(|json| serde_json::from_str::<Fingerprint>(&json))
         .transpose()?;
-    let sampled = client.and_then(|client| match Fingerprint::sample(client) {
+    let sampled = client.zip(probe).and_then(|(client, probe)| match probe {
         Ok((probe, tokens)) => Some((client, probe, tokens)),
         Err(error) => {
             eprintln!("using lexical search for this build: embedding probe failed: {error:#}");
@@ -323,7 +339,10 @@ pub(crate) fn build(
     phase_name(Phase::Scan);
     let phase = Instant::now();
     let tx = refresh::begin(&mut store)?;
-    let mut timings = BTreeMap::from([("graph_reset".into(), phase.elapsed().as_secs_f64())]);
+    let mut timings = BTreeMap::from([
+        ("graph_reset".into(), phase.elapsed().as_secs_f64()),
+        ("embedding_probe".into(), probe_seconds),
+    ]);
     let phase = Instant::now();
     let mut snapshot = SourceBatch::default();
     let mut excluded = workspace.excluded_runs()?;
@@ -436,7 +455,7 @@ pub(crate) fn build(
         notes_plan
             .live
             .iter()
-            .map(agent_memory_core::notes::project::Projection::chunk),
+            .flat_map(agent_memory_core::notes::project::Projection::chunks),
     );
     let file_count = snapshot.files.len();
     let cached = Instant::now();
@@ -462,164 +481,200 @@ pub(crate) fn build(
     let commits = std::mem::take(&mut snapshot.commits);
     let cancelled = AtomicBool::new(false);
     let mut history_commits_read = 0;
-    let (mut bindings, generated, reused, tokens) = std::thread::scope(|scope| -> Result<_> {
-        let history = scope.spawn(|| {
-            let started = Instant::now();
-            let history_pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
-            let (changes, read) = history_pool.install(|| {
-                crate::history_cache::collect(&workspace.db, &commits, plugins, redactor)
-            })?;
-            Ok::<_, anyhow::Error>((changes, started.elapsed().as_secs_f64(), read))
-        });
-        let mut embedding = None;
-        let mut reused = 0;
-        let mut deduplicated = false;
-        let mut staged_ids = Vec::new();
-        let launch = |indices: Vec<usize>, chunks: &[agent_memory_core::chunk::Chunk]| {
-            let file = tempfile::tempfile_in(
-                workspace
-                    .db
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new(".")),
-            )?;
-            let mut seen = HashSet::new();
-            let count = indices.len();
-            let inputs: Vec<_> = indices
-                .into_iter()
-                .map(|index| (index as i64, refresh::embedding_input(&chunks[index])))
-                .filter(|(_, text)| seen.insert(Sha256::digest(text.as_bytes())))
-                .collect();
-            let deduplicated = inputs.len() != count;
-            Ok::<_, anyhow::Error>((file, inputs, deduplicated))
-        };
-        let on_file = |stage, done| {
-            if let Some(progress) = progress {
-                progress.files_finished(stage, done);
-            }
-        };
-        let index = graph::index_with_progress(
-            &tx,
-            &mut snapshot,
-            crate::registry::LANGUAGES,
-            crate::registry::PROTOCOLS,
-            redactor,
-            &on_file,
-            |chunks| {
-                timings.insert("prepare_chunks".into(), phase.elapsed().as_secs_f64());
+    let (mut bindings, generated, reused, tokens, current_stamp) =
+        std::thread::scope(|scope| -> Result<_> {
+            // The sources are collected, so the stamp that admits this snapshot is taken again
+            // now. A change after this point leaves the recorded stamp stale and the next
+            // source check refreshes again.
+            let restamp = scope.spawn(|| {
+                self::stamp(
+                    workspace,
+                    provider,
+                    client.is_some(),
+                    plugins,
+                    &workspace.excluded_runs()?,
+                )
+            });
+            let history = scope.spawn(|| {
+                let started = Instant::now();
+                let history_pool = rayon::ThreadPoolBuilder::new().num_threads(4).build()?;
+                let (changes, read) = history_pool.install(|| {
+                    crate::history_cache::collect(&workspace.db, &commits, plugins, redactor)
+                })?;
+                Ok::<_, anyhow::Error>((changes, started.elapsed().as_secs_f64(), read))
+            });
+            let mut embedding = None;
+            let mut reused = 0;
+            // Rows sent for embedding when some share an input; they receive copied vectors.
+            let mut duplicate_rows = Vec::new();
+            let mut staged_ids = Vec::new();
+            let launch = |indices: Vec<usize>, chunks: &[agent_memory_core::chunk::Chunk]| {
+                let file = tempfile::tempfile_in(
+                    workspace
+                        .db
+                        .parent()
+                        .unwrap_or_else(|| std::path::Path::new(".")),
+                )?;
+                let mut seen = HashSet::new();
+                let inputs: Vec<_> = indices
+                    .iter()
+                    .map(|&index| (index as i64, refresh::embedding_input(&chunks[index])))
+                    .filter(|(_, text)| seen.insert(Sha256::digest(text.as_bytes())))
+                    .collect();
+                let duplicates = if inputs.len() == indices.len() {
+                    Vec::new()
+                } else {
+                    indices
+                };
+                Ok::<_, anyhow::Error>((file, inputs, duplicates))
+            };
+            let on_file = |stage, done| {
                 if let Some(progress) = progress {
-                    progress.chunks.store(chunks.len(), Ordering::Relaxed);
+                    progress.files_finished(stage, done);
                 }
-                // A fresh model has no matching vectors. Start its requests before FTS staging.
-                if matching.is_none()
-                    && let Some((client, _, _)) = &sampled
-                    && !chunks.is_empty()
-                {
-                    let (file, inputs, duplicates) = launch((0..chunks.len()).collect(), chunks)?;
-                    let client = *client;
-                    deduplicated = duplicates;
-                    let cancel = &cancelled;
-                    phase_name(Phase::Embed);
-                    embedding =
-                        Some(scope.spawn(move || {
-                            embed_to_spool(file, &inputs, client, cancel, progress)
-                        }));
-                }
-                let stage_start = Instant::now();
-                let (ids, missing, kept) = refresh::stage(&tx, chunks, model_id.as_deref())?;
-                staged_ids = ids;
-                reused = kept;
-                timings.insert("stage".into(), stage_start.elapsed().as_secs_f64());
-                if matching.is_some()
-                    && let Some((client, _, _)) = &sampled
-                    && !missing.is_empty()
-                {
-                    let (file, inputs, duplicates) = launch(missing, chunks)?;
-                    let client = *client;
-                    deduplicated = duplicates;
-                    let cancel = &cancelled;
-                    phase_name(Phase::Embed);
-                    embedding =
-                        Some(scope.spawn(move || {
-                            embed_to_spool(file, &inputs, client, cancel, progress)
-                        }));
-                }
-                if embedding.is_none() {
-                    phase_name(Phase::Link);
-                }
-                let (changes, seconds, read) = history
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("source history worker panicked"))??;
-                timings.insert("history_read".into(), seconds);
-                history_commits_read = read;
-                Ok(changes)
-            },
-        );
-        if index.is_err() {
-            cancelled.store(true, Ordering::Relaxed);
-        }
-        let bindings = index?;
-        timings.extend(
-            bindings
-                .timings()
-                .map(|(phase, elapsed)| (phase.to_owned(), elapsed)),
-        );
-        timings.insert("graph_and_stage".into(), phase.elapsed().as_secs_f64());
-        snapshot.files.clear();
-        snapshot.changes.clear();
-        let phase = Instant::now();
-        let (generated, tokens) = if let Some(job) = embedding {
-            let result = job
-                .join()
-                .map_err(|_| anyhow::anyhow!("embedding worker panicked"))??;
-            phase_name(Phase::Link);
-            timings.insert("embedding_worker".into(), result.seconds);
-            refresh::import_vectors(
+            };
+            let index = graph::index_with_progress(
                 &tx,
-                model_id
-                    .as_deref()
-                    .ok_or_else(|| anyhow::anyhow!("missing model ID"))?,
-                provider.dimensions,
-                result.rows,
-                &staged_ids,
-                BufReader::new(result.file),
-            )?;
-            let followers = if deduplicated {
-                refresh::copy_duplicates(
+                &mut snapshot,
+                crate::registry::LANGUAGES,
+                crate::registry::PROTOCOLS,
+                redactor,
+                &on_file,
+                |chunks| {
+                    timings.insert("prepare_chunks".into(), phase.elapsed().as_secs_f64());
+                    if let Some(progress) = progress {
+                        progress.chunks.store(chunks.len(), Ordering::Relaxed);
+                    }
+                    // A fresh model has no matching vectors. Start its requests before FTS staging.
+                    if matching.is_none()
+                        && let Some((client, _, _)) = &sampled
+                        && !chunks.is_empty()
+                    {
+                        let (file, inputs, duplicates) =
+                            launch((0..chunks.len()).collect(), chunks)?;
+                        let client = *client;
+                        duplicate_rows = duplicates;
+                        let cancel = &cancelled;
+                        phase_name(Phase::Embed);
+                        embedding = Some(scope.spawn(move || {
+                            embed_to_spool(file, &inputs, client, cancel, progress)
+                        }));
+                    }
+                    let stage_start = Instant::now();
+                    let (ids, missing, kept) = refresh::stage(&tx, chunks, model_id.as_deref())?;
+                    staged_ids = ids;
+                    reused = kept;
+                    timings.insert("stage".into(), stage_start.elapsed().as_secs_f64());
+                    if matching.is_some()
+                        && let Some((client, _, _)) = &sampled
+                        && !missing.is_empty()
+                    {
+                        let (file, inputs, duplicates) = launch(missing, chunks)?;
+                        let client = *client;
+                        duplicate_rows = duplicates;
+                        let cancel = &cancelled;
+                        phase_name(Phase::Embed);
+                        embedding = Some(scope.spawn(move || {
+                            embed_to_spool(file, &inputs, client, cancel, progress)
+                        }));
+                    }
+                    if embedding.is_none() {
+                        phase_name(Phase::Link);
+                    }
+                    let (changes, seconds, read) = history
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("source history worker panicked"))??;
+                    timings.insert("history_read".into(), seconds);
+                    history_commits_read = read;
+                    Ok(changes)
+                },
+            );
+            if index.is_err() {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+            let bindings = index?;
+            timings.extend(
+                bindings
+                    .timings()
+                    .map(|(phase, elapsed)| (phase.to_owned(), elapsed)),
+            );
+            timings.insert("graph_and_stage".into(), phase.elapsed().as_secs_f64());
+            snapshot.files.clear();
+            snapshot.changes.clear();
+            let phase = Instant::now();
+            let (generated, tokens) = if let Some(job) = embedding {
+                let result = job
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("embedding worker panicked"))??;
+                phase_name(Phase::Link);
+                timings.insert("embedding_worker".into(), result.seconds);
+                refresh::import_vectors(
                     &tx,
                     model_id
                         .as_deref()
                         .ok_or_else(|| anyhow::anyhow!("missing model ID"))?,
-                )?
+                    provider.dimensions,
+                    result.rows,
+                    &staged_ids,
+                    BufReader::new(result.file),
+                )?;
+                let followers = if duplicate_rows.is_empty() {
+                    0
+                } else {
+                    let targets: Vec<i64> = duplicate_rows
+                        .iter()
+                        .filter_map(|&row| staged_ids.get(row).copied())
+                        .collect();
+                    refresh::copy_duplicates(
+                        &tx,
+                        model_id
+                            .as_deref()
+                            .ok_or_else(|| anyhow::anyhow!("missing model ID"))?,
+                        &targets,
+                    )?
+                };
+                (result.rows + followers, result.tokens)
             } else {
-                0
+                (0, 0)
             };
-            (result.rows + followers, result.tokens)
-        } else {
-            (0, 0)
-        };
-        timings.insert("embedding_tail".into(), phase.elapsed().as_secs_f64());
-        let probe_tokens = sampled.as_ref().map_or(0, |(_, _, tokens)| *tokens);
-        if let Some(fingerprint) = fingerprint {
-            store::set_meta(
-                &tx,
-                "embedding_fingerprint",
-                &serde_json::to_string(fingerprint)?,
-            )?;
-        }
-        Ok((bindings, generated, reused, tokens + probe_tokens))
-    })?;
+            timings.insert("embedding_tail".into(), phase.elapsed().as_secs_f64());
+            let probe_tokens = sampled.as_ref().map_or(0, |(_, _, tokens)| *tokens);
+            if let Some(fingerprint) = fingerprint {
+                store::set_meta(
+                    &tx,
+                    "embedding_fingerprint",
+                    &serde_json::to_string(fingerprint)?,
+                )?;
+            }
+            let current_stamp = restamp
+                .join()
+                .map_err(|_| anyhow::anyhow!("source stamp worker panicked"))??;
+            Ok((
+                bindings,
+                generated,
+                reused,
+                tokens + probe_tokens,
+                current_stamp,
+            ))
+        })?;
+    let phase = Instant::now();
     let work_history = work::link(&tx, &work_commits, &archive, snapshot.work_gaps)?;
+    timings.insert("work_links".into(), phase.elapsed().as_secs_f64());
+    let phase = Instant::now();
     let checked_notes = check_notes(&tx, workspace, &snapshot, &mut notes_plan, notes_limits)?;
     bindings.extend(agent_memory_core::notes::project::stage_graph(
         &tx,
         &notes_plan.live,
     )?);
+    timings.insert("notes_graph".into(), phase.elapsed().as_secs_f64());
     phase_name(Phase::Publish);
     let published = Instant::now();
-    let graph_delta = refresh::finish(&tx, model_id.as_deref())?;
+    let graph_delta = refresh::finish(&tx, model_id.as_deref(), &mut bindings)?;
     timings.insert("graph_publish".into(), published.elapsed().as_secs_f64());
     let embedded = reused + generated;
+    let phase = Instant::now();
     bindings.reconcile(&tx)?;
+    timings.insert("chunk_bindings".into(), phase.elapsed().as_secs_f64());
     let mut sources = BTreeMap::new();
     for row in &snapshot.chunks {
         *sources.entry(row.source.as_str().to_owned()).or_default() += 1;
@@ -687,13 +742,6 @@ pub(crate) fn build(
             client.and_then(|client| client.estimated_usd(tokens))
         },
     };
-    let current_stamp = self::stamp(
-        workspace,
-        provider,
-        client.is_some(),
-        plugins,
-        &workspace.excluded_runs()?,
-    )?;
     if let Some(signature) = stamp.as_ref().filter(|_| stamp == current_stamp) {
         store::set_meta(&tx, "refresh_stamp", signature)?;
     } else {

@@ -51,6 +51,12 @@ pub fn merge(
         .into());
     }
     let before = live(tx, survivor, "merge")?;
+    if before.category == super::document::CATEGORY {
+        return Err(NoteError::forbidden(
+            "documents are not merged; supersede one with memory_note_supersede",
+        )
+        .into());
+    }
     let mut merged = Vec::with_capacity(others.len());
     for id in &others {
         let snap = live(tx, *id, "merge")?;
@@ -66,7 +72,7 @@ pub fn merge(
     let mut redacted = 0;
     let mut after = before.clone();
     after.title = clean_title(ctx, title, &mut redacted)?;
-    after.body = clean_body(ctx, body, &mut redacted)?;
+    after.body = clean_body(ctx, &before.category, body, &mut redacted)?;
     if (after.title != before.title || after.body != before.body)
         && before.category == "decision"
         && before
@@ -113,6 +119,10 @@ pub fn merge(
             ),
         )
         .into());
+    }
+    // A survivor without a tracker id adopts the first merged note's id.
+    if after.external_id.is_none() {
+        after.external_id = merged.iter().find_map(|snap| snap.external_id.clone());
     }
     super::stale::after_edit(&before, &mut after, ctx.limits, ctx.now);
     after.revision += 1;

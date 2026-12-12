@@ -487,6 +487,22 @@ fn scripted_vacuum_within_budget_and_one_undo() -> Result<()> {
         vacuum::executions(&fx.notes)?,
         vec!["ag-vacuum-exec".to_owned()]
     );
+    // Status readers see the recorded operations of the closed batch.
+    let stats = vacuum::last_completed(&fx.notes)?.ok_or_else(|| anyhow::anyhow!("completed"))?;
+    assert_eq!(stats.batch, batch);
+    assert_eq!(stats.closed_reason.as_deref(), Some("finished"));
+    assert_eq!((stats.actions, stats.max_actions), (6, 6));
+    assert_eq!(stats.started_at, NOW);
+    assert_eq!(stats.finished_at, Some(NOW + 2 * MINUTE));
+    assert_eq!(stats.by_action.get("move_unverified"), Some(&1));
+    let journal: i64 = fx.notes.query_row(
+        "SELECT count(*) FROM note_journal WHERE batch_id=?",
+        [&batch],
+        |r| r.get(0),
+    )?;
+    assert_eq!(stats.by_action.values().sum::<i64>(), journal);
+    assert_eq!(vacuum::batch_stats(&fx.notes, &batch)?, Some(stats));
+    assert_eq!(vacuum::batch_stats(&fx.notes, "b-missing")?, None);
     let error = fx
         .vacuum(
             &batch,
@@ -536,6 +552,8 @@ fn scripted_vacuum_within_budget_and_one_undo() -> Result<()> {
             .collect::<Vec<_>>()
     };
     assert_eq!(strip(&after), strip(&before));
+    // An undone batch is no longer the last completed vacuum.
+    assert_eq!(vacuum::last_completed(&fx.notes)?, None);
     Ok(())
 }
 
@@ -586,11 +604,27 @@ fn plan_gates_and_deadline() -> Result<()> {
         |r| r.get(0),
     )?;
     assert_eq!(reason, "deadline");
+    // No agent was bound and nothing was journaled: not a completed vacuum run.
+    assert_eq!(vacuum::last_completed(&fx.notes)?, None);
+    let stats = vacuum::batch_stats(&fx.notes, &batch)?.ok_or_else(|| anyhow::anyhow!("stats"))?;
+    assert_eq!((stats.actions, stats.by_action.len()), (0, 0));
     // Binding keeps the first execution and ignores invalid ids.
     vacuum::bind_execution(&fx.notes, &batch, "bad id with spaces")?;
     vacuum::bind_execution(&fx.notes, &batch, "ag-1")?;
     vacuum::bind_execution(&fx.notes, &batch, "ag-2")?;
     assert_eq!(vacuum::executions(&fx.notes)?, vec!["ag-1".to_owned()]);
+    let completed = vacuum::last_completed(&fx.notes)?.map(|stats| stats.batch);
+    assert_eq!(completed.as_deref(), Some(batch.as_str()));
+    // A later batch closed because its launch started no agent does not replace it.
+    let plan = fx.with(late, None, |tx, _| {
+        vacuum::plan(tx, &disabled, ("ws", "/w"), late, true, true)
+    })?;
+    let refused = plan.batch_id.ok_or_else(|| anyhow::anyhow!("forced"))?;
+    fx.with(late + MINUTE, None, |tx, _| {
+        vacuum::close(tx, &refused, late + MINUTE, "launch refused", None)
+    })?;
+    let completed = vacuum::last_completed(&fx.notes)?.map(|stats| stats.batch);
+    assert_eq!(completed.as_deref(), Some(batch.as_str()));
     Ok(())
 }
 

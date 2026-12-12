@@ -2,6 +2,9 @@
 //! verification, and the `notes` CLI. The store, validation, journal and projection live in
 //! `agent_memory_core::notes`.
 
+#[cfg(target_os = "linux")]
+pub(crate) mod launch;
+
 use std::path::Path;
 
 use agent_memory_core::{
@@ -24,7 +27,17 @@ use serde_json::{Value, json};
 use sha2::Digest as _;
 use std::sync::Mutex;
 
-use crate::config::Workspace;
+use crate::{
+    config::Workspace,
+    consolidation::{
+        Scope,
+        application::{self, ApplyRequest, NotesResult, OwnerRequest, RecoveryRequest},
+        daily::Completion,
+    },
+};
+
+/// Author session of assisted consolidation promotions.
+const CONSOLIDATION_SESSION: &str = "conversation-consolidation";
 
 /// Everything a note method needs besides the request.
 pub(crate) struct Inputs<'a> {
@@ -37,23 +50,21 @@ pub(crate) struct Inputs<'a> {
     pub owner: u32,
     /// Agent Run state directory when the workspace's Run source is enabled.
     pub run_home: Option<&'a Path>,
+    /// Only the in-process scheduler can open and bind its own batches.
+    pub scheduler: bool,
+    /// Kernel process identity captured before queuing a vacuum mutation.
+    #[cfg(target_os = "linux")]
+    pub peer: Option<launch::Process>,
 }
 
-/// The resident's single writer of one workspace's notes store: one open connection plus
-/// the credential filter and limits, serialized by a mutex. Reusing the connection avoids a
-/// WAL checkpoint on every close and the filter's setup cost on every write.
+/// The resident's single writer of one workspace's notes store. The mutex serializes
+/// operations and reuses the connection to avoid a WAL checkpoint on every close.
 #[derive(Default)]
-pub(crate) struct Writer(Mutex<Option<Session>>);
-
-struct Session {
-    conn: Connection,
-    redactor: Redactor,
-    limits: Limits,
-}
+pub(crate) struct Writer(Mutex<Option<Connection>>);
 
 impl Writer {
-    /// Run one note write. `setup` supplies the filter and limits when the session opens;
-    /// a storage failure closes the session so the next write reopens it.
+    /// Run one note write with the filter and current limits supplied by `setup`.
+    /// A storage failure closes the connection so the next write reopens it.
     pub(crate) fn write(
         &self,
         workspace: &Workspace,
@@ -61,28 +72,142 @@ impl Writer {
         method: Method,
         caller: Caller<'_>,
     ) -> Result<Page> {
+        self.with_connection(workspace, setup, |conn, redactor, limits| {
+            let inputs = Inputs {
+                workspace,
+                redactor,
+                limits,
+                uid: caller.uid,
+                owner: caller.owner,
+                run_home: caller.run_home,
+                scheduler: caller.scheduler,
+                #[cfg(target_os = "linux")]
+                peer: caller.peer,
+            };
+            execute(method, None, &inputs, Some(conn))
+        })
+    }
+
+    /// Apply one archive-reserved assisted promotion under this writer. The request
+    /// must equal a draft of `completion`, which the scheduler derived from the
+    /// Run-sealed summary; it adds at most one unverified note using the current limits
+    /// from `setup`. `scope` is bound from the scheduler capability.
+    pub(crate) fn apply_promotion(
+        &self,
+        workspace: &Workspace,
+        setup: impl FnOnce() -> Result<(Redactor, Limits)>,
+        caller: Caller<'_>,
+        scope: &Scope,
+        request: &ApplyRequest,
+        completion: &Completion,
+    ) -> Result<NotesResult> {
+        self.with_connection(workspace, setup, |conn, redactor, limits| {
+            let inputs = Inputs {
+                workspace,
+                redactor,
+                limits,
+                uid: caller.uid,
+                owner: caller.owner,
+                run_home: caller.run_home,
+                scheduler: caller.scheduler,
+                #[cfg(target_os = "linux")]
+                peer: caller.peer,
+            };
+            let hint = AuthorHint {
+                session_id: Some(CONSOLIDATION_SESSION.into()),
+                ..AuthorHint::default()
+            };
+            let author = author(Some(&hint), &inputs);
+            let index = store::readable(&workspace.db).ok();
+            let ctx = Context {
+                redactor: inputs.redactor,
+                index: index.as_ref(),
+                limits: inputs.limits,
+                now: notes::now_ms(),
+                workspace: &workspace.name,
+                batch: None,
+            };
+            application::apply_promotion(
+                conn,
+                scope,
+                &ctx,
+                &author,
+                request,
+                &completion.cycle,
+                &completion.candidates,
+            )
+        })
+    }
+
+    /// Read the committed notes receipt of an archive reservation under this writer,
+    /// without writing. `None` means the notes store never committed it.
+    pub(crate) fn recover_promotion(
+        &self,
+        workspace: &Workspace,
+        setup: impl FnOnce() -> Result<(Redactor, Limits)>,
+        scope: &Scope,
+        request: &RecoveryRequest,
+    ) -> Result<Option<NotesResult>> {
+        self.with_connection(workspace, setup, |conn, redactor, limits| {
+            let ctx = Context {
+                redactor,
+                index: None,
+                limits,
+                now: notes::now_ms(),
+                workspace: &workspace.name,
+                batch: None,
+            };
+            application::recover_notes(conn, scope, &ctx, request)
+        })
+    }
+
+    /// Execute a protected consolidation operation for the authenticated owner UID.
+    pub(crate) fn owner_consolidation(
+        &self,
+        workspace: &Workspace,
+        setup: impl FnOnce() -> Result<(Redactor, Limits)>,
+        scope: &Scope,
+        owner_uid: u32,
+        request: &OwnerRequest,
+    ) -> Result<Option<NotesResult>> {
+        self.with_connection(workspace, setup, |conn, redactor, limits| {
+            let author = Author {
+                kind: "owner".into(),
+                uid: owner_uid,
+                exempt: true,
+                ..Author::default()
+            };
+            let index = store::readable(&workspace.db).ok();
+            let ctx = Context {
+                redactor,
+                index: index.as_ref(),
+                limits,
+                now: notes::now_ms(),
+                workspace: &workspace.name,
+                batch: None,
+            };
+            request.execute(conn, scope, &ctx, &author)
+        })
+    }
+
+    /// Resolve settings under the writer lock for every operation, then run `body` on
+    /// the reusable connection. A failure from `body` closes the connection.
+    fn with_connection<T>(
+        &self,
+        workspace: &Workspace,
+        setup: impl FnOnce() -> Result<(Redactor, Limits)>,
+        body: impl FnOnce(&mut Connection, &Redactor, &Limits) -> Result<T>,
+    ) -> Result<T> {
         let mut guard = self
             .0
             .lock()
             .map_err(|_| anyhow::anyhow!("note writer poisoned"))?;
+        let (redactor, limits) = setup()?;
         if guard.is_none() {
-            let (redactor, limits) = setup()?;
-            *guard = Some(Session {
-                conn: notes::open_writable(&notes::path_for(&workspace.db))?,
-                redactor,
-                limits,
-            });
+            *guard = Some(notes::open_writable(&notes::path_for(&workspace.db))?);
         }
-        let session = guard.as_mut().context("note writer unavailable")?;
-        let inputs = Inputs {
-            workspace,
-            redactor: &session.redactor,
-            limits: &session.limits,
-            uid: caller.uid,
-            owner: caller.owner,
-            run_home: caller.run_home,
-        };
-        let result = execute(method, None, &inputs, Some(&mut session.conn));
+        let conn = guard.as_mut().context("note writer unavailable")?;
+        let result = body(conn, &redactor, &limits);
         if result.is_err() {
             *guard = None;
         }
@@ -99,6 +224,11 @@ pub(crate) struct Caller<'a> {
     pub owner: u32,
     /// Agent Run state directory when the workspace's Run source is enabled.
     pub run_home: Option<&'a Path>,
+    /// Only the in-process scheduler can open and bind its own batches.
+    pub scheduler: bool,
+    /// Kernel process identity captured before queuing a vacuum mutation.
+    #[cfg(target_os = "linux")]
+    pub peer: Option<launch::Process>,
 }
 
 /// Answer one note method. Validation, quota and conflict failures are returned as a page
@@ -132,6 +262,12 @@ fn run(
     if let Method::NoteList(args) = method {
         return list_method(args, cursor, inputs.workspace);
     }
+    if matches!(
+        method,
+        Method::DocumentList(_) | Method::DocumentGet(_) | Method::DocumentRevision(_)
+    ) {
+        return document_method(method, cursor, inputs.workspace);
+    }
     if !inputs.limits.enabled {
         return Err(NoteError::disabled().into());
     }
@@ -150,7 +286,7 @@ fn run(
         method => {
             let hint = hint_of(&method).cloned().unwrap_or_default();
             let mut author = author(Some(&hint), inputs);
-            let batch = join_batch(&tx, &method, &hint, &mut author, now)?;
+            let batch = join_batch(&tx, &method, &hint, &mut author, now, inputs)?;
             let ctx = Context {
                 redactor: inputs.redactor,
                 index: index.as_ref(),
@@ -191,7 +327,10 @@ fn join_batch(
     hint: &AuthorHint,
     author: &mut Author,
     now: i64,
+    inputs: &Inputs<'_>,
 ) -> Result<Option<String>> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = inputs;
     let Some(batch) = hint.batch.as_deref() else {
         return match method {
             Method::NoteMerge(_) | Method::NoteTriage(_) => Err(NoteError::forbidden(
@@ -202,6 +341,42 @@ fn join_batch(
             _ => Ok(None),
         };
     };
+    let Some((id, execution)) = vacuum::current(tx)? else {
+        return Err(NoteError::forbidden("no vacuum batch of this workspace is open").into());
+    };
+    if batch != vacuum::OPEN_BATCH && batch != id {
+        return Err(NoteError::forbidden("not the current vacuum batch").into());
+    }
+    let scheduled = scheduled_batch(tx, &id)?;
+    if (scheduled || batch == vacuum::OPEN_BATCH)
+        && let Some(execution) = execution
+    {
+        let denied = || NoteError::forbidden("the caller does not own this vacuum execution");
+        #[cfg(target_os = "linux")]
+        if scheduled {
+            #[cfg(feature = "source-run")]
+            let current = crate::resident::reloaded(inputs.workspace).map_err(|_| denied())?;
+            #[cfg(feature = "source-run")]
+            let home = current.run.home.as_path();
+            #[cfg(not(feature = "source-run"))]
+            let home = inputs.run_home.ok_or_else(denied)?;
+            let peer = inputs.peer.ok_or_else(denied)?;
+            let (launch, model) =
+                launch::verify(home, &execution, peer, inputs.uid).map_err(|_| denied())?;
+            author.launch = Some(launch);
+            author.id = Some(execution.clone());
+            author.model = Some(model);
+            author.verified = true;
+        }
+        if author.id.as_deref().or(hint.agent_id.as_deref()) != Some(execution.as_str()) {
+            return Err(denied().into());
+        }
+    } else if scheduled {
+        return Err(
+            NoteError::forbidden("wait for the scheduler to bind this vacuum batch").into(),
+        );
+    }
+    let batch = id.as_str();
     let ids;
     let (action, reason) = match method {
         Method::NoteUpdate(args) => (
@@ -245,7 +420,7 @@ fn join_batch(
     }
     let admitted = vacuum::admit(tx, batch, now)?;
     vacuum::check(tx, &admitted, action, now)?;
-    if let Some(execution) = hint.agent_id.as_deref().or(hint.launch_id.as_deref()) {
+    if !scheduled && let Some(execution) = hint.agent_id.as_deref().or(hint.launch_id.as_deref()) {
         vacuum::bind_execution(tx, batch, execution)?;
     }
     // The batch budget bounds the vacuum, so hourly quotas do not apply to it.
@@ -274,6 +449,7 @@ fn mutate(
                 state: args.state,
                 repo: args.repo,
                 model: args.model,
+                external_id: args.external_id,
             };
             write::add(tx, ctx, author, &draft)?
         }
@@ -282,6 +458,7 @@ fn mutate(
             let change = Change {
                 title: args.title,
                 body: args.body,
+                append: args.append,
                 labels: args.labels,
                 add_labels: args.add_labels.unwrap_or_default(),
                 links: args.links.map(|links| self::links(Some(links))),
@@ -292,6 +469,8 @@ fn mutate(
                 state: args.state,
                 reason: args.reason,
                 expect_revision: args.expect_revision,
+                external_id: args.external_id,
+                section: args.section,
             };
             write::update(tx, ctx, author, id, &change)?
         }
@@ -308,6 +487,7 @@ fn mutate(
                 state: note.state,
                 repo: note.repo,
                 model: note.model,
+                external_id: note.external_id,
             };
             write::supersede(tx, ctx, author, id, &draft, args.reason.as_deref())?
         }
@@ -416,6 +596,12 @@ fn undo_batch(conn: &Connection, target: &UndoTarget) -> Result<Option<String>> 
     })
 }
 
+/// Manual batches can carry a launch identifier for attribution. Only the resident
+/// writes this marker when forcing a consolidation batch, before contacting Run.
+fn scheduled_batch(tx: &Connection, batch: &str) -> Result<bool> {
+    Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM note_batches WHERE id=? AND kind='vacuum' AND actor_id='resident-consolidation')", [batch], |row| row.get(0))?)
+}
+
 /// `note_vacuum`: plan, open (`apply`) or close a vacuum batch for the launcher.
 fn vacuum_method(
     tx: &rusqlite::Transaction<'_>,
@@ -442,6 +628,9 @@ fn vacuum_method(
                 plan.work.len()
             );
             if let Some(batch) = &plan.batch_id {
+                if inputs.scheduler && args.force {
+                    tx.execute("UPDATE note_batches SET actor_id='resident-consolidation' WHERE id=? AND kind='vacuum'", [batch])?;
+                }
                 text.push_str(&format!(
                     "opened {batch}: model {} effort {}, {} actions, {} minutes\nmcp args: {}\n",
                     plan.model,
@@ -462,6 +651,12 @@ fn vacuum_method(
                 .batch
                 .as_deref()
                 .ok_or_else(|| NoteError::invalid("batch", "name the vacuum batch to close"))?;
+            if !inputs.scheduler && scheduled_batch(tx, batch)? {
+                return Err(NoteError::forbidden(
+                    "only the scheduler closes its consolidation batch",
+                )
+                .into());
+            }
             let closed = vacuum::close(
                 tx,
                 batch,
@@ -475,7 +670,28 @@ fn vacuum_method(
                 data: Some(serde_json::to_value(&closed)?),
             })
         }
-        _ => Err(NoteError::invalid("action", "plan, apply or close").into()),
+        "bind" => {
+            let (Some(batch), Some(execution)) = (args.batch.as_deref(), args.execution.as_deref())
+            else {
+                return Err(NoteError::invalid(
+                    "execution",
+                    "bind needs the batch and the Run execution",
+                )
+                .into());
+            };
+            if !inputs.scheduler && scheduled_batch(tx, batch)? {
+                return Err(
+                    NoteError::forbidden("only the scheduler binds its vacuum execution").into(),
+                );
+            }
+            vacuum::bind_execution(tx, batch, execution)?;
+            Ok(Page {
+                text: format!("{batch}: bound to {execution}\n"),
+                cursor: None,
+                data: Some(json!({"batch": batch, "execution_id": execution})),
+            })
+        }
+        _ => Err(NoteError::invalid("action", "plan, apply, bind or close").into()),
     }
 }
 
@@ -529,6 +745,7 @@ pub(crate) fn list_method(
         repo: args.repo,
         reference: args.reference,
         query: args.query,
+        external_id: args.external_id,
         since: args.since,
         sort: args.sort,
         limit: args.limit,
@@ -539,6 +756,95 @@ pub(crate) fn list_method(
         cursor,
         &workspace.name,
     )
+}
+
+/// The Hub's document reads (`document_list`, `document_get`, `document_revision`): pure
+/// reads of the notes store, so the in-process fallback answers them too. The text is a
+/// short summary; `data` holds the result.
+pub(crate) fn document_method(
+    method: Method,
+    cursor: Option<&str>,
+    workspace: &Workspace,
+) -> Result<Page> {
+    match document_read(method, cursor, workspace) {
+        Ok(page) => Ok(page),
+        Err(error) => match error.downcast::<NoteError>() {
+            Ok(note) => Ok(Page {
+                text: format!("{note}\n"),
+                cursor: None,
+                data: Some(json!({ "error": note })),
+            }),
+            Err(error) => Err(error),
+        },
+    }
+}
+
+fn document_read(method: Method, cursor: Option<&str>, workspace: &Workspace) -> Result<Page> {
+    let conn = notes::open_readable(&notes::path_for(&workspace.db))?;
+    match method {
+        Method::DocumentList(args) => {
+            let Some(conn) = conn else {
+                return Ok(Page {
+                    text: "No documents yet.\n".into(),
+                    cursor: None,
+                    data: Some(json!({ "items": [], "total": 0 })),
+                });
+            };
+            let query = notes::document::DocumentQuery {
+                kind: args.kind,
+                status: args.status,
+                label: args.label,
+                state: args.state,
+                limit: args.limit,
+            };
+            let page = notes::document::list(&conn, &query, cursor)?;
+            let mut text = format!("{} documents\n", page.total);
+            for item in &page.items {
+                text.push_str(&format!(
+                    "{} {} · {} · {}\n",
+                    item.id, item.kind, item.status, item.title
+                ));
+            }
+            Ok(Page {
+                text,
+                cursor: page.cursor.clone(),
+                data: Some(serde_json::to_value(&page)?),
+            })
+        }
+        Method::DocumentGet(args) => {
+            let id = notes::note_id(&args.id)?;
+            let conn = conn.ok_or_else(|| NoteError::not_found(id))?;
+            let document = notes::document::get(&conn, id)?;
+            Ok(Page {
+                text: format!(
+                    "{} · document · {} · {} · rev {} · {} bytes\n",
+                    document.id,
+                    document.kind,
+                    document.status,
+                    document.revision,
+                    document.markdown.len()
+                ),
+                cursor: None,
+                data: Some(serde_json::to_value(&document)?),
+            })
+        }
+        Method::DocumentRevision(args) => {
+            let id = notes::note_id(&args.id)?;
+            let conn = conn.ok_or_else(|| NoteError::not_found(id))?;
+            let revision = notes::document::revision(&conn, id, args.revision)?;
+            Ok(Page {
+                text: format!(
+                    "{} · rev {} · {} bytes\n",
+                    revision.id,
+                    revision.revision,
+                    revision.markdown.len()
+                ),
+                cursor: None,
+                data: Some(serde_json::to_value(&revision)?),
+            })
+        }
+        _ => bail!("not a document read"),
+    }
 }
 
 /// One list page from the notes store; an absent store lists nothing.
@@ -843,6 +1149,61 @@ fn undo_target(text: &str) -> Result<UndoTarget> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Apply a lower quota and then raise it again while the same writer stays open.
+    #[test]
+    fn writer_reloads_quota_for_each_write() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        crate::config::init(
+            Some(root.path()),
+            None,
+            crate::config::InitOptions {
+                name: Some("quota-test"),
+                embeddings: Some(false),
+                exclude: false,
+            },
+        )?;
+        let workspace = crate::config::discover(Some(root.path()), None, None)?;
+        let writer = Writer::default();
+        let add = |title: &str, body: &str, adds_per_hour| {
+            writer.write(
+                &workspace,
+                || {
+                    Ok((
+                        Redactor::with_key(None)?,
+                        Limits {
+                            adds_per_hour,
+                            ..Limits::default()
+                        },
+                    ))
+                },
+                Method::NoteAdd(agent_memory_mcp::NoteAddArgs {
+                    category: "fact".into(),
+                    title: title.into(),
+                    body: body.into(),
+                    ..Default::default()
+                }),
+                Caller {
+                    uid: 1001,
+                    owner: 1000,
+                    run_home: None,
+                    scheduler: false,
+                    #[cfg(target_os = "linux")]
+                    peer: None,
+                },
+            )
+        };
+        let first = add("Queue capacity", "The queue holds eight messages.", 2)?;
+        assert!(first.data.context("first result")?["error"].is_null());
+        let denied = add("Timeout policy", "Socket reads expire after 30 seconds.", 1)?;
+        assert_eq!(
+            denied.data.context("quota result")?["error"]["code"],
+            "note_quota"
+        );
+        let retried = add("Timeout policy", "Socket reads expire after 30 seconds.", 2)?;
+        assert!(retried.data.context("retry result")?["error"].is_null());
+        Ok(())
+    }
 
     #[test]
     fn undo_targets_parse() -> Result<()> {

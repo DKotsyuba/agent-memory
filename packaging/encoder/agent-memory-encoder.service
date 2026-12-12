@@ -1,0 +1,25 @@
+[Unit]
+Description=Offline multilingual conversation encoder
+Requires=agent-memory-encoder.socket
+
+[Service]
+DynamicUser=yes
+ExecStart=/opt/agent-memory-encoder/venv/bin/python -IB /opt/agent-memory-encoder/encoder.py
+Environment=TOKENIZERS_PARALLELISM=false OPENBLAS_NUM_THREADS=1
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+InaccessiblePaths=-/var/lib/agent-memory -/var/lib/agent-memory-conversations -/var/lib/agent-memory-workspaces -/run/agent-memory -/run/agent-mcp -/etc/agent-memory-conversations
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryMax=2G
+CPUQuota=300%
+LimitCORE=0
+Restart=on-failure

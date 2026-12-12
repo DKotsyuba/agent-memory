@@ -79,32 +79,77 @@ struct Recorded {
     evidence: String,
 }
 
+/// Per-file protocol observations, which depend on the snapshot files alone and so can be
+/// detected while the graph is still being declared.
+pub(super) struct Observed {
+    /// Byte offsets of the line starts of each file.
+    lines: Vec<Vec<usize>>,
+    /// Endpoints extracted file by file, in file order.
+    endpoints: Vec<Endpoint>,
+}
+
+/// Run every protocol's per-file extraction over the snapshot.
+pub(super) fn observe(
+    files: &[crate::source::SnapshotFile],
+    primary: &[bool],
+    plugins: &[&dyn ProtocolPlugin],
+) -> Observed {
+    if plugins.is_empty() {
+        return Observed {
+            lines: Vec::new(),
+            endpoints: Vec::new(),
+        };
+    }
+    let lines: Vec<Vec<_>> = files
+        .par_iter()
+        .map(|file| {
+            std::iter::once(0)
+                .chain(
+                    file.body
+                        .bytes()
+                        .enumerate()
+                        .filter_map(|(i, b)| (b == b'\n').then_some(i + 1)),
+                )
+                .collect()
+        })
+        .collect();
+    let endpoints = files
+        .par_iter()
+        .zip(primary)
+        .enumerate()
+        .flat_map_iter(|(index, (file, &primary))| {
+            let input = Input {
+                file,
+                index,
+                primary,
+                line_starts: &lines[index],
+            };
+            let mut found = Vec::new();
+            for plugin in plugins {
+                plugin.extract(input, &mut found);
+            }
+            found
+        })
+        .collect();
+    Observed { lines, endpoints }
+}
+
 impl Index<'_> {
-    /// Index detected observations and select only unambiguous providers.
-    pub(super) fn contracts(
+    /// Complete the extracted observations with each protocol's workspace-wide and
+    /// definition-bound endpoints, in protocol order. This reads only finished declarations,
+    /// so it can run while links and history are written.
+    pub(super) fn protocol_endpoints(
         &self,
-        writer: &Writer<'_>,
         plugins: &[&dyn ProtocolPlugin],
-        redactor: &Redactor,
-    ) -> Result<()> {
+        observed: Observed,
+    ) -> Vec<Endpoint> {
+        let Observed {
+            lines,
+            mut endpoints,
+        } = observed;
         if plugins.is_empty() {
-            return Ok(());
+            return endpoints;
         }
-        let lines: Vec<Vec<_>> = self
-            .files
-            .par_iter()
-            .map(|file| {
-                std::iter::once(0)
-                    .chain(
-                        file.file
-                            .body
-                            .bytes()
-                            .enumerate()
-                            .filter_map(|(i, b)| (b == b'\n').then_some(i + 1)),
-                    )
-                    .collect()
-            })
-            .collect();
         let inputs: Vec<_> = self
             .files
             .iter()
@@ -116,20 +161,20 @@ impl Index<'_> {
                 line_starts: &lines[index],
             })
             .collect();
-        let mut endpoints: Vec<_> = inputs
-            .par_iter()
-            .flat_map_iter(|input| {
-                let mut found = Vec::new();
-                for plugin in plugins {
-                    plugin.extract(*input, &mut found);
-                }
-                found
-            })
-            .collect();
         for plugin in plugins {
             plugin.workspace(&inputs, &mut endpoints);
             plugin.bind(&inputs, self, &mut endpoints);
         }
+        endpoints
+    }
+
+    /// Index detected observations and select only unambiguous providers.
+    pub(super) fn contracts(
+        &self,
+        writer: &Writer<'_>,
+        redactor: &Redactor,
+        endpoints: Vec<Endpoint>,
+    ) -> Result<()> {
         let mut specialized = HashMap::<(usize, usize, String), i64>::new();
         let mut handoffs = Vec::new();
         let mut written = Vec::new();

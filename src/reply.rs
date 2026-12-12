@@ -92,11 +92,30 @@ pub(crate) fn outcome(outcome: &Outcome) -> Result<String> {
         outcome.action,
         "added" | "updated" | "superseded" | "merged"
     );
-    let links: Vec<String> = outcome
+    // A document's body links are counted; only those whose anchor is not fresh are named.
+    let document = outcome.category == agent_memory_core::notes::document::CATEGORY;
+    let derived = |kind: &str| document && agent_memory_core::notes::document::derived(kind);
+    let mut links: Vec<String> = outcome
         .links
         .iter()
-        .map(|link| format!("{} {} ({})", link.kind, link.target, link.status))
+        .filter(|link| !derived(&link.kind) || link.status != "fresh")
+        .map(|link| match (&link.label, derived(&link.kind)) {
+            (Some(label), true) => format!("{} mem:{label} ({})", link.kind, link.status),
+            _ => format!("{} {} ({})", link.kind, link.target, link.status),
+        })
         .collect();
+    if document {
+        let count = |kind: &str| outcome.links.iter().filter(|l| l.kind == kind).count();
+        let (mentions, sources) = (
+            count(agent_memory_core::notes::document::MENTIONS),
+            count(agent_memory_core::notes::document::SOURCE),
+        );
+        if mentions + sources > 0 {
+            links.push(format!(
+                "body links: {mentions} mem: (checked), {sources} web"
+            ));
+        }
+    }
     let similar: Vec<Similar> = outcome
         .similar
         .iter()
@@ -162,6 +181,7 @@ pub(crate) fn list(page: &ListPage) -> Result<String> {
                 category => &item.category,
                 status => &item.status,
                 priority => &item.priority,
+                external_id => &item.external_id,
                 title => &item.title,
                 updated => &item.updated,
                 state => (page.state == "all" && item.state != "active").then(|| item.state.to_ascii_uppercase()),

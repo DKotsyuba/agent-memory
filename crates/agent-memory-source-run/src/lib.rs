@@ -107,7 +107,7 @@ impl SourcePlugin for RunSource<'_> {
              FROM agents WHERE finished_at IS NOT NULL AND answer_path IS NOT NULL ORDER BY id",
         )?;
         let mut rows = query.query([])?;
-        let mut candidates = Vec::new();
+        let mut candidates: Vec<Candidate> = Vec::new();
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
             let name: String = row.get(1)?;
@@ -134,9 +134,29 @@ impl SourcePlugin for RunSource<'_> {
         drop(rows);
         drop(query);
         drop(conn);
+        // Each answer is verified by its own Agent Run call; a few run at once and the
+        // results are taken in candidate order.
+        let answers: Vec<_> = {
+            use rayon::prelude::*;
+            let verify = |candidates: &[Candidate]| -> Vec<_> {
+                candidates
+                    .par_iter()
+                    .map(|(id, _, _, _, digest, _)| answer(self, id, digest.as_deref(), excluded))
+                    .collect()
+            };
+            match rayon::ThreadPoolBuilder::new()
+                .num_threads(ANSWER_CALLS)
+                .build()
+            {
+                Ok(pool) => pool.install(|| verify(&candidates)),
+                Err(_) => verify(&candidates),
+            }
+        };
         let mut records = Vec::new();
-        for (id, name, task, completed_at, digest, repo) in candidates {
-            match answer(self, &id, digest.as_deref(), excluded) {
+        for ((id, name, task, completed_at, _, repo), verified) in
+            candidates.into_iter().zip(answers)
+        {
+            match verified {
                 Ok(Some(answer)) => {
                     if marker.is_match(&answer.body) {
                         continue;
@@ -171,6 +191,20 @@ impl SourcePlugin for RunSource<'_> {
         Ok(snapshot)
     }
 }
+
+/// Concurrent `agent-run answer` calls while verifying report answers.
+const ANSWER_CALLS: usize = 6;
+
+/// A finished report waiting for answer verification: ID, name, task, completion time,
+/// recorded answer digest and member repository.
+type Candidate = (
+    String,
+    String,
+    String,
+    Option<f64>,
+    Option<String>,
+    Option<String>,
+);
 
 /// Poll bounded operator listing pages and hash finished rows in this workspace.
 fn completions(config: &RunSource<'_>, allowed: &BTreeSet<PathBuf>) -> Result<Vec<u8>> {
