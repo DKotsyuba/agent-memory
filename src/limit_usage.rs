@@ -1,0 +1,215 @@
+//! Read-only quota usage for workspace settings.
+
+use std::{fs, io, path::Path, time::Duration};
+
+use agent_memory_core::{notes, store};
+use anyhow::{Context as _, Result, ensure};
+use rusqlite::{Connection, OpenFlags, params};
+use serde_json::{Value, json};
+
+use crate::config::Workspace;
+
+const HOUR_MS: i64 = 3_600_000;
+const DAY_MS: i64 = 24 * HOUR_MS;
+const NOTES_APPLICATION_ID: i32 = 0x414D_4E54; // AMNT
+
+/// Read the workspace's quota counters without creating or migrating its notes database.
+pub(crate) fn read(workspace: &Workspace) -> Result<Value> {
+    read_path(&notes::path_for(&workspace.db), notes::now_ms())
+        .context("read workspace note quota usage")
+}
+
+/// Open the store without the normal note reader's automatic upgrade of older schemas.
+fn read_path(path: &Path, now: i64) -> Result<Value> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Usage::default().json()),
+        Err(error) => return Err(error.into()),
+        Ok(_) => {}
+    }
+    store::private_file(path)?;
+    let mut conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    let tx = conn.transaction()?;
+    let identity: i32 = tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
+    let version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if identity == 0 && version == 0 {
+        // A concurrent writer may have created the file without committing its schema yet.
+        return Ok(Usage::default().json());
+    }
+    ensure!(
+        identity == NOTES_APPLICATION_ID && version >= 1,
+        "database is not an agent-memory notes store"
+    );
+    let usage = Usage::query(&tx, now)?;
+    tx.commit()?;
+    Ok(usage.json())
+}
+
+#[derive(Default)]
+struct Usage {
+    adds_per_hour: i64,
+    mutations_per_hour: i64,
+    adds_per_day: i64,
+    max_live: i64,
+    max_unverified: i64,
+    oldest_hour_add: Option<i64>,
+    oldest_day_add: Option<i64>,
+}
+
+impl Usage {
+    /// Match the write quota's journal windows and count live and unverified states.
+    /// Hourly metrics can peak for different authors. Tied add counts use the earliest release.
+    fn query(conn: &Connection, now: i64) -> Result<Self> {
+        Ok(conn.query_row(
+            "WITH hourly AS (
+                 SELECT count(*) AS mutations,
+                        count(*) FILTER (WHERE j.op = 'add') AS adds,
+                        min(j.at) FILTER (WHERE j.op = 'add') AS oldest_add
+                 FROM note_journal j JOIN note_batches b ON b.id = j.batch_id
+                 WHERE j.at >= ?1 AND b.actor_id NOT LIKE 'exempt:%'
+                 GROUP BY b.actor_id
+             ), busiest_adds AS (
+                 SELECT adds, oldest_add FROM hourly WHERE adds > 0
+                 ORDER BY adds DESC, oldest_add ASC LIMIT 1
+             ), daily AS (
+                 SELECT count(*) AS adds, min(j.at) AS oldest_add
+                 FROM note_journal j JOIN note_batches b ON b.id = j.batch_id
+                 WHERE j.at >= ?2 AND j.op = 'add' AND b.actor_id NOT LIKE 'exempt:%'
+             ), live AS (
+                 SELECT count(*) AS total,
+                        count(*) FILTER (WHERE state = 'unverified') AS unverified
+                 FROM notes WHERE state IN ('active', 'unverified')
+             )
+             SELECT coalesce(busiest_adds.adds, 0),
+                    coalesce((SELECT max(mutations) FROM hourly), 0),
+                    daily.adds, live.total, live.unverified,
+                    busiest_adds.oldest_add, daily.oldest_add
+             FROM daily CROSS JOIN live LEFT JOIN busiest_adds ON true",
+            params![now - HOUR_MS, now - DAY_MS],
+            |row| {
+                Ok(Self {
+                    adds_per_hour: row.get(0)?,
+                    mutations_per_hour: row.get(1)?,
+                    adds_per_day: row.get(2)?,
+                    max_live: row.get(3)?,
+                    max_unverified: row.get(4)?,
+                    oldest_hour_add: row.get(5)?,
+                    oldest_day_add: row.get(6)?,
+                })
+            },
+        )?)
+    }
+
+    /// Convert journal timestamps to the first millisecond outside each inclusive window.
+    fn json(self) -> Value {
+        let release =
+            |oldest: Option<i64>, window: i64| oldest.map(|at| at.saturating_add(window + 1));
+        json!({
+            "adds_per_hour": self.adds_per_hour,
+            "mutations_per_hour": self.mutations_per_hour,
+            "adds_per_day": self.adds_per_day,
+            "max_live": self.max_live,
+            "max_unverified": self.max_unverified,
+            "hour_release_ms": release(self.oldest_hour_add, HOUR_MS),
+            "day_release_ms": release(self.oldest_day_add, DAY_MS),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A workspace without a notes store reports empty counters and creates no file.
+    #[test]
+    fn missing_store_is_empty() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("notes.sqlite");
+        assert_eq!(
+            read_path(&path, DAY_MS)?,
+            json!({
+                "adds_per_hour": 0,
+                "mutations_per_hour": 0,
+                "adds_per_day": 0,
+                "max_live": 0,
+                "max_unverified": 0,
+                "hour_release_ms": null,
+                "day_release_ms": null,
+            })
+        );
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    /// Count independent author peaks, exclude exempt events, and keep the cutoff inclusive.
+    #[test]
+    fn quota_counts_follow_the_journal_and_live_states() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let conn = Connection::open(file.path())?;
+        conn.pragma_update(None, "application_id", NOTES_APPLICATION_ID)?;
+        conn.pragma_update(None, "user_version", 1)?;
+        conn.execute_batch(
+            "CREATE TABLE notes (state TEXT);
+             CREATE TABLE note_batches (id INTEGER PRIMARY KEY, actor_id TEXT);
+             CREATE TABLE note_journal (batch_id INTEGER, at INTEGER, op TEXT);
+             INSERT INTO notes VALUES ('active'), ('unverified'), ('forgotten');
+             INSERT INTO note_batches VALUES
+                 (1, 'run:a'), (2, 'run:b'), (3, 'exempt:uid:1'), (4, 'run:a'),
+                 (5, 'run:c'), (6, NULL);",
+        )?;
+        let now = 2 * DAY_MS;
+        for (batch, at, op) in [
+            (1, now - HOUR_MS + 15, "add"),
+            (4, now, "add"),
+            (2, now - HOUR_MS, "update"),
+            (2, now, "update"),
+            (2, now, "forget"),
+            (2, now, "add"),
+            (2, now - DAY_MS, "add"),
+            (2, now - DAY_MS - 1, "add"),
+            (3, now, "add"),
+            (3, now, "add"),
+            (3, now, "add"),
+            (3, now, "add"),
+            (3, now, "add"),
+            (5, now - HOUR_MS, "add"),
+            (5, now, "add"),
+            (6, now, "add"),
+        ] {
+            conn.execute(
+                "INSERT INTO note_journal VALUES (?1, ?2, ?3)",
+                params![batch, at, op],
+            )?;
+        }
+        assert_eq!(
+            read_path(file.path(), now)?,
+            json!({
+                "adds_per_hour": 2,
+                "mutations_per_hour": 4,
+                "adds_per_day": 6,
+                "max_live": 2,
+                "max_unverified": 1,
+                "hour_release_ms": now + 1,
+                "day_release_ms": now + 1,
+            })
+        );
+        assert_eq!(
+            read_path(file.path(), now + 1)?,
+            json!({
+                "adds_per_hour": 2,
+                "mutations_per_hour": 3,
+                "adds_per_day": 5,
+                "max_live": 2,
+                "max_unverified": 1,
+                "hour_release_ms": now + 16,
+                "day_release_ms": now - HOUR_MS + DAY_MS + 1,
+            })
+        );
+        let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        assert_eq!(version, 1);
+        Ok(())
+    }
+}

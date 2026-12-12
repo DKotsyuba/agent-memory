@@ -200,6 +200,27 @@ fn members(report: &Value) -> String {
         .join("\n")
 }
 
+/// Active work branch overlays: member, branch label and head, one per line.
+fn branches(report: &Value) -> String {
+    let Some(worktrees) = report["worktrees"].as_object() else {
+        return String::new();
+    };
+    worktrees
+        .iter()
+        .flat_map(|(repo, heads)| {
+            heads
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(move |(rev, name)| {
+                    let head: String = rev.chars().take(10).collect();
+                    format!("{repo}  {}  at {head}", name.as_str().unwrap_or_default())
+                })
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The embedding line: model, coverage and approximate cost.
 fn embeddings(report: &Value) -> String {
     let provider = &report["embedding_provider"];
@@ -261,6 +282,10 @@ fn report_rows(block: &mut Block, report: &Value, size: u64) {
     let members = members(report);
     if !members.is_empty() {
         block.row("Members", members);
+    }
+    let branches = branches(report);
+    if !branches.is_empty() {
+        block.row("Branches", branches);
     }
     let warnings: Vec<&str> = report["warnings"]
         .as_array()
@@ -673,7 +698,7 @@ mod tests {
 
     fn report() -> Value {
         json!({
-            "workspace": "analytix", "mode": "full", "reused_vectors": 0,
+            "workspace": "sampledb", "mode": "full", "reused_vectors": 0,
             "timings": {"graph_and_stage": 61.2, "embedding_tail": 3.4, "sources": 12.0, "stage": 0.4},
             "built_at_unix": 1_796_848_800u64, "seconds": 252.4, "chunks": 97324, "files": 4214,
             "sources": {"code": 80000, "doc": 12324, "commit": 5000},
@@ -738,7 +763,7 @@ mod tests {
     fn build_text_is_stable() {
         let text = build(&report(), 1_395_864_371, &zone());
         let golden = "\
-Workspace      analytix
+Workspace      sampledb
 Result         Built full index in 4m12s
 Built          2026-12-09 21:40 +01:00
 Contents       97 324 chunks, 4 214 files
@@ -780,14 +805,14 @@ Slowest steps  graph and stage 1m01s, sources 12s, embedding tail 3.4s
         };
         let now = 1_796_848_800 + 11_520;
         let text = status(
-            "analytix",
+            "sampledb",
             Some((&report, 1_395_864_371)),
             &service,
             now,
             &zone(),
         );
         let golden = "\
-Workspace     analytix
+Workspace     sampledb
 State         building: 63%  embed  4 214/4 214 files  61 202/97 324 inputs  2m10s  ETA 1m15s
 Last build    2026-12-09 21:40 +01:00 (3h 12m ago), full 4m12s
 Contents      97 324 chunks, 4 214 files
@@ -812,7 +837,7 @@ Last refresh  full refresh, 97324 chunks
             progress: Some(&idle),
             notes: None,
         };
-        let text = status("analytix", Some((&report, 0)), &service, now, &zone());
+        let text = status("sampledb", Some((&report, 0)), &service, now, &zone());
         assert!(
             text.contains("State         ready, but the last refresh failed\n"),
             "{text}"
@@ -846,7 +871,7 @@ Last refresh  full refresh, 97324 chunks
             "web: skipped worktree /w/b: resolve HEAD in /w/b: exit status: 128"
         ]);
         let text = status(
-            "analytix",
+            "sampledb",
             Some((&report, 0)),
             &Service {
                 line: None,
@@ -867,7 +892,7 @@ Last refresh  full refresh, 97324 chunks
     /// A resident status page, with and without a report, renders without JSON.
     #[test]
     fn resident_page_renders_as_text() {
-        let mut page = String::from("Workspace analytix\nService full refresh, 97324 chunks\n");
+        let mut page = String::from("Workspace sampledb\nService full refresh, 97324 chunks\n");
         page.push_str(
             &progress::Snapshot {
                 v: 1,
@@ -881,7 +906,7 @@ Last refresh  full refresh, 97324 chunks
         page.push_str(&serde_json::to_string_pretty(&report()).unwrap_or_default());
         page.push('\n');
         let text = status_page(&page, 1_796_848_800 + 60, &zone());
-        assert!(text.starts_with("Workspace     analytix\nState         ready\nLast build    2026-12-09 21:40 +01:00 (1m ago), full 4m12s\n"), "{text}");
+        assert!(text.starts_with("Workspace     sampledb\nState         ready\nLast build    2026-12-09 21:40 +01:00 (1m ago), full 4m12s\n"), "{text}");
         assert!(text.contains("Index size    1.3 GB\n"), "{text}");
         assert!(!text.contains('{') && !text.contains("Progress"), "{text}");
         let unbuilt = "Workspace app\nService building: scan\nProgress {\"running\":true,\"phase\":\"scan\",\"percent\":4,\"elapsed_ms\":5000}\nNo completed build yet.\n";

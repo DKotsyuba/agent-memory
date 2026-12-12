@@ -1,5 +1,8 @@
 //! MCP transport and the authenticated version-one Agent Memory socket contract.
 
+pub mod replay;
+
+use agent_memory_core::duplicates::Mode as DuplicateMode;
 use anyhow::{Result, bail, ensure};
 use rmcp::{
     RoleServer, ServerHandler, ServiceExt,
@@ -11,6 +14,7 @@ use rmcp::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
@@ -22,10 +26,31 @@ use tokio::{
     net::UnixStream,
 };
 
-/// Maximum bytes in one accepted NDJSON request or response frame.
+/// Maximum bytes in one response frame, except document reads.
 pub const MAX_FRAME: usize = 65_536;
+/// Maximum bytes in one request frame and in a document read response: a 64 KB Markdown
+/// body with JSON escaping and metadata. An older resident reads at most
+/// [`MAX_FRAME`] and refuses a larger request.
+pub const MAX_DOCUMENT_FRAME: usize = 262_144;
 /// Socket protocol implemented by both peers.
+///
+/// Wire compatibility rules within one protocol version (any pair of releases may meet, for
+/// example a long-lived MCP process after the resident was upgraded):
+///
+/// - Fields are only added, always optional, and only where every released receiver ignores
+///   unknown fields: request objects and method arguments (read by the resident) and result
+///   pages (read by clients). An older resident therefore drops an argument it does not know,
+///   and an older client ignores a page field it does not know.
+/// - [`Response`] rejects unknown fields in every released client, so it never gains a field.
+/// - Version handshake (0.8.11): a client sends its package version as [`Request::client`];
+///   a resident returns its own beside each result page ([`ResultPage::service`]). The MCP
+///   front end compares the two and names a mismatch in every reply ([`Mismatch`]) instead of
+///   degrading silently. A page without `service` comes from a resident older than 0.8.11.
+/// - An incompatible change takes a new protocol version. A client that receives another
+///   version refuses the exchange with [`Mismatch::Protocol`].
 pub const VERSION: u32 = 1;
+/// This build's package version, exchanged in the version handshake.
+pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The family MCP text ceiling, including continuation instructions.
 pub const MAX_TEXT: usize = agent_mcp_presentation::MAX_TEXT_BYTES;
 
@@ -214,6 +239,9 @@ pub struct NoteAddArgs {
     /// Member repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// Tracker id such as `AB-225` or `!386` (0.8.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
     /// Author model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -233,6 +261,9 @@ pub struct NoteUpdateArgs {
     /// New body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// A paragraph to append to the body, separated by a blank line. Not with `body`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub append: Option<String>,
     /// Replace all labels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub labels: Option<Vec<String>>,
@@ -263,12 +294,55 @@ pub struct NoteUpdateArgs {
     /// Revision last read, for optimistic concurrency.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect_revision: Option<i64>,
+    /// Set the tracker id; an empty string clears it (0.8.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    /// Document section slug: `body` replaces its text, `append` adds to its end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
     /// Author model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// Attribution set by the front end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<AuthorHint>,
+}
+
+/// Socket method `document_list` (for the Hub; not an MCP tool): documents, most recently
+/// changed first. The cursor of the reply's `data.cursor` continues the list.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DocumentListArgs {
+    /// `doc_kind`: plan, research, analysis, review or spec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// `status`: draft, current or superseded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// One label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Note state: active (default), unverified, superseded, forgotten, live or all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// Page size 1–100 (default 50).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Socket method `document_get` (for the Hub; not an MCP tool): one whole document.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DocumentGetArgs {
+    /// `note-N`.
+    pub id: String,
+}
+
+/// Socket method `document_revision` (for the Hub; not an MCP tool): one stored revision.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DocumentRevisionArgs {
+    /// `note-N`.
+    pub id: String,
+    /// Revision number.
+    pub revision: i64,
 }
 
 /// `memory_note_supersede` arguments: a new note replacing `id`.
@@ -309,6 +383,9 @@ pub struct NoteSupersedeBody {
     /// Member repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
+    /// Tracker id; defaults to the replaced note's (0.8.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
     /// Author model override.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
@@ -350,6 +427,9 @@ pub struct NoteListArgs {
     /// Full-text query within notes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<String>,
+    /// Tracker id, matched exactly (0.8.11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
     /// Changed on or after `YYYY-MM-DD`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
@@ -461,15 +541,16 @@ pub struct NoteUndoArgs {
 /// Vacuum batch lifecycle for the launcher. A socket method, never an MCP tool.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct NoteVacuumArgs {
-    /// `plan` (read-only), `apply` (create the batch when due) or `close`.
+    /// `plan` (read-only), `apply` (create the batch when due), `bind` (record the Run
+    /// execution that runs the batch) or `close`.
     pub action: String,
     /// Plan even when disabled or below `min_work`.
     #[serde(default)]
     pub force: bool,
-    /// `close`: the batch.
+    /// `bind`, `close`: the batch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch: Option<String>,
-    /// `close`: the Run execution that ran it, excluded from the Run source.
+    /// `bind`, `close`: the Run execution that runs it, excluded from the Run source.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution: Option<String>,
     /// `close`: why (`finished` by default).
@@ -495,6 +576,81 @@ pub struct BriefArgs {
     /// Only the one-line counts summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counts: Option<bool>,
+}
+
+/// Arguments of the socket method `duplicates` (the CLI's `agent-memory duplicates`). Not an
+/// MCP tool: duplicate search is CLI-only, so agents do not carry it in their context.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DuplicatesArgs {
+    /// Minimum lines of one duplicated block, 2 through 200 (default 6; in `near` mode the
+    /// smallest compared function, default 8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_lines: Option<u64>,
+    /// Only blocks that appear in two or more repositories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_repo: Option<bool>,
+    /// How far two blocks may differ: `exact` (default), `renamed` (identifiers and
+    /// literals read as placeholders) or `near` (whole functions that differ in a few
+    /// lines, without the pairs exact and renamed groups already cover).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<DuplicateMode>,
+    /// Near mode only: likeness of two functions in percent, 50 through 100 (default 85).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub similarity: Option<u64>,
+}
+
+/// Arguments of the socket method `duplicate_summary`: the exact, renamed and near counts
+/// the resident cached at its latest index refresh, with their history. Not an MCP tool.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DuplicateSummaryArgs {
+    /// History entries, newest first, 0 through 100 (default 30).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history: Option<u64>,
+}
+
+/// What semantic duplicate candidates compare.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DuplicateCorpus {
+    /// Whole functions and methods of production code.
+    #[default]
+    Code,
+    /// Documentation sections and agent notes.
+    Docs,
+}
+
+/// Arguments of the socket method `duplicate_candidates`: pairs of whole functions (or
+/// documentation chunks) whose stored embeddings are alike. Not an MCP tool.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DuplicateCandidatesArgs {
+    /// `code` (default) or `docs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corpus: Option<DuplicateCorpus>,
+    /// Pairs, most similar first, 1 through 1000 (default 300).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+}
+
+/// Arguments of the socket method `duplicate_check_start`: label the semantic candidates
+/// with one Agent Run job. Not an MCP tool.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DuplicateCheckStartArgs {
+    /// `code` (default) or `docs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corpus: Option<DuplicateCorpus>,
+    /// Candidate pairs to label, most similar first, 1 through 600 (default 300).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u64>,
+}
+
+/// Arguments of the socket method `duplicate_check`: the latest semantic check, its status
+/// and labelled pairs. Not an MCP tool.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DuplicateCheckArgs {
+    /// Only pairs with this label (`same_logic_rewrite`, `near_copy`, `template_fork`,
+    /// `wrapper_or_stub`, `same_topic_only`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// Stop serving a registered project.
@@ -540,6 +696,17 @@ pub enum Method {
     NoteList(NoteListArgs),
     /// The project memory brief. Reads `notes.sqlite` only.
     Brief(BriefArgs),
+    /// Duplicate code blocks across files and repositories. Report only; the CLI's tool, not
+    /// offered through MCP.
+    Duplicates(DuplicatesArgs),
+    /// The cached duplicate counts and their history. Never exposed through MCP.
+    DuplicateSummary(DuplicateSummaryArgs),
+    /// Semantic duplicate candidates from stored embeddings. Never exposed through MCP.
+    DuplicateCandidates(DuplicateCandidatesArgs),
+    /// Start the semantic check (one Agent Run job). Never exposed through MCP.
+    DuplicateCheckStart(DuplicateCheckStartArgs),
+    /// The latest semantic check and its labels. Never exposed through MCP.
+    DuplicateCheck(DuplicateCheckArgs),
     /// Soft-delete a note.
     NoteForget(NoteForgetArgs),
     /// Merge near duplicates (vacuum).
@@ -554,6 +721,25 @@ pub enum Method {
     NoteVacuum(NoteVacuumArgs),
     /// Review queue digest and notice acknowledgement. Never exposed through MCP.
     ReviewDigest(ReviewDigestArgs),
+    /// List documents. A Hub read, never exposed through MCP.
+    DocumentList(DocumentListArgs),
+    /// One document with outline, backlinks and revisions. A Hub read, never exposed
+    /// through MCP; its reply may use [`MAX_DOCUMENT_FRAME`].
+    DocumentGet(DocumentGetArgs),
+    /// One stored revision of a document. A Hub read like [`Method::DocumentGet`].
+    DocumentRevision(DocumentRevisionArgs),
+    /// The names of every workspace the resident serves, configured and registered at run
+    /// time, sorted and deduplicated. A Hub socket method, never exposed through MCP: only
+    /// the service UID and the delegated Hub UID may call it. It takes no arguments and
+    /// ignores the selection; the request is
+    /// `{"version":1,"method":"workspace_list","selection":{}}` and the page carries
+    /// `data: {"workspaces": [name, ...]}` with names only, never roots, cwd or paths.
+    WorkspaceList,
+    /// Read or change note limits for a named workspace. This admin socket method is
+    /// available to the service owner and delegated Hub UID and has no MCP tool. It
+    /// requires `selection.workspace` and action-specific arguments. Mutations require
+    /// the revision from the current settings page.
+    WorkspaceSettings(serde_json::Value),
 }
 
 impl Method {
@@ -577,7 +763,23 @@ impl Method {
 
     /// Whether the resident's notes lane answers the method.
     pub fn is_note_method(&self) -> bool {
-        self.writes_notes() || matches!(self, Self::NoteList(_) | Self::Brief(_))
+        self.writes_notes()
+            || matches!(
+                self,
+                Self::NoteList(_)
+                    | Self::Brief(_)
+                    | Self::DocumentList(_)
+                    | Self::DocumentGet(_)
+                    | Self::DocumentRevision(_)
+            )
+    }
+
+    /// The largest reply frame of the method: document reads carry a whole Markdown body.
+    pub fn reply_limit(&self) -> usize {
+        match self {
+            Self::DocumentGet(_) | Self::DocumentRevision(_) => MAX_DOCUMENT_FRAME,
+            _ => MAX_FRAME,
+        }
     }
 
     /// Attach the front end's attribution hint to a note write.
@@ -606,6 +808,10 @@ pub struct Request {
     pub selection: Selection,
     /// Opaque continuation from an earlier response.
     pub cursor: Option<String>,
+    /// The client's package version ([`PACKAGE_VERSION`]); absent from clients older than
+    /// 0.8.11.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
     /// Method and method-specific arguments.
     #[serde(flatten)]
     pub method: Method,
@@ -624,11 +830,37 @@ pub struct Page {
 }
 
 impl Page {
+    /// Put a notice line first, trimming whole trailing lines of the text when the page
+    /// would otherwise exceed the text budget. The cursor line stays last.
+    pub fn with_notice(mut self, notice: &str) -> Self {
+        let notice = notice.trim_end();
+        if notice.is_empty() {
+            return self;
+        }
+        let cursor = self
+            .cursor
+            .as_ref()
+            .map_or(0, |cursor| NEXT_CURSOR.len() + cursor.len() + 2);
+        let room = MAX_TEXT.saturating_sub(notice.len() + 1 + cursor);
+        let mut text = std::mem::take(&mut self.text);
+        while text.len() > room {
+            let cut = text
+                .trim_end_matches('\n')
+                .rfind('\n')
+                .map_or(0, |at| at + 1);
+            text.truncate(cut);
+        }
+        self.text = format!("{notice}\n{text}");
+        self
+    }
+
     /// Render evidence and its continuation within the family text budget.
     pub fn render(self) -> Result<String> {
         let mut text = self.text;
         if let Some(cursor) = self.cursor {
-            text.push_str("\nNext cursor ");
+            // The stable last line: `Next cursor: <value>`, after a blank separator line.
+            text.push('\n');
+            text.push_str(NEXT_CURSOR);
             text.push_str(&cursor);
             text.push('\n');
         }
@@ -637,7 +869,24 @@ impl Page {
     }
 }
 
-/// A response carries one result or one safe error.
+/// Start of the last text line of a reply that has a next page; the cursor value follows.
+pub const NEXT_CURSOR: &str = "Next cursor: ";
+
+/// A result page on the wire: the page fields plus the resident's package version. Released
+/// clients read it as a [`Page`] and ignore `service`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ResultPage {
+    /// The page.
+    #[serde(flatten)]
+    pub page: Page,
+    /// The resident's package version ([`PACKAGE_VERSION`]); absent from residents older than
+    /// 0.8.11.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+}
+
+/// A response carries one result or one safe error. Released clients reject unknown fields
+/// here, so it never gains one (see [`VERSION`]).
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Response {
@@ -645,7 +894,7 @@ pub struct Response {
     pub version: u32,
     /// Result when the call succeeded.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<Page>,
+    pub result: Option<ResultPage>,
     /// Safe failure code.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -663,10 +912,10 @@ pub enum ExchangeError {
 /// Read one bounded, terminated frame.
 pub async fn read_frame(stream: &mut UnixStream) -> Result<Vec<u8>> {
     let mut buffer = Vec::new();
-    let mut reader = BufReader::new(stream).take((MAX_FRAME + 1) as u64);
+    let mut reader = BufReader::new(stream).take((MAX_DOCUMENT_FRAME + 1) as u64);
     reader.read_until(b'\n', &mut buffer).await?;
     ensure!(
-        buffer.len() <= MAX_FRAME && buffer.last() == Some(&b'\n'),
+        buffer.len() <= MAX_DOCUMENT_FRAME && buffer.last() == Some(&b'\n'),
         "invalid socket frame"
     );
     Ok(buffer)
@@ -729,6 +978,12 @@ pub enum ResidentError {
     StaticWorkspace,
     /// Note writes need a running resident of version 0.8.0 or newer.
     NotesUnavailable,
+    /// The workspace settings request has invalid selection, continuation or arguments.
+    InvalidSettings,
+    /// The workspace settings revision changed before the mutation.
+    SettingsConflict,
+    /// Workspace settings could not be read or changed.
+    SettingsUnavailable,
 }
 
 impl ResidentError {
@@ -766,6 +1021,9 @@ impl ResidentError {
             Self::NotRegistered,
             Self::StaticWorkspace,
             Self::NotesUnavailable,
+            Self::InvalidSettings,
+            Self::SettingsConflict,
+            Self::SettingsUnavailable,
         ]
         .into_iter()
         .find(|error| error.code() == code)
@@ -824,7 +1082,7 @@ impl ResidentError {
             ),
             Self::Cursor => (
                 "invalid_cursor",
-                "Invalid or expired cursor. Start without cursor, then repeat the same request with the returned Next cursor.",
+                "Invalid or expired cursor. Start without cursor, then repeat the same request with the value of the reply's last line `Next cursor: <value>` as cursor.",
             ),
             Self::NotReady => (
                 "index_not_ready",
@@ -880,7 +1138,16 @@ impl ResidentError {
             ),
             Self::NotesUnavailable => (
                 "notes_unavailable",
-                "Notes need a running agent-memory resident of version 0.8.0 or newer. The read-only fallback cannot write notes.",
+                "Note writes need the agent-memory resident, and this MCP could not reach it, so it answers from its in-process read-only fallback. Start the resident (or wait for its restart) and retry; if the resident is running, restart the MCP server or the session.",
+            ),
+            Self::InvalidSettings => ("invalid_settings", "Invalid workspace settings request."),
+            Self::SettingsConflict => (
+                "settings_conflict",
+                "Workspace settings changed. Refresh the settings and retry.",
+            ),
+            Self::SettingsUnavailable => (
+                "settings_unavailable",
+                "Workspace settings are unavailable.",
             ),
         }
     }
@@ -894,12 +1161,121 @@ impl std::fmt::Display for ResidentError {
 
 impl std::error::Error for ResidentError {}
 
+/// The MCP front end and the resident are different builds. Displayed as the one line an
+/// agent needs: which side is outdated and what to restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Mismatch {
+    /// Package versions differ under the same socket protocol. `service` is `None` for a
+    /// resident older than 0.8.11, which does not report its version.
+    Package {
+        /// The MCP front end's version.
+        client: String,
+        /// The resident's version.
+        service: Option<String>,
+    },
+    /// The resident answered with another socket protocol version.
+    Protocol {
+        /// This client's protocol.
+        client: u32,
+        /// The resident's protocol.
+        service: u32,
+    },
+}
+
+impl Mismatch {
+    /// Compare this build with the version a resident reported; `None` when they match.
+    pub fn check(client: &str, service: Option<&str>) -> Option<Self> {
+        (service != Some(client)).then(|| Self::Package {
+            client: client.to_owned(),
+            service: service.map(str::to_owned),
+        })
+    }
+
+    /// Whether the MCP front end is the older side (restart it rather than the service).
+    pub fn client_outdated(&self) -> bool {
+        match self {
+            Self::Package {
+                client,
+                service: Some(service),
+            } => match (release(client), release(service)) {
+                (Some(client), Some(service)) => client < service,
+                _ => true,
+            },
+            Self::Package { service: None, .. } => false,
+            Self::Protocol { client, service } => client < service,
+        }
+    }
+}
+
+/// `major.minor.patch` of a package version, ignoring any pre-release suffix.
+fn release(version: &str) -> Option<(u64, u64, u64)> {
+    let mut parts = version
+        .split(['-', '+'])
+        .next()?
+        .split('.')
+        .map(|part| part.parse::<u64>().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+impl std::fmt::Display for Mismatch {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (client, service) = match self {
+            Self::Package { client, service } => (
+                client.clone(),
+                service
+                    .clone()
+                    .unwrap_or_else(|| "older than 0.8.11".into()),
+            ),
+            Self::Protocol { client, service } => {
+                (format!("protocol {client}"), format!("protocol {service}"))
+            }
+        };
+        if self.client_outdated() {
+            write!(
+                out,
+                "agent-memory MCP is outdated (client {client}, service {service}): restart the MCP server or the session"
+            )
+        } else {
+            write!(
+                out,
+                "agent-memory service is outdated (client {client}, service {service}): restart the agent-memory service, then retry"
+            )
+        }
+    }
+}
+
+impl std::error::Error for Mismatch {}
+
+/// A line an MCP reply must start with, attached as error context by the backend: a version
+/// mismatch or the reason for a read-only fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice(pub String);
+
+impl std::fmt::Display for Notice {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Notice {}
+
 /// Call a resident, checking its kernel UID before sending any request bytes.
 pub async fn exchange(
     socket: &Path,
     expected_uid: u32,
     request: &Request,
 ) -> std::result::Result<Page, ExchangeError> {
+    exchange_page(socket, expected_uid, request)
+        .await
+        .map(|result| result.page)
+}
+
+/// [`exchange`] that also returns the resident's package version.
+pub async fn exchange_page(
+    socket: &Path,
+    expected_uid: u32,
+    request: &Request,
+) -> std::result::Result<ResultPage, ExchangeError> {
     let mut stream = match UnixStream::connect(socket).await {
         Ok(stream) => stream,
         Err(error)
@@ -921,11 +1297,17 @@ pub async fn exchange(
             "resident peer UID mismatch"
         );
         let mut data = serde_json::to_vec(request)?;
-        ensure!(data.len() < MAX_FRAME, "request too large");
+        ensure!(data.len() < MAX_DOCUMENT_FRAME, "request too large");
         data.push(b'\n');
         stream.write_all(&data).await?;
         let response: Response = serde_json::from_slice(&read_frame(&mut stream).await?)?;
-        ensure!(response.version == VERSION, "unsupported resident protocol");
+        if response.version != VERSION {
+            return Err(Mismatch::Protocol {
+                client: VERSION,
+                service: response.version,
+            }
+            .into());
+        }
         match (response.result, response.error) {
             (Some(page), None) => Ok(page),
             (None, Some(error)) => Err(ResidentError::from_code(&error).into()),
@@ -1092,6 +1474,7 @@ impl Memory {
             version: VERSION,
             selection,
             cursor,
+            client: Some(PACKAGE_VERSION.into()),
             method,
         };
         let result = (self.backend)(request.clone()).await.and_then(|mut page| {
@@ -1151,15 +1534,30 @@ impl Memory {
             }
             Err(error) => {
                 eprintln!("agent-memory MCP request failed: {error:#}");
-                let message = error
-                    .downcast_ref::<ResidentError>()
-                    .copied()
-                    .unwrap_or(ResidentError::RequestFailed)
-                    .to_string();
-                CallToolResult::error(vec![ContentBlock::text(message)])
+                CallToolResult::error(vec![ContentBlock::text(error_text(&error))])
             }
         })
     }
+}
+
+/// The safe text of a failed call: any [`Notice`] or [`Mismatch`] line first, then the
+/// resident error's message.
+pub fn error_text(error: &anyhow::Error) -> String {
+    // `anyhow` downcasts reach context values and the wrapped error alike.
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(notice) = error.downcast_ref::<Notice>() {
+        lines.push(notice.to_string());
+    }
+    if let Some(mismatch) = error.downcast_ref::<Mismatch>() {
+        lines.push(mismatch.to_string());
+    }
+    lines.dedup();
+    match error.downcast_ref::<ResidentError>() {
+        Some(resident) => lines.push(resident.to_string()),
+        None if lines.is_empty() => lines.push(ResidentError::RequestFailed.to_string()),
+        None => {}
+    }
+    lines.join("\n")
 }
 
 /// Check one facet's wire shape: a string or an object with a string query and optional
@@ -1190,10 +1588,13 @@ fn category_schema(categories: &[String]) -> serde_json::Value {
 
 fn link_schema() -> serde_json::Value {
     serde_json::json!({"type":"array","maxItems":16,"items":{"type":"object","properties":{
-        "kind":{"type":"string"},
+        "kind":{"type":"string","description":"A kind the note's category accepts; see the tool description."},
         "target":{"type":"string","description":"repo@rev:path:A-B, repo@rev:path, symbol:<key>, repo@<sha>, repo:<glob>, ag-…, pool-… or note-N"}
     },"required":["kind","target"]}})
 }
+
+/// The `external_id` argument of the note write tools.
+const EXTERNAL_ID_HELP: &str = "Tracker id of the issue or merge request the note records, such as AB-225 or !386 (≤64 bytes, no spaces). At most one live note of the workspace holds an id: a second is refused with the holder's note-N. memory_note_list external_id finds it exactly; update with an empty string clears it; supersede keeps it unless you pass another.";
 
 /// Shared note properties of add, update and supersede.
 fn note_properties(categories: &[String], add: bool) -> serde_json::Value {
@@ -1201,12 +1602,13 @@ fn note_properties(categories: &[String], add: bool) -> serde_json::Value {
     let mut properties = json!({
         "category": category_schema(categories),
         "title":{"type":"string","maxLength":120},
-        "body":{"type":"string","description":"At most 4000 bytes; one claim per note."},
+        "body":{"type":"string","description":"At most 4000 bytes, one claim per note; a document: Markdown up to 64 KB."},
         "labels":{"type":"array","maxItems":8,"items":{"type":"string"}},
         "links": link_schema(),
-        "fields":{"type":"object","description":"Category fields. decision: status accepted|rejected|proposed, decided_by, decided_at, rationale, alternatives. convention: strength must|should. gotcha: symptom, trigger, workaround, severity low|med|high. howto: command, verified_at, verified_by, prereqs. todo (tech debt only; wishes and ideas are task/backlog): status open|done. task: status backlog|open|in_progress|blocked|done|cancelled (backlog = recorded idea or owner wish not yet decided; open = decided, waiting in the queue), priority p0-p3, assignee, parent (note-N of a task). fact: source_hint."},
+        "fields":{"type":"object","description":"Category fields. decision: status accepted|rejected|proposed, decided_by, decided_at, rationale, alternatives. convention: strength must|should. gotcha: symptom, trigger, workaround, severity low|med|high. howto: command, verified_at, verified_by, prereqs. todo (tech debt only; wishes and ideas are task/backlog): status open|done. task: status backlog|open|in_progress|blocked|done|cancelled (backlog = recorded idea or owner wish not yet decided; open = decided, waiting in the queue), priority p0-p3, assignee, parent (note-N of a task). fact: source_hint. document: doc_kind plan|research|analysis|review|spec, status draft|current|superseded, summary (≤300 chars)."},
         "state":{"type":"string","enum":["active","unverified"]},
         "repo":{"type":"string"},
+        "external_id":{"type":"string","description":EXTERNAL_ID_HELP},
         "model":{"type":"string","description":"Your model name, for attribution."}
     });
     if !add && let Some(map) = properties.as_object_mut() {
@@ -1215,10 +1617,23 @@ fn note_properties(categories: &[String], add: bool) -> serde_json::Value {
     properties
 }
 
+/// The size limits, category fields and link kinds of a note, derived from the writer's
+/// validation tables. One text for the add, update and supersede tools.
+fn note_shape() -> String {
+    format!(
+        "Limits: {}. Category fields and link kinds (link kind: accepted target types): {}. \
+         Target types: {}. {}.",
+        agent_memory_core::notes::limits_help(),
+        agent_memory_core::notes::shape_help().trim_end_matches('.'),
+        agent_memory_core::notes::target_help(),
+        agent_memory_core::notes::document_help()
+    )
+}
+
 /// Construct the common selection schema and method-specific properties.
 fn definition(
     name: &'static str,
-    description: &'static str,
+    description: impl Into<Cow<'static, str>>,
     required: &[&str],
     extra: serde_json::Value,
 ) -> Tool {
@@ -1237,17 +1652,14 @@ fn definition(
     Tool::new(name, description, Arc::new(schema))
 }
 
-impl ServerHandler for Memory {
-    async fn list_tools(
-        &self,
-        _: Option<PaginatedRequestParams>,
-        _: RequestContext<RoleServer>,
-    ) -> std::result::Result<ListToolsResult, ErrorData> {
+impl Memory {
+    /// Every tool of the profile with its description and schema.
+    fn tools(&self) -> Vec<Tool> {
         use serde_json::json;
         let tools = vec![
             definition(
                 "memory_search",
-                "Use this FIRST for any question about this project's code, docs, history or past decisions, before grep/rg or opening files: one call searches every repository of the workspace (code, docs, commits, Agent Run/Pool reports and agent notes) and returns the exact numbered source lines of the best matches plus the definitions of referenced constants and callees, usually enough to answer without reading files. Pass the whole question; add up to 3 facets naming its distinct parts (component, producer/consumer, exact symbol; optional repo/symbol hints). Notes from earlier agents (gotchas, conventions, decisions) appear among the results. Search again only for a facet reported missing.",
+                "Use this FIRST for any question about this project's code, docs, history or past decisions, before grep/rg or opening files: one call searches every repository of the workspace (code, docs, commits, Agent Run/Pool reports and agent notes) and returns the exact numbered source lines of the best matches plus the definitions of referenced constants and callees, usually enough to answer without reading files. Pass the whole question; add up to 3 facets naming its distinct parts (component, producer/consumer, exact symbol; optional repo/symbol hints). Notes from earlier agents (gotchas, conventions, decisions) appear among the results; a query that is exactly a tracker id (external_id such as AB-225) names the note holding it first. Search again only for a facet reported missing. Ref format repo@commit:path:A-B: repository, git commit of the indexed snapshot (short hash or base branch), file path from the repo root, lines A-B inclusive; the local file may differ, so read refs with memory_show/memory_pack, not as file paths.",
                 &["query"],
                 json!({
                     "query":{"type":"string"}, "k":{"type":"integer","minimum":1,"maximum":20,"default":5}, "graph":{"type":"boolean","default":true},
@@ -1256,7 +1668,7 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_show",
-                "Read one ref from a search result (repo@rev:path:A-B or note-N) instead of opening the file: default shows the focused evidence lines; full: the complete range (paged); query: only the matching lines inside it; links: the graph links of that code (callers, callees, routes, tests).",
+                "Read one ref from a search result (repo@commit:path:A-B, note-N or a document section note-N#slug) instead of opening the file: default shows the focused evidence lines; full: the complete range (paged); query: only the matching lines inside it; links: the graph links of that code (callers, callees, routes, tests).",
                 &["reference"],
                 json!({
                     "reference":{"type":"string"}, "query":{"type":"string"}, "full":{"type":"boolean","default":false}, "links":{"type":"boolean","default":false}
@@ -1264,7 +1676,7 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_pack",
-                "Read several refs in ONE call instead of opening many files: pass every outstanding ref from search results with your query; it returns the decisive lines of each within a byte budget (default 6144, 3072 for one ref, max 8192). seen: ranges you already have are skipped. Continue with the reply's Next cursor.",
+                "Read several refs in ONE call instead of opening many files: pass every outstanding ref from search results with your query; it returns the decisive lines of each within a byte budget (default 6144, 3072 for one ref, max 8192). seen: ranges you already have are skipped. A reply with more pages ends in the line `Next cursor: <value>`: pass that value as cursor with the same arguments.",
                 &["refs", "query"],
                 json!({
                     "refs":{"type":"array","items":{"type":"string"}}, "query":{"type":"string"}, "budget":{"type":"integer","minimum":128,"default":DEFAULT_PACK_BYTES},
@@ -1296,13 +1708,19 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_note_add",
-                "Save what the next agent would otherwise rediscover. Call it when you find non-obvious behaviour or a trap (gotcha), learn a fact about the project, make or receive a decision, follow a project rule (convention), verify a procedure (howto), notice tech debt (todo), record an owner wish or idea as a task with status backlog, or take on a work item (task, status open once decided) — and before you finish a task. One atomic claim per note; link the code with refs copied from memory_search. Secrets are redacted; exact duplicates are merged. Use state unverified when unsure.",
+                format!(
+                    "Save what the next agent would otherwise rediscover. Call it when you find non-obvious behaviour or a trap (gotcha), learn a fact about the project, make or receive a decision, follow a project rule (convention), verify a procedure (howto), notice tech debt (todo), record an owner wish or idea as a task with status backlog, or take on a work item (task, status open once decided) — and before you finish a task. One atomic claim per note; link the code with refs copied from memory_search. Secrets are redacted; exact duplicates are merged. Use state unverified when unsure. {shape}",
+                    shape = note_shape()
+                ),
                 &["category", "title", "body"],
                 note_properties(&self.categories, true),
             ),
             definition(
                 "memory_note_update",
-                "Refine the same claim of a note (wording, fields, labels, links, task status) as a new revision. Re-anchor a STALE note by passing the current code ref in add_links: it replaces the broken link of the same kind on that file or symbol. Use memory_note_supersede when the claim itself changed; accepted decisions must be superseded.",
+                format!(
+                    "Refine the same claim of a note (wording, fields, labels, links, task status) as a new revision. Pass append to add a paragraph to the body without rewriting it (not with body). Re-anchor a STALE note by passing the current code ref in add_links: it replaces the broken link of the same kind on that file or symbol. Documents: section edits one heading's section. Use memory_note_supersede when the claim itself changed; accepted decisions must be superseded. {shape}",
+                    shape = note_shape()
+                ),
                 &["id"],
                 {
                     let mut properties = note_properties(&self.categories, false);
@@ -1315,6 +1733,14 @@ impl ServerHandler for Memory {
                             );
                         }
                         map.insert("add_links".into(), link_schema());
+                        map.insert(
+                            "append".into(),
+                            json!({"type":"string","description":"A paragraph appended to the body after a blank line; the body must stay within 4000 bytes. Not with body."}),
+                        );
+                        map.insert(
+                            "section".into(),
+                            json!({"type":"string","description":"Document heading slug: body replaces that section's text (subsections included), append adds to its end."}),
+                        );
                         map.insert("reason".into(), json!({"type":"string"}));
                         map.insert(
                             "expect_revision".into(),
@@ -1327,7 +1753,10 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_note_supersede",
-                "Replace a note whose claim changed: creates a new note and marks the old one superseded (kept for history, out of search).",
+                format!(
+                    "Replace a note whose claim changed: creates a new note and marks the old one superseded (kept for history, out of search). {shape}",
+                    shape = note_shape()
+                ),
                 &["id", "title", "body"],
                 {
                     let mut properties = note_properties(&self.categories, false);
@@ -1343,7 +1772,7 @@ impl ServerHandler for Memory {
             ),
             definition(
                 "memory_note_list",
-                "List notes of one category or all: filter by state (active default, unverified, stale, superseded, forgotten, all), status (decision/todo/task), assignee, parent task, label, author, repo, ref (anchored in a file or span) or query; continue with the reply's Next cursor as cursor.",
+                "List notes of one category or all: filter by state (active default, unverified, stale, superseded, forgotten, all), status (decision/todo/task), assignee, parent task, label, author, repo, ref (anchored in a file or span), external_id (exact tracker id such as AB-225) or query. A reply with more pages ends in the line `Next cursor: <value>`: pass that value as cursor with the same arguments.",
                 &[],
                 json!({
                     "category": category_schema(&self.categories),
@@ -1351,6 +1780,7 @@ impl ServerHandler for Memory {
                     "status":{"type":"string"}, "assignee":{"type":"string"}, "parent":{"type":"string"},
                     "label":{"type":"string"}, "author":{"type":"string"}, "repo":{"type":"string"},
                     "ref":{"type":"string"}, "query":{"type":"string"}, "since":{"type":"string","description":"YYYY-MM-DD"},
+                    "external_id":{"type":"string","description":"Exact tracker id such as AB-225 (case-insensitive)."},
                     "sort":{"type":"string","enum":["updated","created","stale"]},
                     "limit":{"type":"integer","minimum":1,"maximum":20,"default":10}
                 }),
@@ -1404,12 +1834,20 @@ impl ServerHandler for Memory {
                 }),
             ),
         ];
-        Ok(ListToolsResult::with_all_items(
-            tools
-                .into_iter()
-                .filter(|tool| self.profile.offers(&tool.name))
-                .collect(),
-        ))
+        tools
+            .into_iter()
+            .filter(|tool| self.profile.offers(&tool.name))
+            .collect()
+    }
+}
+
+impl ServerHandler for Memory {
+    async fn list_tools(
+        &self,
+        _: Option<PaginatedRequestParams>,
+        _: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(self.tools()))
     }
 
     async fn call_tool(
@@ -1439,6 +1877,7 @@ impl ServerHandler for Memory {
             ("full", "boolean"),
             ("counts", "boolean"),
             ("graph", "boolean"),
+            ("cross_repo", "boolean"),
             ("links", "boolean"),
             ("refs", "array of strings"),
             ("seen", "array of strings"),
@@ -1523,6 +1962,7 @@ impl ServerHandler for Memory {
             "memory_note_supersede" => read!(NoteSupersede, NoteSupersedeArgs),
             "memory_note_list" => read!(NoteList, NoteListArgs),
             "memory_brief" => read!(Brief, BriefArgs),
+            // `duplicates` stays a socket method of the CLI; no `memory_duplicates` tool.
             "memory_note_forget" => read!(NoteForget, NoteForgetArgs),
             "memory_note_review" => read!(NoteReview, NoteReviewArgs),
             "memory_note_undo" => read!(NoteUndo, NoteUndoArgs),
@@ -1604,6 +2044,174 @@ pub async fn serve_with_profile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
+
+    /// The cursor line is separate, last and stable whatever the text ends with.
+    #[test]
+    fn next_cursor_line_is_separate_and_last() -> Result<()> {
+        for text in ["Notes · 1-2 of 3 · ws", "Notes · 1-2 of 3 · ws\n", ""] {
+            let page = Page {
+                text: text.into(),
+                cursor: Some("o2".into()),
+                data: None,
+            }
+            .render()?;
+            assert!(page.ends_with("\nNext cursor: o2\n"), "{page:?}");
+            let lines: Vec<&str> = page.lines().collect();
+            assert_eq!(lines.last(), Some(&"Next cursor: o2"));
+            assert_eq!(lines.iter().filter(|l| **l == "Next cursor: o2").count(), 1);
+        }
+        let last = Page {
+            text: "Notes · 3-3 of 3 · ws\n".into(),
+            cursor: None,
+            data: None,
+        }
+        .render()?;
+        assert_eq!(last, "Notes · 3-3 of 3 · ws\n");
+        Ok(())
+    }
+
+    /// The version handshake stays wire compatible both ways: an old client reads a new
+    /// result page (unknown `service` ignored) and a new client reads an old one; an old
+    /// request without `client` parses; `Response` itself still rejects unknown fields.
+    #[test]
+    fn version_handshake_is_wire_compatible() -> Result<()> {
+        #[derive(Deserialize)]
+        struct OldPage {
+            text: String,
+            #[allow(dead_code)]
+            cursor: Option<String>,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct OldResponse {
+            #[allow(dead_code)]
+            version: u32,
+            result: Option<OldPage>,
+            #[allow(dead_code)]
+            error: Option<String>,
+        }
+        let new = Response {
+            version: VERSION,
+            result: Some(ResultPage {
+                page: Page {
+                    text: "ok\n".into(),
+                    cursor: None,
+                    data: Some(serde_json::json!({"n": 1})),
+                },
+                service: Some(PACKAGE_VERSION.into()),
+            }),
+            error: None,
+        };
+        let wire = serde_json::to_string(&new)?;
+        assert!(
+            wire.contains(&format!("\"service\":\"{PACKAGE_VERSION}\"")),
+            "{wire}"
+        );
+        let old: OldResponse = serde_json::from_str(&wire)?;
+        assert_eq!(old.result.map(|page| page.text).as_deref(), Some("ok\n"));
+        let from_old: Response =
+            serde_json::from_str(r#"{"version":1,"result":{"text":"ok","cursor":null}}"#)?;
+        let page = from_old.result.context("result")?;
+        assert_eq!((page.page.text.as_str(), page.service), ("ok", None));
+        assert!(
+            serde_json::from_str::<Response>(r#"{"version":1,"error":"x","extra":1}"#).is_err()
+        );
+        let old_request: Request = serde_json::from_str(
+            r#"{"version":1,"selection":{},"cursor":null,"method":"status"}"#,
+        )?;
+        assert_eq!(old_request.client, None);
+        let request = Request {
+            version: VERSION,
+            selection: Selection::default(),
+            cursor: None,
+            client: Some(PACKAGE_VERSION.into()),
+            method: Method::Status,
+        };
+        let wire = serde_json::to_value(&request)?;
+        assert_eq!(wire["client"], PACKAGE_VERSION);
+        assert_eq!(wire["method"], "status");
+        // A note write with the new argument still parses as the old shape would.
+        let add: Method = serde_json::from_value(serde_json::json!({
+            "method": "note_add",
+            "arguments": {"category": "task", "title": "t", "body": "b", "external_id": "AB-225"}
+        }))?;
+        let Method::NoteAdd(args) = add else {
+            anyhow::bail!("wrong method");
+        };
+        assert_eq!(args.external_id.as_deref(), Some("AB-225"));
+        Ok(())
+    }
+
+    /// A mismatch names the outdated side and what to restart; equal versions say nothing.
+    #[test]
+    fn mismatch_notices_name_the_outdated_side() -> Result<()> {
+        assert_eq!(Mismatch::check("0.8.11", Some("0.8.11")), None);
+        let old_client = Mismatch::check("0.8.11", Some("0.8.12")).context("mismatch")?;
+        assert_eq!(
+            old_client.to_string(),
+            "agent-memory MCP is outdated (client 0.8.11, service 0.8.12): restart the MCP server or the session"
+        );
+        let old_service = Mismatch::check("0.8.12", Some("0.8.11")).context("mismatch")?;
+        assert_eq!(
+            old_service.to_string(),
+            "agent-memory service is outdated (client 0.8.12, service 0.8.11): restart the agent-memory service, then retry"
+        );
+        let unknown = Mismatch::check("0.8.11", None).context("mismatch")?;
+        assert!(unknown.to_string().contains("service older than 0.8.11"));
+        assert!(Mismatch::check("0.8.9", Some("0.8.10")).is_some_and(|m| m.client_outdated()));
+        let protocol = Mismatch::Protocol {
+            client: 1,
+            service: 2,
+        };
+        assert!(
+            protocol.to_string().starts_with(
+                "agent-memory MCP is outdated (client protocol 1, service protocol 2)"
+            )
+        );
+        // Errors carry the notice before the resident's message.
+        let error = anyhow::Error::from(ResidentError::NotesUnavailable)
+            .context(Notice("Read-only fallback: socket unreachable".into()));
+        let text = error_text(&error);
+        assert!(
+            text.starts_with("Read-only fallback: socket unreachable\nNote writes need"),
+            "{text}"
+        );
+        let error = anyhow::Error::from(ResidentError::Busy).context(old_client.clone());
+        assert_eq!(
+            error_text(&error),
+            format!("{old_client}\n{}", ResidentError::Busy)
+        );
+        assert_eq!(
+            error_text(&anyhow::anyhow!("boom")),
+            ResidentError::RequestFailed.to_string()
+        );
+        Ok(())
+    }
+
+    /// A notice goes first and the page stays within the budget with its cursor line last.
+    #[test]
+    fn notices_fit_the_text_budget() -> Result<()> {
+        let page = Page {
+            text: "a\nb\n".into(),
+            cursor: None,
+            data: None,
+        }
+        .with_notice("NOTICE\n");
+        assert_eq!(page.text, "NOTICE\na\nb\n");
+        let line = format!("{}\n", "x".repeat(99));
+        let full = Page {
+            text: line.repeat(MAX_TEXT / 100),
+            cursor: Some("o9".into()),
+            data: None,
+        }
+        .with_notice("agent-memory MCP is outdated (client 0.8.11, service 0.8.12): restart the MCP server or the session")
+        .render()?;
+        assert!(full.len() <= MAX_TEXT, "{}", full.len());
+        assert!(full.starts_with("agent-memory MCP is outdated"));
+        assert!(full.ends_with("\nNext cursor: o9\n"));
+        Ok(())
+    }
 
     /// Facets accept a bare string or an object with hints, and reject other shapes.
     #[test]
@@ -1722,6 +2330,127 @@ mod tests {
         Ok(())
     }
 
+    /// The note tools derive their limits, fields and link kinds from the writer's tables,
+    /// state them once, and tell the model how to follow the cursor line.
+    #[test]
+    fn note_tool_descriptions_name_limits_fields_links_and_cursor() -> Result<()> {
+        let shape = note_shape();
+        for part in [
+            "Limits: title ≤120 chars, body ≤4000 bytes (document ≤65536), labels ≤8, links ≤16.",
+            "document: doc_kind=plan|research|analysis|review|spec (required)",
+            "summary (required, ≤300 chars)",
+            "[text](mem:note-N), mem:note-N#section",
+            "Section slug: heading lowercased, spaces to -, punctuation dropped.",
+            "decided_by=owner|orchestrator|agent",
+            "severity=low|med|high",
+            "priority=p0|p1|p2|p3",
+            "links triggered_by(code|symbol) fixed_by(commit) seen_in(report) see(note|code|file)",
+            "decided_in(report|pool|code|file)",
+            "see(note|code|file). Target types: code repo@rev:path:A-B · file repo@rev:path",
+        ] {
+            assert!(shape.contains(part), "{part}\n{shape}");
+        }
+        let tools = Memory {
+            cwd: PathBuf::new(),
+            categories: Vec::new(),
+            profile: Profile::Default,
+            structured: false,
+            backend: Arc::new(|_| unreachable!()),
+        }
+        .tools();
+        let description = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .and_then(|tool| tool.description.as_deref().map(str::to_owned))
+        };
+        for name in [
+            "memory_note_add",
+            "memory_note_update",
+            "memory_note_supersede",
+        ] {
+            let text = description(name).context(name)?;
+            assert!(text.contains(&shape), "{name}: {text}");
+            assert_eq!(text.matches("Limits:").count(), 1, "{name}: {text}");
+            assert!(text.len() < 3600, "{name}: {} bytes", text.len());
+        }
+        // Agents pay for every word: the whole note tool set stays within a budget.
+        let total: usize = tools
+            .iter()
+            .map(|tool| {
+                tool.description.as_deref().map_or(0, str::len)
+                    + serde_json::to_string(&tool.input_schema).map_or(0, |s| s.len())
+            })
+            .sum();
+        assert!(total < 22_000, "all tools: {total} bytes");
+        assert!(
+            tools.iter().all(|tool| !tool.name.contains("document")),
+            "no new tools for documents"
+        );
+        let update = tools
+            .iter()
+            .find(|tool| tool.name == "memory_note_update")
+            .context("update")?;
+        assert!(
+            update.input_schema["properties"]["section"]["description"]
+                .as_str()
+                .is_some_and(|text| text.contains("heading slug")),
+            "section argument"
+        );
+        assert!(
+            description("memory_show")
+                .context("show")?
+                .contains("note-N#slug")
+        );
+        assert!(
+            !description("memory_note_list")
+                .context("list")?
+                .contains("Limits:")
+        );
+        for name in ["memory_note_list", "memory_pack"] {
+            assert!(
+                description(name)
+                    .context(name)?
+                    .contains("ends in the line `Next cursor: <value>`: pass that value as cursor"),
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Document reads are read-only note-lane socket methods with a larger reply frame;
+    /// they are not MCP tools. `memory_note_update` carries `section`.
+    #[test]
+    fn document_wire_shapes() -> Result<()> {
+        for (wire, limit) in [
+            (
+                serde_json::json!({"method": "document_list", "arguments": {"kind": "plan", "label": "x"}}),
+                MAX_FRAME,
+            ),
+            (
+                serde_json::json!({"method": "document_get", "arguments": {"id": "note-3"}}),
+                MAX_DOCUMENT_FRAME,
+            ),
+            (
+                serde_json::json!({"method": "document_revision", "arguments": {"id": "note-3", "revision": 2}}),
+                MAX_DOCUMENT_FRAME,
+            ),
+        ] {
+            let method: Method = serde_json::from_value(wire.clone())?;
+            assert!(method.is_note_method() && !method.writes_notes(), "{wire}");
+            assert_eq!(method.reply_limit(), limit);
+            assert_eq!(serde_json::to_value(&method)?, wire);
+        }
+        let update: Method = serde_json::from_value(serde_json::json!({
+            "method": "note_update", "arguments": {"id": "note-3", "section": "risks", "append": "x"}
+        }))?;
+        let Method::NoteUpdate(args) = update else {
+            anyhow::bail!("wrong method");
+        };
+        assert_eq!(args.section.as_deref(), Some("risks"));
+        Ok(())
+    }
+
     /// The brief is a read-only note-lane method with optional budget and counts.
     #[test]
     fn brief_wire_shape() -> Result<()> {
@@ -1740,6 +2469,149 @@ mod tests {
         };
         assert_eq!(args, BriefArgs::default());
         assert!(Profile::Default.offers("memory_brief"));
+        Ok(())
+    }
+
+    /// The duplicates report is a read method of the index lane, not a note method.
+    #[test]
+    fn duplicates_wire_shape() -> Result<()> {
+        let method: Method = serde_json::from_value(serde_json::json!({
+            "method": "duplicates", "arguments": {"min_lines": 12, "cross_repo": true}
+        }))?;
+        assert!(!method.writes_notes() && !method.is_note_method());
+        assert_eq!(
+            serde_json::to_value(&method)?,
+            serde_json::json!({"method":"duplicates","arguments":{"min_lines":12,"cross_repo":true}})
+        );
+        let bare: Method =
+            serde_json::from_value(serde_json::json!({"method": "duplicates", "arguments": {}}))?;
+        assert!(matches!(bare, Method::Duplicates(_)));
+        Ok(())
+    }
+
+    /// The Hub's duplicate methods are socket methods of the read lane, never note methods.
+    #[test]
+    fn duplicate_view_wire_shapes() -> Result<()> {
+        for (wire, expected) in [
+            (
+                serde_json::json!({"method": "duplicate_summary", "arguments": {"history": 10}}),
+                "summary",
+            ),
+            (
+                serde_json::json!({"method": "duplicate_candidates", "arguments": {"corpus": "docs", "limit": 50}}),
+                "candidates",
+            ),
+            (
+                serde_json::json!({"method": "duplicate_check_start", "arguments": {"corpus": "code"}}),
+                "start",
+            ),
+            (
+                serde_json::json!({"method": "duplicate_check", "arguments": {"label": "near_copy"}}),
+                "check",
+            ),
+        ] {
+            let method: Method = serde_json::from_value(wire.clone())?;
+            assert!(!method.writes_notes() && !method.is_note_method());
+            let kind = match &method {
+                Method::DuplicateSummary(args) => {
+                    assert_eq!(args.history, Some(10));
+                    "summary"
+                }
+                Method::DuplicateCandidates(args) => {
+                    assert_eq!(args.corpus, Some(DuplicateCorpus::Docs));
+                    "candidates"
+                }
+                Method::DuplicateCheckStart(_) => "start",
+                Method::DuplicateCheck(args) => {
+                    assert_eq!(args.label.as_deref(), Some("near_copy"));
+                    "check"
+                }
+                _ => "other",
+            };
+            assert_eq!(kind, expected);
+            assert_eq!(serde_json::to_value(&method)?, wire);
+        }
+        assert!(
+            serde_json::from_value::<Method>(serde_json::json!({
+                "method": "duplicate_candidates", "arguments": {"corpus": "sql"}
+            }))
+            .is_err()
+        );
+        Ok(())
+    }
+
+    /// The Hub's workspace list is an argument-free socket method of the index lane with
+    /// the exact v1 request shape, and no MCP tool or profile offers it.
+    #[test]
+    fn workspace_list_wire_shape() -> Result<()> {
+        let wire = serde_json::json!({"version": 1, "method": "workspace_list", "selection": {}});
+        let request: Request = serde_json::from_value(wire)?;
+        assert_eq!(request.version, VERSION);
+        assert!(matches!(request.method, Method::WorkspaceList));
+        assert!(request.cursor.is_none() && request.client.is_none());
+        assert!(request.selection.workspace.is_none() && request.selection.cwd.is_none());
+        let method = &request.method;
+        assert!(!method.writes_notes() && !method.is_note_method());
+        assert_eq!(method.reply_limit(), MAX_FRAME);
+        assert_eq!(
+            serde_json::to_value(method)?,
+            serde_json::json!({"method": "workspace_list"})
+        );
+        // A selection is optional on the wire.
+        let bare: Request =
+            serde_json::from_value(serde_json::json!({"version": 1, "method": "workspace_list"}))?;
+        assert!(matches!(bare.method, Method::WorkspaceList));
+        // No MCP tool lists workspaces or manages their settings, whatever the profile.
+        for profile in [
+            Profile::Default,
+            Profile::Vacuum {
+                batch: "b-1".into(),
+            },
+        ] {
+            let tools = Memory {
+                cwd: PathBuf::new(),
+                categories: Vec::new(),
+                profile,
+                structured: false,
+                backend: Arc::new(|_| unreachable!()),
+            }
+            .tools();
+            assert!(!tools.is_empty());
+            assert!(
+                tools.iter().all(|tool| !tool.name.contains("workspace")),
+                "{:?}",
+                tools.iter().map(|tool| &tool.name).collect::<Vec<_>>()
+            );
+        }
+        Ok(())
+    }
+
+    /// The Hub transports settings arguments on the v1 socket and can decode safe errors.
+    #[test]
+    fn workspace_settings_wire_shape() -> Result<()> {
+        let arguments = serde_json::json!({"action": "migrate", "revision": "2", "hours": 24});
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "version": VERSION,
+            "method": "workspace_settings",
+            "selection": {"workspace": "alpha"},
+            "arguments": arguments,
+        }))?;
+        assert_eq!(request.selection.workspace.as_deref(), Some("alpha"));
+        assert!(request.selection.cwd.is_none());
+        assert!(matches!(&request.method, Method::WorkspaceSettings(args) if args == &arguments));
+        assert!(!request.method.is_note_method());
+        assert_eq!(request.method.reply_limit(), MAX_FRAME);
+        assert_eq!(
+            serde_json::to_value(&request.method)?,
+            serde_json::json!({"method": "workspace_settings", "arguments": arguments})
+        );
+        for code in [
+            "invalid_settings",
+            "settings_conflict",
+            "settings_unavailable",
+        ] {
+            assert_eq!(ResidentError::from_code(code).code(), code);
+        }
         Ok(())
     }
 }

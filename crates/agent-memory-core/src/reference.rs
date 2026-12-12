@@ -339,6 +339,22 @@ impl Labels {
         self.primary.get(repo).is_some_and(|sha| sha == rev)
     }
 
+    /// The branch label of an indexed overlay revision: its recorded checkout or branch name,
+    /// else its short commit. `None` for the base and for members without a recorded base.
+    pub fn overlay(&self, repo: &str, rev: &str) -> Option<String> {
+        (self.primary.contains_key(repo) && !self.is_primary(repo, rev))
+            .then(|| self.worktree(repo, rev))
+    }
+
+    /// The branch label of a file ref at an overlay revision; `None` for anything else.
+    pub fn branch_of(&self, reference: &str) -> Option<String> {
+        let file = FileRef::parse(reference).ok()?;
+        if valid_base(file.rev) {
+            return None;
+        }
+        self.overlay(file.repo, file.rev)
+    }
+
     /// The configured checkout name recorded for a worktree revision, if any.
     pub fn worktree_name(&self, repo: &str, rev: &str) -> Option<&str> {
         self.worktrees

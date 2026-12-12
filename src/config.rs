@@ -105,6 +105,79 @@ impl PoolConfig {
     }
 }
 
+/// Active work branches: linked worktrees of members under `roots`, indexed as overlays of
+/// their own committed changes.
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct BranchSettings {
+    /// Discover linked worktrees; configured `worktrees` are indexed either way.
+    pub enabled: bool,
+    /// Directories, relative to the project root, whose linked worktrees are discovered.
+    pub roots: Vec<PathBuf>,
+    /// Most overlays per workspace, most recently committed first.
+    pub max_overlays: usize,
+    /// Most overlay files per workspace, summed over all overlays.
+    pub max_files: usize,
+    /// A discovered branch whose head commit is older than this many days is left out.
+    pub idle_days: u32,
+}
+
+impl Default for BranchSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            roots: vec!["worktrees".into(), "../worktrees".into()],
+            max_overlays: 8,
+            max_files: 400,
+            idle_days: 14,
+        }
+    }
+}
+
+impl BranchSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Discovery for the Git source with absolute, normalized roots; off when disabled.
+    #[cfg(feature = "source-git")]
+    fn discovery(&self, root: &Path) -> agent_memory_source_git::Discovery {
+        agent_memory_source_git::Discovery {
+            roots: if self.enabled {
+                self.roots
+                    .iter()
+                    .map(|path| normalized(&root.join(path)))
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            max_overlays: self.max_overlays,
+            max_files: self.max_files,
+            idle_days: self.idle_days,
+        }
+    }
+}
+
+/// The canonical path when it exists, else the path with `.` and `..` resolved lexically,
+/// so a root compares with the absolute worktree paths Git records.
+#[cfg(feature = "source-git")]
+fn normalized(path: &Path) -> PathBuf {
+    if let Ok(path) = path.canonicalize() {
+        return path;
+    }
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Nonsecret settings stored under a single workspace root.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -139,6 +212,12 @@ struct Settings {
     /// Agent-notes limits and quotas overriding the service `[notes]` table key by key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notes: Option<toml::Table>,
+    /// Models and opt-ins of the agent jobs the resident starts. Absent: no job runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agents: Option<crate::agents::AgentsConfig>,
+    /// Discovery and bounds of active work branches.
+    #[serde(default, skip_serializing_if = "BranchSettings::is_default")]
+    branches: BranchSettings,
 }
 
 /// The isolated sources and SQLite location for one project. The resident can
@@ -148,6 +227,8 @@ pub(crate) struct Workspace {
     pub name: String,
     pub root: PathBuf,
     pub db: PathBuf,
+    /// State directory observed at discovery, used to reject a replaced workspace.
+    pub(crate) state_metadata: fs::Metadata,
     pub repos: Vec<Repo>,
     #[cfg(feature = "source-git")]
     pub docs_roots: Vec<PathBuf>,
@@ -158,6 +239,9 @@ pub(crate) struct Workspace {
     pub pool: PoolConfig,
     #[cfg(feature = "source-git")]
     pub commit_days: u32,
+    /// Discovery and bounds of active work branches, with absolute roots.
+    #[cfg(feature = "source-git")]
+    pub branches: agent_memory_source_git::Discovery,
     excluded_run_ids: Vec<String>,
     excluded_runs_file: Option<PathBuf>,
     embedding: EmbeddingSettings,
@@ -167,6 +251,8 @@ pub(crate) struct Workspace {
     pub fetch_seconds: Option<u64>,
     /// Workspace `[notes]` overrides, layered over the service table by [`notes_limits`].
     notes: Option<toml::Table>,
+    /// `[agents]`: model chains and opt-ins of resident-started jobs; `None` disables them all.
+    pub agents: Option<crate::agents::AgentsConfig>,
 }
 
 /// The workspace's `.agent-memory` belongs to another user, usually the memory service.
@@ -373,7 +459,7 @@ fn absolute_dir(start: Option<&Path>) -> Result<PathBuf> {
 
 /// Read a single private workspace configuration and validate its local namespace.
 fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
-    private_dir(data, false)?;
+    let state_metadata = private_dir(data, false)?;
     let config = data.join(CONFIG);
     private_file(&config).context("open workspace config; run agent-memory init")?;
     let mut settings: Settings = read_toml(&config)?;
@@ -386,6 +472,10 @@ fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
         );
     }
     ensure!(settings.commit_days > 0, "commit_days must be positive");
+    ensure!(
+        settings.branches.idle_days > 0,
+        "branches.idle_days must be positive"
+    );
     let mut repos = BTreeSet::new();
     for repo in &mut settings.repos {
         validate_name(&repo.name)?;
@@ -437,6 +527,9 @@ fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
             .all(|id| agent_memory_core::archive::valid_id(id)),
         "invalid Pool archive ID"
     );
+    if let Some(agents) = &settings.agents {
+        agents.validate()?;
+    }
     if let Some(file) = &settings.excluded_runs_file {
         ensure!(
             file.components().count() == 1 && inside_root(file),
@@ -447,6 +540,7 @@ fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
         name: settings.name,
         root: root.to_owned(),
         db: data.join("index.sqlite"),
+        state_metadata,
         repos: settings.repos,
         #[cfg(feature = "source-git")]
         docs_roots: settings.docs_roots,
@@ -457,12 +551,15 @@ fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
         pool: settings.pool,
         #[cfg(feature = "source-git")]
         commit_days: settings.commit_days,
+        #[cfg(feature = "source-git")]
+        branches: settings.branches.discovery(root),
         excluded_run_ids: settings.excluded_run_ids,
         excluded_runs_file: settings.excluded_runs_file.map(|file| data.join(file)),
         embedding: settings.embedding,
         embeddings: settings.embeddings != Some(false),
         fetch_seconds: settings.fetch_seconds,
         notes: settings.notes,
+        agents: settings.agents,
     })
 }
 
@@ -713,6 +810,8 @@ fn defaults(
         embeddings,
         fetch_seconds: None,
         notes: None,
+        agents: None,
+        branches: BranchSettings::default(),
     };
     Ok((settings, skipped))
 }
@@ -747,8 +846,8 @@ fn add_ids(ids: &mut BTreeSet<String>, list: &str) {
     );
 }
 
-/// Ensure project state is a private real directory, optionally creating it with mode 0700.
-fn private_dir(path: &Path, create: bool) -> Result<()> {
+/// Inspect the private project state directory, optionally creating it with mode 0700.
+fn private_dir(path: &Path, create: bool) -> Result<fs::Metadata> {
     if create {
         let mut builder = DirBuilder::new();
         #[cfg(unix)]
@@ -766,7 +865,7 @@ fn private_dir(path: &Path, create: bool) -> Result<()> {
         meta.permissions().mode() & 0o007 == 0,
         "workspace state directory must have private permissions"
     );
-    Ok(())
+    Ok(meta)
 }
 
 /// Partial provider configuration, shared by service defaults and workspace overrides.
@@ -851,7 +950,13 @@ pub(crate) struct ResidentSettings {
     pub socket_gid: Option<u32>,
     pub socket_mode: Option<u32>,
     pub socket_uid: Option<u32>,
+    /// Root-managed configuration for the private consolidation writer socket.
+    pub consolidation_writer_config: Option<PathBuf>,
     pub allowed_uids: BTreeSet<u32>,
+    /// The one UID besides the service UID that may start the semantic duplicate check
+    /// (`duplicate_check_start`), normally the Hub's operator. It must also be listed in
+    /// `allowed_uids`. Absent: only the service UID may start it; readers never can.
+    pub duplicate_check_uid: Option<u32>,
     pub workspaces: Vec<PathBuf>,
     pub refresh_seconds: u64,
     /// Seconds between periodic `git fetch` runs of each member's base branch; `0` disables.
@@ -872,7 +977,9 @@ impl Default for ResidentSettings {
             socket_gid: None,
             socket_mode: None,
             socket_uid: None,
+            consolidation_writer_config: None,
             allowed_uids: BTreeSet::new(),
+            duplicate_check_uid: None,
             workspaces: Vec::new(),
             refresh_seconds: 30,
             fetch_seconds: 300,
@@ -909,6 +1016,11 @@ impl ResidentSettings {
             self.socket_gid.is_some()
                 || (self.socket_mode() == 0o600 && self.allowed_uids.is_empty()),
             "shared socket permissions and allowed_uids require socket_gid"
+        );
+        ensure!(
+            self.duplicate_check_uid
+                .is_none_or(|uid| uid != u32::MAX && self.allowed_uids.contains(&uid)),
+            "service.duplicate_check_uid must be one of service.allowed_uids"
         );
         ensure!(
             self.socket_gid.is_none()
@@ -1004,13 +1116,32 @@ pub(crate) fn resident_settings(path: Option<&Path>) -> Result<ResidentSettings>
     Ok(service.service)
 }
 
-/// Agent-notes limits: builtin defaults, then the service `[notes]` table, then the
-/// workspace `[notes]` table, merged key by key. Unknown keys are rejected.
+/// Resolve the layered TOML limits and apply the current resident override when an
+/// explicit service config is supplied.
 pub(crate) fn notes_limits(
     workspace: &Workspace,
     service_config: Option<&Path>,
 ) -> Result<agent_memory_core::notes::Limits> {
+    let (mut limits, state_dir) = notes_limits_defaults(workspace, service_config)?;
+    if let Some(state_dir) = state_dir {
+        crate::limit_settings::apply(workspace, &state_dir, &mut limits)?;
+    }
+    Ok(limits)
+}
+
+/// Return the configured defaults and the explicit service's state directory. The
+/// builtin, service and workspace limits layer in that order, rejecting unknown keys.
+pub(crate) fn notes_limits_defaults(
+    workspace: &Workspace,
+    service_config: Option<&Path>,
+) -> Result<(agent_memory_core::notes::Limits, Option<PathBuf>)> {
     let (service, _) = service_settings(service_config)?;
+    let state_dir = if service_config.is_some() {
+        service.service.validate()?;
+        Some(service.service.state_dir()?)
+    } else {
+        None
+    };
     let mut table = service.notes.unwrap_or_default();
     for (key, value) in workspace.notes.clone().unwrap_or_default() {
         // `[notes.vacuum]` layers key by key like the top-level limits.
@@ -1021,7 +1152,8 @@ pub(crate) fn notes_limits(
             }
         }
     }
-    table.try_into().context("invalid [notes] settings")
+    let limits = table.try_into().context("invalid [notes] settings")?;
+    Ok((limits, state_dir))
 }
 
 impl EmbeddingConfig {
@@ -1197,6 +1329,31 @@ mod tests {
         Ok(())
     }
 
+    /// The delegated duplicate-check starter is off by default, names exactly one UID and
+    /// must already be an allowed peer.
+    #[test]
+    fn duplicate_check_uid_is_one_allowed_peer() -> Result<()> {
+        assert_eq!(ResidentSettings::default().duplicate_check_uid, None);
+        let shared = "[service]\nworkspaces = [\"/project\"]\nsocket_gid = 986\nallowed_uids = [1000, 1003]\n";
+        let unset: ServiceConfig = toml::from_str(shared)?;
+        unset.service.validate()?;
+        assert_eq!(unset.service.duplicate_check_uid, None);
+        let set: ServiceConfig = toml::from_str(&format!("{shared}duplicate_check_uid = 1000"))?;
+        set.service.validate()?;
+        assert_eq!(set.service.duplicate_check_uid, Some(1000));
+        let outside: ServiceConfig =
+            toml::from_str(&format!("{shared}duplicate_check_uid = 1001"))?;
+        assert!(outside.service.validate().is_err());
+        let private: ServiceConfig = toml::from_str("[service]\nduplicate_check_uid = 1000")?;
+        assert!(private.service.validate().is_err());
+        assert!(
+            toml::from_str::<ServiceConfig>(&format!("{shared}duplicate_check_uid = [1000, 1003]"))
+                .is_err(),
+            "exactly one UID"
+        );
+        Ok(())
+    }
+
     /// Resolve service defaults, scoped credentials, and strict project overrides.
     #[test]
     fn notes_limits_layer_service_then_workspace() -> Result<()> {
@@ -1214,7 +1371,12 @@ mod tests {
         )?
         .config;
         let service = temp.path().join("service.toml");
-        fs::write(&service, "[notes]\nadds_per_hour = 5\nmax_live = 50\n")?;
+        let state = temp.path().join("service-state");
+        let service_state = format!("[service]\nstate_dir = {:?}\n", state.to_string_lossy());
+        fs::write(
+            &service,
+            format!("{service_state}\n[notes]\nadds_per_hour = 5\nmax_live = 50\n"),
+        )?;
         let base = fs::read_to_string(&config)?;
         fs::write(&config, format!("{base}\n[notes]\nmax_live = 7\n"))?;
         let workspace = discover(Some(&root), None, None)?;
@@ -1231,7 +1393,9 @@ mod tests {
         // `[notes.vacuum]` layers key by key.
         fs::write(
             &service,
-            "[notes.vacuum]\nmax_actions = 9\nmodel = \"claude-sonnet-5-5\"\n",
+            format!(
+                "{service_state}\n[notes.vacuum]\nmax_actions = 9\nmodel = \"claude-sonnet-5-5\"\n"
+            ),
         )?;
         fs::write(
             &config,
@@ -1244,6 +1408,41 @@ mod tests {
             (4, "claude-sonnet-5-5")
         );
         assert_eq!(vacuum.forget_after_days, 30);
+        Ok(())
+    }
+
+    /// `[agents]` is optional, validated at load, and absent in a new workspace config.
+    #[test]
+    fn agents_section_is_optional_and_validated() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        fs::create_dir(&root)?;
+        let config = init(
+            Some(&root),
+            None,
+            InitOptions {
+                name: Some("agents-test"),
+                exclude: true,
+                ..InitOptions::default()
+            },
+        )?
+        .config;
+        let base = fs::read_to_string(&config)?;
+        assert!(!base.contains("[agents"), "{base}");
+        assert_eq!(discover(Some(&root), None, None)?.agents, None);
+        fs::write(
+            &config,
+            format!(
+                "{base}\n[agents]\nallowed = [\"claude/*\"]\n[agents.jobs.vacuum]\nenabled = true\nmodels = [\"claude/claude-sonnet-5-5:high\"]\n"
+            ),
+        )?;
+        let agents = discover(Some(&root), None, None)?.agents;
+        assert!(agents.is_some_and(|agents| agents.enabled("vacuum")));
+        fs::write(
+            &config,
+            format!("{base}\n[agents]\nmodels = [\"no-slash\"]\n"),
+        )?;
+        assert!(discover(Some(&root), None, None).is_err());
         Ok(())
     }
 
@@ -1489,6 +1688,52 @@ mod tests {
         fs::write(
             &report.config,
             config.replace("base = \"HEAD\"", "base = \"HEAD~1\""),
+        )?;
+        assert!(discover(Some(&root), None, None).is_err());
+        Ok(())
+    }
+
+    /// Branch discovery is on by default with absolute roots, is not written by `init`, and
+    /// `[branches]` overrides it or turns it off.
+    #[cfg(feature = "source-git")]
+    #[test]
+    fn branch_discovery_defaults_and_overrides() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("solo");
+        repository(&root, "main")?;
+        fs::create_dir_all(temp.path().join("worktrees"))?;
+        let report = init(Some(&root), None, InitOptions::default())?;
+        let config = fs::read_to_string(&report.config)?;
+        assert!(!config.contains("[branches]"), "{config}");
+        let workspace = discover(Some(&root), None, None)?;
+        let outside = temp.path().canonicalize()?.join("worktrees");
+        assert_eq!(
+            workspace.branches.roots,
+            [root.canonicalize()?.join("worktrees"), outside.clone()]
+        );
+        assert_eq!(
+            (
+                workspace.branches.max_overlays,
+                workspace.branches.max_files,
+                workspace.branches.idle_days
+            ),
+            (8, 400, 14)
+        );
+        fs::write(
+            &report.config,
+            format!("{config}\n[branches]\nroots = [\"../worktrees\"]\nmax_files = 50\n"),
+        )?;
+        let workspace = discover(Some(&root), None, None)?;
+        assert_eq!(workspace.branches.roots, [outside]);
+        assert_eq!(workspace.branches.max_files, 50);
+        fs::write(
+            &report.config,
+            format!("{config}\n[branches]\nenabled = false\n"),
+        )?;
+        assert!(discover(Some(&root), None, None)?.branches.roots.is_empty());
+        fs::write(
+            &report.config,
+            format!("{config}\n[branches]\nidle_days = 0\n"),
         )?;
         assert!(discover(Some(&root), None, None).is_err());
         Ok(())

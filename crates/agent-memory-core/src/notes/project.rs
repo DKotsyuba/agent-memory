@@ -88,6 +88,8 @@ pub struct Projection {
     pub repo: Option<String>,
     /// Howto `verified_at`, for the re-verify age check.
     pub verified_at: Option<String>,
+    /// Section chunks of a document; empty for other categories.
+    pub parts: Vec<super::document::Part>,
 }
 
 impl Projection {
@@ -122,12 +124,59 @@ impl Projection {
             body: self.body.clone(),
         }
     }
+
+    /// Every chunk of this note: the note chunk, then one per document section part.
+    pub fn chunks(&self) -> Vec<Chunk> {
+        let mut out = vec![self.chunk()];
+        for part in &self.parts {
+            out.push(Chunk {
+                reference: part.reference.clone(),
+                source: Source::Note,
+                file_kind: None,
+                record_id: None,
+                repo: self.repo.clone(),
+                rev: None,
+                path: None,
+                lines: part.lines,
+                role: "note",
+                date: Some(self.meta.date.clone()),
+                title: format!("{} — {}", self.chunk_title(), part.heading),
+                body: part.body.clone(),
+            });
+        }
+        out
+    }
 }
 
 /// Render a snapshot as its main-index projection.
 pub fn render(snap: &Snapshot, seq: i64) -> Projection {
-    let mut body = snap.body.trim_end().to_owned();
-    body.push('\n');
+    let document = snap.category == super::document::CATEGORY;
+    let (mut body, parts) = if document {
+        // The note chunk of a document holds its summary, preamble and outline; each
+        // section is a chunk of its own.
+        let (preamble, parts) = super::document::parts(snap.id, &snap.body);
+        let mut body = String::new();
+        if !preamble.is_empty() {
+            body.push_str(&preamble);
+            body.push('\n');
+        }
+        let titles: Vec<String> = super::document::headings(&snap.body)
+            .into_iter()
+            .map(|h| h.title)
+            .collect();
+        if !titles.is_empty() {
+            let outline = titles.join(" · ");
+            body.push_str(&format!(
+                "sections: {}\n",
+                crate::chunk::prefix(&outline, 600)
+            ));
+        }
+        (body, parts)
+    } else {
+        let mut body = snap.body.trim_end().to_owned();
+        body.push('\n');
+        (body, Vec::new())
+    };
     for (name, value) in &snap.fields {
         let text = match value {
             Value::String(text) => text.clone(),
@@ -136,10 +185,17 @@ pub fn render(snap: &Snapshot, seq: i64) -> Projection {
         };
         body.push_str(&format!("{name}: {text}\n"));
     }
+    if let Some(external_id) = &snap.external_id {
+        body.push_str(&format!("external_id: {external_id}\n"));
+    }
     if !snap.labels.is_empty() {
         body.push_str(&format!("labels: {}\n", snap.labels.join(", ")));
     }
-    for link in &snap.links {
+    for link in snap
+        .links
+        .iter()
+        .filter(|link| !(document && super::document::derived(&link.kind)))
+    {
         // Code and file anchors name the file without revision and lines, so advancing or
         // re-pointing an anchor does not change the embedded text.
         let target = match (link.target_type, &link.repo, &link.path) {
@@ -180,6 +236,7 @@ pub fn render(snap: &Snapshot, seq: i64) -> Projection {
         body,
         repo: snap.repo.clone(),
         verified_at: field("verified_at"),
+        parts,
     }
 }
 
@@ -304,7 +361,7 @@ fn target_node(tx: &Connection, link: &LinkRow) -> Result<Option<i64>> {
             }
         }
         TargetType::File => file()?,
-        TargetType::PathGlob => None,
+        TargetType::PathGlob | TargetType::Url => None,
     })
 }
 
@@ -316,14 +373,19 @@ pub fn stage_graph(tx: &Transaction<'_>, notes: &[Projection]) -> Result<Vec<(St
         [],
         |r| r.get(0),
     )?;
+    let mut nodes = Vec::with_capacity(notes.len());
     let mut bindings = Vec::with_capacity(notes.len());
     for note in notes {
         let id = upsert_node(tx, staged, note)?;
         tx.prepare_cached("DELETE FROM edges WHERE src=? AND type LIKE 'note\\_%' ESCAPE '\\'")?
             .execute([id])?;
+        nodes.push(id);
         bindings.push((note.reference(), id));
+        for part in &note.parts {
+            bindings.push((part.reference.clone(), id));
+        }
     }
-    for (note, (_, src)) in notes.iter().zip(&bindings) {
+    for (note, src) in notes.iter().zip(&nodes) {
         for (n, link) in note.links.iter().enumerate() {
             if let Some(dst) = target_node(tx, link)?.filter(|dst| dst != src) {
                 tx.prepare_cached(
@@ -364,7 +426,7 @@ pub fn fast_path(
     if plan.marks.is_empty() {
         return Ok(FastPath::default());
     }
-    let chunks: Vec<Chunk> = plan.live.iter().map(Projection::chunk).collect();
+    let chunks: Vec<Chunk> = plan.live.iter().flat_map(Projection::chunks).collect();
     // Only chunks whose embedding input changed need a vector; a flag or status change
     // keeps the text.
     let mut previous = Vec::with_capacity(chunks.len());
@@ -422,11 +484,30 @@ pub fn fast_path(
     let live: BTreeSet<i64> = plan.live.iter().map(|note| note.id).collect();
     let mut report = FastPath::default();
     for (id, _) in &plan.marks {
+        let reference = format!("note-{id}");
+        // Section chunks `note-N#…` sort between `note-N#` and `note-N$`.
+        let sections = (format!("{reference}#"), format!("{reference}$"));
         if !live.contains(id) {
-            let reference = format!("note-{id}");
             let removed = tx.execute("DELETE FROM chunks WHERE ref=?", [&reference])?;
+            tx.execute(
+                "DELETE FROM chunks WHERE ref>=? AND ref<?",
+                params![sections.0, sections.1],
+            )?;
             tx.execute("DELETE FROM nodes WHERE ref=?", [&reference])?;
             report.removed += removed;
+        } else {
+            let kept: Vec<&str> = chunks
+                .iter()
+                .map(|chunk| chunk.reference.as_str())
+                .filter(|r| r.starts_with(&sections.0))
+                .collect();
+            let stored: Vec<String> = tx
+                .prepare_cached("SELECT ref FROM chunks WHERE ref>=? AND ref<?")?
+                .query_map(params![sections.0, sections.1], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for old in stored.iter().filter(|old| !kept.contains(&old.as_str())) {
+                tx.execute("DELETE FROM chunks WHERE ref=?", [old])?;
+            }
         }
     }
     let mut ids = Vec::with_capacity(chunks.len());
@@ -468,8 +549,12 @@ pub fn fast_path(
         crate::refresh::write_vectors(&tx, model_id, pending.iter().map(|i| ids[*i]), vectors)?;
         report.embedded = vectors.len();
     }
-    let bindings = stage_graph(&tx, &plan.live)?;
-    for ((_, node), chunk) in bindings.iter().zip(&ids) {
+    let bindings: std::collections::BTreeMap<String, i64> =
+        stage_graph(&tx, &plan.live)?.into_iter().collect();
+    for (chunk, id) in chunks.iter().zip(&ids) {
+        let (Some(node), chunk) = (bindings.get(&chunk.reference), id) else {
+            continue;
+        };
         tx.execute("DELETE FROM chunk_nodes WHERE chunk_id=?", [chunk])?;
         tx.execute(
             "INSERT OR IGNORE INTO chunk_nodes(chunk_id,node_id) VALUES(?,?)",

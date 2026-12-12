@@ -1,6 +1,6 @@
 {% if chain %}{{ chain }}{{ "\n" }}{% endif %}
 {% for item in hits -%}
-{{ loop.index }}. [{{ item.role }}] {{ item.reference }}{% if item.also_in %} (also in {{ item.also_in }}){% endif %}{% if item.parent %} (part_of {{ item.parent }}){% endif %}{{ "\n" -}}
+{{ loop.index }}. [{{ item.role }}] {{ item.reference }}{% if item.branch %} (branch {{ item.branch }}){% endif %}{% if item.also_in %} (also in {{ item.also_in }}){% endif %}{% if item.parent %} (part_of {{ item.parent }}){% endif %}{{ "\n" -}}
 {% if item.preview %}   {{ item.preview }}{{ "\n" }}{% endif %}
 {% endfor %}
 {% if related %}

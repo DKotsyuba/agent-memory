@@ -134,6 +134,22 @@ fn last_vacuum(conn: &Connection) -> Result<i64> {
         .unwrap_or(0))
 }
 
+/// `--batch open`: the vacuum MCP joins whichever batch of its workspace is open. A Run
+/// MCP catalog entry has fixed arguments, so the resident's scheduler cannot name the batch.
+pub const OPEN_BATCH: &str = "open";
+
+/// The open vacuum batch (at most one per workspace) and the Run execution bound to it.
+pub fn current(conn: &Connection) -> Result<Option<(String, Option<String>)>> {
+    Ok(conn
+        .query_row(
+            "SELECT b.id,v.execution_id FROM note_batches b JOIN vacuum_batches v ON v.batch_id=b.id
+             WHERE b.kind='vacuum' AND b.finished_at IS NULL ORDER BY b.started_at DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
 fn open_batch(conn: &Connection) -> Result<Option<(String, i64)>> {
     Ok(conn
         .query_row(
@@ -626,15 +642,100 @@ pub fn close_expired(conn: &Connection, now: i64) -> Result<usize> {
     Ok(expired.len())
 }
 
-/// Run executions bound to vacuum batches; the Run source excludes their reports.
-pub fn executions(conn: &Connection) -> Result<Vec<String>> {
-    // A store of schema version 1 has no batches yet.
-    let present: bool = conn.query_row(
+/// Whether the store has vacuum batch tables; a store of schema version 1 has none yet.
+fn has_vacuum_batches(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='vacuum_batches')",
         [],
         |r| r.get(0),
-    )?;
-    if !present {
+    )?)
+}
+
+/// Close reasons the resident's scheduler writes when its launch started no agent.
+const NO_RUN_REASONS: [&str; 3] = ["launch refused", "launch failed", "launch interrupted"];
+
+/// What the store recorded for one vacuum batch, for status readers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BatchStats {
+    /// Batch id.
+    pub batch: String,
+    /// When the batch opened (unix ms).
+    pub started_at: i64,
+    /// When it closed (unix ms); `None` while open.
+    pub finished_at: Option<i64>,
+    /// The close reason as recorded (`finished`, `deadline`, a caller's reason, …).
+    pub closed_reason: Option<String>,
+    /// Mutating tool calls the resident admitted in the batch.
+    pub actions: u32,
+    /// The batch's budget of admitted calls.
+    pub max_actions: u32,
+    /// Journal entries of the batch per recorded operation name.
+    pub by_action: std::collections::BTreeMap<String, i64>,
+}
+
+/// The recorded counts of one vacuum batch, or `None` when the store has no such batch.
+/// Read-only.
+pub fn batch_stats(conn: &Connection, batch: &str) -> Result<Option<BatchStats>> {
+    if !has_vacuum_batches(conn)? {
+        return Ok(None);
+    }
+    let stats = conn
+        .query_row(
+            "SELECT b.started_at,b.finished_at,v.closed_reason,v.actions,v.max_actions
+             FROM note_batches b JOIN vacuum_batches v ON v.batch_id=b.id
+             WHERE b.id=? AND b.kind='vacuum'",
+            [batch],
+            |r| {
+                Ok(BatchStats {
+                    batch: batch.to_owned(),
+                    started_at: r.get(0)?,
+                    finished_at: r.get(1)?,
+                    closed_reason: r.get(2)?,
+                    actions: r.get(3)?,
+                    max_actions: r.get(4)?,
+                    by_action: std::collections::BTreeMap::new(),
+                })
+            },
+        )
+        .optional()?;
+    let Some(mut stats) = stats else {
+        return Ok(None);
+    };
+    stats.by_action = conn
+        .prepare_cached("SELECT op,count(*) FROM note_journal WHERE batch_id=? GROUP BY op")?
+        .query_map([batch], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(Some(stats))
+}
+
+/// The most recently closed vacuum batch that an agent worked in: bound to a Run execution
+/// or holding journal entries, not undone, and not closed by a launch that never started an
+/// agent. `None` when there is none. Read-only.
+pub fn last_completed(conn: &Connection) -> Result<Option<BatchStats>> {
+    if !has_vacuum_batches(conn)? {
+        return Ok(None);
+    }
+    let id: Option<String> = conn
+        .query_row(
+            "SELECT b.id FROM note_batches b JOIN vacuum_batches v ON v.batch_id=b.id
+             WHERE b.kind='vacuum' AND b.finished_at IS NOT NULL AND b.undone_by IS NULL
+               AND coalesce(v.closed_reason,'') NOT IN (?1,?2,?3)
+               AND (v.execution_id IS NOT NULL
+                    OR EXISTS(SELECT 1 FROM note_journal j WHERE j.batch_id=b.id))
+             ORDER BY b.finished_at DESC, b.started_at DESC LIMIT 1",
+            NO_RUN_REASONS,
+            |r| r.get(0),
+        )
+        .optional()?;
+    match id {
+        Some(id) => batch_stats(conn, &id),
+        None => Ok(None),
+    }
+}
+
+/// Run executions bound to vacuum batches; the Run source excludes their reports.
+pub fn executions(conn: &Connection) -> Result<Vec<String>> {
+    if !has_vacuum_batches(conn)? {
         return Ok(Vec::new());
     }
     Ok(conn

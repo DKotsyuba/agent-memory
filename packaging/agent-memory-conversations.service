@@ -1,0 +1,32 @@
+[Unit]
+Description=Private Agent Memory conversation archive
+After=local-fs.target
+ConditionPathExists=/etc/agent-memory-conversations/server.toml
+
+[Service]
+Type=exec
+User=memory-archive
+Group=agent-run
+SupplementaryGroups=memory-archive
+UMask=0077
+StateDirectory=agent-memory-conversations
+StateDirectoryMode=0700
+RuntimeDirectory=agent-memory-conversations
+RuntimeDirectoryMode=0755
+ExecStart=/usr/local/bin/agent-memory conversations serve --config /etc/agent-memory-conversations/server.toml
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=-/var/lib/agent-memory-forget-ledgers/agent-mcp
+ProtectHome=yes
+InaccessiblePaths=-/run/agent-mcp -/run/agent-memory -/run/agent-pool
+PrivateDevices=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

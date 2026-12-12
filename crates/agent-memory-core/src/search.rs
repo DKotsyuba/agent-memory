@@ -19,6 +19,28 @@ use crate::{
 
 const RRF_OFFSET: f64 = 60.0;
 const CACHE_SIZE: usize = 128;
+/// Path components that hold superseded documents.
+const ARCHIVE_DIRS: &[&str] = &["archive", "archives", "archived", "old"];
+/// Roles of Run and Pool report sections.
+const REPORT_ROLES: &[&str] = &[
+    "report",
+    "orchestrator",
+    "decision",
+    "leader",
+    "brief",
+    "agent",
+    "member",
+    "vote",
+];
+/// Score multiplier of a hit in an active work branch overlay, so the base wins a near tie
+/// for active overlays.
+const OVERLAY_WEIGHT: f64 = 0.9;
+/// Score penalty of a document under an archive-like directory.
+const ARCHIVE_PENALTY: f64 = 0.6;
+/// Score multiplier of a recent report for a status question.
+const STATUS_REPORT_BOOST: f64 = 2.0;
+/// Age in days up to which a report counts as recent, counted from the newest indexed report.
+const RECENT_REPORT_DAYS: i64 = 90;
 /// Lexical candidates considered for each facet.
 const FACET_CANDIDATES: usize = 32;
 
@@ -44,6 +66,9 @@ pub struct RankedHit {
     /// Other revisions of the same declaration collapsed into this seed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub variants: Vec<String>,
+    /// Branch label when the hit is in an active work branch overlay rather than the base.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// A short subquery that should be represented among the search seeds.
@@ -296,6 +321,14 @@ impl<'a> Search<'a> {
         Ok(body.and_then(|body| crate::notes::project::NoteMeta::parse(body.as_deref())))
     }
 
+    /// Indexed date of a report or commit chunk.
+    fn chunk_date(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT date FROM chunks WHERE id=?")?
+            .query_row([id], |row| row.get(0))?)
+    }
+
     /// Return the top fused seeds, with lexical ranking when query encoding fails.
     pub fn query(&mut self, text: &str, limit: usize) -> Result<Vec<RankedHit>> {
         self.query_with_graph(text, limit, false)
@@ -446,9 +479,11 @@ impl<'a> Search<'a> {
         scored.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)).then(a.2.cmp(&b.2)));
         if let Some((_, score, target, role, kind, tag, parent)) = scored.into_iter().next() {
             let (id, also_in) = self.canonical(target)?;
+            let hit = store::by_id(self.conn, id)?;
             return Ok(Some(RankedHit {
                 score,
-                hit: store::by_id(self.conn, id)?,
+                branch: self.labels.branch_of(&hit.reference),
+                hit,
                 role,
                 kind,
                 tag,
@@ -556,6 +591,11 @@ impl<'a> Search<'a> {
         let lexical = lexical_result.unwrap_or_else(lexical)?;
         let facet_ids = facet_result.unwrap_or_else(facet_lexical)?;
         let rationale = rationale_query(text);
+        let status = !rationale && status_query(text);
+        let horizon = status
+            .then(|| recent_report_horizon(self.conn))
+            .transpose()?
+            .flatten();
         let prefer_code = !rationale && code_query(text);
         let prefer_data = prefer_code && data_flow_query(text);
         let named = query_repos(text, &self.labels);
@@ -586,11 +626,15 @@ impl<'a> Search<'a> {
             let hit = store::by_id(self.conn, id)?;
             let mut note_rank = None;
             if role == "note" {
-                if self.fresh.hidden.contains(&hit.reference) {
+                let base = hit
+                    .reference
+                    .split_once('#')
+                    .map_or(hit.reference.as_str(), |(b, _)| b);
+                if self.fresh.hidden.contains(base) {
                     continue;
                 }
                 let meta = self.note_meta(id)?.unwrap_or_default();
-                let Some(adjusted) = note_ranking(&meta, rationale, about_notes) else {
+                let Some(adjusted) = note_ranking(&meta, rationale, about_notes, status) else {
                     continue;
                 };
                 note_rank = Some(adjusted);
@@ -603,6 +647,12 @@ impl<'a> Search<'a> {
             let mut score = score;
             if repo.is_some_and(|repo| named.contains(repo)) {
                 score *= 1.12;
+            }
+            if file.as_ref().is_some_and(|file| {
+                !crate::reference::valid_base(file.rev)
+                    && self.labels.overlay(file.repo, file.rev).is_some()
+            }) {
+                score *= OVERLAY_WEIGHT;
             }
             if !rationale && role == "orchestrator" {
                 score *= 1.10;
@@ -634,6 +684,24 @@ impl<'a> Search<'a> {
                 _ => 1,
             };
             let mut tag = tag;
+            if role != "note" {
+                let date = if status { self.chunk_date(id)? } else { None };
+                let (multiplier, floor) = evidence_rank(
+                    role.as_str(),
+                    hit.source.as_str(),
+                    &hit.reference,
+                    date.as_deref(),
+                    status,
+                    horizon.as_deref(),
+                );
+                score *= multiplier;
+                match floor {
+                    Some(Confine::Below(at)) if priority < at => priority = at,
+                    Some(Confine::Below(_)) => {}
+                    Some(Confine::Lead) => priority = 0,
+                    None => {}
+                }
+            }
             if let Some((multiplier, tier, label)) = note_rank {
                 score *= multiplier;
                 priority = tier;
@@ -651,12 +719,14 @@ impl<'a> Search<'a> {
                     parent,
                     also_in,
                     variants: Vec::new(),
+                    branch: None,
                 },
             ));
         }
         // Fresh lane: notes not yet projected rank as a lexical-only projected note would.
         for note in &self.fresh.hits {
-            let Some((multiplier, tier, label)) = note_ranking(&note.meta, rationale, about_notes)
+            let Some((multiplier, tier, label)) =
+                note_ranking(&note.meta, rationale, about_notes, status)
             else {
                 continue;
             };
@@ -678,6 +748,7 @@ impl<'a> Search<'a> {
                     parent: None,
                     also_in: Vec::new(),
                     variants: Vec::new(),
+                    branch: None,
                 },
             ));
         }
@@ -694,6 +765,10 @@ impl<'a> Search<'a> {
             refine_file_slots(&mut ranked, &redacted, limit);
         }
         collapse_duplicates(&mut ranked, &self.labels);
+        // Label after collapse: the kept copy decides whether the seed is base or overlay.
+        for row in &mut ranked {
+            row.2.branch = self.labels.branch_of(&row.2.hit.reference);
+        }
         if !about_notes {
             let mut notes = 0;
             ranked.retain(|row| {
@@ -1427,12 +1502,67 @@ fn notes_query(question: &str) -> bool {
         })
 }
 
+/// Extra score multiplier of a non-note seed and the tier it is confined to: `Below` a tier
+/// for a demoted document, `Lead` for evidence that joins the leading tier. Only an archived
+/// document changes for an ordinary question.
+fn evidence_rank(
+    role: &str,
+    source: &str,
+    reference: &str,
+    date: Option<&str>,
+    status: bool,
+    horizon: Option<&str>,
+) -> (f64, Option<Confine>) {
+    if source == "doc" && archive_path(reference) {
+        return (ARCHIVE_PENALTY, Some(Confine::Below(2)));
+    }
+    if status
+        && REPORT_ROLES.contains(&role)
+        && date.is_some_and(|date| horizon.is_some_and(|horizon| date >= horizon))
+    {
+        return (STATUS_REPORT_BOOST, Some(Confine::Lead));
+    }
+    (1.0, None)
+}
+
+/// How a seed's priority tier is limited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Confine {
+    /// No tier lower (numerically higher) than this one.
+    Below(usize),
+    /// The leading tier.
+    Lead,
+}
+
+/// Whether a file reference lies under an archive-like directory.
+fn archive_path(reference: &str) -> bool {
+    crate::reference::FileRef::parse(reference).is_ok_and(|file| {
+        file.path
+            .split('/')
+            .any(|part| ARCHIVE_DIRS.contains(&part.to_ascii_lowercase().as_str()))
+    })
+}
+
+/// The earliest date that still counts as a recent report, from the newest indexed one.
+fn recent_report_horizon(conn: &Connection) -> Result<Option<String>> {
+    let newest: Option<Option<String>> = conn
+        .prepare_cached("SELECT max(date) FROM chunks WHERE source IN ('report','pool')")?
+        .query_row([], |row| row.get(0))?;
+    let Some(newest) = newest.flatten() else {
+        return Ok(None);
+    };
+    let shift = format!("-{RECENT_REPORT_DAYS} days");
+    Ok(conn.query_row("SELECT date(?1, ?2)", [newest, shift], |row| row.get(0))?)
+}
+
 /// Score multiplier, priority tier and label of a note seed, or `None` when it must not be
-/// a seed. Unverified notes take tier 4, below every code, test and doc seed.
+/// a seed. Unverified notes take tier 4, below every code, test and doc seed. For a status
+/// question, live tasks, decisions and todos join the leading tier above documentation.
 fn note_ranking(
     meta: &crate::notes::project::NoteMeta,
     rationale: bool,
     about_notes: bool,
+    status: bool,
 ) -> Option<(f64, usize, Option<String>)> {
     if meta.closed() && !about_notes {
         return None;
@@ -1450,10 +1580,134 @@ fn note_ranking(
         multiplier *= 0.70;
         label = Some(format!("STALE {reason}"));
     }
-    if meta.unverified() {
-        return Some((multiplier * 0.5, 4, Some("UNVERIFIED".into())));
+    let mut tier = 1;
+    if status && !meta.unverified() {
+        let boost = match meta.category.as_str() {
+            "task" => Some(2.5),
+            "decision" => Some(2.2),
+            "todo" => Some(1.6),
+            _ => None,
+        };
+        if let Some(boost) = boost {
+            multiplier *= boost;
+            tier = 0;
+        }
     }
-    Some((multiplier, 1, label))
+    if meta.unverified() {
+        tier = 4;
+        multiplier *= 0.5;
+        label = Some("UNVERIFIED".into());
+    }
+    Some((multiplier, tier, label))
+}
+
+/// Whether the question asks for the current state of work: an issue or merge request id, or
+/// a status word in a question that does not ask about code.
+fn status_query(question: &str) -> bool {
+    if issue_id(question) {
+        return true;
+    }
+    let q = question.to_lowercase();
+    [
+        "where are we",
+        "where we are",
+        "up to date",
+        "current state",
+        "state of",
+        "how far",
+    ]
+    .iter()
+    .any(|phrase| q.contains(phrase))
+        || (q.split(|ch: char| !ch.is_alphanumeric()).any(|word| {
+            matches!(
+                word,
+                "status" | "progress" | "state" | "done" | "blocked" | "remaining"
+            )
+        }) && !implementation_question(&q))
+}
+
+/// Whether the question names code to find, so a status word in it describes the code.
+fn implementation_question(q: &str) -> bool {
+    [
+        "why ",
+        "where does ",
+        "where do ",
+        "how does ",
+        "how do ",
+        "which code ",
+        "if ",
+        "after ",
+    ]
+    .iter()
+    .any(|stem| q.starts_with(stem))
+        || q.contains("::")
+        || [".rs", ".tsx", ".py", ".ts"]
+            .iter()
+            .any(|token| q.contains(token))
+        || [
+            "function",
+            "method",
+            "handler",
+            "calls",
+            "imports",
+            "dispatch",
+            "resolv",
+            "validat",
+            "pars",
+            "verif",
+            "returns",
+            "implementation",
+            "test",
+        ]
+        .iter()
+        .any(|word| q.contains(word))
+}
+
+/// Whether the question carries an issue or merge request id: `!386`, `#123` or `AB-225`.
+fn issue_id(question: &str) -> bool {
+    let bytes = question.as_bytes();
+    let digits = |from: usize| {
+        bytes[from..]
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count()
+    };
+    let separated = |at: usize| {
+        bytes
+            .get(at)
+            .is_none_or(|byte| !byte.is_ascii_alphanumeric() && !matches!(byte, b'_' | b'-'))
+    };
+    for (at, &byte) in bytes.iter().enumerate() {
+        let count = digits(at + 1);
+        match byte {
+            b'!' | b'#' => {
+                if (1..=7).contains(&count)
+                    && separated(at + 1 + count)
+                    && (at == 0 || !bytes[at - 1].is_ascii_alphanumeric())
+                {
+                    return true;
+                }
+            }
+            b'-' if at >= 2 => {
+                let letters = bytes[..at]
+                    .iter()
+                    .rev()
+                    .take_while(|byte| byte.is_ascii_uppercase())
+                    .count();
+                if (2..=10).contains(&letters)
+                    && count >= 3
+                    && separated(at + 1 + count)
+                    && bytes[..at - letters].last().is_none_or(|byte| {
+                        !byte.is_ascii_alphanumeric() && !matches!(byte, b'_' | b'-')
+                    })
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Fuse rank lists with equal weight and prefer lexical position for equal scores.
@@ -1506,6 +1760,351 @@ mod tests {
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// Status questions: an id alone, or a status word without a code target. Plain code and
+    /// ordinary questions are not status questions.
+    #[test]
+    fn status_query_needs_an_id_or_a_status_word() {
+        for text in [
+            "status of MR !386",
+            "What is the status of !386?",
+            "anything about #123",
+            "AB-225 progress",
+            "where are we with the bridge",
+            "is the refresh done",
+            "what remains blocked on pool",
+        ] {
+            assert!(status_query(text), "{text}");
+        }
+        for text in [
+            "where does the parser validate the refresh token",
+            "how does state get parsed in resident",
+            "what is the status code returned by handler",
+            "UTF-8 decoding",
+            "the parser handles a!b and x-y fields",
+            "zephyr outbox drains",
+            "why was !386 rejected",
+            "when does the outbox drain",
+            "tests for state",
+        ] {
+            let rationale = rationale_query(text);
+            assert!(!(!rationale && status_query(text)), "{text}");
+        }
+    }
+
+    /// An index holding reports dated `2026-12-01`, `2026-06-01` and `2026-12-10`.
+    fn fixture_with_reports() -> Result<Connection> {
+        let dir = tempfile::tempdir()?;
+        let mut conn = store::writable(&dir.path().join("reports.sqlite"))?;
+        let tx = conn.transaction()?;
+        for (id, date) in [
+            ("a", "2026-12-01"),
+            ("b", "2026-06-01"),
+            ("c", "2026-12-10"),
+        ] {
+            store::insert(
+                &tx,
+                &crate::chunk::chunks(
+                    crate::chunk::Origin::Report { id },
+                    Some(date),
+                    "Zephyr outbox",
+                    "Zephyr outbox drains in the report.",
+                ),
+                None,
+            )?;
+        }
+        tx.commit()?;
+        Ok(conn)
+    }
+
+    /// Only an archived document changes for an ordinary question; status questions lift recent
+    /// reports into the leading tier and leave code alone.
+    #[test]
+    fn evidence_rank_keeps_ordinary_questions() -> Result<()> {
+        for role in REPORT_ROLES
+            .iter()
+            .copied()
+            .chain(["production", "test", "doc", "commit"])
+        {
+            for reference in [
+                "repo@aaaa:src/lib.rs:1-9",
+                "ag-x#3",
+                "repo@aaaa:guide.md:1-9",
+            ] {
+                assert_eq!(
+                    evidence_rank(role, "code", reference, Some("2026-12-01"), false, None),
+                    (1.0, None),
+                    "{role} {reference}"
+                );
+            }
+            assert_eq!(
+                evidence_rank(role, role, "ag-x#3", Some("2026-12-01"), false, None),
+                (1.0, None),
+                "{role}"
+            );
+        }
+        let rev = "0123456789012345678901234567890123456789";
+        let at = |path: &str| format!("repo@{rev}:{path}:1-9");
+        assert_eq!(
+            evidence_rank("doc", "doc", &at("docs/archive/mr.md"), None, false, None),
+            (ARCHIVE_PENALTY, Some(Confine::Below(2)))
+        );
+        assert_eq!(
+            evidence_rank("doc", "doc", &at("old/plan.md"), None, true, None),
+            (ARCHIVE_PENALTY, Some(Confine::Below(2)))
+        );
+        assert_eq!(
+            evidence_rank(
+                "doc",
+                "doc",
+                &at("docs/Archive/notes/plan.md"),
+                None,
+                false,
+                None
+            ),
+            (ARCHIVE_PENALTY, Some(Confine::Below(2)))
+        );
+        assert_eq!(
+            evidence_rank("doc", "doc", &at("docs/plan.md"), None, false, None),
+            (1.0, None)
+        );
+        assert_eq!(
+            evidence_rank("production", "code", &at("old/plan.rs"), None, false, None),
+            (1.0, None)
+        );
+        let old = "2026-01-01";
+        let fresh = "2026-12-01";
+        for role in ["report", "agent", "decision", "vote", "member"] {
+            assert_eq!(
+                evidence_rank(role, "report", "ag-x#1", Some(fresh), true, Some(old)),
+                (STATUS_REPORT_BOOST, Some(Confine::Lead)),
+                "{role}"
+            );
+        }
+        assert_eq!(
+            evidence_rank(
+                "report",
+                "report",
+                "ag-x#1",
+                Some(old),
+                true,
+                Some("2026-09-15")
+            ),
+            (1.0, None)
+        );
+        for role in ["production", "test", "doc", "commit"] {
+            assert_eq!(
+                evidence_rank(
+                    role,
+                    "code",
+                    "repo@aaaa:src/lib.rs:1-9",
+                    Some(fresh),
+                    true,
+                    Some(old)
+                ),
+                (1.0, None),
+                "{role}"
+            );
+        }
+        assert_eq!(
+            recent_report_horizon(&fixture_with_reports()?)?.as_deref(),
+            Some("2026-09-11")
+        );
+        Ok(())
+    }
+
+    /// Seed a documentation or code file for ranking tests.
+    fn file(
+        tx: &rusqlite::Transaction<'_>,
+        repo: &'static str,
+        path: &'static str,
+        kind: crate::classify::FileKind,
+        body: &str,
+    ) -> Result<()> {
+        let rows = crate::chunk::chunks(
+            crate::chunk::Origin::GitFile {
+                repo,
+                rev: "0123456789012345678901234567890123456789",
+                path,
+                kind,
+            },
+            None,
+            path,
+            body,
+        );
+        store::insert(tx, &rows, None)?;
+        Ok(())
+    }
+
+    /// A plain question keeps its fusion order and scores: no seed is boosted, demoted or
+    /// moved between tiers.
+    #[test]
+    fn plain_question_ranks_as_before() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut conn = store::writable(&dir.path().join("plain.sqlite"))?;
+        let tx = conn.transaction()?;
+        file(
+            &tx,
+            "demo",
+            "docs/outbox.md",
+            crate::classify::FileKind::Doc,
+            "The zephyr outbox drains every minute.",
+        )?;
+        file(
+            &tx,
+            "demo",
+            "src/outbox.rs",
+            crate::classify::FileKind::Code,
+            "pub fn zephyr() {\n    outbox.drain();\n}\n",
+        )?;
+        for (id, date) in [("a", "2026-12-01"), ("b", "2026-06-01")] {
+            store::insert(
+                &tx,
+                &crate::chunk::chunks(
+                    crate::chunk::Origin::Report { id },
+                    Some(date),
+                    "Zephyr outbox",
+                    "Zephyr outbox drains in the report.",
+                ),
+                None,
+            )?;
+        }
+        tx.commit()?;
+        let redactor = Redactor::with_key(None)?;
+        let mut engine = Search::new(&conn, None, &redactor)?;
+        for question in ["zephyr outbox drains", "where does zephyr drain the outbox"] {
+            let hits = engine.query(question, 10)?;
+            let positions: Vec<i64> = hits
+                .iter()
+                .map(|hit| (1.0 / hit.score - RRF_OFFSET - 1.0).round() as i64)
+                .collect();
+            // Lexical-only fusion: every score is exactly 1 / (60 + lexical rank).
+            assert!(
+                positions.windows(2).all(|pair| pair[0] < pair[1]),
+                "{question}: {:?}",
+                hits.iter().map(|h| &h.hit.reference).collect::<Vec<_>>()
+            );
+            // An implementation question keeps code in the leading tier, ahead of the reports
+            // and the document, which stay in fusion order.
+            if question.starts_with("where does") {
+                let roles: Vec<_> = hits.iter().map(|hit| hit.role.as_str()).collect();
+                assert_eq!(roles.first(), Some(&"production"), "{question}: {roles:?}");
+                assert_eq!(
+                    roles[1..]
+                        .iter()
+                        .filter(|role| **role == "production")
+                        .count(),
+                    0
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A status question ranks the live task above an older archived analysis of the same id
+    /// and lifts the recent report above documentation; an id alone does the same.
+    #[test]
+    fn status_question_ranks_live_task_above_archived_doc() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut conn = store::writable(&dir.path().join("status.sqlite"))?;
+        let tx = conn.transaction()?;
+        file(
+            &tx,
+            "demo",
+            "docs/archive/analysis.md",
+            crate::classify::FileKind::Doc,
+            "Analysis of MR !386\n\nMR !386 touched !386 files. The !386 review of !386.",
+        )?;
+        file(
+            &tx,
+            "demo",
+            "docs/analysis.md",
+            crate::classify::FileKind::Doc,
+            "Older analysis of MR !386\n\nMR !386 touched files. The !386 review of !386.",
+        )?;
+        for (id, date) in [("ag-recent", "2026-12-01"), ("ag-old", "2026-01-01")] {
+            store::insert(
+                &tx,
+                &crate::chunk::chunks(
+                    crate::chunk::Origin::Report { id },
+                    Some(date),
+                    "Run report",
+                    "MR !386 !386 report !386 of the merge request !386.",
+                ),
+                None,
+            )?;
+        }
+        tx.commit()?;
+        let redactor = Redactor::with_key(None)?;
+        let notes = crate::notes::open_writable(&dir.path().join("notes.sqlite"))?;
+        let mut notes = notes;
+        let limits = crate::notes::Limits::default();
+        let note_tx = crate::notes::write::begin(&mut notes)?;
+        let mut draft = crate::notes::write::Draft {
+            category: "task".into(),
+            title: "Land MR !386".into(),
+            body: "MR !386 is blocked on review.".into(),
+            ..Default::default()
+        };
+        draft.fields = serde_json::json!({"status": "blocked", "priority": "p1"})
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let author = crate::notes::Author {
+            kind: "run".into(),
+            id: Some("ag-20261209-000000-abcdef0123".into()),
+            launch: Some("00000000-0000-0000-0000-000000000001".into()),
+            model: None,
+            uid: 1000,
+            verified: false,
+            client: Some("test/1".into()),
+            exempt: true,
+        };
+        let outcome = crate::notes::write::add(
+            &note_tx,
+            &crate::notes::write::Context {
+                redactor: &redactor,
+                index: Some(&conn),
+                limits: &limits,
+                now: 1_796_000_000_000,
+                workspace: "ws",
+                batch: None,
+            },
+            &author,
+            &draft,
+        )?;
+        note_tx.commit()?;
+        crate::notes::project::fast_path(&mut conn, &notes, None)?;
+        let task = format!("note-{}", outcome.id);
+        let mut engine = Search::new(&conn, None, &redactor)?;
+        for question in [
+            "status of MR !386",
+            "What is the status of !386?",
+            "where are we on !386",
+        ] {
+            let hits = engine.query(question, 10)?;
+            let refs: Vec<_> = hits
+                .iter()
+                .map(|hit| (hit.hit.reference.as_str(), hit.role.as_str()))
+                .collect();
+            assert_eq!(
+                refs.first().copied(),
+                Some((task.as_str(), "note")),
+                "{question}: {refs:?}"
+            );
+            let at = |role: &str, part: &str| {
+                hits.iter()
+                    .position(|hit| hit.role == role && hit.hit.reference.contains(part))
+            };
+            let recent = at("report", "ag-recent");
+            let old = at("report", "ag-old");
+            let doc = at("doc", "docs/analysis");
+            let archived = at("doc", "docs/archive");
+            assert!(recent < old && recent < doc, "{question}: {refs:?}");
+            assert!(doc < archived, "{question}: {refs:?}");
+        }
+        Ok(())
+    }
+
     /// Verify agreement beats a single first-place hit and ties retain lexical order.
     #[test]
     fn fusion_and_expression() {
@@ -1539,6 +2138,7 @@ mod tests {
                 parent: None,
                 also_in: Vec::new(),
                 variants: Vec::new(),
+                branch: None,
             },
         )
     }

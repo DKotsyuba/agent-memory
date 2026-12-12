@@ -1,6 +1,156 @@
 # Changelog
 
-## Unreleased
+## 0.8.32
+
+- Use the provider-local native binding for scheduled consolidation and require a plain, verifiable finish payload.
+
+## 0.8.31
+
+- Bound offline indexing by encoded input size and keep interactive searches responsive during large imports.
+
+## 0.8.30
+
+- Add offline transcript search, owner-reviewed note changes and recovery, and durable nightly admission checks.
+
+## 0.8.29
+
+- Return full authorized transcript messages to Hub, paging between messages instead of clipping at 8 KiB.
+
+## 0.8.28
+
+- Manage live workspace note limits and timed migration windows. Expand scoped conversation capacity.
+
+## 0.8.27
+
+- Retain the text of image-bearing user messages and show verified Run deliveries in their recipient conversation.
+
+## 0.8.26
+
+- Expose the authorized workspace inventory to Hub and support end-of-turn transcript capture.
+- Reconcile unverified promotions and support single-window Codex quota observations.
+
+## 0.8.25
+
+- Add scoped history imports, native child capture, descending transcript search and recovery controls.
+- Integrate opt-in transcript consolidation with the existing daily Agent Run job.
+
+## 0.8.24
+
+- Add opt-in isolated conversation storage, transcript retrieval, hook ingestion and daily review previews.
+
+## 0.8.23
+
+- Require semantic duplicate reviewers to submit labels directly through Agent Run’s finish tool.
+
+## 0.8.22
+
+- Recover idle semantic duplicate reviews through the same Agent Run session and preserve already recorded batch admissions.
+- Prefix new note cleanup and semantic duplicate review job titles with the workspace name.
+
+## 0.8.21
+
+- Expose an authorized manual duplicate check and preserve the last completed result during retries.
+
+## 0.8.20
+
+- Expose read-only note-cleanup schedule, model and recorded operation statistics in workspace status.
+
+## 0.8.19
+
+- `duplicates --mode near` compares whole functions and methods of code files: the index's symbol chunks, so SQL, schemas, markup, styles and data files have no units, and line windows are gone. It no longer repeats the exact groups. A pair is left out when one run of equal renamed lines (6+ lines) covers at least 80% of both functions, because the renamed report holds it. Defaults in this mode: functions of 8+ normalized lines, 85% similar (`min_lines` and `similarity` stay adjustable; omitted values on the socket follow the mode). On the agent-mcp workspace: 11,802 groups → 286 (100 across repositories), about 1.5 s. Empty near reports say "functions" instead of "blocks".
+- Fixed: rebuilding files from overlapping chunks dropped lines when a symbol chunk (cut at its size limit) or a nested symbol chunk replaced lines already read; such lines are now kept. Exact groups on agent-mcp: 739 → 900, renamed rises likewise.
+- Socket methods for the Hub's Memory → Duplicates view, not MCP tools (see README "Duplicate views for the Hub"):
+  - `duplicate_summary`: exact, renamed (not identical) and near counts per repository and in total. The resident computes them after each index refresh in the background (one load of the files, 1.6 to 1.9 s on agent-mcp; skipped when a digest of the code chunks is unchanged) and keeps 200 entries in `duplicates.sqlite` for the trend.
+  - `duplicate_candidates`: semantic candidate pairs from the stored embeddings, for code (whole functions, cross-file, top 5 per unit at cosine 0.85+, without exact copies, tests and template machinery such as `xtask/`) and for documentation and notes. Cached per index generation; 3.5 s for 6,599 functions and 0.75 s for 1,664 documentation chunks on agent-mcp.
+  - `duplicate_check_start` and `duplicate_check`: the semantic check. One Agent Run `start-batch` (the workspace's `[run]` binary, home and broker socket; `review` profile) labels the top candidates in parallel batches of at most 75 pairs with the rubric `same_logic_rewrite` / `near_copy` / `template_fork` / `wrapper_or_stub` / `same_topic_only`. At most one check per workspace is active; status, agent ids and labels are stored, and an unfinished check resumes after a restart.
+- The semantic check is the Run job `semantic_check` of the shared workspace `[agents]` section (0.8.17): it needs `[agents.jobs.semantic_check] enabled = true`, takes the default chain (`opencode-go/deepseek-v4.1-flash:max`, then `glm/glm-5.4:low`) unless configured, and walks it on typed Run refusals; an unknown admission outcome (`BatchOutcomeUnknown`, `RuntimeError`, `IOError`, `StorageError`, unreadable reply, 120 s timeout) stops it. Jobs carry no `output_schema` (Agent Run accepts it only for the claude-code harness); labels are parsed from the answer text.
+- The `docs` corpus covers the sections of note documents (`note-N#slug`); the note chunk and the sections of one document are never paired with each other.
+
+## 0.8.18
+
+- Agent notes: long-form Markdown documents (category `document`, the same `note-N` ids).
+  - Fields `doc_kind` (plan, research, analysis, review, spec; required), `status` (draft, current, superseded; default draft) and `summary` (required, at most 300 characters); a Markdown body of up to 64 KB (`[notes] document_body_max_bytes`, default 65536; other categories keep 4000 bytes). Revisions, supersede (the old document's status becomes `superseded`), labels, author and model, journal, undo and quotas as for any note; a document counts as one note. Notes do not move into or out of the category, and documents are not merged.
+  - Field specifications can be required and bounded in characters; the tool descriptions say so (`summary (required, ≤300 chars)`).
+  - Links in the body are standard Markdown links. `mem:` targets (`note-N`, `note-N#section`, `repo@rev:path[:A-B]`, `repo@sha`, `ag-…`, `pool-…`) are checked on save and refused with the exact link, line and reason; a section anchor must exist in the target document. They are stored as `mentions` links: graph edges, code anchors checked for staleness like note links, and backlinks: `memory_show` of any note lists the live notes linking to it (`Linked from: …`). A link written as before keeps its anchor when another part of the body changes. `http(s)` links are stored as `source` links with their text, unchecked. At most 256 body links per document; explicit `links` (`about`, `see`) keep the 16-link limit.
+  - Section slugs: heading text lowercased, Unicode letters and digits kept, whitespace to `-`, `-` and `_` kept, other characters dropped; repeats get `-1`, `-2`, ….
+  - Search indexes each section as its own chunk and embedding, `note-N#slug` (long sections continue as `note-N#slug/2`), titled with the heading path; the note chunk holds the summary, preamble and outline. `memory_show note-N#slug` returns the section with its path and nearby headings; `memory_show note-N` of a document starts with summary, backlinks and outline and pages the body with a cursor.
+  - `memory_note_update` gains `section` (a heading slug): with `body` it replaces that section's text, with `append` it adds a paragraph at the section's end. No new MCP tools.
+  - Hub read API, socket methods not offered through MCP: `document_list` (filters kind, status, label, state; cursor), `document_get` (Markdown, outline, backlinks, links, revisions) and `document_revision`. Requests and document replies may be up to 256 KiB (`MAX_DOCUMENT_FRAME`); other replies keep the 64 KiB frame.
+- Storage: `notes.sqlite` schema version 4 adds `note_document`, the `note_links.label` column and `url` link targets (the links table is rebuilt in the upgrade transaction). Older stores upgrade in place on the first open by the new binary after a copy to `notes.sqlite.v<N>.bak` (mode 0600). An older binary refuses a version 4 store, so downgrade by restoring the copy.
+
+## 0.8.17
+
+- Agent jobs: one shared model choice for every Run job the resident starts, the workspace `[agents]` section: `models` (default chain `provider/model[:effort]`, primary then fallbacks), `allowed` (optional `provider/model` or `provider/*` allowlist; models outside it are dropped, an emptied chain refuses the job with the reason) and `[agents.jobs.<job>]` with `enabled` and an optional `models` chain. Every job is off by default: without an `[agents]` section no job runs, and a job runs only with `enabled = true`; built-in chains (default `opencode-go/deepseek-v4.1-flash:max`, `glm/glm-5.4:low`; `vacuum`: `claude/claude-sonnet-5-5:high`, `glm/glm-5.4:low`) apply only after that opt-in. Chain precedence: job `models`, `[agents].models`, built-in job chain, built-in default. Malformed entries fail the config load.
+- Daily vacuum in the resident: with `[agents.jobs.vacuum] enabled = true` the resident opens a vacuum batch once per window day (`[notes.vacuum] schedule = "daily HH:MM-HH:MM"`, default `daily 03:00-05:00`, local time) and starts the cleanup agent through `agent-run start` (profile `[notes.vacuum] run_profile`, default `memory-vacuum`, read-only, request ids `memory-vacuum-…`). A refused start (quota exhausted, model unavailable, cooldown) tries the next model of the chain; an uncertain one is not retried. The started agent is bound to the batch and watched with `agent-run agents --active`; when it is gone the batch is closed with its summary. No second start while an agent is active, one launch per day, and the durable record `.agent-memory/job-vacuum.json` (day, batch, agent, model, attempts, result) is saved before every Run call, so a restart never starts twice. `agent-memory status` shows the window, the chain, the last run with refused models and the next due time.
+- `agent-memory mcp --notes-profile vacuum --batch open` joins the workspace's open vacuum batch, for Run MCP catalog entries whose arguments are fixed; once the batch is bound to a Run execution, other executions are refused. The `note_vacuum` socket method gains action `bind` (batch, execution).
+- `[notes.vacuum] model` and `effort` now only inform an external launcher of `notes vacuum apply`; the resident's scheduler uses `[agents]`.
+- Active work branches are indexed without configuration. The resident runs `git worktree list` for each member at every source check. Linked worktrees under `[branches].roots` (default `worktrees` and `../worktrees` next to the project) become overlays at their committed HEAD. An overlay holds only the files its branch changed since it forked from the base. Configured `worktrees = [...]` now follow the same rule, so files the base changed after the fork are no longer indexed as stale branch copies. A branch drops out when it is merged into the base, is an ancestor of another active branch, has been idle longer than `idle_days` (14), loses its worktree, or adds no file that differs from the base. Uncommitted and staged edits are never indexed and do not trigger a refresh. A refresh indexes at most `max_overlays` (8) overlays and `max_files` (400) overlay files, most recently committed first; what does not fit is a build warning. `[branches] enabled = false` turns discovery off.
+- Search: a hit in a branch overlay carries `branch` (structured result) and `(branch NAME)` on its line. Its ref is `repo@<head>:path:lines`, and its score is multiplied by 0.9 so the base wins a near tie. `status` lists the indexed branches under `Branches`.
+- Notes: a worktree anchor whose branch left the index now follows its text into another indexed branch (for example the integration branch it was merged into) before it is marked `branch-gone`.
+
+## 0.8.16
+
+- Removed: the read-only MCP tool `memory_duplicates`. Duplicate search is a CLI-only tool used about once a month; agents no longer carry it in their context. `agent-memory duplicates` and the socket method it uses are unchanged.
+- `agent-memory duplicates --mode exact|renamed|near` (default `exact`; the same `mode` on the socket method `duplicates`): `renamed` also reports blocks that differ only in identifier names and literals (Type-2 clones: names, numbers and strings read as placeholders, keywords and operators kept for Rust, TypeScript/JavaScript and Python, both lists for other C-like files). `near` reports, beside the exact groups, functions that differ in a few lines (Type-3 clones): the unit is a brace block of at least `min_lines` lines (a window of `min_lines` lines where braces do not structure the language), compared by MinHash signatures (64 hashes) with LSH banding (16 bands of 4 rows) over 5-token shingles and verified with the exact Jaccard similarity; pairs at least `--similarity` percent alike (default 80, 50 to 100) are kept with their similarity and the number of lines that differ, and units that are equal without renaming are left to the exact groups. Near groups add `similarity` and `differing` to the structured result and name the mode in the text; the default report reads as before. Skip directories, the generated-file check, the 20,000-line file bound, the boilerplate cap (a band bucket that holds more than 64 units) and the cursor paging apply to every mode.
+
+## 0.8.15
+
+- Fixed: the first page of a long `duplicates` report carried every group in its structured result and exceeded the socket frame limit ("invalid socket frame"). A page now ends between two groups, lists only the groups it prints (`more` says whether a next page exists), and local `--json` reads the pages one by one.
+
+## 0.8.14
+
+- `agent-memory duplicates [--workspace W] [--min-lines N] [--cross-repo]` reports duplicate code blocks of the indexed snapshot without changing anything: blocks of at least 6 lines (2 to 200) that are identical once comments and whitespace are removed, across files and repositories; tests, vendor and generated files are not compared. Groups are ranked by total duplicated lines, each copy is a `repo@rev:path:A-B` ref, and a line says whether the group crosses repositories. The same text is the socket method `duplicates` and the read-only MCP tool `memory_duplicates` (`min_lines`, `cross_repo`); long reports are paginated with a cursor, and `--json` prints every group.
+
+## 0.8.13
+
+- Agent notes, hooks:
+  - Fixed: `agent-memory hook search` printed nothing on a shared host, where `.agent-memory` belongs to the memory service and the hook's user cannot read it, because it looked for the index file itself. When the local look finds nothing it now asks the resident over its socket (`status`, within the same 1.8 s budget), as `hook context` does; an unreachable resident means silence. The resident's `status` result names the member repository of the selected directory as `repo`, so the hint can name it; older residents omit it and the hint stays generic.
+
+## 0.8.12
+
+- Refresh speed (an incremental refresh of the agent-mcp workspace, 1721 files, 105k chunks, one changed repository): 27.5 s → 9.0 s build time (median of three paired release runs on a private copy of the live index; process wall time 28.1 → 9.4 s). Every graph table, chunk binding, vector, refresh stamp and `graph_delta` stays byte-identical to the previous build, so the published graph and its row identities do not change. Peak memory during a refresh rises from about 0.73 to 1.24 GB because the candidate and live child rows are held in memory.
+  - Staged graph nodes no longer upsert into the candidate table with a per-row lookup into the live indexes: the live node and span identities are read once (on a separate read-only connection while files parse) and each candidate row is a plain insert. Declaration fell 6.2 → 1.2 s and history materialization 5.6 → 0.8 s.
+  - Role, edge and unresolved rows stay in memory, deduplicated with the first observation kept; only commit `changes` edges are staged for work links. Publication merges them with rows later steps staged and compares them key-ordered with the live rows (read in the background), writing only the delta. Publication fell 2.1 → 0.9 s.
+  - Protocol detection: the RPC plug-in parses only Rust files that spell a tagged variant after `::`, checks the variant before the costly ancestor walk, and binds files in parallel (`protocol::per_file`, output in file order); per-file extraction runs beside declaration, and workspace binding beside link and history writes. Protocols fell 7.1 → 0.5 s on the writer thread. `ProtocolPlugin::bind` now receives `&(dyn Definitions + Sync)`.
+  - Run report answers are verified by up to six concurrent `agent-run answer` calls, with results taken in candidate order. Their verification fell from about 1.8 to 0.7 s.
+  - The embedding probe runs while sources are stamped, and the closing source stamp is taken beside the index once sources are collected. A later source change still leaves the recorded stamp stale, so the next check refreshes again.
+  - Vectors for duplicate embedding inputs are copied only to the rows sent for embedding, and chunk and model pruning use narrow indexes.
+  - `build --json` timings add `embedding_probe`, `protocol_extract`, `protocol_bind`, `graph_rows`, `work_links`, `notes_graph` and `chunk_bindings`. `refresh::finish` takes the index's `ChunkLinks`.
+- First search page (`memory_search`, `search --evidence`): numbered windows go to three refs (one more than the reserved facet seeds when there are more facets) and share at most 2400 bytes. On the 40-question development set the page fell 3419 → 2970 bytes on average with 149 instead of 144 gold lines shown (precision 0.081 → 0.107) and the same 15 questions with gold evidence; search, chain and pack metrics are unchanged.
+- A facet counts as answered when any substantive block on the page covers it, so the footer no longer asks for a `Missing evidence for facet …` search when another seed already shows that facet's symbol.
+- Related lines name a declaration target: ``calls `publish` agent-run@…:240-312``.
+- Agent notes, hooks:
+  - `agent-memory hook search --host claude|codex` reads `PreToolUse`/`PostToolUse` events and, when a grep (the `Grep` tool or a `grep`/`rg` command) targets an indexed repository, prints one line suggesting `memory_search`: at most once per session and workspace, context only, never blocking the tool. Silent outside indexed repositories, without an index, for a `grep` of standard input and without a session id.
+  - Local miss log `agent-memory/hooks/misses.jsonl` in the hook's per-user state directory (`$XDG_STATE_HOME`, default `~/.local/state`), not in the workspace's `.agent-memory`, which hooks running as an agent user cannot write: one record per nudge and per grep that follows a `memory_search`/`memory_show`/`memory_pack` call in the session (`kind`, timestamp, workspace, repository, `indexed`, tool, pattern, paths, preceding memory call). Recorded on `PreToolUse` only, so a host registering both tool events logs one grep once. Redacted, mode 0600 in a mode 0700 directory, bounded to 256 KiB, no network.
+  - Fixed: `hook context` printed the counts lines twice when a session started above the served workspaces (an overview) and then moved into one of them. The overview shown at `SessionStart` now counts as shown; a prompt repeats only a line whose counts changed.
+
+## 0.8.11
+
+- Agent feedback (sampledb), MCP and resident:
+  - Version handshake. Requests carry the client's package version (`client`) and result pages the resident's (`service`); both are optional fields where released peers ignore unknown fields, so 0.8.x clients and residents keep working together. When the versions differ, every MCP reply, errors and note write refusals included, starts with one line such as `agent-memory MCP is outdated (client 0.8.11, service 0.8.12): restart the MCP server or the session` (or `agent-memory service is outdated (…): restart the agent-memory service, then retry` when the resident is the older side). After an error reply, which has no page, the MCP uses the last version it saw or asks once with `status`. An MCP older than 0.8.11 sends no version; the resident starts its note write replies to it with `agent-memory MCP is outdated (client older than 0.8.11, service 0.8.11): …`. The wire compatibility rules are documented on `agent_memory_mcp::VERSION`.
+  - The read-only fallback is never silent: it runs only when no resident listens on the socket (or, for reads, when the resident speaks another socket protocol), and every fallback reply starts with `Read-only fallback: no agent-memory resident listens at <socket>; this reply comes from the local index and note writes are refused. …`. A note write then fails with that line plus `Note writes need the agent-memory resident, and this MCP could not reach it, …` (was `Notes need a running agent-memory resident of version 0.8.0 or newer`).
+- Agent notes:
+  - Decisions link to repository documents: `decided_in` accepts files and spans (`repo@rev:path`, `repo@rev:path:A-B`) besides Run reports and Pool records, so an ADR or report file can be the record of a decision. `see` on every category except howto, `from` on todos and tasks and `source` on facts accept files and spans too. These anchors are fingerprinted and checked on every refresh like code anchors (stale, moved, gone). Tool descriptions and refusals follow the validation table.
+  - Optional `external_id` on any note (`memory_note_add`, `update`, `supersede`): a tracker id such as `AB-225` or `!386`, at most 64 bytes without spaces. A second live note of the workspace with the same id (ASCII case-insensitive) is refused with `note_conflict: external_id: live note-N already has this external_id (<title>); update note-N or supersede it …`; an exact duplicate text adopts the id. `memory_note_list external_id=…` filters exactly; a `memory_search` query that is exactly an id starts with `External id AB-225: note-N task · open · <title> (memory_show note-N)`; list lines and `memory_show` print the id; supersede keeps it unless the replacement names another, a vacuum merge survivor adopts a merged note's id, and update with an empty string clears it.
+  - Undo retries an entry that would collide with a still-live note after the batch's other entries, so undoing a supersede restores the old note even when the replacement kept its text or tracker id.
+- Storage: `notes.sqlite` schema version 3 adds `notes.external_id` and the partial unique index `note_live_external`. Version 1 and 2 stores upgrade in place on the first open by the new binary (a read-only open runs the migration first); existing notes keep their values with no external id. An older binary refuses a version 3 store (`notes store schema is unsupported`), so downgrade only with a backup.
+- `memory_note_add`/`update`/`supersede` descriptions no longer end the link table with a doubled period.
+
+## 0.8.10
+
+- Agent feedback on the note tools (no protocol or schema change):
+  - `memory_note_add`, `memory_note_update` and `memory_note_supersede` descriptions state the limits once (title ≤120 chars, body ≤4000 bytes, labels ≤8, links ≤16) and, per category, the accepted fields and values and the accepted link kinds with their target types. The text is generated from the writer's validation tables (`agent_memory_core::notes::limits_help`, `shape_help`, `target_help`), so it cannot drift from the code. A refused write names what it accepts: an unknown field lists the allowed ones, a choice field lists its values (`decided_by: use one of owner, orchestrator, agent`), a wrong link kind lists the category's kinds, and a malformed target lists the accepted spellings.
+  - An MCP reply that has a next page ends in its own stable last line `Next cursor: <value>` (was `Next cursor <value>`). `memory_note_list`, `memory_pack` and the cursor error say to pass that value as `cursor`. The CLI keeps `Next cursor <value>`.
+  - The full `memory_brief` shows, once, a `Stale:` hint line under the `Review:` line when stale notes are counted: stale means live notes whose anchored code changed since they were written; triage with `memory_note_list(state=stale)`, then re-anchor with `memory_note_update add_links`, or supersede or forget. The one-line counts and the overview are unchanged.
+- Orchestrator feedback:
+  - `hook context` remembers the counts digest per workspace in the session instead of one combined digest: `UserPromptSubmit` prints a workspace's line only when that workspace changed, so moving between an overview and one of its workspaces no longer repeats an unchanged line, and an overview prints only its changed lines plus the `More:` pointer. The session state file is now a JSON object `{"<workspace>":"<digest>"}` (an older plain-digest file reads as unshown once).
+  - `memory_search` with a facet `repo` naming no member repository of the selected workspace prints `<repo> is not indexed in workspace <name>` before the results, once per repo.
+  - `memory_note_update` accepts `append`: the text is added to the body as a new paragraph without rewriting it. `body` and `append` are mutually exclusive, an empty append is refused, and the joined body keeps the 4000-byte limit (`note_too_large`).
+  - A search page whose excerpt did not fit its seed range adds `Nearby lines: memory_show <ref> full=true` to the footer.
+
+## 0.8.9
+
+- Tool descriptions explain the ref format once: `memory_search` describes `repo@commit:path:A-B` (repository, git commit of the indexed snapshot or base branch, path from the repo root, inclusive lines) and says to read refs with `memory_show`/`memory_pack` rather than as file paths; `memory_show` names the part `commit` instead of `rev`. Search output is unchanged.
 
 ## 0.8.8
 

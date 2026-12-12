@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     Author, Category, FieldKind, Limits, NoteError, State, TargetType, category, category_names,
-    normalized, terms,
+    document, normalized, terms,
 };
 use crate::{
     redact::{Redactor, safe_identifier},
@@ -71,6 +71,8 @@ pub struct Draft {
     pub repo: Option<String>,
     /// Model reported by the author, overriding the identity hint.
     pub model: Option<String>,
+    /// Tracker id such as `AB-225` or `!386`; unique among the workspace's live notes.
+    pub external_id: Option<String>,
 }
 
 /// A refinement of an existing note.
@@ -80,6 +82,8 @@ pub struct Change {
     pub title: Option<String>,
     /// New body.
     pub body: Option<String>,
+    /// A paragraph to append to the body, separated by a blank line. Rejected with `body`.
+    pub append: Option<String>,
     /// Replace all labels.
     pub labels: Option<Vec<String>>,
     /// Add labels.
@@ -102,6 +106,10 @@ pub struct Change {
     pub reason: Option<String>,
     /// Optimistic concurrency: the revision the author last read.
     pub expect_revision: Option<i64>,
+    /// Set the tracker id; an empty string clears it.
+    pub external_id: Option<String>,
+    /// Document section slug: `body` replaces that section's text, `append` adds to its end.
+    pub section: Option<String>,
 }
 
 /// One stored link with its anchor fingerprint.
@@ -141,6 +149,32 @@ pub struct LinkRow {
     pub anchor_base: bool,
     /// `fresh`, `moved`, `stale` or `gone`.
     pub status: String,
+    /// Document links: the `mem:` target as written in the body (`mentions`), or the link
+    /// text of a web link (`source`). Store v4; absent in older journal snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl LinkRow {
+    /// A fresh unanchored link.
+    pub fn new(kind: &str, target_type: TargetType, target: String) -> Self {
+        Self {
+            kind: kind.to_owned(),
+            target_type,
+            target,
+            repo: None,
+            rev: None,
+            path: None,
+            first_line: None,
+            last_line: None,
+            symbol_key: None,
+            anchor_digest: None,
+            anchor_excerpt: None,
+            anchor_base: true,
+            status: "fresh".into(),
+            label: None,
+        }
+    }
 }
 
 /// Complete state of one note, as journaled before and after each mutation.
@@ -158,6 +192,9 @@ pub struct Snapshot {
     pub body: String,
     /// Member repository.
     pub repo: Option<String>,
+    /// Tracker id such as `AB-225` (store v3; absent in older journal snapshots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
     /// Claim revision.
     pub revision: i64,
     /// Replacement note.
@@ -286,7 +323,79 @@ struct Prepared {
     fields: Map<String, Value>,
     state: State,
     repo: Option<String>,
+    external_id: Option<String>,
     redacted: usize,
+}
+
+/// Longest accepted tracker id in bytes.
+pub const EXTERNAL_ID_MAX_BYTES: usize = 64;
+
+/// Validate a tracker id: 1-64 bytes without whitespace or control characters that holds no
+/// credential. Blank input means no id.
+pub(crate) fn clean_external_id(ctx: &Context<'_>, text: &str) -> Result<Option<String>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    if !valid_external_id(text) || !safe_identifier(ctx.redactor, text) {
+        return Err(NoteError::invalid(
+            "external_id",
+            format!(
+                "a tracker id such as AB-225 or !386: 1-{EXTERNAL_ID_MAX_BYTES} bytes without spaces"
+            ),
+        )
+        .into());
+    }
+    Ok(Some(text.to_owned()))
+}
+
+/// Whether text has the shape of a tracker id (no credential check).
+pub fn valid_external_id(text: &str) -> bool {
+    !text.is_empty()
+        && text.len() <= EXTERNAL_ID_MAX_BYTES
+        && !text.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+}
+
+/// The live note of the workspace holding a tracker id (ASCII case-insensitive), other than
+/// `except`.
+pub(crate) fn external_owner(
+    tx: &Connection,
+    workspace: &str,
+    external_id: &str,
+    except: Option<i64>,
+) -> Result<Option<(i64, String)>> {
+    Ok(tx
+        .query_row(
+            "SELECT id,title FROM notes WHERE workspace=?1 AND external_id=?2 COLLATE NOCASE
+               AND state IN ('active','unverified') AND id<>?3 ORDER BY id LIMIT 1",
+            params![workspace, external_id, except.unwrap_or(0)],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
+/// Refuse a second live note with the same tracker id, naming the note that holds it.
+pub(crate) fn check_external(
+    tx: &Connection,
+    ctx: &Context<'_>,
+    external_id: Option<&str>,
+    except: Option<i64>,
+) -> Result<()> {
+    let Some(external_id) = external_id else {
+        return Ok(());
+    };
+    if let Some((id, title)) = external_owner(tx, ctx.workspace, external_id, except)? {
+        return Err(NoteError::new(
+            "note_conflict",
+            Some("external_id"),
+            format!(
+                "live note-{id} already has this external_id ({}); update note-{id} or supersede it instead of adding another note",
+                crate::chunk::prefix(&title, 80)
+            ),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 pub(crate) fn redact(ctx: &Context<'_>, text: &str, count: &mut usize) -> String {
@@ -317,20 +426,26 @@ pub(crate) fn clean_title(ctx: &Context<'_>, title: &str, count: &mut usize) -> 
     Ok(title)
 }
 
-pub(crate) fn clean_body(ctx: &Context<'_>, body: &str, count: &mut usize) -> Result<String> {
+pub(crate) fn clean_body(
+    ctx: &Context<'_>,
+    category: &str,
+    body: &str,
+    count: &mut usize,
+) -> Result<String> {
     let body = redact(ctx, body.trim(), count);
     if body.is_empty() {
         return Err(NoteError::invalid("body", "must not be empty").into());
     }
-    if body.len() > ctx.limits.body_max_bytes {
-        return Err(NoteError::too_large(
-            "body",
+    let max = ctx.limits.body_max_for(category);
+    if body.len() > max {
+        let reason = if category == document::CATEGORY {
+            format!("at most {max} bytes per document; split it into linked documents")
+        } else {
             format!(
-                "at most {} bytes; notes are atomic, longer material belongs in docs",
-                ctx.limits.body_max_bytes
-            ),
-        )
-        .into());
+                "at most {max} bytes; notes are atomic, longer material belongs in a document (category document)"
+            )
+        };
+        return Err(NoteError::too_large("body", reason).into());
     }
     let secret = body.matches(PLACEHOLDER).count() * PLACEHOLDER.len();
     if secret * 2 > body.len() {
@@ -421,6 +536,13 @@ pub(crate) fn clean_fields(
                     )
                     .into());
                 }
+                if let Some(max) = spec.max_chars
+                    && text.chars().count() > max
+                {
+                    return Err(
+                        NoteError::too_large(&key, format!("at most {max} characters")).into(),
+                    );
+                }
                 Value::String(text)
             }
             FieldKind::Choice(values) => {
@@ -437,7 +559,12 @@ pub(crate) fn clean_fields(
                 let id = value
                     .as_i64()
                     .or_else(|| value.as_str().and_then(super::parse_ref))
-                    .ok_or_else(|| NoteError::invalid(&key, "expected note-N"))?;
+                    .ok_or_else(|| {
+                        NoteError::invalid(
+                            &key,
+                            format!("expected note-N of an existing {wanted} note"),
+                        )
+                    })?;
                 let found: Option<String> = tx
                     .query_row("SELECT category FROM notes WHERE id=?", [id], |row| {
                         row.get(0)
@@ -486,6 +613,21 @@ pub(crate) fn clean_fields(
             }
         }
     }
+    if let Some(spec) = category
+        .fields
+        .iter()
+        .find(|spec| spec.required && !fields.contains_key(spec.name))
+    {
+        let reason = match spec.kind {
+            FieldKind::Choice(values) => format!(
+                "required for {}: one of {}",
+                category.name,
+                values.join(", ")
+            ),
+            _ => format!("required for {}", category.name),
+        };
+        return Err(NoteError::invalid(&format!("fields.{}", spec.name), reason).into());
+    }
     Ok(fields)
 }
 
@@ -520,35 +662,53 @@ fn resolve_link(
     let kind = input.kind.trim();
     let Some(allowed) = category.link(kind) else {
         let kinds: Vec<_> = category.links.iter().map(|(k, _)| *k).collect();
+        let derived = if category.name == document::CATEGORY && document::derived(kind) {
+            "; mentions and source links come from mem: and http(s) links in the body"
+        } else {
+            ""
+        };
         return Err(NoteError::invalid(
             "links",
             format!(
-                "link kind is not allowed for {}; allowed: {}",
+                "link kind is not allowed for {}; allowed: {}{derived}",
                 category.name,
                 kinds.join(", ")
             ),
         )
         .into());
     };
-    let target = crate::reference::normalize_copy(input.target.trim()).into_owned();
-    if target.is_empty() || target.len() > 1024 || !safe_identifier(ctx.redactor, &target) {
-        return Err(NoteError::invalid("links", "invalid link target").into());
+    let mut row = resolve_target(ctx, tx, &input.target)?;
+    row.kind = kind.to_owned();
+    if !allowed.contains(&row.target_type) {
+        let names: Vec<_> = allowed.iter().map(|t| t.as_str()).collect();
+        return Err(NoteError::invalid(
+            "links",
+            format!(
+                "{} links accept {} targets, not {}",
+                row.kind,
+                names.join("/"),
+                row.target_type.as_str()
+            ),
+        )
+        .into());
     }
-    let mut row = LinkRow {
-        kind: kind.to_owned(),
-        target_type: TargetType::Note,
-        target: target.clone(),
-        repo: None,
-        rev: None,
-        path: None,
-        first_line: None,
-        last_line: None,
-        symbol_key: None,
-        anchor_digest: None,
-        anchor_excerpt: None,
-        anchor_base: true,
-        status: "fresh".into(),
-    };
+    Ok(row)
+}
+
+/// Resolve a memory ref against the notes store and the served snapshot, capturing the
+/// anchor fingerprint of code, file and symbol targets. The returned row has no kind.
+pub(crate) fn resolve_target(ctx: &Context<'_>, tx: &Connection, target: &str) -> Result<LinkRow> {
+    let kind = "";
+    let target = crate::reference::normalize_copy(target.trim()).into_owned();
+    const TARGETS: &str = "repo@rev:path:A-B, repo@rev:path, symbol:<key>, repo@<sha>, repo:<glob>, ag-…, pool-… or note-N";
+    if target.is_empty() || target.len() > 1024 || !safe_identifier(ctx.redactor, &target) {
+        return Err(NoteError::invalid(
+            "links",
+            format!("a link target is 1-1024 bytes and holds no credential; use {TARGETS}"),
+        )
+        .into());
+    }
+    let mut row = LinkRow::new(kind, TargetType::Note, target.clone());
     let index = || {
         ctx.index.ok_or_else(|| {
             NoteError::unresolved("the workspace index is not built yet; links cannot resolve")
@@ -674,7 +834,11 @@ fn resolve_link(
             let (repo, sha) = target.split_once('@').unwrap_or_default();
             let sha = sha.split_once('#').map_or(sha, |(sha, _)| sha);
             if !valid_repo(repo) || !valid_oid(sha, 7) {
-                return Err(NoteError::invalid("links", "unrecognized link target").into());
+                return Err(NoteError::invalid(
+                    "links",
+                    format!("unrecognized commit target; a commit link is repo@<sha>; other targets: {TARGETS}"),
+                )
+                .into());
             }
             row.target_type = TargetType::Commit;
             let lower = format!("{repo}@{}", sha.to_ascii_lowercase());
@@ -706,20 +870,7 @@ fn resolve_link(
     } else {
         return Err(NoteError::invalid(
             "links",
-            "unrecognized link target; use repo@rev:path:A-B, repo@rev:path, symbol:<key>, repo@<sha>, repo:<glob>, ag-…, pool-… or note-N",
-        )
-        .into());
-    }
-    if !allowed.contains(&row.target_type) {
-        let names: Vec<_> = allowed.iter().map(|t| t.as_str()).collect();
-        return Err(NoteError::invalid(
-            "links",
-            format!(
-                "{} links accept {} targets, not {}",
-                row.kind,
-                names.join("/"),
-                row.target_type.as_str()
-            ),
+            format!("unrecognized link target; use {TARGETS}"),
         )
         .into());
     }
@@ -789,7 +940,7 @@ fn prepare(ctx: &Context<'_>, tx: &Connection, draft: &Draft) -> Result<Prepared
     let category = lookup_category(&draft.category)?;
     let mut redacted = 0;
     let title = clean_title(ctx, &draft.title, &mut redacted)?;
-    let body = clean_body(ctx, &draft.body, &mut redacted)?;
+    let body = clean_body(ctx, category.name, &draft.body, &mut redacted)?;
     let labels = clean_labels(ctx, &draft.labels)?;
     let fields = clean_fields(
         ctx,
@@ -800,8 +951,15 @@ fn prepare(ctx: &Context<'_>, tx: &Connection, draft: &Draft) -> Result<Prepared
         None,
         &mut redacted,
     )?;
-    let links = resolve_links(ctx, tx, category, &draft.links)?;
+    let mut links = resolve_links(ctx, tx, category, &draft.links)?;
+    if category.name == document::CATEGORY {
+        links.extend(document::derive_links(ctx, tx, None, &body, &[])?);
+    }
     let state = parse_state(draft.state.as_deref(), State::Active)?;
+    let external_id = match draft.external_id.as_deref() {
+        Some(text) => clean_external_id(ctx, text)?,
+        None => None,
+    };
     let repo = match draft
         .repo
         .as_deref()
@@ -828,6 +986,7 @@ fn prepare(ctx: &Context<'_>, tx: &Connection, draft: &Draft) -> Result<Prepared
         fields,
         state,
         repo,
+        external_id,
         redacted,
     })
 }
@@ -908,7 +1067,8 @@ pub fn snapshot(conn: &Connection, id: i64) -> Result<Option<Snapshot>> {
         .query_row(
             "SELECT category,state,title,body,repo,revision,superseded_by,created_at,updated_at,
                 author_kind,author_id,author_launch,author_model,author_uid,author_verified,client,
-                workspace,confirmed_at,confirmed_by,stale_since,stale_reason,unverified_reason
+                workspace,confirmed_at,confirmed_by,stale_since,stale_reason,unverified_reason,
+                external_id
              FROM notes WHERE id=?",
             [id],
             |r| {
@@ -919,6 +1079,7 @@ pub fn snapshot(conn: &Connection, id: i64) -> Result<Option<Snapshot>> {
                     title: r.get(2)?,
                     body: r.get(3)?,
                     repo: r.get(4)?,
+                    external_id: r.get(22)?,
                     revision: r.get(5)?,
                     superseded_by: r.get(6)?,
                     created_at: r.get(7)?,
@@ -1004,7 +1165,7 @@ pub(crate) fn read_fields(
 pub(crate) fn read_links(conn: &Connection, id: i64) -> Result<Vec<LinkRow>> {
     let mut stmt = conn.prepare_cached(
         "SELECT kind,target_type,target,repo,rev,path,first_line,last_line,symbol_key,
-            lower(hex(anchor_digest)),anchor_excerpt,anchor_base,status
+            lower(hex(anchor_digest)),anchor_excerpt,anchor_base,status,label
          FROM note_links WHERE note_id=? ORDER BY id",
     )?;
     let rows = stmt
@@ -1023,6 +1184,7 @@ pub(crate) fn read_links(conn: &Connection, id: i64) -> Result<Vec<LinkRow>> {
                 anchor_excerpt: r.get(10)?,
                 anchor_base: r.get(11)?,
                 status: r.get(12)?,
+                label: r.get(13)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -1038,6 +1200,7 @@ fn extra_text(snap: &Snapshot) -> String {
         .iter()
         .filter(|f| f.searchable)
         .filter_map(|f| snap.fields.get(f.name).and_then(Value::as_str))
+        .chain(snap.external_id.as_deref())
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -1098,8 +1261,8 @@ pub(crate) fn write_parts(tx: &Connection, snap: &Snapshot) -> Result<()> {
     for link in &snap.links {
         tx.execute(
             "INSERT INTO note_links(note_id,kind,target_type,target,repo,rev,path,first_line,last_line,
-                symbol_key,anchor_digest,anchor_excerpt,anchor_base,status)
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                symbol_key,anchor_digest,anchor_excerpt,anchor_base,status,label)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             params![
                 id,
                 link.kind,
@@ -1114,7 +1277,8 @@ pub(crate) fn write_parts(tx: &Connection, snap: &Snapshot) -> Result<()> {
                 link.anchor_digest.as_deref().and_then(hex_bytes),
                 link.anchor_excerpt,
                 link.anchor_base,
-                link.status
+                link.status,
+                link.label
             ],
         )?;
         if snap.category == "convention"
@@ -1147,50 +1311,9 @@ fn insert(tx: &Connection, snap: &mut Snapshot) -> Result<i64> {
     let id: i64 = tx.query_row(
         "INSERT INTO notes(category,state,title,body,repo,revision,superseded_by,text_digest,created_at,
             updated_at,author_kind,author_id,author_launch,author_model,author_uid,author_verified,client,
-            workspace,confirmed_at,confirmed_by,stale_since,stale_reason,unverified_reason,seq)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
-        params![
-            snap.category,
-            snap.state,
-            snap.title,
-            snap.body,
-            snap.repo,
-            snap.revision,
-            snap.superseded_by,
-            text_digest(&snap.category, &snap.title, &snap.body),
-            snap.created_at,
-            snap.updated_at,
-            snap.author.kind,
-            snap.author.id,
-            snap.author.launch,
-            snap.author.model,
-            snap.author.uid,
-            snap.author.verified,
-            snap.author.client,
-            snap.workspace,
-            snap.confirmed_at,
-            snap.confirmed_by,
-            snap.stale_since,
-            snap.stale_reason,
-            snap.unverified_reason,
-            seq
-        ],
-        |r| r.get(0),
-    )?;
-    snap.id = id;
-    write_parts(tx, snap)?;
-    revision(tx, snap, &snap.author.kind)?;
-    Ok(id)
-}
-
-/// Replace the stored state of an existing note with a snapshot.
-pub(crate) fn store(tx: &Connection, snap: &Snapshot) -> Result<()> {
-    let seq = next_seq(tx)?;
-    tx.execute(
-        "UPDATE notes SET category=?,state=?,title=?,body=?,repo=?,revision=?,superseded_by=?,text_digest=?,
-            created_at=?,updated_at=?,author_kind=?,author_id=?,author_launch=?,author_model=?,author_uid=?,
-            author_verified=?,client=?,workspace=?,confirmed_at=?,confirmed_by=?,stale_since=?,stale_reason=?,
-            unverified_reason=?,seq=? WHERE id=?",
+            workspace,confirmed_at,confirmed_by,stale_since,stale_reason,unverified_reason,seq,
+            external_id)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
         params![
             snap.category,
             snap.state,
@@ -1216,6 +1339,50 @@ pub(crate) fn store(tx: &Connection, snap: &Snapshot) -> Result<()> {
             snap.stale_reason,
             snap.unverified_reason,
             seq,
+            snap.external_id
+        ],
+        |r| r.get(0),
+    )?;
+    snap.id = id;
+    write_parts(tx, snap)?;
+    revision(tx, snap, &snap.author.kind)?;
+    Ok(id)
+}
+
+/// Replace the stored state of an existing note with a snapshot.
+pub(crate) fn store(tx: &Connection, snap: &Snapshot) -> Result<()> {
+    let seq = next_seq(tx)?;
+    tx.execute(
+        "UPDATE notes SET category=?,state=?,title=?,body=?,repo=?,revision=?,superseded_by=?,text_digest=?,
+            created_at=?,updated_at=?,author_kind=?,author_id=?,author_launch=?,author_model=?,author_uid=?,
+            author_verified=?,client=?,workspace=?,confirmed_at=?,confirmed_by=?,stale_since=?,stale_reason=?,
+            unverified_reason=?,seq=?,external_id=? WHERE id=?",
+        params![
+            snap.category,
+            snap.state,
+            snap.title,
+            snap.body,
+            snap.repo,
+            snap.revision,
+            snap.superseded_by,
+            text_digest(&snap.category, &snap.title, &snap.body),
+            snap.created_at,
+            snap.updated_at,
+            snap.author.kind,
+            snap.author.id,
+            snap.author.launch,
+            snap.author.model,
+            snap.author.uid,
+            snap.author.verified,
+            snap.author.client,
+            snap.workspace,
+            snap.confirmed_at,
+            snap.confirmed_by,
+            snap.stale_since,
+            snap.stale_reason,
+            snap.unverified_reason,
+            seq,
+            snap.external_id,
             snap.id
         ],
     )?;
@@ -1424,6 +1591,20 @@ fn merge_duplicate(
 ) -> Result<Outcome> {
     let before = snapshot(tx, existing)?.context("duplicate note vanished")?;
     let mut after = before.clone();
+    match (&before.external_id, prepared.external_id) {
+        (None, Some(external_id)) => after.external_id = Some(external_id),
+        (Some(known), Some(external_id)) if !known.eq_ignore_ascii_case(&external_id) => {
+            return Err(NoteError::new(
+                "note_conflict",
+                Some("external_id"),
+                format!(
+                    "note-{existing} already records this text under another external_id; update note-{existing} instead"
+                ),
+            )
+            .into());
+        }
+        _ => {}
+    }
     for label in prepared.labels {
         if !after.labels.contains(&label) {
             after.labels.push(label);
@@ -1431,6 +1612,10 @@ fn merge_duplicate(
     }
     after.labels.sort();
     for link in prepared.links {
+        // The same body already holds the same document links.
+        if after.category == document::CATEGORY && document::derived(&link.kind) {
+            continue;
+        }
         if !after
             .links
             .iter()
@@ -1439,7 +1624,12 @@ fn merge_duplicate(
             after.links.push(link);
         }
     }
-    if after.labels.len() > ctx.limits.max_labels || after.links.len() > ctx.limits.max_links {
+    let explicit = after
+        .links
+        .iter()
+        .filter(|link| !(after.category == document::CATEGORY && document::derived(&link.kind)))
+        .count();
+    if after.labels.len() > ctx.limits.max_labels || explicit > ctx.limits.max_links {
         return Err(NoteError::too_large(
             "labels",
             "merging into the duplicate would exceed the label or link limit",
@@ -1484,6 +1674,7 @@ fn new_snapshot(
         title: prepared.title.clone(),
         body: prepared.body.clone(),
         repo: prepared.repo.clone(),
+        external_id: prepared.external_id.clone(),
         revision: 1,
         superseded_by: None,
         created_at: ctx.now,
@@ -1509,9 +1700,9 @@ pub fn add(
     draft: &Draft,
 ) -> Result<Outcome> {
     let prepared = prepare(ctx, tx, draft)?;
-    if let Some(existing) =
-        duplicate_of(tx, prepared.category.name, &prepared.title, &prepared.body)?
-    {
+    let duplicate = duplicate_of(tx, prepared.category.name, &prepared.title, &prepared.body)?;
+    check_external(tx, ctx, prepared.external_id.as_deref(), duplicate)?;
+    if let Some(existing) = duplicate {
         check_quota(tx, ctx, author, false, &mut Vec::new())?;
         return merge_duplicate(tx, ctx, author, existing, prepared);
     }
@@ -1584,11 +1775,67 @@ pub(crate) fn update_as(
         None => lookup_category(&before.category)?,
     };
     let moved = category.name != before.category;
+    if moved && (category.name == document::CATEGORY || before.category == document::CATEGORY) {
+        return Err(NoteError::invalid(
+            "category",
+            "a note cannot become a document or stop being one; use memory_note_supersede with the new category",
+        )
+        .into());
+    }
     if let Some(title) = &change.title {
         after.title = clean_title(ctx, title, &mut redacted)?;
     }
-    if let Some(body) = &change.body {
-        after.body = clean_body(ctx, body, &mut redacted)?;
+    let section = change
+        .section
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(section) = section {
+        if before.category != document::CATEGORY {
+            return Err(NoteError::invalid(
+                "section",
+                format!(
+                    "note-{id} is a {}; only documents have sections",
+                    before.category
+                ),
+            )
+            .into());
+        }
+        let edited = document::edit_section(
+            &before.body,
+            section,
+            change.body.as_deref(),
+            change.append.as_deref(),
+        )?;
+        after.body = clean_body(ctx, category.name, &edited, &mut redacted)?;
+    }
+    match (&change.body, &change.append) {
+        _ if section.is_some() => {}
+        (Some(_), Some(_)) => {
+            return Err(NoteError::invalid(
+                "append",
+                "use either body or append, not both: append keeps the existing paragraphs",
+            )
+            .into());
+        }
+        (Some(body), None) => after.body = clean_body(ctx, category.name, body, &mut redacted)?,
+        (None, Some(append)) => {
+            let append = append.trim();
+            if append.is_empty() {
+                return Err(NoteError::invalid(
+                    "append",
+                    "must not be empty; pass the paragraph to add",
+                )
+                .into());
+            }
+            let body = if after.body.trim().is_empty() {
+                append.to_owned()
+            } else {
+                format!("{}\n\n{append}", after.body.trim_end())
+            };
+            after.body = clean_body(ctx, category.name, &body, &mut redacted)?;
+        }
+        (None, None) => {}
     }
     let reworded = after.title != before.title || after.body != before.body;
     if reworded
@@ -1622,9 +1869,14 @@ pub(crate) fn update_as(
         .unwrap_or_else(|| before.labels.clone());
     labels.extend(change.add_labels.iter().cloned());
     after.labels = clean_labels(ctx, &labels)?;
+    // Document `mentions` and `source` links follow the body; the others are the author's.
+    let (derived, explicit): (Vec<LinkRow>, Vec<LinkRow>) =
+        before.links.iter().cloned().partition(|link| {
+            before.category == document::CATEGORY && document::derived(&link.kind)
+        });
     let mut links = match &change.links {
         Some(links) => resolve_links(ctx, tx, category, links)?,
-        None => before.links.clone(),
+        None => explicit,
     };
     let removed: Vec<String> = change
         .remove_links
@@ -1647,8 +1899,10 @@ pub(crate) fn update_as(
                 return Err(NoteError::invalid(
                     "links",
                     format!(
-                        "{} links are not allowed for {}; replace links when changing the category",
-                        link.kind, category.name
+                        "{} links are not allowed for {}; allowed kinds: {} (replace links when changing the category)",
+                        link.kind,
+                        category.name,
+                        category.links.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(", ")
                     ),
                 )
                 .into());
@@ -1662,7 +1916,26 @@ pub(crate) fn update_as(
         )
         .into());
     }
+    if category.name == document::CATEGORY {
+        if after.body == before.body {
+            links.extend(derived);
+        } else {
+            links.extend(document::derive_links(
+                ctx,
+                tx,
+                Some(id),
+                &after.body,
+                &derived,
+            )?);
+        }
+    }
     after.links = links;
+    if let Some(text) = change.external_id.as_deref() {
+        after.external_id = clean_external_id(ctx, text)?;
+        if after.external_id != before.external_id {
+            check_external(tx, ctx, after.external_id.as_deref(), Some(id))?;
+        }
+    }
     super::stale::after_edit(&before, &mut after, ctx.limits, ctx.now);
     let state = parse_state(change.state.as_deref(), before.state())?;
     after.state = state.as_str().to_owned();
@@ -1723,7 +1996,7 @@ pub fn supersede(
     if draft.category.trim().is_empty() {
         draft.category = before.category.clone();
     }
-    let prepared = prepare(ctx, tx, &draft)?;
+    let mut prepared = prepare(ctx, tx, &draft)?;
     if let Some(other) = duplicate_of(tx, prepared.category.name, &prepared.title, &prepared.body)?
         && other != id
     {
@@ -1732,6 +2005,11 @@ pub fn supersede(
         ))
         .into());
     }
+    // The replacement keeps the tracker id unless it names its own.
+    if draft.external_id.is_none() {
+        prepared.external_id.clone_from(&before.external_id);
+    }
+    check_external(tx, ctx, prepared.external_id.as_deref(), Some(id))?;
     let mut warnings = Vec::new();
     let quota = check_quota(tx, ctx, author, true, &mut warnings)?;
     let batch = batch_for(tx, ctx, author)?;
@@ -1741,6 +2019,10 @@ pub fn supersede(
     let mut old = before.clone();
     old.state = State::Superseded.as_str().to_owned();
     old.updated_at = ctx.now;
+    if old.category == document::CATEGORY {
+        old.fields
+            .insert("status".into(), Value::String("superseded".into()));
+    }
     store(tx, &old)?;
     let mut snap = new_snapshot(ctx, author, &prepared, draft.model.as_deref());
     let new_id = insert(tx, &mut snap)?;
@@ -1877,71 +2159,87 @@ pub fn undo(
         batch: batch.clone(),
         ..UndoReport::default()
     };
-    for (entry, note, _op, before, after) in entries {
-        let current = snapshot(tx, note)?;
-        let expected: Option<Snapshot> = after.as_deref().map(serde_json::from_str).transpose()?;
-        // Anchor positions and the stale flag belong to refreshes, not to the entry.
-        let unchanged = match (&current, &expected) {
-            (Some(current), Some(expected)) => {
-                super::stale::untracked(current) == super::stale::untracked(expected)
-            }
-            _ => false,
+    // An entry whose restored state would collide with a still-live note (same text or
+    // tracker id) is retried once after the others, so undoing a supersede brings the old
+    // note back after its replacement left the live set.
+    let mut deferred = Vec::new();
+    for (pass, list) in [entries, Vec::new()].into_iter().enumerate() {
+        let list = if pass == 0 {
+            list
+        } else {
+            std::mem::take(&mut deferred)
         };
-        if !unchanged {
-            let later: Option<(String, i64)> = tx
-                .query_row(
-                    "SELECT op,at FROM note_journal WHERE note_id=? AND id>? ORDER BY id DESC LIMIT 1",
-                    params![note, entry],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+        for (entry, note, op, before, after) in list {
+            let current = snapshot(tx, note)?;
+            let expected: Option<Snapshot> =
+                after.as_deref().map(serde_json::from_str).transpose()?;
+            // Anchor positions and the stale flag belong to refreshes, not to the entry.
+            let unchanged = match (&current, &expected) {
+                (Some(current), Some(expected)) => {
+                    super::stale::untracked(current) == super::stale::untracked(expected)
+                }
+                _ => false,
+            };
+            if !unchanged {
+                let later: Option<(String, i64)> = tx
+                    .query_row(
+                        "SELECT op,at FROM note_journal WHERE note_id=? AND id>? ORDER BY id DESC LIMIT 1",
+                        params![note, entry],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                report.conflicts.push(match later {
+                    Some((op, at)) => format!(
+                        "note-{note}: changed after this entry by {op} at {}",
+                        super::date(at)
+                    ),
+                    None => format!("note-{note}: current state differs from the journal"),
+                });
+                continue;
+            }
+            let Some(current) = current else { continue };
+            let restored = match before.as_deref() {
+                Some(json) => serde_json::from_str::<Snapshot>(json)?,
+                None => {
+                    let mut gone = current.clone();
+                    gone.state = State::Forgotten.as_str().to_owned();
+                    gone.updated_at = now;
+                    gone
+                }
+            };
+            tx.execute_batch("SAVEPOINT undo_entry")?;
+            let applied = store(tx, &restored).and_then(|()| {
+                journal(
+                    tx,
+                    (&batch, now),
+                    "undo",
+                    note,
+                    Some(&format!("undo {label}")),
+                    Some(&current),
+                    Some(&restored),
                 )
-                .optional()?;
-            report.conflicts.push(match later {
-                Some((op, at)) => format!(
-                    "note-{note}: changed after this entry by {op} at {}",
-                    super::date(at)
-                ),
-                None => format!("note-{note}: current state differs from the journal"),
             });
-            continue;
-        }
-        let Some(current) = current else { continue };
-        let restored = match before.as_deref() {
-            Some(json) => serde_json::from_str::<Snapshot>(json)?,
-            None => {
-                let mut gone = current.clone();
-                gone.state = State::Forgotten.as_str().to_owned();
-                gone.updated_at = now;
-                gone
+            match applied {
+                Ok(()) => {
+                    tx.execute_batch("RELEASE undo_entry")?;
+                    report.restored.push(note);
+                }
+                Err(error)
+                    if error.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
+                        e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+                    }) =>
+                {
+                    tx.execute_batch("ROLLBACK TO undo_entry; RELEASE undo_entry")?;
+                    if pass == 0 {
+                        deferred.push((entry, note, op, before, after));
+                    } else {
+                        report.conflicts.push(format!(
+                            "note-{note}: restoring it would duplicate a live note"
+                        ));
+                    }
+                }
+                Err(error) => return Err(error),
             }
-        };
-        tx.execute_batch("SAVEPOINT undo_entry")?;
-        let applied = store(tx, &restored).and_then(|()| {
-            journal(
-                tx,
-                (&batch, now),
-                "undo",
-                note,
-                Some(&format!("undo {label}")),
-                Some(&current),
-                Some(&restored),
-            )
-        });
-        match applied {
-            Ok(()) => {
-                tx.execute_batch("RELEASE undo_entry")?;
-                report.restored.push(note);
-            }
-            Err(error)
-                if error.downcast_ref::<rusqlite::Error>().is_some_and(|e| {
-                    e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
-                }) =>
-            {
-                tx.execute_batch("ROLLBACK TO undo_entry; RELEASE undo_entry")?;
-                report.conflicts.push(format!(
-                    "note-{note}: restoring it would duplicate a live note"
-                ));
-            }
-            Err(error) => return Err(error),
         }
     }
     tx.execute(

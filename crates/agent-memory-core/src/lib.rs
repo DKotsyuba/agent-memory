@@ -3,6 +3,7 @@
 pub mod archive;
 pub mod chunk;
 pub mod classify;
+pub mod duplicates;
 pub mod embedding;
 pub mod graph;
 pub mod language;
@@ -14,6 +15,7 @@ pub mod redact;
 pub mod reference;
 pub mod refresh;
 pub mod search;
+pub mod semantic;
 pub mod source;
 pub mod store;
 pub mod work;

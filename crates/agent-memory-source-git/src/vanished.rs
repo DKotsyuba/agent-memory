@@ -83,6 +83,7 @@ fn collect(repos: &[Repo]) -> Result<(String, agent_memory_core::source::SourceB
         commit_days: 30,
         index: None,
         languages: &[],
+        branches: &crate::Discovery::default(),
     };
     let stamp = source.stamp()?.unwrap_or_default();
     Ok((stamp, source.collect(&Redactor::with_key(None)?)?))

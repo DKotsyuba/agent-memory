@@ -132,6 +132,7 @@ fn anchor(
         anchor_excerpt: None,
         anchor_base: true,
         status: "fresh".into(),
+        label: None,
     }
 }
 
@@ -150,6 +151,7 @@ fn link(kind: &str, target_type: TargetType, target: &str, path: Option<&str>) -
         anchor_excerpt: None,
         anchor_base: true,
         status: "fresh".into(),
+        label: None,
     }
 }
 
@@ -167,6 +169,7 @@ fn note(category: &str, links: Vec<LinkRow>) -> Projection {
         body: "b\n".into(),
         repo: None,
         verified_at: None,
+        parts: Vec::new(),
     }
 }
 
@@ -361,11 +364,20 @@ fn worktree_anchors_follow_promote_and_go() -> Result<()> {
     assert_eq!(reason, None);
     assert!(row.anchor_base);
     assert_eq!(row.rev.as_deref(), Some(NEW));
-    // 6c. The worktree left the config and the text is not in the base.
+    // 6c. The branch was merged into another active branch and left the index: the anchor
+    // follows its text into that branch's overlay.
     index.conn.execute(
         "DELETE FROM source_files WHERE rev=? AND path='src/new.rs'",
         [NEW],
     )?;
+    let integration = "ffffffffffffffffffffffffffffffffffffffff";
+    index.file(integration, "src/new.rs", "fn beta() {\n    two();\n}\n")?;
+    let merged = revisions(Some(NEW), &[(integration, "integration")], previous()?);
+    let (row, reason) = one(&index, &merged, code.clone())?;
+    assert_eq!(reason, None);
+    assert!(!row.anchor_base);
+    assert_eq!(row.rev.as_deref(), Some(integration));
+    // 6d. The branch left the index and the text is neither in the base nor in a branch.
     let gone = revisions(Some(NEW), &[], previous()?);
     let (row, reason) = one(&index, &gone, code)?;
     assert_eq!(
@@ -706,5 +718,149 @@ fn write_back_skips_notes_edited_after_the_check() -> Result<()> {
     assert_eq!(summary.skipped, 1);
     let snap = store.snapshot(id)?;
     assert_eq!((snap.state(), snap.stale_reason), (State::Active, None));
+    Ok(())
+}
+
+/// A decision links to its ADR file (`decided_in`) and a span of a report (`see`); both are
+/// anchored like code and flagged when the file changes.
+#[test]
+fn decision_file_links_are_anchored_and_go_stale() -> Result<()> {
+    let index = Index::new()?;
+    index.publish(OLD, json!({}))?;
+    index.file(
+        OLD,
+        "docs/adr/0001-format.md",
+        "# ADR 1\nUse CSV.\nBecause tools read it.\n",
+    )?;
+    index.file(
+        OLD,
+        "reports/review.md",
+        "Intro\nFinding: CSV wins.\nOutro\n",
+    )?;
+    let mut store = Store::new()?;
+    let mut draft = Draft {
+        category: "decision".into(),
+        title: "Export as CSV".into(),
+        body: "The export format is CSV.".into(),
+        ..Draft::default()
+    };
+    draft.links = vec![
+        LinkInput {
+            kind: "decided_in".into(),
+            target: format!("repo@{OLD}:docs/adr/0001-format.md"),
+        },
+        LinkInput {
+            kind: "see".into(),
+            target: format!("repo@{OLD}:reports/review.md:2-2"),
+        },
+    ];
+    let id = store.add(&index, &draft)?;
+    let snap = store.snapshot(id)?;
+    let kinds: Vec<_> = snap
+        .links
+        .iter()
+        .map(|link| (link.kind.as_str(), link.target_type, link.status.as_str()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            ("decided_in", TargetType::File, "fresh"),
+            ("see", TargetType::Code, "fresh")
+        ]
+    );
+    assert!(snap.links.iter().all(|link| link.anchor_digest.is_some()));
+
+    // The ADR changes: the decision is flagged by the next refresh.
+    index.file(
+        NEW,
+        "docs/adr/0001-format.md",
+        "# ADR 1\nUse Parquet.\nBecause tools read it.\n",
+    )?;
+    index.file(
+        NEW,
+        "reports/review.md",
+        "Intro\nFinding: CSV wins.\nOutro\n",
+    )?;
+    let summary = store.refresh(&index, id, NEW, NOW + 1000)?;
+    assert_eq!(summary.flagged, 1, "{summary:?}");
+    let snap = store.snapshot(id)?;
+    assert!(snap.stale_reason.is_some());
+    assert_eq!(snap.links[0].status, "stale");
+    assert_eq!(snap.links[1].status, "fresh");
+    Ok(())
+}
+
+/// A document's `mem:` code link is anchored and checked like a note link: it goes stale
+/// when the code changes, an edit elsewhere in the body keeps it as written (stale), and
+/// rewriting the link to the current ref clears the flag.
+#[test]
+fn document_code_mentions_go_stale() -> Result<()> {
+    let index = Index::new()?;
+    index.publish(OLD, json!({}))?;
+    index.file(OLD, "src/lib.rs", SOURCE)?;
+    let mut store = Store::new()?;
+    let link = format!("repo@{OLD}:src/lib.rs:4-6");
+    let draft = Draft {
+        category: "document".into(),
+        title: "Beta analysis".into(),
+        body: format!("# Beta\n\n[beta](mem:{link}) calls two.\n\n# Notes\n\nNone yet.\n"),
+        fields: json!({"doc_kind": "analysis", "summary": "Why beta calls two."})
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
+        ..Draft::default()
+    };
+    let id = store.add(&index, &draft)?;
+    let added = store.snapshot(id)?;
+    assert_eq!(added.links.len(), 1);
+    assert_eq!(
+        (added.links[0].kind.as_str(), added.links[0].target_type),
+        ("mentions", TargetType::Code)
+    );
+    assert!(added.links[0].anchor_digest.is_some());
+
+    index.file(NEW, "src/lib.rs", "fn alpha() {}\nfn gamma() {}\n")?;
+    let summary = store.refresh(&index, id, NEW, NOW + 1)?;
+    assert_eq!(summary.flagged, 1);
+    let stale = store.snapshot(id)?;
+    assert_eq!(stale.stale_reason.as_deref(), Some(stale::LINES_CHANGED));
+    assert_eq!(stale.links[0].status, "stale");
+    let shown = super::read::show(&store.notes, id, None)?;
+    assert!(shown.contains("STALE lines-changed"), "{shown}");
+    assert!(
+        shown.contains(&format!("not fresh: mem:{link} (stale)")),
+        "{shown}"
+    );
+
+    // An edit of another section keeps the stale link as written.
+    store.update(
+        &index,
+        id,
+        &Change {
+            section: Some("notes".into()),
+            body: Some("Checked once.".into()),
+            ..Change::default()
+        },
+        NOW + 2,
+    )?;
+    let kept = store.snapshot(id)?;
+    assert_eq!(kept.links[0].status, "stale");
+    assert!(kept.stale_reason.is_some());
+
+    // Pointing the link at current code clears the flag.
+    index.file(NEW, "src/lib.rs", SOURCE)?;
+    store.update(
+        &index,
+        id,
+        &Change {
+            section: Some("beta".into()),
+            body: Some(format!("[beta](mem:repo@{NEW}:src/lib.rs:4-6) calls two.")),
+            ..Change::default()
+        },
+        NOW + 3,
+    )?;
+    let fixed = store.snapshot(id)?;
+    assert_eq!(fixed.links[0].status, "fresh");
+    assert_eq!(fixed.stale_reason, None);
     Ok(())
 }

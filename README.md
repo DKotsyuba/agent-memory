@@ -7,7 +7,7 @@ Local project memory for code, docs, commits, and verified Run and Pool records.
 Run one command in the project root. No config edits or service restart are needed.
 
 ```sh
-cd /home/pluto/projects/analytix
+cd /srv/projects/sampledb
 agent-memory init                    # or: agent-memory init --embeddings off
 ```
 
@@ -81,9 +81,18 @@ enabled = true
 home = "/home/agent-mcp/.agent-run"
 binary = "/home/agent-mcp/.local/bin/agent-run"
 workdirs = ["../worktrees/agent-run"]
+
+[branches]                 # active work branches; these are the defaults
+# enabled = true
+# roots = ["worktrees", "../worktrees"]
+# max_overlays = 8
+# max_files = 400
+# idle_days = 14
 ```
 
-Member paths and optional `docs_roots` are relative to the project root. `build` reads tracked Git objects at each member's local base, plus changed files and reachable commits from listed worktree HEADs not merged into it. A member's `base` is `HEAD` or a remote-tracking branch such as `origin/master`. Without the key it is `origin/main`. Docs follow the same committed snapshots. A nonempty `docs_roots` limits documentation to those directories. `embeddings = false` makes the workspace lexical-only.
+Member paths and optional `docs_roots` are relative to the project root. `build` reads tracked Git objects at each member's local base. It adds an overlay for every active work branch: the files the branch changed since it forked from the base, and its reachable commits, at the branch's committed HEAD. A member's `base` is `HEAD` or a remote-tracking branch such as `origin/master`. Without the key it is `origin/main`. Docs follow the same committed snapshots. A nonempty `docs_roots` limits documentation to those directories. `embeddings = false` makes the workspace lexical-only.
+
+Active work branches are found without configuration. These are the linked worktrees of a member (`git worktree list`) under one of `[branches].roots`, relative to the project root. The member's own checkout is never one. Worktrees listed in `worktrees = [...]` are always indexed. A discovered worktree is left out when its HEAD commit is older than `idle_days`, is merged into the base, or is an ancestor of another active branch (it was merged into an integration branch). It is also left out when its directory is gone. Worktrees at one commit share one overlay. Only committed work is indexed: uncommitted and staged edits are neither indexed nor a reason to refresh. A refresh indexes at most `max_overlays` overlays and `max_files` overlay files, most recently committed first. Configured worktrees come first. What does not fit is a build warning. `status` lists the indexed branches under `Branches`. `enabled = false` turns discovery off.
 
 The `[files]` glob lists independently select `docs`, `code`, `config`, `migrations`, `schemas`, and `skip`. They match case-insensitive repository-relative paths. A skip match wins, followed by schemas, migrations, docs, config, and code. Defaults include JavaScript and Go, SQL migrations, and TOML, JSON, and YAML. They skip generated trees, fixtures, vendor directories, and lockfiles. Credential paths and held-out material are filtered before classification.
 
@@ -153,7 +162,7 @@ Pack also accepts an entire quoted chain line. Windows are ordered by relevance 
 
 Build checks Git revisions, Run report metadata, configuration, and the embedding fingerprint before refreshing an unchanged index. Changed snapshots retain matching chunk rows and vectors, including chunks readdressed under a new Git revision. The graph is rebuilt against the new snapshot and only new or changed embedding inputs are sent to the provider.
 
-Search consolidates identical excerpts across indexed snapshots and labels matching worktrees. It gives each symbol one seed slot shared with its doc comments and evidence spans. Displayed refs use the member's base alias for the index's pinned base revision, or a 12-character commit prefix. Existing full refs still work.
+Search consolidates identical excerpts across indexed snapshots and labels matching worktrees. A hit in a branch overlay has the ref `repo@<12-character head>:path:lines`, a `branch` field and `(branch NAME)` on its list line, where NAME is the branch, or the directory of a detached checkout. Its score is multiplied by 0.9, so the base wins a near tie. When the base and a branch hold the same span or declaration, the base copy is kept and marked `(also changed in NAME)`. It gives each symbol one seed slot shared with its doc comments and evidence spans. Displayed refs use the member's base alias for the index's pinned base revision, or a 12-character commit prefix. Existing full refs still work.
 
 Run build once on an older index to migrate its stored search vectors to normalized int8. The provider fingerprint probe remains f32 and is checked against a fresh f32 embedding. Migration keeps the original chunk and model identities and compacts the SQLite file when there are enough free pages to reclaim. An unmigrated read-only index continues to use its original f32 vectors.
 
@@ -169,8 +178,8 @@ each workspace.
 
 ```toml
 [service]
-workspaces = ["/home/pluto/projects/agent-mcp"]
-register_roots = ["/home/pluto/projects"]
+workspaces = ["/srv/projects/agent-mcp"]
+register_roots = ["/srv/projects"]
 refresh_seconds = 30
 fetch_seconds = 300
 # socket = "/run/agent-memory/memory.sock"
@@ -227,7 +236,8 @@ Configure `agent-memory mcp` as a stdio MCP server. The five read tools are
 `memory_status`. Each accepts an optional `workspace`, `cwd`, or continuation
 `cursor`. Workspace selection uses an explicit name first, then an unambiguous
 MCP root or the caller's working directory. Supply the returned cursor with the
-same arguments to continue (the reply ends in `Next cursor <value>`; pass it as the
+same arguments to continue (a reply with more pages ends in its own last line
+`Next cursor: <value>`; pass the value as the
 tool's `cursor`). A changed result can invalidate a cursor.
 Every reply is compact templated text, errors included (`note_invalid: category: …`).
 No `structuredContent` is sent: Claude Code shows it to the model instead of the text.
@@ -257,19 +267,23 @@ the full lines, and every window carries a ref for an exact read.
 Copy decorated or bare refs from any tool. Pack headings include the exact
 line range and work in show and trace.
 
-MCP search answers in one page of about 3.5–4.5 KiB. Pass the whole question
+MCP search answers in one page of about 3–4.5 KiB. Pass the whole question
 and up to three `facets`, each a short subquery string or a
 `{query, repo, symbol}` object. Facets are retrieved lexically in the same
 snapshot while the question's embedding is in flight, and each reserves one
 seed. Overlapping spans of one declaration and its older revisions collapse
 into the current copy. The page reuses the pack window selector to show
-numbered source lines for the best three to five distinct refs and facets. It
-attaches the constants and guard callees those lines verifiably use, and shows
-a typed path with its call site only when the path connects two relevant
-facets. Otherwise a verified cross-layer boundary remains as navigation. The
-footer lists the evidence already shown, names a weak facet with a targeted
-search, and suggests one pack of outstanding refs with the shown spans as
-`seen`.
+numbered source lines for the best three distinct refs, or each facet's seed
+and one more ref, within about 2.4 KiB of windows. It attaches the constants
+and guard callees those lines verifiably use, and shows a typed path with its
+call site only when the path connects two relevant facets. Otherwise a verified
+cross-layer boundary remains as navigation. Related lines name a declaration
+target. The footer lists the evidence already shown, names a facet that no
+shown block covers with a targeted search, and suggests one pack of
+outstanding refs with the shown spans as `seen`. When an excerpt was cut short, one line points at the nearby lines as
+`memory_show <ref> full=true`. A facet `repo` that names no member repository
+of the workspace gets one line `<repo> is not indexed in workspace <name>`
+before the results.
 
 The socket defaults to `$XDG_RUNTIME_DIR/agent-memory/memory.sock`. With no
 runtime directory it uses the user's state directory. By default, the socket
@@ -292,14 +306,31 @@ The system unit uses `RuntimeDirectoryMode=0750` and
 `SupplementaryGroups=agent-run`. The resident sets the runtime directory
 and socket group from `socket_gid`. Group membership permits a connection.
 The kernel peer UID must also be on the allowlist. The service UID always has
-access and retains exclusive access to refresh. The service config must be
+access and retains exclusive access to refresh. Starting the semantic duplicate
+check (`duplicate_check_start`) is reserved to the service UID and, optionally,
+exactly one delegated UID, normally the Hub's operator:
+`[service] duplicate_check_uid = 1000`. It must also be listed in `allowed_uids`;
+unset (the default), no other peer may start a check. Any other allowed peer gets
+`unauthorized` before the request touches any state, and still reads
+`duplicate_check`. The service config must be
 readable by clients. Keep the embedding key and all workspace state private.
 MCP authenticates the resident using `socket_uid` when supplied or the owner
 of a protected shared runtime directory. Shared callers select only listed or
 registered workspaces and receive an unavailable error when the resident is down. The
-service UID can fall back to in-process read-only access.
+service UID can fall back to in-process read-only access; every fallback reply starts with
+`Read-only fallback: no agent-memory resident listens at <socket>; …`, and a note write
+fails with the same reason instead of a bare refusal.
 
-Periodic refresh reads each member's local base and configured worktree HEADs. It
+The MCP front end and the resident exchange their package versions (0.8.11 and later).
+When they differ, every MCP reply, errors included, starts with one line naming the
+outdated side, for example `agent-memory MCP is outdated (client 0.8.11, service 0.8.12):
+restart the MCP server or the session`. A long-lived MCP process started before an
+upgrade therefore says so instead of failing quietly. An MCP older than 0.8.11 cannot
+compare versions; the resident adds the line to its note write replies. Within socket
+protocol version 1, fields are only added where the receiver ignores unknown fields
+(requests, method arguments and result pages); the response envelope never changes.
+
+Periodic refresh reads each member's local base and its active branch HEADs (configured and discovered worktrees). It
 reads already-fetched refs and relies on the operator or stack to update them. The
 `refresh` command queues an immediate check, and `memory_status` reports its
 latest result. A failed refresh preserves the earlier committed index. An
@@ -311,7 +342,10 @@ Agents record durable findings with the MCP note tools: `memory_note_add`,
 `memory_note_update`, `memory_note_supersede`, `memory_note_list` and
 `memory_note_forget`. A note has a category, a one-line title, a body, labels,
 category fields and links to code, files, symbols, commits, Run reports, Pool records
-or other notes (`note-N`). The categories are:
+or other notes (`note-N`). A decision can name the repository document it was decided in
+(`decided_in` an ADR or report file, `repo@rev:path` or a span `repo@rev:path:A-B`), and
+`see` on every category but howto accepts files and spans besides notes; these anchors
+are tracked for staleness like code links. The categories are:
 
 | Category | Use | Fields |
 | --- | --- | --- |
@@ -322,6 +356,16 @@ or other notes (`note-N`). The categories are:
 | `howto` | a verified procedure | `command`, `prereqs`, `verified_at` |
 | `todo` | tech debt or a follow-up noticed while working (wishes and ideas are `task`/`backlog`) | `status` (open, done) |
 | `task` | an actionable work item | `status` (backlog, open, in_progress, blocked, done, cancelled), `priority` (p0–p3), `assignee`, `parent` |
+| `document` | a long-form Markdown plan, research, analysis, review or spec (see [Documents](#documents)) | `doc_kind` (plan, research, analysis, review, spec; required), `status` (draft, current, superseded; default draft), `summary` (required, ≤300 chars) |
+
+Any note can carry an `external_id`: the tracker id of the issue or merge request it
+records, such as `AB-225` or `!386` (at most 64 bytes, no spaces). At most one live note of
+a workspace holds an id, compared without ASCII case: a second `memory_note_add` with the
+same id is refused with `note_conflict: external_id: live note-N already has this
+external_id (…)`. `memory_note_list` filters on it exactly (`external_id`), a
+`memory_search` query that is exactly an id starts with `External id AB-225: note-N …`,
+supersede keeps the id unless the replacement names another, and `memory_note_update`
+with an empty `external_id` clears it.
 
 `backlog` is a recorded idea or owner wish that is not decided yet; `open` is decided and waiting in the queue. File wishes as `backlog`, move them to `open` when the work is accepted. Backlog tasks are not listed in the brief and do not count as open work.
 
@@ -332,7 +376,10 @@ redacts credentials, merges exact duplicates, reports near duplicates and applie
 quotas. A write returns before the note is projected into the index; search finds
 it at once through a fresh lane and through the index after the next projection.
 Unverified notes rank below code and documentation. `memory_show note-N` shows the
-full note, and `memory_status` reports note counts.
+full note, and `memory_status` reports note counts. `memory_note_update` edits a
+note as a new revision: `body` replaces the text, while `append` adds a paragraph
+after a blank line without rewriting the existing body (use one or the other).
+The joined body keeps the 4000-byte limit, notes being atomic.
 
 ```toml
 # Service or workspace config; workspace keys override service keys.
@@ -343,9 +390,79 @@ full note, and `memory_status` reports note counts.
 # max_live = 5000           # live notes per workspace
 # max_unverified = 300
 # body_max_bytes = 4000
+# document_body_max_bytes = 65536
 # max_note_seeds = 2        # note seeds per search page
 # howto_reverify_days = 90  # older howto verifications are flagged
 ```
+
+#### Documents
+
+A `document` is a note with a Markdown body of up to 64 KB (`document_body_max_bytes`).
+It has the same id sequence (`note-N`), revisions, supersede, labels, author, journal,
+undo and quotas as any note (one document counts as one note), plus the fields
+`doc_kind`, `status` and `summary`. Superseding a document sets the old one's `status`
+to `superseded`. A note cannot be moved into or out of the category; supersede instead.
+
+Sections are the ATX headings (`#` … `######`) outside fenced code. Each has a slug: the
+heading text lowercased, Unicode letters and digits kept, whitespace turned into `-`,
+`-` and `_` kept, every other character dropped (`Risks & Mitigations` → `risks--mitigations`,
+`Этап 2: Миграция` → `этап-2-миграция`); a heading without letters reads `section`, and a
+repeated slug gets `-1`, `-2`, … in document order.
+
+Links are standard Markdown links. A `mem:` target names memory and is checked on every
+save: `[text](mem:note-142)`, a section `mem:note-150#risks` (the section must exist in
+that document), code `mem:repo@rev:path:A-B` or a file `mem:repo@rev:path`, a commit
+`mem:repo@sha`, a Run report `mem:ag-…` or a Pool record `mem:pool-…`. An unknown note,
+a missing section or a malformed ref refuses the write and names the link, for example
+`note_unresolved_ref: body: link [plan](mem:note-999) on line 4: note-999 does not exist`.
+Checked links are stored as `mentions` links: they are graph edges, code and file anchors
+are fingerprinted and go stale like note links (the document shows `STALE` and names
+the link; rewrite it to the current ref to clear the flag), and `memory_show` of any note
+lists the notes linking to it (`Linked from: note-150 document "…" #risks`). A link that
+stays as written keeps its anchor when another part of the body is edited. Plain
+`http(s)://` links are kept as `source` links (URL and link text) without a check. Links
+inside code spans and fences are ignored; at most 256 body links per document. Explicit
+`links` take `about` and `see` as for other notes.
+
+Search indexes each section as a chunk of its own, `note-N#slug` (a long section continues
+as `note-N#slug/2`), titled with the document title and the heading path, and the note
+chunk `note-N` with the summary, the text before the first heading and the outline. A hit
+reads `[note:document] note-150#risks Plan — Goals › Risks`. `memory_show note-N#slug`
+returns that section with its subsections, the heading path and the nearby headings;
+`memory_show note-N` returns the facts, summary, backlinks and outline first and then the
+body, paged with a cursor. `memory_note_update` with `section` (a slug) and `body`
+replaces the text under that heading, subsections included; with `append` it adds a
+paragraph at the end of the section.
+
+Hub read API (socket methods of the version-one protocol, not MCP tools; same access rules
+as `note_list`). Each reply is a result page whose `data` holds the structured result and
+whose `text` is a short summary; refusals come as `data.error` like the note tools.
+
+- `document_list` `{kind?, status?, label?, state?, limit?}` with the request `cursor`:
+  `data = {items, total, cursor?}`, most recently changed first; each item is
+  `{id, title, kind, status, summary, labels, state, revision, updated_at, author, bytes, stale?}`.
+  `state` is `active` (default), `unverified`, `superseded`, `forgotten`, `live` or `all`;
+  `limit` 1–100 (default 50); pass `data.cursor` (also the page cursor) as the next
+  request's `cursor`.
+- `document_get` `{id}`: `data = {id, title, kind, status, summary, labels, state, revision,
+  created_at, updated_at, author, model?, external_id?, stale?, markdown, outline, backlinks,
+  links, revisions, superseded_by?, supersedes?}`. `outline` is `[{level, title, slug, line}]`;
+  `backlinks` is `[{id, category, title, kind, section?}]`; `links` are the stored links
+  (`mentions` with `label` = the `mem:` target as written and the anchor `status`, `source`
+  with `label` = the link text, explicit `about`/`see`); `revisions` is
+  `[{revision, at, actor, title}]`, newest first. Times are unix milliseconds.
+- `document_revision` `{id, revision}`: `data = {id, revision, at, actor, title, markdown,
+  fields, labels}` as stored for that revision.
+
+For example `{"version":1,"selection":{"workspace":"agent-mcp"},"method":"document_get","arguments":{"id":"note-150"}}`.
+Requests and the `document_get`/`document_revision` replies may be up to 256 KiB
+(`MAX_DOCUMENT_FRAME`); other replies stay within 64 KiB. A resident older than this
+release reads at most 64 KiB per request, so it refuses a large document write.
+
+Storage: `notes.sqlite` schema version 4 adds the `note_document` table, a `label` column
+on `note_links` and `url` link targets. Older stores upgrade in place on the first open;
+the store is first copied to `notes.sqlite.v<N>.bak` (mode 0600, kept when present). An
+older binary refuses a version 4 store, so downgrade by restoring that copy.
 
 Links to code, files and symbols are anchored to the indexed revision with a
 fingerprint of the linked lines. Every refresh that rebuilds the index checks them
@@ -359,7 +476,8 @@ against the new snapshot:
 | the text is gone or appears more than once | stale, `lines-changed` |
 | the file is gone from the base | gone, `path-removed` |
 | a worktree anchor whose text reached the base | promoted to the base |
-| a worktree anchor whose worktree left the config | gone, `branch-gone` |
+| a worktree anchor whose branch left the index, text found in another indexed branch | re-anchored to that branch |
+| a worktree anchor whose branch left the index, text not in the base or a branch | gone, `branch-gone` |
 | a linked commit no longer reachable from an indexed revision | gone, `commit-unreachable` |
 | a path glob that matches no file | stale, `scope-empty` |
 | a `todo` whose touched code changed | stale, `code-changed-maybe-done` |
@@ -424,13 +542,121 @@ batches are excluded from the Run source.
 [notes.vacuum]
 # enabled = true
 # min_work = 10              # skip when fewer notes need a look
-# model = "claude-haiku-5-5"
+# model = "claude-haiku-5-5" # only for an external launcher of `notes vacuum apply`
 # effort = "low"
 # max_actions = 60           # per batch, enforced by the resident
 # max_minutes = 20
 # forget_after_days = 30
-# schedule = "daily 03:30"   # read by the launcher; or interval_hours = 24
+# schedule = "daily 03:00-05:00"  # the resident's daily window, local time
+# run_profile = "memory-vacuum"   # Agent Run profile of the scheduled agent
 ```
+
+##### Daily vacuum in the resident
+
+The resident can launch the vacuum itself, once a day per workspace. It is **off unless
+the workspace config opts in** (see [Agent jobs](#agent-jobs-and-model-choice)):
+
+```toml
+[agents.jobs.vacuum]
+enabled = true
+```
+
+Every minute the resident checks the window (`[notes.vacuum] schedule`, `daily HH:MM` for
+one hour or `daily HH:MM-HH:MM`, default `daily 03:00-05:00`, local time, may cross
+midnight). On the first check inside a window it runs `vacuum apply`; when a batch opens it
+starts the agent with `agent-run start --profile <run_profile> --provider … --model …
+--effort … --workdir <workspace root> --request-id memory-vacuum-…` (read-only, through
+`[run] broker_socket` when set) using the `vacuum` chain of `[agents]`. When Run refuses a
+start (quota exhausted, model unavailable, cooldown) the next model is tried with the same
+batch; a start whose outcome is unknown (timeout, crash, an unstructured error) is never
+retried. The started agent is bound to the batch, watched with `agent-run agents --active`,
+and its batch is closed with the per-action summary once Run no longer lists it.
+
+A window day is used once whatever happens (started, refused, not due, failed), and no
+start happens while the previous agent is still active, even on a later day. The whole
+state is the durable record `.agent-memory/job-vacuum.json` (day, batch, agent id, model,
+every attempt and the result), written before Run is asked and after each attempt, so a
+restarted resident neither repeats a day nor retries a start it never saw answered.
+`agent-memory status` shows it:
+
+```text
+Vacuum daily 03:00-05:00, models claude/claude-sonnet-5-5:high → glm/glm-5.4:low
+  last run 2026-12-11 running ag-20261211-030012-1a2b3c4d5e on glm/glm-5.4:low; refused: claude/claude-sonnet-5-5:high (quota_exhausted)
+  next due 2026-12-12 03:00 (after the running agent finishes)
+```
+
+The first page of the resident's `status` reply also carries the scheduler as structured
+data, `result.data.vacuum` (absent from older residents, from in-process reads, and until
+the scheduler's first check or after a failed one):
+
+```json
+{"enabled": true, "models": ["claude/claude-sonnet-5-5:high", "glm/glm-5.4:low"],
+ "window": "daily 03:00-05:00", "next_at_ms": 1797044400000,
+ "last_run": {"state": "running", "model": "glm/glm-5.4:low", "started_at_ms": 1796958012000,
+              "finished_at_ms": null, "actions": 4, "max_actions": 60,
+              "by_action": {"merge": 2, "move_unverified": 1}},
+ "last_completed": {"state": "finished", "model": null, "started_at_ms": 1796871600000,
+                    "finished_at_ms": 1796872500000, "actions": 9, "max_actions": 60,
+                    "by_action": {"merge": 3, "reanchor": 5, "update": 1}}}
+```
+
+`models`, `window` and `next_at_ms` are empty or `null` while the job is off. `last_run` is
+the launch record's latest attempt; its `state` is the record's (`starting`, `running`,
+`refused`, `failed`, `skipped`, `finished`), and `finished` means Run no longer lists the
+agent, not that it succeeded. `last_completed` is the latest closed, not undone vacuum batch
+an agent worked in (bound to a Run execution or holding journal entries); its `state` is
+`finished`, `deadline` or `closed`. `actions` counts the tool calls the resident admitted in
+the batch and `by_action` its journal entries per recorded operation name; both count
+operations, not notes. `model` is the model Run admitted, known for `last_completed` only
+while the launch record still names that batch. Whatever the store cannot answer is `null`.
+No agent ids, batch ids, paths or error text appear.
+
+Agent Run needs a profile that gives the agent the vacuum MCP server. A Run MCP catalog
+entry has fixed arguments, so it names no batch: `--batch open` joins the workspace's open
+vacuum batch, and once the scheduler has bound that batch to the agent it started, only
+that Run execution may join it.
+
+```toml
+# Agent Run config: catalog entry
+[mcp.memory-vacuum]
+transport = "stdio"
+command = "/home/agent-mcp/.local/bin/agent-memory"
+args = ["mcp", "--notes-profile", "vacuum", "--batch", "open"]
+```
+
+and a `memory-vacuum` profile whose front matter selects it
+(`mcp = ["memory-vacuum"]`) with a read-only workdir policy.
+
+#### Agent jobs and model choice
+
+Every Run job the resident starts (the daily `vacuum`; `semantic_check` and later jobs
+the same way) takes its models from one place, the workspace `[agents]` section:
+
+```toml
+[agents]
+models = ["opencode-go/deepseek-v4.1-flash:max", "glm/glm-5.4:low"]  # primary, then fallbacks
+allowed = []          # optional allowlist: "provider/model" or "provider/*"
+
+[agents.jobs.vacuum]
+enabled = true        # every job is off unless enabled here
+models = ["claude/claude-sonnet-5-5:high", "glm/glm-5.4:low"]  # optional per-job chain
+
+[agents.jobs.semantic_check]
+enabled = false
+```
+
+- **Off by default.** A workspace without an `[agents]` section runs no job, and with
+  the section a job still needs `enabled = true`. Built-in chains are used only after
+  that opt-in, so a workspace under NDA never sends code to a provider it did not
+  choose.
+- **Chain**, `provider/model[:effort]`: the job's `models`, else `[agents].models`, else
+  the job's built-in chain (`vacuum`: `claude/claude-sonnet-5-5:high`, then
+  `glm/glm-5.4:low`, because the vacuum rewrites notes), else the built-in default
+  (`opencode-go/deepseek-v4.1-flash:max`, then `glm/glm-5.4:low`).
+- **Allowlist.** When `allowed` is non-empty, every model of the chain (job overrides
+  and fallbacks included) that matches no pattern is dropped; a chain left empty refuses
+  the job with the reason, before Run is asked and before any batch opens.
+- Malformed models, patterns and job names make the workspace config fail to load.
 
 #### Memory brief for sessions
 
@@ -485,26 +711,189 @@ with zero segments omitted except tasks (the `/ <n> backlog` segment appears onl
 print the line when it changes.
 
 An orchestrator whose working directory lies above the served workspaces (for example
-`~/projects` over `~/projects/agent-mcp` and `~/projects/analytix`) gets an overview
+`~/projects` over `~/projects/agent-mcp` and `~/projects/sampledb`) gets an overview
 instead of nothing: `brief` (and `--counts`, and `memory_brief` without a workspace) prints
 one counts line per workspace that has notes, then `More: memory_brief(workspace=<name>)`.
-The hook shows it at `SessionStart` and again at a prompt only when the combined digest of
-the lines changed. The resident supplies the list of served workspaces; without a running
+The hook shows it at `SessionStart` and again at a prompt only for the lines whose
+digest changed. The resident supplies the list of served workspaces; without a running
 resident the command prints nothing.
+
+### Duplicates
+
+`agent-memory duplicates` reports identical pieces of code in different places, without
+changing anything. It compares the files of the indexed snapshot (not tests, vendor or
+generated files) after removing comments and whitespace, so copies that differ only in
+layout are found; renamed identifiers are not. Blocks shorter than `--min-lines` (default
+6) are ignored, `--cross-repo` keeps only blocks that appear in two or more repositories.
+A private index is read through the resident, like `search`.
+
+```bash
+agent-memory duplicates [--cwd DIR] [--workspace NAME] [--min-lines N] [--cross-repo] [--json]
+```
+
+```text
+Duplicates of workspace atlas: 2 groups, 1 across repositories; blocks of 6+ lines; 6 files compared.
+1. 2 copies, 25 lines duplicated in total, cross-repo
+   12 lines  alpha@a1b2c3d:src/calc.rs:1-12
+   13 lines  beta@9f8e7d6:src/title.rs:3-15
+   Hint: ...
+```
+
+Groups are ranked by total duplicated lines. The same text is the socket method
+`duplicates` that the CLI uses; it is a CLI-only tool, not offered as an MCP tool. A long
+report ends in a cursor for the next page (pages end between two groups, and the structured
+result of a page lists its groups), and `--json` prints every group with all refs.
+
+`--mode renamed` also finds blocks that differ only in identifier names and literals.
+`--mode near` finds pairs of whole functions and methods (the index's symbol chunks of code
+files; SQL, schemas, markup, styles and data files have none) that differ in a few lines:
+at least `--similarity` percent alike (default 85) after renaming, of at least
+`--min-lines` normalized lines (default 8 in this mode), each group with its similarity and
+the lines that differ. A pair is left out when the exact or renamed report already holds
+it: when one run of equal renamed lines covers at least 80% of both functions.
+
+```
+Duplicates of workspace atlas: 1 groups, 0 across repositories; functions of 8+ lines (near mode: names and literals ignored); 6 files compared.
+1. 2 copies, 48 lines duplicated in total, in repo alpha, 91% similar, 2 lines differ
+   24 lines  alpha@a1b2c3d:src/weight.rs:1-24
+   24 lines  alpha@a1b2c3d:src/mass.rs:1-24
+   Hint: near mode: same code up to a few lines; compare the two and extract one function, or accept the copy.
+```
+
+The mode is the `mode` argument of that socket method
+(`exact`, `renamed`, `near`; `similarity` in percent). Near mode compares whole functions,
+so a short function where one of eight lines differs is less alike than a long one; raise
+`min_lines` to see only larger functions, or lower `--similarity` to 50. On the agent-mcp
+workspace (1,047 files) the near report fell from 11,802 groups (0.8.16: brace blocks and
+line windows of every file, exact groups included) to 286.
+
+#### Duplicate views for the Hub
+
+The Hub's Memory → Duplicates view reads four more socket methods. They are not MCP tools;
+agents keep only the CLI. Each answers one page (text plus `data`) under the 64 KiB frame;
+lists continue with the returned `cursor`. A refusal is a page whose `data.error` names it.
+State is kept in `duplicates.sqlite` next to the index.
+
+- `duplicate_summary {history?}`: the exact, renamed and near counts the resident computes
+  after each index refresh, off the refresh worker, and stores with the time. They are
+  recomputed only when the indexed code changed (a digest of the code chunks); otherwise
+  only `checked_at` moves. `data.summary` holds `total`, `cross_repo` and `repos` (per
+  repository: groups with a copy in it), each `{exact, renamed, near}`, plus `computed_at`,
+  `checked_at` (Unix seconds), `seconds`, `files`, `min_lines` (6), `near_min_lines` (8)
+  and `similarity` (85). `renamed` counts the renamed groups whose copies are not all
+  identical; identical ones are `exact`. `data.history` lists up to `history` entries
+  (default 30, at most 100; 200 are kept), newest first: `{computed_at, exact, renamed,
+  near, cross_repo}`. `summary` is `null` before the first computation. All three counts
+  come from one load of the files: 1.6 to 1.9 s on agent-mcp.
+- `duplicate_candidates {corpus?, limit?}`: semantic candidate pairs from the stored
+  embeddings, most similar first. `corpus` `code` (default) compares whole functions and
+  methods of production code of 8+ lines; `docs` compares documentation sections, agent
+  notes and the sections of note documents (`note-N#slug`) of 300+ bytes (changelogs
+  excluded; the note chunk and the sections of one document count as one file). Exact cosine brute force over all units; a pair
+  is kept when it is among the 5 nearest units of one end and has a cosine of at least 0.85.
+  Pairs within one file, pairs whose texts are equal after whitespace (the exact report's),
+  tests, vendored code and template machinery (`xtask/`, `scaffold/`, `components/ui/`,
+  repositories named `*-template`) are left out. The prototype measured precision flat at
+  about 31% over 0.91-0.95, so the threshold only bounds the set. `data`: `model`,
+  `threshold`, `top_k`, `units`, `found`, `total` (at most `limit`, default 300, 1 to 1000),
+  `offset`, `pairs` (`rank`, `similarity`, `cross_repo`, `a`/`b`: `reference`, `repo`,
+  `path`, `name`, `lines`) and `more`. Computed once per index generation and cached:
+  3.5 s for 6,599 functions and 0.75 s for 1,664 documentation chunks on agent-mcp.
+- `duplicate_check_start {corpus?, limit?}`: starts the semantic check. It takes the top
+  `limit` candidates (default 300, at most 600), splits them into batches of at most 75 pairs
+  (fewer when the texts are long; each side is cut to 60 lines and 3,000 bytes) and admits
+  one Agent Run job per batch through `agent-run start-batch` of the workspace's `[run]`
+  configuration (`binary`, `home`, `broker_socket`). Each job runs with the read-only
+  `review` profile in the workspace root. The task carries the rubric and asks for one JSON
+  object in the finish summary; no `output_schema` is sent, because Agent Run accepts it
+  only for the claude-code harness and the default chain starts with `opencode-go`. The
+  resident reads the labels from the answer text (bare, fenced or after other text) and
+  drops unknown labels and pair numbers. It returns
+  at once with `data.check`; the resident polls the agents (every 20 s, for at most 3 h) and
+  resumes an unfinished check after a restart. At most one check per workspace is active:
+  a second start returns `error: "busy"` with the active check. The model comes from
+  `[agents]` (below). When Run refuses a start with a typed error (quota exhausted, model
+  unavailable, cooldown, invalid request), the next model of the chain is tried; an
+  admission with an unknown outcome (`BatchOutcomeUnknown`, `RuntimeError`, `IOError`,
+  `StorageError`, an unreadable reply or a call over 120 s) stops the check rather than
+  start the work twice. Each `agent-run` call is bounded to 120 s.
+  Refusals: `disabled` (no `[agents]` section, the job is not enabled, or no model is
+  allowed), `unavailable` (no Run support), `no_candidates`, `busy`. Only the service UID
+  and `[service] duplicate_check_uid` may call it; other peers get the error
+  `unauthorized`. Nothing starts a check but this method. Before each admission the
+  model is checked against the workspace's current `[agents]` chain and allowlist: a check
+  recorded under an older configuration and resumed after a restart records a refusal for
+  every model no longer allowed (and fails when none is) instead of starting it.
+- `duplicate_check {label?}`: the latest check and one page of its labelled pairs.
+  `data.check`: `id`, `corpus`, `status` (`starting`, `running`, `done`, `failed`),
+  `started_at`, `finished_at`, `models` (the chain), `pairs`, `batches`, `labelled`,
+  `counts` per label, `precision` ((`same_logic_rewrite` + `near_copy`) / labelled),
+  `agents` (`agent_id`, `batch`, `pairs`, `model`, `status`, `error`), `refusals` and
+  `error`. `data.results`: `rank`, `similarity`, `cross_repo`, `a`, `b`, `label`,
+  `confidence` (1 to 3) and `reason`; `label` filters them. `check` is `null` before the
+  first check. `data.last_completed` is the newest check that finished `done`, in the same
+  shape as `check` (the same check when the latest is done; `null` before one): it stays
+  while a later check runs or fails or a start is refused. Checks are never deleted.
+  `data.can_start` is `true` only when the caller may start a check (see
+  `duplicate_check_start`), the job is enabled and leaves an allowed model, Run support is
+  built in and no check is active. Reading never starts or records a check.
+
+The review labels are:
+`same_logic_rewrite` and `near_copy` are real unification candidates, `template_fork`,
+`wrapper_or_stub` and `same_topic_only` are not. The documentation corpus uses the same
+labels with wording for text.
+
+The semantic check is the Run job `semantic_check` of the workspace `[agents]` section (see
+"Agent jobs and model choice"): it runs only with `[agents.jobs.semantic_check] enabled =
+true`, and its built-in chain is the default one (`opencode-go/deepseek-v4.1-flash:max`,
+then `glm/glm-5.4:low`). A workspace that may only use some providers lists them in
+`allowed`. The exact, renamed and near summary needs no model and is always computed.
 
 `agent-memory hook context --host claude|codex` wires this into a host without shell glue.
 It reads the hook JSON from stdin (`cwd`, `session_id`, `hook_event_name`) and prints the
 `hookSpecificOutput.additionalContext` envelope that `agent-quota hook context` uses:
 `SessionStart` (startup, resume, compact or clear) delivers the full brief, and
-`UserPromptSubmit` the counts line only when its digest differs from the last one shown in
-the session. That record is a private file (mode 0600) at
-`$XDG_STATE_HOME` or `~/.local/state`, `/agent-memory/hooks/<session_id>`, pruned after seven
-days. The hook never fails: any error prints nothing and exits 0, within two seconds.
+`UserPromptSubmit` a workspace's counts line only when its digest differs from the last
+line this hook printed for that workspace in the session. Moving between an overview and
+one of its workspaces therefore does not repeat an unchanged line, and an overview prints
+only its changed lines and the `More:` pointer. The record is a private JSON file (mode
+0600) at `$XDG_STATE_HOME` or `~/.local/state`, `/agent-memory/hooks/<session_id>`, pruned
+after seven days. The hook never fails: any error prints nothing and exits 0, within two
+seconds.
 
 ```json
 {"hooks":{
   "SessionStart":[{"hooks":[{"type":"command","command":"agent-memory hook context --host claude"}]}],
   "UserPromptSubmit":[{"hooks":[{"type":"command","command":"agent-memory hook context --host claude"}]}]
+}}
+```
+
+`agent-memory hook search --host claude|codex` handles tool events. When a
+`PreToolUse` or `PostToolUse` event shows a grep (the `Grep` tool, or a `grep`/`rg`
+command of a shell tool) over files inside an indexed repository, it prints one line
+suggesting `memory_search` (and `memory_show` for nearby lines): at most once per
+session and workspace, as context only, never blocking the tool. Paths outside every
+indexed repository, a workspace without an index, a plain `grep` of standard input and
+a session without an id stay silent. When `.agent-memory` belongs to the memory service
+and the hook's user cannot read it, the resident decides over its socket, as for `hook
+context`: without a reachable resident the hook stays silent. The same greps feed a local
+miss log,
+`agent-memory/hooks/misses.jsonl` under `$XDG_STATE_HOME` (default `~/.local/state`):
+the hook's own per-user state directory, writable where the workspace's `.agent-memory`
+belongs to the memory service user. One JSON record per nudge, and per grep that
+follows a `memory_search`, `memory_show` or `memory_pack` call of the same session
+(`kind` `nudge` or `fallback`, timestamp, workspace, repository, `indexed`, tool,
+pattern, paths and the preceding memory call; patterns and queries are redacted and
+cut to 200 characters). It is recorded on `PreToolUse` only, so a host that registers
+both events logs one grep once; `PostToolUse` may still carry the hint. The file is
+mode 0600, at most 256 KiB with the oldest half dropped, in a mode 0700 directory.
+Nothing leaves the machine. The per-session state is a private file next to the miss
+log, pruned after 7 days; the log itself is never pruned by age.
+
+```json
+{"hooks":{
+  "PreToolUse":[{"hooks":[{"type":"command","command":"agent-memory hook search --host claude"}]}],
+  "PostToolUse":[{"hooks":[{"type":"command","command":"agent-memory hook search --host claude"}]}]
 }}
 ```
 
@@ -584,7 +973,14 @@ provider latency. Build retains redacted first-parent syntax projections in
 `history-projections.sqlite` and reads Git patches only for missing commits.
 Both caches live alongside the workspace index. Refresh computes a candidate graph
 and reconciles the live rows by stable identity. This preserves existing rows for
-unchanged observations and keeps publication atomic. Complete redacted file
+unchanged observations and keeps publication atomic. The candidate's nodes and
+spans are staged beside the live graph; its roles, edges and unresolved
+observations stay in memory and are compared key-ordered with the live rows, which a
+separate read-only connection loads while files parse, so publication writes only
+the changed rows. Protocol detection and the closing source stamp run beside the
+single SQLite writer. `build --json` reports each phase in `timings`; the phases
+`history_read`, `protocol_extract`, `protocol_bind` and `embedding_worker` overlap
+the others. Complete redacted file
 bodies are deduplicated in the index so show and pack can skip Git reads for
 pinned snapshots. Missing bodies still resolve through Git.
 
