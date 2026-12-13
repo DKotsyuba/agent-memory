@@ -1,0 +1,438 @@
+# Notes, agent jobs and handoffs
+
+## Research and long-running tasks
+
+Use `agent-memory notes dependencies --help` on the owner host to link a note revision
+to a specific input, register a known issue or record a review. A warning does
+not edit the original result. List affected revisions with
+`memory_note_list {"state":"needs_recheck"}`. Ordinary mentions are not proof
+of dependency. An unregistered error cannot trigger a warning.
+
+Record independent runs as `experiment` notes with versioned inputs, parameters,
+metrics, evidence, limitations and a verdict. For example, use
+`memory_note_list {"experiment":{"market_regime":"sideways","metric":{"name":"return","unit":"R","min_exclusive":0,"after_costs":true}}}`.
+Active experiment queries exclude stale and flagged results. Add
+`"compare_to":"note-42"` inside the filter to compare with a known run.
+Comparison does not supersede either result.
+
+In the default MCP profile, use `memory_show_batch` with ordered `refs` and
+an optional byte `budget`. Continue with the same inputs and returned cursor.
+For `memory_note_add_batch` and `memory_note_update_batch`, supply an
+`idempotency_key` and `items` of the form `{"key":"a","note":{...}}`.
+Use `dry_run:true` to validate before committing an atomic batch. Updates need
+expected revisions. Retry an uncertain commit with the same key and payload.
+Normal write permissions and limits apply.
+
+Focus `memory_brief` with optional `task`, `repo` and `path` fields.
+Use `memory_checkpoint_save` with a task, expected revision and checkpoint,
+then `memory_checkpoint_get` to reconcile saved work against available evidence.
+The service owner controls assignment. Workers need a verified execution matching
+the assignment. Restoring a checkpoint does not restart any execution.
+
+Schema 5 upgrades the notes store on first open. Preserve the private
+`notes.sqlite.v4.bak` when upgrading from v4. A rollback to that snapshot
+does not include subsequent writes. Preserve the newer store before recovery.
+
+## Agent notes
+
+Agents record durable findings with the MCP note tools: `memory_note_add`,
+`memory_note_update`, `memory_note_supersede`, `memory_note_list` and
+`memory_note_forget`. A note has a category, a one-line title, a body, labels,
+category fields and links to code, files, symbols, commits, Run reports, Pool records
+or other notes (`note-N`). A decision can name the repository document it was decided in
+(`decided_in` an ADR or report file, `repo@rev:path` or a span `repo@rev:path:A-B`), and
+`see` on every category but howto accepts files and spans besides notes; these anchors
+are tracked for staleness like code links. The categories are:
+
+| Category | Use | Fields |
+| --- | --- | --- |
+| `fact` | a verified statement about the system | `source_hint` |
+| `decision` | a choice and its rationale | `status` (accepted, rejected, proposed), `decided_by`, `rationale`, `alternatives` |
+| `convention` | a rule code should follow | `strength` (must, should) |
+| `gotcha` | a trap and its workaround | `symptom`, `trigger`, `workaround`, `severity` |
+| `howto` | a verified procedure | `command`, `prereqs`, `verified_at` |
+| `todo` | tech debt or a follow-up noticed while working (wishes and ideas are `task`/`backlog`) | `status` (open, done) |
+| `task` | an actionable work item | `status` (backlog, open, in_progress, blocked, done, cancelled), `priority` (p0–p3), `assignee`, `parent` |
+| `document` | a long-form Markdown plan, research, analysis, review or spec (see [Documents](#documents)) | `doc_kind` (plan, research, analysis, review, spec; required), `status` (draft, current, superseded; default draft), `summary` (required, ≤300 chars) |
+
+Any note can carry an `external_id`: the tracker id of the issue or merge request it
+records, such as `AB-225` or `!386` (at most 64 bytes, no spaces). At most one live note of
+a workspace holds an id, compared without ASCII case: a second `memory_note_add` with the
+same id is refused with `note_conflict: external_id: live note-N already has this
+external_id (…)`. `memory_note_list` filters on it exactly (`external_id`), a
+`memory_search` query that is exactly an id starts with `External id AB-225: note-N …`,
+supersede keeps the id unless the replacement names another, and `memory_note_update`
+with an empty `external_id` clears it.
+
+`backlog` is a recorded idea or owner wish that is not decided yet; `open` is decided and waiting in the queue. File wishes as `backlog`, move them to `open` when the work is accepted. Backlog tasks are not listed in the brief and do not count as open work.
+
+
+Notes are private to the memory service: they live in `.agent-memory/notes.sqlite`
+and are never exported to Git. Every write goes through the resident, which
+redacts credentials, merges exact duplicates, reports near duplicates and applies
+quotas. A write returns before the note is projected into the index; search finds
+it at once through a fresh lane and through the index after the next projection.
+Unverified notes rank below code and documentation. `memory_show note-N` shows the
+full note, and `memory_status` reports note counts. `memory_note_update` edits a
+note as a new revision: `body` replaces the text, while `append` adds a paragraph
+after a blank line without rewriting the existing body (use one or the other).
+The joined body keeps the 4000-byte limit, notes being atomic.
+
+```toml
+# Service or workspace config; workspace keys override service keys.
+[notes]
+# enabled = true
+# adds_per_hour = 20        # per author
+# mutations_per_hour = 60
+# max_live = 5000           # live notes per workspace
+# max_unverified = 300
+# body_max_bytes = 4000
+# document_body_max_bytes = 65536
+# max_note_seeds = 2        # note seeds per search page
+# howto_reverify_days = 90  # older howto verifications are flagged
+```
+
+### Documents
+
+A `document` is a note with a Markdown body of up to 64 KB (`document_body_max_bytes`).
+It has the same id sequence (`note-N`), revisions, supersede, labels, author, journal,
+undo and quotas as any note (one document counts as one note), plus the fields
+`doc_kind`, `status` and `summary`. Superseding a document sets the old one's `status`
+to `superseded`. A note cannot be moved into or out of the category; supersede instead.
+
+Sections are the ATX headings (`#` … `######`) outside fenced code. Each has a slug: the
+heading text lowercased, Unicode letters and digits kept, whitespace turned into `-`,
+`-` and `_` kept, every other character dropped (`Risks & Mitigations` → `risks--mitigations`,
+`Этап 2: Миграция` → `этап-2-миграция`); a heading without letters reads `section`, and a
+repeated slug gets `-1`, `-2`, … in document order.
+
+Links are standard Markdown links. A `mem:` target names memory and is checked on every
+save: `[text](mem:note-142)`, a section `mem:note-150#risks` (the section must exist in
+that document), code `mem:repo@rev:path:A-B` or a file `mem:repo@rev:path`, a commit
+`mem:repo@sha`, a Run report `mem:ag-…` or a Pool record `mem:pool-…`. An unknown note,
+a missing section or a malformed ref refuses the write and names the link, for example
+`note_unresolved_ref: body: link [plan](mem:note-999) on line 4: note-999 does not exist`.
+Checked links are stored as `mentions` links: they are graph edges, code and file anchors
+are fingerprinted and go stale like note links (the document shows `STALE` and names
+the link; rewrite it to the current ref to clear the flag), and `memory_show` of any note
+lists the notes linking to it (`Linked from: note-150 document "…" #risks`). A link that
+stays as written keeps its anchor when another part of the body is edited. Plain
+`http(s)://` links are kept as `source` links (URL and link text) without a check. Links
+inside code spans and fences are ignored; at most 256 body links per document. Explicit
+`links` take `about` and `see` as for other notes.
+
+Search indexes each section as a chunk of its own, `note-N#slug` (a long section continues
+as `note-N#slug/2`), titled with the document title and the heading path, and the note
+chunk `note-N` with the summary, the text before the first heading and the outline. A hit
+reads `[note:document] note-150#risks Plan — Goals › Risks`. `memory_show note-N#slug`
+returns that section with its subsections, the heading path and the nearby headings;
+`memory_show note-N` returns the facts, summary, backlinks and outline first and then the
+body, paged with a cursor. `memory_note_update` with `section` (a slug) and `body`
+replaces the text under that heading, subsections included; with `append` it adds a
+paragraph at the end of the section.
+
+Hub read API (socket methods of the version-one protocol, not MCP tools; same access rules
+as `note_list`). Each reply is a result page whose `data` holds the structured result and
+whose `text` is a short summary; refusals come as `data.error` like the note tools.
+
+- `document_list` `{kind?, status?, label?, state?, limit?}` with the request `cursor`:
+  `data = {items, total, cursor?}`, most recently changed first; each item is
+  `{id, title, kind, status, summary, labels, state, revision, updated_at, author, bytes, stale?}`.
+  `state` is `active` (default), `unverified`, `superseded`, `forgotten`, `live` or `all`;
+  `limit` 1–100 (default 50); pass `data.cursor` (also the page cursor) as the next
+  request's `cursor`.
+- `document_get` `{id}`: `data = {id, title, kind, status, summary, labels, state, revision,
+  created_at, updated_at, author, model?, external_id?, stale?, markdown, outline, backlinks,
+  links, revisions, superseded_by?, supersedes?}`. `outline` is `[{level, title, slug, line}]`;
+  `backlinks` is `[{id, category, title, kind, section?}]`; `links` are the stored links
+  (`mentions` with `label` = the `mem:` target as written and the anchor `status`, `source`
+  with `label` = the link text, explicit `about`/`see`); `revisions` is
+  `[{revision, at, actor, title}]`, newest first. Times are unix milliseconds.
+- `document_revision` `{id, revision}`: `data = {id, revision, at, actor, title, markdown,
+  fields, labels}` as stored for that revision.
+
+For example `{"version":1,"selection":{"workspace":"agent-mcp"},"method":"document_get","arguments":{"id":"note-150"}}`.
+Requests and the `document_get`/`document_revision` replies may be up to 256 KiB
+(`MAX_DOCUMENT_FRAME`); other replies stay within 64 KiB. A resident older than this
+release reads at most 64 KiB per request, so it refuses a large document write.
+
+Storage: `notes.sqlite` schema version 4 adds the `note_document` table, a `label` column
+on `note_links` and `url` link targets. Older stores upgrade in place on the first open;
+the store is first copied to `notes.sqlite.v<N>.bak` (mode 0600, kept when present). An
+older binary may reject an upgraded store. See the schema 5 rollback guidance above.
+
+Links to code, files and symbols are anchored to the indexed revision with a
+fingerprint of the linked lines. Every refresh that rebuilds the index checks them
+against the new snapshot:
+
+| Change | Result |
+| --- | --- |
+| same text at the same lines | fresh; the anchor advances to the new revision |
+| same text elsewhere in the file (once), or the same declaration elsewhere | `moved`; lines (and path) are re-pointed |
+| the anchored declaration changed | stale, `symbol-changed` |
+| the text is gone or appears more than once | stale, `lines-changed` |
+| the file is gone from the base | gone, `path-removed` |
+| a worktree anchor whose text reached the base | promoted to the base |
+| a worktree anchor whose branch left the index, text found in another indexed branch | re-anchored to that branch |
+| a worktree anchor whose branch left the index, text not in the base or a branch | gone, `branch-gone` |
+| a linked commit no longer reachable from an indexed revision | gone, `commit-unreachable` |
+| a path glob that matches no file | stale, `scope-empty` |
+| a `todo` whose touched code changed | stale, `code-changed-maybe-done` |
+| a `howto` verified longer ago than `howto_reverify_days` | `unverified-age` (lists only) |
+
+A stale note keeps its state. Search ranks it lower and labels it `STALE <reason>`;
+`memory_note_list` marks it and `state: "stale"` lists only stale notes;
+`memory_show note-N` names the reason and the status of each link. Flag changes and
+re-pointed anchors are journaled in a `refresh` batch. To re-anchor, pass the current
+ref in `memory_note_update` `add_links`: it replaces the broken link of the same kind
+on that file or symbol and clears the flag when no link is broken.
+
+Every mutation is journaled. The service owner can review and revert changes on the
+store directly:
+
+```sh
+agent-memory notes list --category task --status open
+agent-memory notes journal --note note-12
+agent-memory notes undo b-1a2b3c4d5e6f7a8b   # a whole batch; j-42 reverts one entry
+```
+
+When `[run]` is enabled, the resident verifies an agent's `AGENT_RUN_LAUNCH_ID`
+read-only against Run's `state.db` and records the agent lineage and model.
+
+### Review, undo and the vacuum
+
+`memory_note_review` records the owner's decision on a note, usually one from the
+unverified queue (`memory_note_list {"state":"unverified"}`): `confirm` makes it active
+and protects it from vacuum changes, `fix` edits and confirms it, `reject` keeps it
+unverified with the reason (the vacuum may then forget it) and `delete` forgets it. The
+calls of one review session (30 minutes idle) share one batch. `memory_note_undo
+{"batch":"b-…"}` or `{"journal_id":N}` reverts a batch or one entry; entries changed later
+are skipped and reported. Only the owner, without a Run launch, may undo an owner review
+batch.
+
+The vacuum is an agent that tidies notes: it merges near duplicates, rewrites verbose
+notes, re-anchors or unflags stale notes and moves doubtful notes to the unverified queue.
+Memory decides whether a vacuum is due and what it may touch; Agent Run launches the
+agent. The launcher calls
+
+```sh
+agent-memory --json notes vacuum plan            # due?, reason, work list; changes nothing
+agent-memory --json notes vacuum apply           # opens a batch when due: brief, model, mcp_args
+agent-memory --json notes vacuum close b-… --execution <run id>
+agent-memory --json notes review-digest          # unverified queue and whether to notify
+agent-memory --json notes review-digest --ack sha256:…
+```
+
+and starts the agent with the brief, model and effort from `apply`, and with the memory
+MCP server run as `agent-memory <mcp_args>` (`mcp --notes-profile vacuum --batch b-…`).
+That profile offers only the read tools, `memory_note_list`, `memory_note_update`,
+`memory_note_supersede`, `memory_note_merge` and `memory_note_triage`
+(`move_unverified`, `reanchor`, `unstale`, `forget`). The resident enforces the batch:
+every change needs a reason and counts against `max_actions`, the batch refuses changes
+after `max_minutes`, confirmed notes may only be re-anchored, merges stay within one
+category, and `forget` is allowed only for an exact duplicate, a note superseded or a
+`todo` done more than `forget_after_days` ago, or a note rejected by a review. One
+`agent-memory notes undo b-…` reverts the whole run. The Run executions bound to vacuum
+batches are excluded from the Run source.
+
+```toml
+[notes.vacuum]
+# enabled = true
+# min_work = 10              # skip when fewer notes need a look
+# model = "claude-haiku-5-5" # only for an external launcher of `notes vacuum apply`
+# effort = "low"
+# max_actions = 60           # per batch, enforced by the resident
+# max_minutes = 20
+# forget_after_days = 30
+# schedule = "daily 03:00-05:00"  # the resident's daily window, local time
+# run_profile = "memory-vacuum"   # Agent Run profile of the scheduled agent
+```
+
+#### Daily vacuum in the resident
+
+The resident can launch the vacuum itself, once a day per workspace. It is **off unless
+the workspace config opts in** (see [Agent jobs](#agent-jobs-and-model-choice)):
+
+```toml
+[agents.jobs.vacuum]
+enabled = true
+```
+
+Every minute the resident checks the window (`[notes.vacuum] schedule`, `daily HH:MM` for
+one hour or `daily HH:MM-HH:MM`, default `daily 03:00-05:00`, local time, may cross
+midnight). On the first check inside a window it runs `vacuum apply`; when a batch opens it
+starts the agent with `agent-run start --profile <run_profile> --provider … --model …
+--effort … --workdir <workspace root> --request-id memory-vacuum-…` (read-only, through
+`[run] broker_socket` when set) using the `vacuum` chain of `[agents]`. When Run refuses a
+start (quota exhausted, model unavailable, cooldown) the next model is tried with the same
+batch; a start whose outcome is unknown (timeout, crash, an unstructured error) is never
+retried. The started agent is bound to the batch, watched with `agent-run agents --active`,
+and its batch is closed with the per-action summary once Run no longer lists it.
+
+A window day is used once whatever happens (started, refused, not due, failed), and no
+start happens while the previous agent is still active, even on a later day. The whole
+state is the durable record `.agent-memory/job-vacuum.json` (day, batch, agent id, model,
+every attempt and the result), written before Run is asked and after each attempt, so a
+restarted resident neither repeats a day nor retries a start it never saw answered.
+`agent-memory status` shows it:
+
+```text
+Vacuum daily 03:00-05:00, models claude/claude-sonnet-5-5:high → glm/glm-5.4:low
+  last run 2026-12-11 running RUN_ID on glm/glm-5.4:low; refused: claude/claude-sonnet-5-5:high (quota_exhausted)
+  next due 2026-12-12 03:00 (after the running agent finishes)
+```
+
+The first page of the resident's `status` reply also carries the scheduler as structured
+data, `result.data.vacuum` (absent from older residents, from in-process reads, and until
+the scheduler's first check or after a failed one):
+
+```json
+{"enabled": true, "models": ["claude/claude-sonnet-5-5:high", "glm/glm-5.4:low"],
+ "window": "daily 03:00-05:00", "next_at_ms": 1797044400000,
+ "last_run": {"state": "running", "model": "glm/glm-5.4:low", "started_at_ms": 1796958012000,
+              "finished_at_ms": null, "actions": 4, "max_actions": 60,
+              "by_action": {"merge": 2, "move_unverified": 1}},
+ "last_completed": {"state": "finished", "model": null, "started_at_ms": 1796871600000,
+                    "finished_at_ms": 1796872500000, "actions": 9, "max_actions": 60,
+                    "by_action": {"merge": 3, "reanchor": 5, "update": 1}}}
+```
+
+`models`, `window` and `next_at_ms` are empty or `null` while the job is off. `last_run` is
+the launch record's latest attempt; its `state` is the record's (`starting`, `running`,
+`refused`, `failed`, `skipped`, `finished`), and `finished` means Run no longer lists the
+agent, not that it succeeded. `last_completed` is the latest closed, not undone vacuum batch
+an agent worked in (bound to a Run execution or holding journal entries); its `state` is
+`finished`, `deadline` or `closed`. `actions` counts the tool calls the resident admitted in
+the batch and `by_action` its journal entries per recorded operation name; both count
+operations, not notes. `model` is the model Run admitted, known for `last_completed` only
+while the launch record still names that batch. Whatever the store cannot answer is `null`.
+No agent ids, batch ids, paths or error text appear.
+
+Agent Run needs a profile that gives the agent the vacuum MCP server. A Run MCP catalog
+entry has fixed arguments, so it names no batch: `--batch open` joins the workspace's open
+vacuum batch, and once the scheduler has bound that batch to the agent it started, only
+that Run execution may join it.
+
+```toml
+# Agent Run config: catalog entry
+[mcp.memory-vacuum]
+transport = "stdio"
+command = "/path/to/bin/agent-memory"
+args = ["mcp", "--notes-profile", "vacuum", "--batch", "open"]
+```
+
+and a `memory-vacuum` profile whose front matter selects it
+(`mcp = ["memory-vacuum"]`) with a read-only workdir policy.
+
+### Agent jobs and model choice
+
+Every Run job the resident starts (the daily `vacuum`; `semantic_check` and later jobs
+the same way) takes its models from one place, the workspace `[agents]` section:
+
+```toml
+[agents]
+models = ["opencode-go/deepseek-v4.1-flash:max", "glm/glm-5.4:low"]  # primary, then fallbacks
+allowed = []          # optional allowlist: "provider/model" or "provider/*"
+
+[agents.jobs.vacuum]
+enabled = true        # scheduled vacuum requires explicit opt-in
+models = ["claude/claude-sonnet-5-5:high", "glm/glm-5.4:low"]  # optional per-job chain
+
+[agents.jobs.semantic_check]
+enabled = false
+```
+
+- Scheduled jobs and semantic checks still require explicit opt-in. Markdown migration is
+  available to authorized administrators by default, only on an explicit scan request.
+  Set `enabled = false` under `[agents.jobs.markdown_migration]` to disable it.
+- **Chain**, `provider/model[:effort]`: the job's `models`, else `[agents].models`, else
+  the job's built-in chain (`vacuum`: `claude/claude-sonnet-5-5:high`, then
+  `glm/glm-5.4:low`, because the vacuum rewrites notes), else the built-in default
+  (`opencode-go/deepseek-v4.1-flash:max`, then `glm/glm-5.4:low`).
+- **Allowlist.** When `allowed` is non-empty, every model of the chain (job overrides
+  and fallbacks included) that matches no pattern is dropped; a chain left empty refuses
+  the job with the reason, before Run is asked and before any batch opens.
+- Malformed models, patterns and job names make the workspace config fail to load.
+
+### Memory brief for sessions
+
+Agents lose project rules after a context compaction or in a fresh session.
+`agent-memory brief` prints a compact, deterministic digest of the notes worth keeping in
+context. It reads `notes.sqlite` only (no embedding calls, well under 50 ms) and prints
+nothing, exit 0, when there is no workspace, no notes, or `[notes] enabled = false`, so a
+hook can run it blindly. A private index is read through the resident, like `search`.
+
+```bash
+agent-memory brief [--cwd DIR] [--workspace NAME] [--budget BYTES] [--json]
+agent-memory brief --counts          # one line for orchestrator sessions
+```
+
+```text
+Project memory brief — atlas (all repos) · 11 notes · digest 4ccdace0c1a9e9ac
+Conventions:
+- Run cargo xtask check before every commit [note-1]
+- Prefer small modules over long files [note-2]
+Gotchas:
+- The notes store is WAL: never copy notes.sqlite alone [note-3] → copy the -wal and -shm files too, or stop the resident first
+Tasks in progress:
+- note-4 Wire the brief into the Crew session hook (in_progress, ag-crew)
+Urgent open tasks:
+- note-5 Fix the stalled outbox on restart (open)
+Recent decisions:
+- Brief text is capped by bytes, not tokens [note-8]
+Facts:
+- The resident answers brief without embeddings [note-9]
+Review: 1 unverified
+More: memory_note_list(category=…) / memory_search.
+```
+
+Sections appear in this order and are omitted when empty, and each has a cap so a long
+list cannot starve the others. Conventions (up to 6): `must` first, then the working
+directory's repository (or a label of its name), then newest; rules scoped to another
+repository come last. Gotchas (3): that repository's and workspace-wide ones, high severity
+first, with their workaround. Tasks in progress (4) and open `p0`/`p1` tasks (3), most urgent
+first. Decisions accepted in the last seven days (3). Facts (3): owner-confirmed ones or ones
+anchored in the working directory's repository. `Review:` counts unverified and stale notes.
+`(+K more)` follows the shown items and counts every note a section does not show. The
+default budget is 1,800 bytes. Over budget, titles are first cut from about 100 to 80
+characters, then the review line goes, then the bottom sections shrink toward their top two
+items (and only below that, further). The `digest` is a hash of the included note ids and
+revisions, so a deliverer can skip a brief it already showed. `--json` adds `workspace`,
+`repo`, `digest`, `bytes` and the included notes per section next to `text`.
+
+The same text is the socket method `brief` and the MCP tool `memory_brief` (`cwd`,
+`workspace`, `budget`, `counts`). `--counts` prints
+`Memory · <workspace>: tasks <open> open / <in progress> in progress / <blocked> blocked / <n> backlog · todo <n> open · unverified <n> · stale <n> · digest <16 hex>`
+with zero segments omitted except tasks (the `/ <n> backlog` segment appears only when there is a backlog); its digest covers the counts only, so a hook can
+print the line when it changes.
+
+An orchestrator whose working directory lies above the served workspaces (for example
+`~/projects` over `~/projects/agent-mcp` and `~/projects/sampledb`) gets an overview
+instead of nothing: `brief` (and `--counts`, and `memory_brief` without a workspace) prints
+one counts line per workspace that has notes, then `More: memory_brief(workspace=<name>)`.
+The hook shows it at `SessionStart` and again at a prompt only for the lines whose
+digest changed. The resident supplies the list of served workspaces; without a running
+resident the command prints nothing.
+
+## Experiment conflicts and handoff
+
+Experiment lists discover related structured results locally. The nightly
+summary examines up to 16 recent runs and cites up to three disagreements.
+Differences in inputs or measurement basis are reported for review. Results
+never supersede an earlier note automatically. Free-text notes are outside
+this comparison.
+
+An assigned worker may supply `execution: "self"` on checkpoint reads and
+saves. The resident resolves it from a live, verified execution in one workspace.
+Assignment and revision checks still apply. See [`tests/checkpoint_live.py`](../tests/checkpoint_live.py) (`--help`)
+for the two-worker qualification and [local archive tiering](conversations.md#local-archive-tiering)
+for explicit rehearsal and upgrade. See [encrypted cold backups](conversations.md#opt-in-l4-and-l5-backups) for placement and recovery.
+
+On a shared resident with allowed peers, set `service.checkpoint_owner_uid`
+to one already allowed UID distinct from the service and its workers. Only
+this UID may omit the execution selector to create, reassign or inspect tasks.
+Without that setting, shared residents accept verified worker operations only.
+A private resident without allowed peers retains local service ownership.
+This setting does not grant registration or note-management privileges.
+When configured, unregistering with `--include-notes` also requires this
+checkpoint owner's UID because the purge deletes saved handoffs.
