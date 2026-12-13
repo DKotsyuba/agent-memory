@@ -325,7 +325,7 @@ prefix to `run.workdirs` in older family configs to cover this product's work.
 
 ## Release bundle
 
-`cargo xtask package --out NEW_DIRECTORY` builds the workspace version (0.8.50) and verifies the
+`cargo xtask package --out NEW_DIRECTORY` builds the version declared in Cargo.toml and verifies the
 family bundle under `NEW_DIRECTORY/release/`. The outer directory contains the
 user and system unit templates, service configuration, README, and changelog.
 Use the [source documentation](index.md) for the full guides. The standalone

@@ -1947,7 +1947,7 @@ impl Memory {
         let tools = vec![
             definition(
                 "memory_search",
-                "Search first for project questions, before grep/rg or opening files. Searches workspace code, docs, commits, Run/Pool reports and notes. Pass the whole question and up to 3 facets with optional repo/symbol hints. Retry only missing facets. An exact external_id finds its note first. Read repo@commit:path:A-B snapshot refs (inclusive lines) with memory_show or memory_pack. Local files may differ.",
+                "Find unknown locations, history and prior decisions. Skip when current evidence is sufficient. Searches workspace code, docs, commits, Run/Pool reports and notes. Pass the whole question and up to 3 facets with optional repo/symbol hints. Retry only missing facets. An exact external_id finds its note first. Read repo@commit:path:A-B snapshot refs (inclusive lines) with memory_show or memory_pack. Local files may differ.",
                 &["query"],
                 json!({
                     "query":{"type":"string"}, "k":{"type":"integer","minimum":1,"maximum":20,"default":5}, "graph":{"type":"boolean","default":true}, "scope":scope_schema(),
@@ -2047,7 +2047,7 @@ impl Memory {
             definition(
                 "memory_note_add",
                 format!(
-                    "Record one reusable claim per note before finishing or handing off. Link refs from memory_search. Secrets are redacted and exact duplicates merge. Use state unverified when unsure. Use todo for tech debt and task for work (backlog for wishes or ideas, open once decided). model names your model for attribution. {NOTE_TRACKER_ID_HELP} {shape}"
+                    "Record one new reusable claim per note. Update existing tasks with memory_note_update. Link refs from memory_search. Secrets are redacted and exact duplicates merge. Use state unverified when unsure. Use todo for tech debt and task for work (backlog for wishes or ideas, open once decided). model names your model for attribution. {NOTE_TRACKER_ID_HELP} {shape}"
                 ),
                 &["category", "title", "body"],
                 note_properties(&self.categories, true),
@@ -2439,7 +2439,7 @@ impl ServerHandler for Memory {
             );
         }
         server.with_instructions(
-            "Agent-memory is the project's indexed memory: code of every repository, docs, commits, Agent Run/Pool work history and notes left by earlier agents (conventions, gotchas, decisions, tasks). Start every question about the project with memory_search before grep/rg or reading files: it is faster, spans all repositories and shows the exact lines. Answer from the shown lines, batch remaining refs in one memory_pack, use memory_trace for callers/callees and cross-repo links, and search again only for a missing facet. After a context reset read memory_brief. Record what you learn (gotchas, facts, decisions, conventions, todos, tasks) with memory_note_add before finishing. Select a workspace explicitly when you have multiple roots.",
+            "Agent-memory is the project's indexed memory: code of every repository, docs, commits, Agent Run/Pool work history and notes left by earlier agents (conventions, gotchas, decisions, tasks). Skip memory lookups when current evidence is sufficient. Read known files, local changes and live state directly. Use memory_search for discovery, history and decisions. Answer from the shown lines, batch remaining refs in one memory_pack, use memory_trace for callers/callees and cross-repo links, and search again only for a missing facet. After a reset, reuse a current brief or request memory_brief. Update existing tasks for meaningful changes. Use memory_note_add for new durable findings. Skip routine steps. Select a workspace explicitly when you have multiple roots.",
         )
     }
 }

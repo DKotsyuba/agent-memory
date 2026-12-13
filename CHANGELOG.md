@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.51
+
+- Use project memory for discovery and history. Skip redundant lookups when the current context already answers a question.
+
 ## 0.8.50
 
 - Inspect local Markdown inventory and estimate classification jobs with `migrate --check` without submitting content or replacing an existing plan.
