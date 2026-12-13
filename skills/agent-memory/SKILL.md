@@ -1,6 +1,6 @@
 ---
 name: agent-memory
-description: Agent Memory is the shared memory of the project: it finds code, docs, commits and earlier agents' work across all repositories and keeps notes for the next agent. Use it first for any question about the project.
+description: Agent Memory is the shared memory of the project: it finds code, docs, commits and earlier agents' work across all repositories and keeps notes for the next agent. Use it for discovery, history and prior decisions.
 ---
 
 # Agent Memory
@@ -32,6 +32,7 @@ agents leave for each other: decisions, conventions, pitfalls and open tasks.
 
 ## Start here
 
-Begin every project question with `memory_search`, before grep or opening files.
-After a reset read `memory_brief`. Before you finish, record what you learned
-with `memory_note_add`.
+Skip memory lookups when current evidence already answers the question. Use `memory_search` for discovery, history and decisions. Read known paths,
+local changes and live state directly. After a reset, reuse a current brief or
+request `memory_brief`. Update existing tasks at meaningful changes. Add notes
+for new durable findings and decisions. Skip routine steps.
