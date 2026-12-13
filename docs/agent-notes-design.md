@@ -1,7 +1,8 @@
 # Agent-written memory ("notes") — design
 
-Status: draft for owner review, 2026-12-09. Scope: design only. Requirements come from the owner
-decisions of 2026-12-09. They appear in the task brief and are restated in §1.
+This design record explains the original note storage and retrieval decisions
+and the implementation through the early 0.8 releases. For current commands,
+categories and configuration, use the [notes guide](notes.md).
 
 Today every row in the index is *derived*: Git snapshots, commits, and verified Run/Pool records.
 Notes are the first *authored* source. Agents write them through MCP, and later edits, staleness
@@ -9,7 +10,7 @@ checks and vacuum keep them in shape. Most of the choices below follow from one 
 A derived row can be rebuilt from its source. A note cannot, so it has to be stored durably,
 written quickly and every change has to be reversible.
 
-## 1. Requirements (owner, 2026-12-09)
+## 1. Original requirements
 
 | # | Requirement | Where addressed |
 |---|---|---|
@@ -546,8 +547,7 @@ which keeps Run's model, quota and accounting in one place.
 - The **launcher** calls the plan on schedule and, when due, starts a Run agent with the given
   model, effort, workdir and brief. The memory MCP server is configured with `mcp_args`
   (`mcp --notes-profile vacuum --batch <id>`).
-- Owner decision 2026-12-10 (Q1 closed): Run has no scheduler; the **memory resident is the
-  launcher**. Its daily scheduler (`src/resident/vacuum.rs`) runs only when the workspace sets
+- The **memory resident is the launcher** for built-in scheduling. Its daily scheduler (`src/resident/vacuum.rs`) runs only when the workspace sets
   `[agents.jobs.vacuum] enabled = true`. Inside the `[notes.vacuum] schedule` window it applies
   the plan, starts the agent with `agent-run start --profile <run_profile>` and the `vacuum` chain
   of `[agents]` (shared model choice, `src/agents.rs`), tries the next model when Run refuses a
@@ -629,7 +629,7 @@ Memory exposes a socket method `review_digest` (allowlisted UIDs) that returns:
 Delivery goes through Run, because Run is Bridge's sole sender for maintenance notices:
 - When a vacuum batch closes with `unverified > 0`, and also daily if the queue is non-empty, Run's
   maintenance path (or the vacuum launcher, through a Run notice API) creates a maintenance notice
-  addressed to the orchestrator bound for the workspace (Q2). Bridge delivers it as a
+  addressed to the orchestrator bound for the workspace. Bridge delivers it as a
   **background inject**, not as a user turn.
 - Notice text, at most 6 lines: count, oldest age, up to 3 sample titles, and the `next` call.
   Example: `agent-memory: 9 notes need confirmation in agent-mcp (oldest 2 days). Review them with
@@ -657,25 +657,6 @@ keys (`body_max_bytes`, `adds_per_hour`, `mutations_per_hour`, `adds_per_day`, `
 `max_unverified`), plus `howto_reverify_days`, `journal_retention_days` and `max_note_seeds`.
 `[notes.vacuum]` is described in §10.1. The service config sets defaults and the workspace config
 overrides them, following the `[embedding]` layering rule.
-
-## 14. Hub view sketch (phase 3, read-only)
-
-A page per workspace, rendered from a new read-only `notes_overview` socket method:
-
-```
-agent-mcp · Notes                       412 live · 9 unverified · 14 stale · vacuum 03:41 ok
-[fact 120] [decision 64] [convention 41] [gotcha 88] [howto 37] [todo 62 open]   label: [____]
---------------------------------------------------------------------------------------------
-Unverified (9)            reason                                   age   author
- note-31 gotcha  Pack…    code contradicts: clamp now 8 KiB        2d    vacuum b-…
- ...
-Stale (14)                link                                     since
- note-08 howto   Rebuild… agent-memory@…:xtask/src/main.rs:40-62   1d    lines-changed
-Recent (20)  ·  Vacuum batches (b-…: 12 merged, 5 rewritten, 3 → unverified, 0 forgotten)  [journal]
-```
-
-Detail pane: body, fields, links with live status, revisions diff and journal entries. Actions stay
-in the orchestrator and CLI. Undo buttons wait until Hub has an authenticated write path (Q5).
 
 ## 15. Migration and compatibility
 
@@ -717,7 +698,7 @@ in the orchestrator and CLI. Undo buttons wait until Hub has an authenticated wr
 - **Backups**: `notes.sqlite` is small. A private SQLite backup by the service owner (for example
   `sqlite3 notes.sqlite ".backup <private path>"`) is the supported backup.
 
-## 16. Test plan
+## 16. Original verification plan
 
 Unit (core, `cargo nextest run -p agent-memory-core --offline --locked`):
 - validation (categories, fields, link-kind matrix, labels, sizes) and redaction: credentials in
@@ -751,67 +732,6 @@ never outrank a gold code seed; at most two note seeds per page; the attached-no
 within the page budget.
 
 Gate: `cargo xtask check` at the end of each phase.
-
-## 17. Phased delivery
-
-Estimates are focused worker-days, including tests and docs.
-
-**Phase 1 — write, list and search (≈ 6 days)**
-- `notes.sqlite` schema, writer, redaction, limits, quotas, exact and near dedupe, journal (with
-  CLI undo, so forget is reversible from day one).
-- MCP tools add/update/supersede/list/forget, socket methods, identity hints and Run verification.
-- Main index v10, projection (fast path + full refresh), fresh lane, ranking tiers, `show note-N`,
-  attached-notes footer, `memory_status` line.
-- Acceptance: agents write and find notes in a real task; existing eval does not regress; a write
-  during a forced rebuild is not blocked.
-
-**Phase 2 — staleness (≈ 3 days)**
-- Anchor fingerprints (already captured in phase 1, so no backfill), the resolver in full refresh,
-  status write-back, stale labels in search/list/show, re-anchor via update, worktree promotion.
-- Acceptance: fixture repos cover every §7 case; a real edit to an anchored function flags its note
-  within one refresh.
-
-**Phase 3 — vacuum, review and notify (≈ 5 days in memory + ≈ 2–3 days in Run/Bridge + ≈ 2 days Hub)**
-- Vacuum plan/launch command, MCP vacuum profile and enforcement, merge/triage tools,
-  `memory_note_review`, `memory_note_undo`, `review_digest`, batch lifecycle, excluded vacuum runs.
-- Run: schedule or timer launcher, maintenance notice from `review_digest`; Bridge inject
-  delivery (existing path).
-- Hub read-only page.
-- Acceptance: a seeded workspace with planted duplicates, stale notes and wrong claims is vacuumed
-  within the budget. Duplicates merge, wrong claims land in unverified, nothing confirmed is
-  touched. One undo restores everything. The orchestrator receives one background notice and the
-  review flow clears the queue.
-
-Total memory-side work is about 14 days, plus about 4–5 days in Run, Bridge and Hub.
-
-## 18. Open questions for the owner
-
-Resolved on 2026-12-09 for phase 1: new notes default to `active` (Q6); notes are embedded like
-docs (Q7); the quota defaults stay and are configurable (Q8); notes stay private with no Git
-export (Q4, R8); orchestrator identity is `uid + clientInfo` plus a Bridge or Claude Code session
-id from the environment when present (Q3). Q1, Q2 and Q5 remain open for phase 3.
-
-1. **Vacuum launcher.** Should Agent Run gain a generic schedule feature (recommended: reusable,
-   keeps launches inside Run's accounting), or is a systemd user timer calling `agent-run start`
-   acceptable as the phase 3 mechanism?
-2. **Notice recipient.** Which orchestrator receives the review notice: the most recently active
-   orchestrator bound to a session whose cwd is in the workspace (recommended), a fixed session
-   from config, or every bound orchestrator of the workspace?
-3. **Orchestrator identity.** Orchestrator (non-Run) sessions have no `AGENT_RUN_LAUNCH_ID`. Is
-   there a stable session id we can read (a Bridge or Claude Code session id in the environment),
-   or is `uid + clientInfo` enough for attribution?
-4. **Notes in Git?** Should notes stay private in `.agent-memory/` (current design), or should a
-   periodic `notes export` be committed to a docs path so humans see them in review? The latter
-   would also make them visible to non-MCP tools.
-5. **Hub actions.** Read-only Hub in phase 3 (recommended), or should Hub get confirm/undo buttons,
-   which needs an authenticated Hub → memory write path?
-6. **Default state for new notes.** The design uses `active` by default (no approval, R3) with
-   ranking below code. Should notes from unverified authors (no Run verification) start as
-   `unverified` instead?
-7. **Embedding of notes.** Notes go to the embedding provider like code and docs. Confirm, or
-   keep notes lexical-only.
-8. **Quota defaults.** 20 adds per author per hour and 5,000 live notes per workspace are guesses.
-   Adjust if pool runs with many members are expected to write heavily.
 
 ## 19. Phase 1 implementation notes
 
@@ -953,11 +873,6 @@ claim and a confirmed note; a scripted agent started with the plan's `mcp_args` 
 confirmed edit, an ineligible forget, a missing reason and the fourth action are refused;
 `close` reports the counts and the bound execution; `review-digest` notifies once and stays
 quiet after `--ack`; one owner `memory_note_undo` restores every note, including the stale flag.
-
-### 21.2 Not done in memory
-
-The Bridge background inject and the Hub page (§14, `notes_overview`) are not implemented;
-`schedule`/`interval_hours` are parsed but only the launcher reads them.
 
 ### 21.3 Integration contract for Run, Bridge and Hub
 

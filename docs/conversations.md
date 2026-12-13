@@ -330,8 +330,6 @@ and a `seven_day` window from one observation, with no active latch. Only
 
 ## Read and maintain an archive
 
-## Read and maintain an archive
-
 `conversations request --config CLIENT` accepts one JSON request on stdin and
 prints its result as JSON. The client adds the workspace and capability to the
 socket envelope. Each connection exchanges one newline-terminated JSON request
