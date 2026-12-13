@@ -305,6 +305,7 @@ fn project_local(cfg: &Settings, state: &ArchiveState) -> Result<usize> {
             db,
             archive::read(db, &cfg.scope)?,
             Some(&policy),
+            false,
         )?;
         Ok((locked, lease, policy, events))
     };
@@ -466,10 +467,7 @@ pub(crate) fn run(action: &Action) -> Result<()> {
                     .lock()
                     .map_err(|_| anyhow::anyhow!("archive unavailable"))?;
                 let lease = guard(&cfg)?;
-                let digest = format!(
-                    "{:x}",
-                    Sha256::digest(field(&envelope, "token")?.as_bytes())
-                );
+                let digest = capability_digest(&cfg.scope, &envelope)?;
                 let (request, policy_bytes) = policy::authorize_with_policy(
                     &cfg.policy,
                     &cfg.scope,
@@ -491,7 +489,7 @@ pub(crate) fn run(action: &Action) -> Result<()> {
                     &cfg,
                     db,
                     (uid, resident),
-                    &envelope,
+                    (&envelope["request"], &digest),
                     Some(&policy_bytes),
                     ledger.as_mut(),
                     Some(&lease),
@@ -714,9 +712,9 @@ impl ForgetState {
             .forget(db, session)
             .and_then(|removed| Ok((removed, wal_pending(db)?)));
         match result {
-            Ok(result) => {
-                self.reconcile_pending = false;
-                Ok(result)
+            Ok((removed, pending)) => {
+                self.reconcile_pending = pending;
+                Ok((removed, pending))
             }
             Err(error) => {
                 self.recover(db)
@@ -779,11 +777,30 @@ fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
         .context("missing string")
 }
 
+/// Validate the scoped envelope and hash its capability once for both grants.
+fn capability_digest(scope: &Scope, envelope: &Value) -> Result<String> {
+    let token = field(envelope, "token")?;
+    ensure!(
+        token.len() >= 32 && field(envelope, "workspace")? == scope.workspace,
+        "invalid scope"
+    );
+    Ok(format!("{:x}", Sha256::digest(token.as_bytes())))
+}
+
 /// Exercise archive dispatch without a privileged policy file or peer socket. The
 /// caller is treated as the verified resident peer.
 #[cfg(test)]
 fn handle(cfg: &Settings, db: &mut Connection, uid: u32, envelope: &Value) -> Result<Value> {
-    dispatch_peer(cfg, db, (uid, true), envelope, None, None, None)
+    let digest = capability_digest(&cfg.scope, envelope)?;
+    dispatch_peer(
+        cfg,
+        db,
+        (uid, true),
+        (&envelope["request"], &digest),
+        None,
+        None,
+        None,
+    )
 }
 
 /// Exercise dispatch for a peer whose cgroup is not the verified resident unit.
@@ -796,11 +813,12 @@ fn dispatch(
     policy_bytes: Option<&[u8]>,
     forget_state: Option<&mut ForgetState>,
 ) -> Result<Value> {
+    let digest = capability_digest(&cfg.scope, envelope)?;
     dispatch_peer(
         cfg,
         db,
         (uid, false),
-        envelope,
+        (&envelope["request"], &digest),
         policy_bytes,
         forget_state,
         None,
@@ -814,13 +832,12 @@ fn dispatch_peer(
     cfg: &Settings,
     db: &mut Connection,
     (uid, resident): (u32, bool),
-    envelope: &Value,
+    (input, digest): (&Value, &str),
     policy_bytes: Option<&[u8]>,
     forget_state: Option<&mut ForgetState>,
     lease: Option<&fs::File>,
 ) -> Result<Value> {
     let scope = &cfg.scope;
-    let input = &envelope["request"];
     let op = field(input, "op")?;
     ensure!(
         input
@@ -838,37 +855,32 @@ fn dispatch_peer(
             || input["principal"].as_str() == Some(scope.principal.as_str()),
         "consolidation principal mismatch"
     );
-    let token = field(envelope, "token")?;
-    ensure!(
-        token.len() >= 32 && field(envelope, "workspace")? == scope.workspace,
-        "invalid scope"
-    );
-    let digest = format!("{:x}", Sha256::digest(token.as_bytes()));
+    // The startup grant remains a ceiling on the independently reloadable policy.
     ensure!(
         cfg.grants.iter().any(|g| g.uid == uid
             && g.token_sha256 == digest
             && g.permissions.iter().any(|p| p == op)),
         "permission denied"
     );
-    let allowed = if matches!(
-        op,
-        "browse"
-            | "read"
-            | "semantic"
-            | "prepare"
-            | "complete"
-            | "promote"
-            | "owner_apply"
-            | "pending"
-            | "review"
-            | "assert_owner"
-            | "timeline"
-    ) {
+    let semantic_browse = op == "browse" && input["args"]["mode"] == "semantic";
+    let allowed = if semantic_browse
+        || matches!(
+            op,
+            "semantic"
+                | "prepare"
+                | "complete"
+                | "promote"
+                | "owner_apply"
+                | "pending"
+                | "review"
+                | "assert_owner"
+                | "timeline"
+        ) {
         let events = archive::read(db, scope)?;
         let count = events.len();
-        let visible = visible(scope, db, events, policy_bytes)?;
+        let visible = visible(scope, db, events, policy_bytes, false)?;
         ensure!(
-            visible.len() == count || matches!(op, "browse" | "read" | "assert_owner" | "timeline"),
+            visible.len() == count || matches!(op, "browse" | "assert_owner" | "timeline"),
             "source revoked, invalidate derived state first"
         );
         visible
@@ -974,7 +986,7 @@ fn dispatch_peer(
                     policy_bytes.context("missing authenticated archive policy")?;
                 let check_policy = || {
                     let (_, current_policy) =
-                        policy::authorize_with_policy(&cfg.policy, scope, uid, &digest, input)?;
+                        policy::authorize_with_policy(&cfg.policy, scope, uid, digest, input)?;
                     ensure!(
                         current_policy == visibility_policy,
                         "archive policy changed during embedding"
@@ -1044,7 +1056,7 @@ fn dispatch_peer(
             let policy_bytes = policy_bytes.context("missing authenticated owner policy")?;
             owner::execute(db, scope, &allowed, op, input, |request| {
                 let (_, current_policy) =
-                    policy::authorize_with_policy(&cfg.policy, scope, uid, &digest, input)?;
+                    policy::authorize_with_policy(&cfg.policy, scope, uid, digest, input)?;
                 ensure!(
                     current_policy == policy_bytes,
                     "archive policy changed during approval"
@@ -1091,13 +1103,13 @@ fn dispatch_peer(
             semantic::purge(db, scope)?;
             Ok(json!({"cleared":true}))
         }
-        "browse" if input["args"]["mode"] == "semantic" => {
+        "browse" if semantic_browse => {
             let args = &input["args"];
             let query = local_index::semantic_query(args)?;
             let provider = cfg.embedding.as_ref().context("semantic search disabled")?;
             let vector = local_encoder::query(provider, query)?;
             let (_, current) =
-                policy::authorize_with_policy(&cfg.policy, scope, uid, &digest, input)?;
+                policy::authorize_with_policy(&cfg.policy, scope, uid, digest, input)?;
             ensure!(
                 Some(current.as_slice()) == policy_bytes,
                 "archive policy changed during search"
@@ -1111,16 +1123,22 @@ fn dispatch_peer(
                 args,
             )
         }
-        "browse" => browse::browse(&allowed, &input["args"]),
+        "browse" => browse_archive(db, scope, &input["args"], policy_bytes),
         "read" => {
             let args = &input["args"];
-            let events = allowed;
+            let session = args["session"].as_str();
+            let as_of = args["as_of"].as_i64().unwrap_or(i64::MAX);
+            let events = match session {
+                Some(session) => archive::read_session(db, scope, session, as_of)?,
+                None => archive::read(db, scope)?,
+            };
+            let events = visible(scope, db, events, policy_bytes, session.is_some())?;
             let body = recall::render(
                 &events,
                 field(input, "tool")?,
                 args["query"].as_str().unwrap_or_default(),
-                args["session"].as_str(),
-                args["as_of"].as_i64().unwrap_or(i64::MAX),
+                session,
+                as_of,
                 usize::try_from(args["offset"].as_u64().unwrap_or(0))?,
                 usize::try_from(args["limit"].as_u64().unwrap_or(10))?,
             )?;
@@ -1131,7 +1149,7 @@ fn dispatch_peer(
             if local_encoder::local(provider) {
                 let vector = local_encoder::query(provider, field(input, "query")?)?;
                 let (_, current) =
-                    policy::authorize_with_policy(&cfg.policy, scope, uid, &digest, input)?;
+                    policy::authorize_with_policy(&cfg.policy, scope, uid, digest, input)?;
                 ensure!(
                     Some(current.as_slice()) == policy_bytes,
                     "archive policy changed during search"
@@ -1234,26 +1252,100 @@ fn ingest(
     Ok(json!({"inserted":inserted}))
 }
 
-/// Filter previously captured rows using the same snapshot that authorized the request.
+/// Scan authorized rows and assemble one Hub response within a single database snapshot.
+fn browse_archive(
+    db: &Connection,
+    scope: &Scope,
+    args: &Value,
+    policy_bytes: Option<&[u8]>,
+) -> Result<Value> {
+    use archive_scan::{PageLimits, SessionWindow};
+
+    let tx = db.unchecked_transaction()?;
+    let scan = |mut visibility: Option<revocation::Visibility<'_>>| {
+        let mut proofs = tx.prepare_cached(
+            "SELECT proof FROM consolidation_evidence WHERE workspace=?1 AND principal=?2 AND id=?3",
+        )?;
+        let limits = PageLimits {
+            events: 256,
+            bytes: archive::READ_BYTE_LIMIT,
+        };
+        browse::browse(args, |session, direction, visit| {
+            let window = session.map(|session| SessionWindow {
+                session,
+                as_of: i64::MAX,
+            });
+            archive_scan::visit_until(&tx, scope, direction, limits, window, |event, _| {
+                if let Some(visibility) = &mut visibility {
+                    let proof: Option<String> = if visibility.needs_proof(&event) {
+                        proofs
+                            .query_row(params![scope.workspace, scope.principal, event.id], |r| {
+                                r.get(0)
+                            })
+                            .optional()?
+                    } else {
+                        None
+                    };
+                    if !visibility.allows(scope, &event, proof.as_deref()) {
+                        return Ok(true);
+                    }
+                }
+                visit(event)
+            })
+        })
+    };
+    let reply = match policy_bytes {
+        Some(bytes) => {
+            revocation::with_visibility(bytes, scope, |visibility| scan(Some(visibility)))?
+        }
+        #[cfg(test)]
+        None => scan(None)?,
+        #[cfg(not(test))]
+        None => bail!("missing authenticated archive policy"),
+    };
+    tx.commit()?;
+    Ok(reply)
+}
+
+/// Apply the request's policy snapshot and load only relevant proofs for session reads.
 fn visible(
     scope: &Scope,
     db: &Connection,
     events: Vec<Event>,
     policy_bytes: Option<&[u8]>,
+    selected_proofs_only: bool,
 ) -> Result<Vec<Event>> {
     #[cfg(test)]
     if policy_bytes.is_none() {
         return Ok(events);
     }
     let bytes = policy_bytes.context("missing authenticated archive policy")?;
-    let mut query = db.prepare(
-        "SELECT id,proof FROM consolidation_evidence WHERE workspace=?1 AND principal=?2",
-    )?;
-    let proofs = query
-        .query_map(params![scope.workspace, scope.principal], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?
-        .collect::<rusqlite::Result<std::collections::HashMap<String, String>>>()?;
+    let proofs = if selected_proofs_only {
+        let mut query = db.prepare_cached(
+            "SELECT proof FROM consolidation_evidence WHERE workspace=?1 AND principal=?2 AND id=?3",
+        )?;
+        let mut proofs = std::collections::HashMap::new();
+        for event in &events {
+            if let Some(proof) = query
+                .query_row(params![scope.workspace, scope.principal, event.id], |r| {
+                    r.get(0)
+                })
+                .optional()?
+            {
+                proofs.insert(event.id.clone(), proof);
+            }
+        }
+        proofs
+    } else {
+        let mut query = db.prepare(
+            "SELECT id,proof FROM consolidation_evidence WHERE workspace=?1 AND principal=?2",
+        )?;
+        query
+            .query_map(params![scope.workspace, scope.principal], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<std::collections::HashMap<String, String>>>()?
+    };
     if proofs.is_empty() {
         revocation::filter(bytes, scope, events)
     } else {

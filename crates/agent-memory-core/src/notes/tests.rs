@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use super::{
     Author, FieldKind, Limits, NoteError,
     project::fast_path,
-    read::{ListQuery, fresh, list, show, status_line},
+    read::{ListQuery, fresh, list, show, status},
     write::{self, Change, Context, Draft, LinkInput, UndoTarget},
 };
 use crate::redact::Redactor;
@@ -535,7 +535,7 @@ fn update_supersede_forget_and_tasks() -> Result<()> {
         "ws",
     )?;
     assert_eq!(children.items[0].id, format!("note-{}", child.id));
-    assert!(status_line(&f.notes)?.contains("2 open tasks"));
+    assert!(status(&f.notes)?.0.contains("2 open tasks"));
     Ok(())
 }
 
@@ -643,7 +643,11 @@ fn backlog_status_is_stored_listed_and_not_open_work() -> Result<()> {
     let id = format!("note-{}", wish.id);
     assert_eq!(listed(&f, "backlog")?, vec![id.clone()]);
     assert_eq!(listed(&f, "open")?.len(), 1);
-    assert!(status_line(&f.notes)?.contains("1 open tasks · 1 backlog tasks"));
+    assert!(
+        status(&f.notes)?
+            .0
+            .contains("1 open tasks · 1 backlog tasks")
+    );
     // Every move to and from backlog is allowed.
     let mut now = NOW + 10;
     for status in [
@@ -1816,5 +1820,92 @@ fn v4_upgrade_preserves_notes_and_registers_experiments() -> Result<()> {
     let old = write::snapshot(&conn, 1)?.context("migration kept the original document")?;
     assert_eq!(old.fields["summary"], "Old summary");
     assert_eq!(old.revision, 1);
+    Ok(())
+}
+
+/// Documents are removed before counting and paging. The same row's redacted detail stays intact.
+#[test]
+fn notes_only_list_and_status_share_the_selected_population() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let owner = Author::cli(0);
+    let mut document = draft("document", "Document awaiting review", "# Document");
+    document.fields = serde_json::from_value(json!({"doc_kind": "plan", "summary": "A plan."}))?;
+    document.state = Some("unverified".into());
+    let older_document = f.add(&owner, &document, NOW - 86_400_000)?;
+    let older_note = f.add(
+        &owner,
+        &draft("fact", "Oldest queued note", "Fact body"),
+        NOW,
+    )?;
+    let body = "Original note body.\n\nLinks\n  This is part of the body.";
+    let mut note = draft("task", "Task awaiting review", body);
+    note.fields = serde_json::from_value(
+        json!({"status": "in_progress", "priority": "p1", "assignee": "ag-worker"}),
+    )?;
+    let task = f.add(&owner, &note, NOW + 100)?;
+    document.title = "Another document".into();
+    document.body = "# Another document".into();
+    let newer_document = f.add(&owner, &document, NOW + 200)?;
+    for (id, updated_at) in [
+        (older_document.id, NOW - 86_400_000),
+        (older_note.id, NOW),
+        (task.id, NOW + 100),
+        (newer_document.id, NOW + 200),
+    ] {
+        f.notes.execute(
+            "UPDATE notes SET state='unverified',updated_at=?2,stale_since=?2 WHERE id=?1",
+            rusqlite::params![id, updated_at],
+        )?;
+    }
+    let mut query = ListQuery {
+        state: Some("unverified".into()),
+        limit: Some(1),
+        ..Default::default()
+    };
+    let legacy = list(&f.notes, &query, None, "ws")?;
+    assert_eq!(legacy.total, 4);
+    assert_eq!(legacy.items[0].category, "document");
+    assert!(legacy.items[0].detail.is_none());
+
+    query.notes_only = true;
+    query.include_detail = true;
+    let first = list(&f.notes, &query, None, "ws")?;
+    assert_eq!(first.total, 2);
+    assert_eq!(first.items[0].id, format!("note-{}", task.id));
+    assert_eq!(first.cursor.as_deref(), Some("o1"));
+    let detail = first.items[0]
+        .detail
+        .as_ref()
+        .context("missing task detail")?;
+    assert_eq!(detail["body"], body);
+    assert_eq!(detail["revision"], 1);
+    assert_eq!(detail["priority"], "p1");
+    assert_eq!(detail["assignee"], "ag-worker");
+    assert_eq!(detail["authorKind"], "cli");
+    assert_eq!(detail["staleSince"], super::date(NOW));
+    let second = list(&f.notes, &query, first.cursor.as_deref(), "ws")?;
+    assert_eq!(second.items[0].id, format!("note-{}", older_note.id));
+    assert!(second.cursor.is_none());
+
+    let (legacy_status, summary) = status(&f.notes)?;
+    assert!(legacy_status.starts_with("Notes: 4 live (document 2, fact 1, task 1)"));
+    assert_eq!(summary["live"], 2);
+    assert_eq!(summary["unverified"], 2);
+    assert_eq!(summary["oldest"], super::date(NOW));
+    assert_eq!(summary["stale"], 2);
+    assert_eq!(summary["openTasks"], 1);
+    assert_eq!(
+        summary["categories"],
+        json!([{"name":"fact","count":1},{"name":"task","count":1}])
+    );
+
+    let digest = super::vacuum::notes_review_digest(&f.notes, "ws", NOW + 250)?;
+    assert_eq!(digest["notes_only"], true);
+    assert_eq!(digest["unverified"], 2);
+    assert_eq!(digest["oldest_at"], super::vacuum::iso(NOW));
+    assert_eq!(digest["sample"][0]["id"], format!("note-{}", older_note.id));
+    assert_eq!(digest["sample"][1]["id"], format!("note-{}", task.id));
+    assert_eq!(digest["notify"], false);
+    assert!(digest["why"].is_null());
     Ok(())
 }

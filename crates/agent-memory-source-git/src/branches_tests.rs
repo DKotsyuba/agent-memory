@@ -8,11 +8,12 @@ use std::{
 };
 
 use agent_memory_core::{
-    classify::{Classifier, FileRules},
+    classify::{Classifier, FileKind, FileRules},
     redact::Redactor,
-    source::{Repo, SourceBatch, SourcePlugin},
+    source::{Repo, SnapshotFile, SourceBatch, SourcePlugin},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use sha2::{Digest, Sha256};
 
 use crate::{Discovery, GitSource};
 
@@ -136,6 +137,77 @@ fn revs_of(batch: &SourceBatch, path: &str) -> Vec<String> {
 
 fn overlays(batch: &SourceBatch) -> usize {
     batch.revisions["member"].len() - 1
+}
+
+#[test]
+fn requested_raw_digest_uses_the_blob_even_when_the_body_is_cached() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let rev = git(&fixture.repo, &["rev-parse", "HEAD"])?;
+    let index = fixture.temp.path().join("index.sqlite");
+    let redactor = Redactor::with_key(None)?;
+    let mut cache = agent_memory_core::store::writable(&index)?;
+    let tx = cache.transaction()?;
+    let cached_body = "Redacted fixture text";
+    agent_memory_core::refresh::stage_sources(
+        &tx,
+        &[SnapshotFile {
+            repo: "member".into(),
+            rev,
+            path: "base.md".into(),
+            kind: FileKind::Doc,
+            body: cached_body.into(),
+        }],
+        &redactor,
+    )?;
+    tx.commit()?;
+    let source = GitSource {
+        repos: &[fixture.member()],
+        docs_roots: &[],
+        classifier: &Classifier::new(&FileRules::default())?,
+        commit_days: 3650,
+        index: Some(&index),
+        languages: &[],
+        branches: &fixture.discovery()?,
+    };
+    let collect = || {
+        source.collect_with_source_digests(&redactor, &Default::default(), &|repo, path| {
+            repo == "member" && path == "base.md"
+        })
+    };
+    let batch = collect()?;
+    let file = batch
+        .files
+        .iter()
+        .find(|f| f.path == "base.md")
+        .context("missing cached file")?;
+    let expected = format!(
+        "{:x}",
+        Sha256::digest(fs::read(fixture.repo.join("base.md"))?)
+    );
+    let reference = agent_memory_core::reference::FileRef {
+        repo: &file.repo,
+        rev: &file.rev,
+        path: &file.path,
+        lines: None,
+        part: None,
+    }
+    .to_string();
+    assert_eq!(file.body, cached_body);
+    assert_eq!(batch.raw_source_digests.get(&reference), Some(&expected));
+    assert_eq!(batch.raw_source_digests.len(), 1);
+
+    let oid = git(&fixture.repo, &["rev-parse", "HEAD:base.md"])?;
+    let (fanout, object) = oid.split_at_checked(2).context("invalid fixture blob ID")?;
+    fs::remove_file(fixture.repo.join(".git/objects").join(fanout).join(object))?;
+    let missing = collect()?;
+    assert!(
+        missing
+            .files
+            .iter()
+            .any(|file| file.path == "base.md" && file.body == cached_body)
+    );
+    assert!(missing.raw_source_digests.is_empty());
+    Ok(())
 }
 
 /// A branch in a worktree under the root is indexed at its head with only the files it

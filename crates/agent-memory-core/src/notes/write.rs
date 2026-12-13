@@ -1455,6 +1455,56 @@ pub(crate) fn duplicate_of(
         .optional()?)
 }
 
+/// Count active and unverified notes charged to the ordinary live capacity.
+pub fn live_note_count(conn: &Connection) -> Result<u32> {
+    Ok(conn.query_row(
+        "SELECT count(*) FROM notes WHERE state IN ('active','unverified')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Author's metered additions and mutations in the trailing hour.
+pub struct HourlyUsage {
+    /// All mutations, including additions.
+    pub mutations: u32,
+    /// Additions alone.
+    pub adds: u32,
+    oldest_mutation: Option<i64>,
+    oldest_add: Option<i64>,
+}
+
+/// Count an author's hourly journal usage and retain the oldest rows for reset hints.
+pub fn hourly_usage(conn: &Connection, author: &Author, now: i64) -> Result<HourlyUsage> {
+    let metered = super::batch::metered_journal_batch_sql();
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT count(*), min(j.at), count(*) FILTER (WHERE j.op='add'),
+                min(j.at) FILTER (WHERE j.op='add')
+         FROM note_journal j JOIN note_batches b ON b.id=j.batch_id
+         WHERE b.actor_id=? AND j.at>=? AND {metered}"
+        ))?
+        .query_row(params![author.key(), now.saturating_sub(HOUR)], |r| {
+            Ok(HourlyUsage {
+                mutations: r.get(0)?,
+                oldest_mutation: r.get(1)?,
+                adds: r.get(2)?,
+                oldest_add: r.get(3)?,
+            })
+        })?)
+}
+
+/// Count metered additions across the workspace in the trailing day.
+pub fn daily_add_count(conn: &Connection, now: i64) -> Result<u32> {
+    let metered = super::batch::metered_journal_batch_sql();
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT count(*) FROM note_journal j JOIN note_batches b ON b.id=j.batch_id
+         WHERE j.op='add' AND j.at>=? AND b.actor_id NOT LIKE 'exempt:%' AND {metered}"
+        ))?
+        .query_row([now.saturating_sub(DAY)], |r| r.get(0))?)
+}
+
 /// Enforce hourly and workspace quotas. Confirmed migration batches count toward
 /// live storage and use separate rate accounting; exempt authors return `None`.
 pub(crate) fn check_quota(
@@ -1465,11 +1515,7 @@ pub(crate) fn check_quota(
     warnings: &mut Vec<String>,
 ) -> Result<Option<Quota>> {
     let limits = ctx.limits;
-    let live: u32 = tx.query_row(
-        "SELECT count(*) FROM notes WHERE state IN ('active','unverified')",
-        [],
-        |r| r.get(0),
-    )?;
+    let live = live_note_count(tx)?;
     if adding && u64::from(live) * 5 >= u64::from(limits.max_live) * 4 {
         warnings.push(format!(
             "{live} of {} live notes; vacuum or forget outdated notes",
@@ -1479,47 +1525,31 @@ pub(crate) fn check_quota(
     if author.exempt {
         return Ok(None);
     }
-    let key = author.key();
-    let since = ctx.now - HOUR;
-    let metered = super::batch::metered_journal_batch_sql();
-    let mut hourly = tx.prepare_cached(&format!(
-        "SELECT count(*),min(j.at) FROM note_journal j JOIN note_batches b ON b.id=j.batch_id
-         WHERE b.actor_id=? AND j.at>=? AND (?3 IS NULL OR j.op=?3) AND {metered}"
-    ))?;
-    let mut count = |op: Option<&str>| -> Result<(u32, Option<i64>)> {
-        Ok(hourly.query_row(params![key, since, op], |r| Ok((r.get(0)?, r.get(1)?)))?)
-    };
+    let hourly = hourly_usage(tx, author, ctx.now)?;
     let reset = |oldest: Option<i64>| {
         let minutes = (oldest.unwrap_or(ctx.now) + HOUR - ctx.now).max(0) / 60_000 + 1;
         format!("resets in {minutes} min")
     };
-    let (mutations, oldest) = count(None)?;
-    if mutations >= limits.mutations_per_hour {
+    if hourly.mutations >= limits.mutations_per_hour {
         return Err(NoteError::quota(format!(
             "{} note changes per hour reached for this author; {}",
             limits.mutations_per_hour,
-            reset(oldest)
+            reset(hourly.oldest_mutation)
         ))
         .into());
     }
     if !adding {
         return Ok(None);
     }
-    let (adds, oldest) = count(Some("add"))?;
-    if adds >= limits.adds_per_hour {
+    if hourly.adds >= limits.adds_per_hour {
         return Err(NoteError::quota(format!(
             "{} new notes per hour reached for this author; {}. Update an existing note instead (memory_note_update)",
             limits.adds_per_hour,
-            reset(oldest)
+            reset(hourly.oldest_add)
         ))
         .into());
     }
-    let day: u32 = tx
-        .prepare_cached(&format!(
-            "SELECT count(*) FROM note_journal j JOIN note_batches b ON b.id=j.batch_id
-             WHERE j.op='add' AND j.at>=? AND b.actor_id NOT LIKE 'exempt:%' AND {metered}"
-        ))?
-        .query_row([ctx.now - DAY], |r| r.get(0))?;
+    let day = daily_add_count(tx, ctx.now)?;
     if day >= limits.adds_per_day {
         return Err(NoteError::quota(format!(
             "{} new notes per day reached for this workspace",
@@ -1535,7 +1565,7 @@ pub(crate) fn check_quota(
         .into());
     }
     Ok(Some(Quota {
-        used: adds + 1,
+        used: hourly.adds + 1,
         limit: limits.adds_per_hour,
     }))
 }

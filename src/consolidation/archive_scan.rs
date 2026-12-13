@@ -34,7 +34,42 @@ pub(super) fn visit(
     scope: &Scope,
     direction: Direction,
     limits: PageLimits,
+    visitor: impl FnMut(Event, usize) -> Result<()>,
+) -> Result<()> {
+    visit_window(db, scope, direction, limits, None, visitor)
+}
+
+/// Restrict a traversal to a decoded session and an inclusive timestamp in milliseconds.
+#[derive(Clone, Copy)]
+pub(super) struct SessionWindow<'a> {
+    pub(super) session: &'a str,
+    pub(super) as_of: i64,
+}
+
+/// Visit one exact session window in the same bounded snapshot as a partition scan.
+pub(super) fn visit_window(
+    db: &Connection,
+    scope: &Scope,
+    direction: Direction,
+    limits: PageLimits,
+    window: Option<SessionWindow<'_>>,
     mut visitor: impl FnMut(Event, usize) -> Result<()>,
+) -> Result<()> {
+    visit_until(db, scope, direction, limits, window, |event, bytes| {
+        visitor(event, bytes)?;
+        Ok(true)
+    })
+}
+
+/// Visit a bounded snapshot until the callback returns false or the source is exhausted.
+/// The callback may issue read-only queries on the same connection.
+pub(super) fn visit_until(
+    db: &Connection,
+    scope: &Scope,
+    direction: Direction,
+    limits: PageLimits,
+    window: Option<SessionWindow<'_>>,
+    mut visitor: impl FnMut(Event, usize) -> Result<bool>,
 ) -> Result<()> {
     ensure!(
         limits.events > 0 && limits.bytes > 0,
@@ -49,22 +84,55 @@ pub(super) fn visit(
 
     {
         let tiered = storage::has_tiers(db)?;
-        let mut first = db.prepare(&ordered_query(direction, false, tiered))?;
-        let mut next = db.prepare(&ordered_query(direction, true, tiered))?;
+        let mut first = db.prepare(&ordered_query(direction, false, tiered, window.is_some()))?;
+        let mut next = db.prepare(&ordered_query(direction, true, tiered, window.is_some()))?;
         let mut body = db.prepare(&body_query(tiered))?;
         let mut cursor = None;
         loop {
-            let rows = match &cursor {
-                None => first.query(params![scope.workspace, scope.principal, event_limit])?,
-                Some((at, id)) => next.query(params![
+            let rows = match (&cursor, window) {
+                (None, None) => {
+                    first.query(params![scope.workspace, scope.principal, event_limit])?
+                }
+                (None, Some(window)) => first.query(params![
+                    scope.workspace,
+                    scope.principal,
+                    event_limit,
+                    window.session,
+                    window.as_of,
+                ])?,
+                (Some((at, id)), None) => next.query(params![
                     scope.workspace,
                     scope.principal,
                     event_limit,
                     at,
-                    id
+                    id,
+                ])?,
+                (Some((at, id)), Some(window)) => next.query(params![
+                    scope.workspace,
+                    scope.principal,
+                    event_limit,
+                    at,
+                    id,
+                    window.session,
+                    window.as_of,
                 ])?,
             };
-            cursor = visit_page(rows, &mut body, scope, tiered, limits.bytes, &mut visitor)?;
+            cursor = visit_page(
+                rows,
+                &mut body,
+                scope,
+                tiered,
+                limits.bytes,
+                &mut |event: Event, bytes| {
+                    ensure!(
+                        window
+                            .is_none_or(|window| event.session == window.session
+                                && event.at <= window.as_of),
+                        "archive session window mismatch"
+                    );
+                    visitor(event, bytes)
+                },
+            )?;
             if cursor.is_none() {
                 break;
             }
@@ -78,7 +146,7 @@ pub(super) fn visit(
 }
 
 /// Select ordered row keys and candidate decoded lengths without loading BLOBs.
-fn ordered_query(direction: Direction, has_cursor: bool, tiered: bool) -> String {
+fn ordered_query(direction: Direction, has_cursor: bool, tiered: bool, scoped: bool) -> String {
     let (comparison, order) = match direction {
         Direction::Ascending => (">", "ASC"),
         Direction::Descending => ("<", "DESC"),
@@ -93,10 +161,21 @@ fn ordered_query(direction: Direction, has_cursor: bool, tiered: bool) -> String
     } else {
         "length(body)"
     };
+    let session_filter = if scoped {
+        let session = if tiered {
+            "session"
+        } else {
+            "json_extract(CAST(body AS TEXT), '$.session')"
+        };
+        let (session_parameter, time_parameter) = if has_cursor { (6, 7) } else { (4, 5) };
+        format!("AND {session} = ?{session_parameter} AND at <= ?{time_parameter}")
+    } else {
+        String::new()
+    };
     format!(
         "SELECT at, id, CASE WHEN typeof(body) = 'blob' THEN {length} END
          FROM main.consolidation_events
-         WHERE workspace = ?1 AND principal = ?2 {continuation}
+         WHERE workspace = ?1 AND principal = ?2 {continuation} {session_filter}
          ORDER BY at {order}, id {order} LIMIT ?3"
     )
 }
@@ -117,7 +196,7 @@ fn visit_page(
     scope: &Scope,
     tiered: bool,
     byte_limit: usize,
-    visitor: &mut impl FnMut(Event, usize) -> Result<()>,
+    visitor: &mut impl FnMut(Event, usize) -> Result<bool>,
 ) -> Result<Option<Key>> {
     let mut remaining = byte_limit;
     let mut last = None;
@@ -163,7 +242,9 @@ fn visit_page(
             "archive event identity mismatch"
         );
 
-        visitor(event, bytes)?;
+        if !visitor(event, bytes)? {
+            return Ok(None);
+        }
         last = Some((at, id.to_owned()));
         remaining -= bytes;
     }
@@ -277,6 +358,57 @@ mod tests {
         Ok(())
     }
 
+    /// A session selector keeps keyset ordering and scope in both archive codecs.
+    #[test]
+    fn session_window_spans_keyset_pages_in_both_archive_versions() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        archive::init(&db)?;
+        db.pragma_update(None, "user_version", 1)?;
+        let main = scope("workspace", "principal");
+        let body = "Fixture content. ".repeat(120);
+        let events = [
+            event("c", 1, &body),
+            event("a", 1, &body),
+            event("future", 2, &body),
+        ];
+        archive::ingest(&mut db, &main, "stream", 0, 1, &events)?;
+        let mut other_session = event("b", 1, &body);
+        other_session.session = "different".into();
+        archive::ingest(&mut db, &main, "stream", 1, 2, &[other_session])?;
+        let other_scope = scope("workspace", "different");
+        archive::ingest(
+            &mut db,
+            &other_scope,
+            "stream",
+            0,
+            1,
+            &[event("b", 1, &body)],
+        )?;
+        let check = |db: &Connection| -> Result<()> {
+            let mut selected = Vec::new();
+            visit_window(
+                db,
+                &main,
+                Direction::Ascending,
+                LIMITS,
+                Some(SessionWindow {
+                    session: "session",
+                    as_of: 1,
+                }),
+                |event, _| {
+                    selected.push(event.id);
+                    Ok(())
+                },
+            )?;
+            assert_eq!(selected, ["a", "c"]);
+            Ok(())
+        };
+        check(&db)?;
+        super::super::archive_tiers::migrate(&mut db, 100 * 86_400_000)?;
+        check(&db)?;
+        Ok(())
+    }
+
     #[test]
     fn bounds_pages_by_count_and_bytes_and_resumes_after_the_last_visited_key() -> Result<()> {
         let mut db = Connection::open_in_memory()?;
@@ -291,7 +423,7 @@ mod tests {
         let pair_bytes =
             serde_json::to_vec(&events[0])?.len() + serde_json::to_vec(&events[1])?.len();
 
-        let mut first = db.prepare(&ordered_query(Direction::Ascending, false, false))?;
+        let mut first = db.prepare(&ordered_query(Direction::Ascending, false, false, false))?;
         let mut body = db.prepare(&body_query(false))?;
         for (event_limit, byte_limit, ids) in [
             (1, pair_bytes, &["a"][..]),
@@ -308,7 +440,7 @@ mod tests {
                 byte_limit,
                 &mut |event, _| {
                     visited.push(event.id);
-                    Ok(())
+                    Ok(true)
                 },
             )?;
             assert_eq!(visited, ids);

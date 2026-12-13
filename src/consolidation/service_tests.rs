@@ -65,6 +65,135 @@ fn checkpoint() -> Value {
     envelope(WRITER, json!({"op": "checkpoint", "stream": STREAM}))
 }
 
+/// Small authorized pages are independent of unrelated archive volume.
+#[test]
+fn small_browse_and_read_pages_survive_archive_scope_limits() -> Result<()> {
+    const BULK: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+    let (_directory, cfg, uid) = fixture()?;
+    let mut db = open(&cfg)?;
+    let policy = serde_json::to_vec(&json!({
+        "version":1,"workspace":WORKSPACE,"principal":PRINCIPAL,"archive_uid":4100,
+        "worker_uids":[],"grants":[],
+        "streams":[
+            {"kind":"native","id":STREAM,"session":SESSION,"origin":"native_child"},
+            {"kind":"native","id":BULK,"session":"other-session","origin":"native_child"}
+        ]
+    }))?;
+    let make_event = |prefix: &str, id: &str, session: &str, at: i64, text: &str| Event {
+        id: format!("{prefix}:{id}"),
+        session: session.into(),
+        origin: "native_child".into(),
+        actor: "agent".into(),
+        kind: "message".into(),
+        at,
+        text: text.into(),
+    };
+    let tx = db.transaction()?;
+    {
+        let mut insert = tx.prepare(
+            "INSERT INTO consolidation_events(workspace,principal,id,at,body) VALUES(?,?,?,?,?)",
+        )?;
+        let filler = "x".repeat(1700);
+        for at in 0..20_001 {
+            let event = make_event(BULK, &format!("bulk{at:05}"), "other-session", 0, &filler);
+            insert.execute(params![
+                WORKSPACE,
+                PRINCIPAL,
+                event.id,
+                event.at,
+                serde_json::to_vec(&event)?
+            ])?;
+        }
+        let events = [
+            make_event(STREAM, "second", SESSION, 1, "second visible event"),
+            make_event(STREAM, "first", SESSION, 1, "first visible event"),
+            make_event("revoked", "hidden", SESSION, 0, "revoked event"),
+            make_event(STREAM, "future", SESSION, 2, "future event"),
+        ];
+        for event in events {
+            insert.execute(params![
+                WORKSPACE,
+                PRINCIPAL,
+                event.id,
+                event.at,
+                serde_json::to_vec(&event)?
+            ])?;
+        }
+    }
+    // An unrelated proof must never be read by the scoped request.
+    tx.execute(
+        "INSERT INTO consolidation_evidence(workspace,principal,id,proof) VALUES(?,?,?,zeroblob(32))",
+        params![WORKSPACE, PRINCIPAL, format!("{BULK}:bulk00000")],
+    )?;
+    tx.commit()?;
+    assert!(archive::read(&db, &cfg.scope).is_err());
+    let page = |db: &mut Connection, offset| {
+        let request = envelope(
+            READER,
+            json!({
+                "op":"read","tool":"memory_transcript",
+                "args":{"session":SESSION,"as_of":1,"offset":offset,"limit":1}
+            }),
+        );
+        dispatch(&cfg, db, uid, &request, Some(&policy), None)
+    };
+    let first = page(&mut db, 0)?;
+    let first = first.as_str().context("missing transcript")?;
+    assert!(first.contains("first visible event"), "{first}");
+    assert!(first.ends_with("Next cursor: 1\n"), "{first}");
+    let second = page(&mut db, 1)?;
+    let second = second.as_str().context("missing transcript")?;
+    assert!(second.contains("second visible event"), "{second}");
+    assert!(!second.contains("Next cursor"), "{second}");
+    let end = page(&mut db, 2)?;
+    assert!(
+        end.as_str()
+            .is_some_and(|body| body.contains("No matching evidence."))
+    );
+
+    let browse_page = |db: &mut Connection, args| {
+        let request = envelope(READER, json!({"op":"browse","args":args}));
+        dispatch(&cfg, db, uid, &request, Some(&policy), None)
+    };
+    let first = browse_page(
+        &mut db,
+        json!({"session":"other-session","order":"desc","limit":1}),
+    )?;
+    assert_eq!(
+        first["sessions"],
+        json!([
+            {"id":SESSION,"origin":"native_child","at":2},
+            {"id":"other-session","origin":"native_child","at":0}
+        ])
+    );
+    assert_eq!(first["rows"][0]["id"], format!("{BULK}:bulk20000"));
+    assert_eq!(first["next"], 1);
+
+    let second = browse_page(
+        &mut db,
+        json!({
+            "session":"other-session","order":"desc","limit":1,"before":first["rows"][0]["id"]
+        }),
+    )?;
+    assert_eq!(second["sessions"], first["sessions"]);
+    assert_eq!(second["rows"][0]["id"], format!("{BULK}:bulk19999"));
+    assert_eq!(second["next"], 2);
+
+    let search = browse_page(
+        &mut db,
+        json!({
+            "session":SESSION,"order":"desc","limit":1,"query":"first visible"
+        }),
+    )?;
+    assert_eq!(
+        search["sessions"],
+        json!([{"id":SESSION,"origin":"native_child","at":2}])
+    );
+    assert_eq!(search["rows"][0]["id"], format!("{STREAM}:first"));
+    assert!(search["next"].is_null());
+    Ok(())
+}
+
 #[test]
 fn configured_ledger_fences_reads_until_failed_forget_is_reconciled() -> Result<()> {
     let (_archive, mut cfg, uid) = fixture()?;
@@ -104,6 +233,56 @@ fn configured_ledger_fences_reads_until_failed_forget_is_reconciled() -> Result<
     db.execute_batch("DROP TRIGGER fail_delete")?;
     recover_forget(&mut db, Some(&mut state))?;
     assert!(storage::forgotten(&db, &cfg.scope, SESSION)?);
+    assert!(archive::read(&db, &cfg.scope)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn forget_keeps_archive_fenced_when_the_wal_is_busy() -> Result<()> {
+    let (_archive, mut cfg, uid) = fixture()?;
+    let directory = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let ledger_path = directory.path().canonicalize()?;
+    cfg.forget_ledger = Some(ledger_path.clone());
+    initialize_forget_ledger(&cfg)?;
+
+    let _guard = guard(&cfg)?;
+    let mut db = open(&cfg)?;
+    db.busy_timeout(std::time::Duration::ZERO)?;
+    let mut state = ForgetState::new(restore::Ledger::open(&ledger_path, &cfg.scope)?);
+    recover_forget(&mut db, Some(&mut state))?;
+    let event = Event {
+        id: format!("{STREAM}:event"),
+        session: SESSION.into(),
+        origin: "native_child".into(),
+        actor: "agent".into(),
+        kind: "message".into(),
+        at: 0,
+        text: "Synthetic text held by a reader.".into(),
+    };
+    archive::ingest(&mut db, &cfg.scope, STREAM, 0, 1, &[event])?;
+
+    // Keep an older SQLite snapshot open throughout the deletion and checkpoint.
+    let reader = Connection::open_with_flags(
+        db.path().context("missing archive filename")?,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let snapshot = reader.unchecked_transaction()?;
+    assert_eq!(archive::read(&snapshot, &cfg.scope)?.len(), 1);
+    let forget = envelope(WRITER, json!({"op":"forget","session":SESSION}));
+    let result = dispatch(&cfg, &mut db, uid, &forget, None, Some(&mut state))?;
+    assert_eq!(result["removed"], 1);
+    assert_eq!(result["wal_pending"], true);
+    assert!(storage::forgotten(&db, &cfg.scope, SESSION)?);
+    assert!(
+        recover_forget(&mut db, Some(&mut state)).is_err(),
+        "busy WAL must keep archive access fenced"
+    );
+
+    snapshot.commit()?;
+    recover_forget(&mut db, Some(&mut state))?;
+    assert!(!state.reconcile_pending);
     assert!(archive::read(&db, &cfg.scope)?.is_empty());
     Ok(())
 }
@@ -202,6 +381,62 @@ fn projection(expected: i64, next: i64, seq: i64, body: &str) -> Value {
             }]
         }),
     )
+}
+
+/// A streamed v2 page rechecks projected provenance and cursors after revocation or forget.
+#[test]
+fn streamed_browse_rechecks_v2_proofs_and_deleted_cursors() -> Result<()> {
+    let (_directory, cfg, uid) = fixture()?;
+    let mut db = open(&cfg)?;
+    let first = projection(0, 100, 17, "first projected event");
+    let mut second = projection(100, 200, 18, "second projected event");
+    second["request"]["events"][0]["row"]["at"] = json!(1765000001.125);
+    let pin = |request: &Value| -> Result<Value> {
+        let event = &request["request"]["events"][0];
+        let digest = policy::row_digest(&event["row"])?;
+        Ok(json!({"row_sha256":digest,"binding":event["binding"]}))
+    };
+    let mut policy = json!({
+        "version":1,"workspace":WORKSPACE,"principal":PRINCIPAL,"archive_uid":4100,
+        "worker_uids":[],"grants":[],
+        "streams":[{"kind":"projection","source":"run","id":STREAM,"store":"run-store",
+            "container":"pinned-execution","events":[pin(&first)?,pin(&second)?]}]
+    });
+    for request in [&first, &second] {
+        assert_eq!(handle(&cfg, &mut db, uid, request)?["inserted"], 1);
+    }
+    super::super::archive_tiers::migrate(&mut db, 2_000_000_000_000)?;
+    let request = envelope(
+        READER,
+        json!({
+            "op":"browse","args":{"session":SESSION,"order":"desc","limit":1}
+        }),
+    );
+    let trusted = serde_json::to_vec(&policy)?;
+    let page = dispatch(&cfg, &mut db, uid, &request, Some(&trusted), None)?;
+    assert_eq!(page["rows"][0]["text"], "second projected event");
+    assert_eq!(page["next"], 1);
+    let continuation = envelope(
+        READER,
+        json!({
+            "op":"browse","args":{"session":SESSION,"order":"desc","limit":1,"before":page["rows"][0]["id"]}
+        }),
+    );
+    let page = dispatch(&cfg, &mut db, uid, &continuation, Some(&trusted), None)?;
+    assert_eq!(page["rows"][0]["text"], "first projected event");
+
+    policy["streams"][0]["events"][1]["binding"]["recipients"][0]["revoked"] = json!(true);
+    let revoked = serde_json::to_vec(&policy)?;
+    assert!(dispatch(&cfg, &mut db, uid, &continuation, Some(&revoked), None).is_err());
+    let visible = dispatch(&cfg, &mut db, uid, &request, Some(&revoked), None)?;
+    assert_eq!(visible["rows"][0]["text"], "first projected event");
+    assert!(visible["next"].is_null());
+
+    assert_eq!(storage::forget(&mut db, &cfg.scope, SESSION)?, 2);
+    assert!(dispatch(&cfg, &mut db, uid, &continuation, Some(&trusted), None).is_err());
+    let empty = dispatch(&cfg, &mut db, uid, &request, Some(&trusted), None)?;
+    assert_eq!(empty, json!({"sessions":[],"rows":[],"next":null}));
+    Ok(())
 }
 
 fn transcript() -> Value {

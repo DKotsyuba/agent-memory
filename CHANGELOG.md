@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.49
+
+- Keep conversation archive access fenced until SQLite finishes checkpointing a committed deletion.
+- Scope explicit conversation reads to the requested session and source time before applying archive snapshot limits. Stream bounded pages for ordinary conversation browsing.
+- Verify Markdown search coverage from exact bytes returned by the existing Git batch reader.
+- Reuse ordinary note usage queries to estimate migration write budgets, and use Quota's model validity boundary for nightly consolidation.
+- Offer notes-only listing and review counts, with optional note detail in each list row.
+
 ## 0.8.48
 
 - Scan workspaces at their full Markdown volume with bounded Run requests, durable per-wave recovery, paged review, and section and job progress estimates.

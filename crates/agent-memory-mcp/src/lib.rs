@@ -32,10 +32,10 @@ use tokio::{
     net::UnixStream,
 };
 
-/// Maximum bytes in one response frame, except document reads.
+/// Maximum bytes in one response frame, except extended detail reads.
 pub const MAX_FRAME: usize = 65_536;
-/// Maximum bytes in one request frame and in a document read response: a 64 KB Markdown
-/// body with JSON escaping and metadata. An older resident reads at most
+/// Maximum bytes in one request frame and in an extended detail response, allowing a full
+/// 64 KiB Markdown body or a page of structured note details with JSON escaping. An older resident reads at most
 /// [`MAX_FRAME`] and refuses a larger request.
 pub const MAX_DOCUMENT_FRAME: usize = 262_144;
 /// Socket protocol implemented by both peers.
@@ -517,6 +517,12 @@ pub struct NoteSupersedeBody {
 /// `memory_note_list` filters.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct NoteListArgs {
+    /// Exclude documents before counting and paging.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_only: Option<bool>,
+    /// Include structured details of each listed note. Does not expand document bodies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_detail: Option<bool>,
     /// Category.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
@@ -684,6 +690,9 @@ pub struct NoteVacuumArgs {
 /// Review queue digest for the Run maintenance notice. A socket method, never an MCP tool.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ReviewDigestArgs {
+    /// Read only the non-document queue for display. Cannot acknowledge a notice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes_only: Option<bool>,
     /// Record that a notice for this digest was delivered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ack: Option<String>,
@@ -922,8 +931,8 @@ impl Method {
         )
     }
 
-    /// Whether the method changes `notes.sqlite`. Vacuum and digest calls may close
-    /// expired batches, so they count as writes.
+    /// Whether the method can change `notes.sqlite`. The legacy review digest and vacuum
+    /// may close expired batches. The notes-only review digest is a pure read.
     pub fn writes_notes(&self) -> bool {
         matches!(
             self,
@@ -938,8 +947,7 @@ impl Method {
                 | Self::NoteReview(_)
                 | Self::NoteUndo(_)
                 | Self::NoteVacuum(_)
-                | Self::ReviewDigest(_)
-        )
+        ) || matches!(self, Self::ReviewDigest(args) if args.notes_only != Some(true))
     }
 
     /// Whether the resident's notes lane answers the method.
@@ -948,6 +956,7 @@ impl Method {
             || matches!(
                 self,
                 Self::NoteList(_)
+                    | Self::ReviewDigest(_)
                     | Self::Brief(_)
                     | Self::DocumentList(_)
                     | Self::DocumentGet(_)
@@ -955,12 +964,13 @@ impl Method {
             )
     }
 
-    /// The largest reply frame of the method: document reads carry a whole Markdown body.
+    /// The largest reply frame of the method, reserving room for full bodies in detail reads.
     pub fn reply_limit(&self) -> usize {
         match self {
             Self::DocumentGet(_) | Self::DocumentRevision(_) | Self::ShowBatch(_) => {
                 MAX_DOCUMENT_FRAME
             }
+            Self::NoteList(args) if args.include_detail == Some(true) => MAX_DOCUMENT_FRAME,
             _ => MAX_FRAME,
         }
     }
@@ -2946,6 +2956,25 @@ mod tests {
         Ok(())
     }
 
+    /// Opt-in note projections keep the legacy frame and maintenance behavior of unflagged reads.
+    #[test]
+    fn notes_only_protocol_reads_are_opt_in() -> Result<()> {
+        let list: Method = serde_json::from_value(serde_json::json!({
+            "method": "note_list", "arguments": {"notes_only": true, "include_detail": true}
+        }))?;
+        assert_eq!(list.reply_limit(), MAX_DOCUMENT_FRAME);
+        assert!(list.is_note_method() && !list.writes_notes());
+        let ordinary_list = Method::NoteList(NoteListArgs::default());
+        assert_eq!(ordinary_list.reply_limit(), MAX_FRAME);
+        let digest: Method = serde_json::from_value(serde_json::json!({
+            "method": "review_digest", "arguments": {"notes_only": true}
+        }))?;
+        assert!(digest.is_note_method() && !digest.writes_notes());
+        let ordinary_digest = Method::ReviewDigest(ReviewDigestArgs::default());
+        assert!(ordinary_digest.is_note_method() && ordinary_digest.writes_notes());
+        Ok(())
+    }
+
     /// The batch methods are offered only by the default MCP profile and share the socket types.
     #[test]
     fn note_batch_tools_use_the_default_profile() -> Result<()> {
@@ -3071,7 +3100,10 @@ mod tests {
         )?;
         assert!(matches!(
             digest,
-            Method::ReviewDigest(ReviewDigestArgs { ack: None })
+            Method::ReviewDigest(ReviewDigestArgs {
+                ack: None,
+                notes_only: None
+            })
         ));
         Ok(())
     }

@@ -30,11 +30,12 @@ use agent_memory_core::{
     classify::{Classifier, FileKind},
     language::LanguagePlugin,
     redact::{Redactor, eligible, safe_identifier},
-    reference::{FileRef, valid_base, valid_oid, valid_path},
+    reference::{FileRef, valid_base, valid_oid},
     source::{Change, CommitSource, DEFAULT_BASE, Repo, SnapshotFile, SourceBatch, SourcePlugin},
 };
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
+use sha2::{Digest, Sha256};
 
 const MAX_FILE: usize = 1_000_000;
 const MAX_TREE_LOG: usize = 64 * 1024 * 1024;
@@ -135,6 +136,32 @@ impl SourcePlugin for GitSource<'_> {
     }
 
     fn collect(&self, redactor: &Redactor) -> Result<SourceBatch> {
+        self.collect_snapshot(redactor, &|_, _| false)
+    }
+
+    fn collect_with_source_digests(
+        &self,
+        redactor: &Redactor,
+        _known: &agent_memory_core::work::SourceState,
+        wants_digest: &(dyn Fn(&str, &str) -> bool + Sync),
+    ) -> Result<SourceBatch> {
+        self.collect_snapshot(redactor, wants_digest)
+    }
+}
+
+struct FileInput<'a> {
+    objects: Objects,
+    cached: Option<rusqlite::Connection>,
+    wants_digest: &'a (dyn Fn(&str, &str) -> bool + Sync),
+}
+
+impl GitSource<'_> {
+    /// Collect all selected revisions, with raw digests only for requested files.
+    fn collect_snapshot(
+        &self,
+        redactor: &Redactor,
+        wants_digest: &(dyn Fn(&str, &str) -> bool + Sync),
+    ) -> Result<SourceBatch> {
         let planned: Vec<_> = self
             .repos
             .par_iter()
@@ -159,7 +186,7 @@ impl SourcePlugin for GitSource<'_> {
             .zip(primaries)
             .map(|(selection, primary)| {
                 let name = selection.repo.name.clone();
-                self.read(selection, &primary, redactor)
+                self.read(selection, &primary, redactor, wants_digest)
                     .with_context(|| format!("snapshot {name}"))
             })
             .collect::<Result<_>>()?;
@@ -167,6 +194,7 @@ impl SourcePlugin for GitSource<'_> {
         for batch in batches {
             snapshot.chunks.extend(batch.chunks);
             snapshot.files.extend(batch.files);
+            snapshot.raw_source_digests.extend(batch.raw_source_digests);
             snapshot.commits.extend(batch.commits);
             snapshot.revisions.extend(batch.revisions);
             snapshot.worktrees.extend(batch.worktrees);
@@ -175,32 +203,6 @@ impl SourcePlugin for GitSource<'_> {
         Ok(snapshot)
     }
 
-    fn raw_file(&self, file: &SnapshotFile) -> Result<Option<Vec<u8>>> {
-        let Some(repo) = self.repos.iter().find(|repo| repo.name == file.repo) else {
-            return Ok(None);
-        };
-        // The source is from ls-tree at a full commit ID. The expression names
-        // that exact tree entry, independent of the current checkout or redaction.
-        ensure!(
-            valid_oid(&file.rev, 40) && valid_path(&file.path),
-            "invalid Git source pin"
-        );
-        let object = format!("{}:{}", file.rev, file.path);
-        let bytes = capture(
-            git(&repo.path).args(["cat-file", "blob", &object]),
-            MAX_FILE,
-            "read exact Git source bytes",
-        )?;
-        Ok(Some(bytes))
-    }
-}
-
-struct FileInput {
-    objects: Objects,
-    cached: Option<rusqlite::Connection>,
-}
-
-impl GitSource<'_> {
     /// Classify a Git path using configured globs and optional docs root filters.
     fn file_kind(&self, repo: &Repo, path: &str) -> Option<FileKind> {
         let kind = self.classifier.kind(path)?;
@@ -304,6 +306,7 @@ impl GitSource<'_> {
         selection: Selection<'_>,
         primary: &BTreeMap<String, Blob>,
         redactor: &Redactor,
+        wants_digest: &(dyn Fn(&str, &str) -> bool + Sync),
     ) -> Result<SourceBatch> {
         let Selection {
             repo,
@@ -320,6 +323,7 @@ impl GitSource<'_> {
             cached: self
                 .index
                 .and_then(|path| agent_memory_core::store::readable(path).ok()),
+            wants_digest,
         };
         self.files(
             &mut snapshot,
@@ -345,6 +349,9 @@ impl GitSource<'_> {
             {
                 Ok(()) => {
                     snapshot.files.append(&mut staged.files);
+                    snapshot
+                        .raw_source_digests
+                        .append(&mut staged.raw_source_digests);
                     if let Some(name) = overlay.name {
                         snapshot
                             .worktrees
@@ -373,7 +380,7 @@ impl GitSource<'_> {
         repo: &Repo,
         rev: &str,
         files: impl Iterator<Item = (&'a String, &'a Blob)>,
-        input: &mut FileInput,
+        input: &mut FileInput<'_>,
         redactor: &Redactor,
     ) -> Result<()> {
         for (path, blob) in files {
@@ -389,10 +396,34 @@ impl GitSource<'_> {
                     .ok()
                     .flatten()
             });
+            let wants_digest = (input.wants_digest)(&repo.name, path);
+            let raw = if wants_digest || cached.is_none() {
+                match input.objects.blob(&blob.oid) {
+                    Ok(bytes) => Some(bytes),
+                    // Retain already searchable content when exact coverage cannot be verified.
+                    Err(_) if cached.is_some() => None,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
+            if let Some(bytes) = raw.as_ref().filter(|_| wants_digest) {
+                let reference = FileRef {
+                    repo: &repo.name,
+                    rev,
+                    path,
+                    lines: None,
+                    part: None,
+                };
+                snapshot.raw_source_digests.insert(
+                    reference.to_string(),
+                    format!("{:x}", Sha256::digest(bytes)),
+                );
+            }
             let body = if let Some(body) = cached {
                 body
             } else {
-                let Some(content) = text_file(input.objects.blob(&blob.oid)?) else {
+                let Some(content) = raw.and_then(text_file) else {
                     continue;
                 };
                 redactor.text(&content)
@@ -584,12 +615,11 @@ fn tree(
             continue;
         }
         let oid = fields.next().context("missing Git tree object ID")?;
-        let size: usize = fields
-            .next()
-            .context("missing Git tree blob size")?
-            .parse()?;
+        let size = fields.next().context("missing Git tree blob size")?;
         ensure!(valid_oid(oid, 40), "unexpected Git tree object ID");
-        if size <= MAX_FILE {
+        // Git emits BAD for an unavailable object. Keep its exact identity so
+        // collection can reuse a cached body without claiming a raw digest.
+        if size == "BAD" || size.parse::<usize>()? <= MAX_FILE {
             files.insert(
                 name.to_owned(),
                 Blob {

@@ -403,6 +403,26 @@ pub(crate) fn filter_pinned(
     mut events: Vec<Event>,
     proofs: &HashMap<String, String>,
 ) -> Result<Vec<Event>> {
+    with_visibility(policy_bytes, scope, |visibility| {
+        let derived = resolve_generations(&visibility.streams, &events);
+        events.retain(|event| {
+            visibility.permits(
+                scope,
+                event,
+                proofs.get(&event.id).map(String::as_str),
+                &derived,
+            )
+        });
+        Ok(events)
+    })
+}
+
+/// Compile the policy once and reuse its visibility checks throughout one archive read.
+pub(super) fn with_visibility<T>(
+    policy_bytes: &[u8],
+    scope: &Scope,
+    read: impl FnOnce(Visibility<'_>) -> Result<T>,
+) -> Result<T> {
     ensure!(
         policy_bytes.len() <= MAX_POLICY_BYTES,
         "archive policy too large"
@@ -421,6 +441,7 @@ pub(crate) fn filter_pinned(
     );
 
     let mut streams = HashMap::new();
+    let mut native_sessions: HashMap<_, Vec<_>> = HashMap::new();
     let mut pins = HashMap::new();
     let mut wire_coordinates = HashSet::new();
     let mut primary = HashSet::new();
@@ -435,6 +456,10 @@ pub(crate) fn filter_pinned(
                 session, origin, ..
             } => {
                 ensure!(identifier(session), "invalid archive native session");
+                native_sessions
+                    .entry((session.as_str(), *origin))
+                    .or_default()
+                    .push((id, stream));
                 if *origin == NativeOrigin::Primary {
                     primary.insert(session.as_str());
                 }
@@ -478,35 +503,104 @@ pub(crate) fn filter_pinned(
                             )),
                         "conflicting archive projection pin"
                     );
-                    if !proofs.is_empty() {
-                        pins.entry(binding.archive_id())
-                            .and_modify(|candidate| *candidate = None)
-                            .or_insert(Some(pin));
-                    }
+                    pins.entry(binding.archive_id())
+                        .and_modify(|candidate| *candidate = None)
+                        .or_insert(Some(pin));
                 }
             }
         }
     }
 
-    let derived = resolve_generations(&streams, &events);
-    events.retain(|event| {
+    read(Visibility {
+        streams,
+        native_sessions,
+        pins,
+        primary,
+        generated: HashMap::new(),
+        rejected: HashMap::new(),
+    })
+}
+
+/// Native enrollment bases grouped by the session and origin that can derive from them.
+type NativeSessions<'a> = HashMap<(&'a str, NativeOrigin), Vec<(&'a str, &'a Stream)>>;
+
+/// Scoped source bindings compiled from the policy used to authorize the request.
+pub(super) struct Visibility<'a> {
+    streams: HashMap<&'a str, &'a Stream>,
+    native_sessions: NativeSessions<'a>,
+    pins: HashMap<String, Option<&'a Pin>>,
+    primary: HashSet<&'a str>,
+    generated: HashMap<String, Option<&'a Stream>>,
+    // The latest unknown prefix per enrolled route avoids rehashing long retired streams.
+    // Unknown session IDs cannot grow this cache.
+    rejected: HashMap<NativeOrigin, HashMap<String, String>>,
+}
+
+impl<'a> Visibility<'a> {
+    /// Lookup an archive proof only when a projected event could match a current pin.
+    pub(super) fn needs_proof(&self, event: &Event) -> bool {
+        NativeOrigin::from_archive(&event.origin).is_none()
+            && self.pins.get(&event.id).is_some_and(Option::is_some)
+    }
+
+    /// Check one scanned row, retaining only policy-backed native generation matches.
+    pub(super) fn allows(&mut self, scope: &Scope, event: &Event, proof: Option<&str>) -> bool {
+        if let Some(origin) = NativeOrigin::from_archive(&event.origin)
+            && let Some(prefix) = native_prefix(event)
+            && !self.streams.contains_key(prefix)
+            && !self.generated.contains_key(prefix)
+            && let Some(bases) = self.native_sessions.get(&(event.session.as_str(), origin))
+            && self
+                .rejected
+                .get(&origin)
+                .and_then(|sessions| sessions.get(&event.session))
+                .is_none_or(|previous| previous != prefix)
+        {
+            let mut candidates = bases.iter().filter(|(base, _)| {
+                (1..=MAX_GENERATION).any(|ordinal| generation_id(base, ordinal) == prefix)
+            });
+            if let Some((_, stream)) = candidates.next()
+                && candidates.next().is_none()
+            {
+                self.generated.insert(prefix.to_owned(), Some(*stream));
+            } else {
+                self.rejected
+                    .entry(origin)
+                    .or_default()
+                    .insert(event.session.clone(), prefix.to_owned());
+            }
+        }
+        self.permits(scope, event, proof, &self.generated)
+    }
+
+    /// Enforce current native enrollment or a unique projection pin and its original proof.
+    fn permits(
+        &self,
+        scope: &Scope,
+        event: &Event,
+        proof: Option<&str>,
+        generated: &HashMap<String, Option<&'a Stream>>,
+    ) -> bool {
         if let Some(origin) = NativeOrigin::from_archive(&event.origin) {
             let Some(prefix) = native_prefix(event) else {
                 return false;
             };
-            let stream = streams
+            let stream = self
+                .streams
                 .get(prefix)
                 .copied()
-                .or_else(|| derived.get(prefix).copied().flatten());
+                .or_else(|| generated.get(prefix).copied().flatten());
             return matches!(stream, Some(Stream::Native { session, origin: enrolled, .. })
                 if *enrolled == origin && *session == event.session);
         }
-        pins.get(&event.id).and_then(|pin| *pin).is_some_and(|pin| {
-            proofs.get(&event.id) == Some(&pin.row_sha256)
-                && pin.binding.permits(scope, event, &primary)
-        })
-    });
-    Ok(events)
+        self.pins
+            .get(&event.id)
+            .and_then(|pin| *pin)
+            .is_some_and(|pin| {
+                proof == Some(pin.row_sha256.as_str())
+                    && pin.binding.permits(scope, event, &self.primary)
+            })
+    }
 }
 
 /// Generate prefixes only when the batch has unresolved native candidates for

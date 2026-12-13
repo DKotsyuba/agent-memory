@@ -530,15 +530,6 @@ fn stage_additions(
     Ok(batches)
 }
 
-/// Count the states charged to the ordinary live-note capacity.
-pub(super) fn live_count(conn: &Connection) -> Result<u32> {
-    Ok(conn.query_row(
-        "SELECT count(*) FROM notes WHERE state IN ('active','unverified')",
-        [],
-        |r| r.get(0),
-    )?)
-}
-
 /// Raise only count limits for this verified, fixed-size addition transaction.
 /// The real author and all size, access, and validation rules remain in force.
 fn limits_for_plan(
@@ -551,35 +542,17 @@ fn limits_for_plan(
     if planned == 0 || author.exempt {
         return Ok(limits);
     }
-    const HOUR: i64 = 3_600_000;
-    const DAY: i64 = HOUR * 24;
-    let metered = batch::metered_journal_batch_sql();
-    let (hour_adds, hour_changes): (u32, u32) = tx.query_row(
-        &format!(
-            "SELECT count(*) FILTER (WHERE j.op='add'), count(*)
-         FROM note_journal j JOIN note_batches b ON b.id=j.batch_id
-         WHERE b.actor_id=? AND j.at>=? AND {metered}"
-        ),
-        params![author.key(), ctx.now.saturating_sub(HOUR)],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let day_adds: u32 = tx.query_row(
-        &format!(
-            "SELECT count(*) FROM note_journal j JOIN note_batches b ON b.id=j.batch_id
-         WHERE j.op='add' AND j.at>=? AND b.actor_id NOT LIKE 'exempt:%' AND {metered}"
-        ),
-        [ctx.now.saturating_sub(DAY)],
-        |r| r.get(0),
-    )?;
+    let hourly = write::hourly_usage(tx, author, ctx.now)?;
+    let day_adds = write::daily_add_count(tx, ctx.now)?;
     let planned = u32::try_from(planned)?;
     let estimate = |base: u32| {
         base.checked_add(planned)
             .context("migration write count overflow")
     };
-    limits.adds_per_hour = limits.adds_per_hour.max(estimate(hour_adds)?);
-    limits.mutations_per_hour = limits.mutations_per_hour.max(estimate(hour_changes)?);
+    limits.adds_per_hour = limits.adds_per_hour.max(estimate(hourly.adds)?);
+    limits.mutations_per_hour = limits.mutations_per_hour.max(estimate(hourly.mutations)?);
     limits.adds_per_day = limits.adds_per_day.max(estimate(day_adds)?);
-    limits.max_live = limits.max_live.max(estimate(live_count(tx)?)?);
+    limits.max_live = limits.max_live.max(estimate(write::live_note_count(tx)?)?);
     Ok(limits)
 }
 

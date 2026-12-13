@@ -393,13 +393,11 @@ pub(crate) fn build(
     let mut observed_executions = HashSet::new();
     let mut pool_health = None;
     for plugin in plugins {
-        let batch = plugin.collect_work(redactor, &known)?;
-        coverage_complete &= suppress_covered_files(
-            &coverage,
-            plugin.as_ref(),
-            &batch,
-            &mut snapshot.suppressed_files,
-        );
+        let batch = plugin.collect_with_source_digests(redactor, &known, &|repo, path| {
+            coverage.digest(repo, path).is_some()
+        })?;
+        coverage_complete &=
+            suppress_covered_files(&coverage, &batch, &mut snapshot.suppressed_files);
         pool_health = batch.work_pool_health.or(pool_health);
         snapshot.chunks.extend(batch.chunks);
         snapshot.files.extend(batch.files);
@@ -1005,7 +1003,6 @@ fn current_coverage_stamp(workspace: &Workspace, enabled: bool) -> Result<Option
 /// Keep failed verifications searchable and retry them on the next source check.
 fn suppress_covered_files(
     coverage: &Coverage,
-    plugin: &dyn SourcePlugin,
     batch: &SourceBatch,
     suppressed: &mut BTreeSet<String>,
 ) -> bool {
@@ -1014,20 +1011,19 @@ fn suppress_covered_files(
         let Some(expected) = coverage.digest(&file.repo, &file.path) else {
             continue;
         };
-        match plugin.raw_file(file) {
-            Ok(Some(bytes)) if format!("{:x}", Sha256::digest(&bytes)) == expected => {
-                suppressed.insert(
-                    FileRef {
-                        repo: &file.repo,
-                        rev: &file.rev,
-                        path: &file.path,
-                        lines: None,
-                        part: None,
-                    }
-                    .to_string(),
-                );
+        let reference = FileRef {
+            repo: &file.repo,
+            rev: &file.rev,
+            path: &file.path,
+            lines: None,
+            part: None,
+        }
+        .to_string();
+        match batch.raw_source_digests.get(&reference) {
+            Some(actual) if actual == expected => {
+                suppressed.insert(reference);
             }
-            Err(_) => complete = false,
+            None => complete = false,
             _ => {}
         }
     }
@@ -1236,15 +1232,21 @@ mod tests {
     fn migration_coverage_suppresses_only_exact_git_bytes_and_restores_files() -> Result<()> {
         use crate::migration::{Entry, Match, Proposal, Section, Source, coverage};
         use agent_memory_core::{classify::FileKind, notes::write, source::SnapshotFile};
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         const OVERLAY: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         const BODY: &str = "# Decision\n\nUse the selected build profile.\n";
 
-        struct Documents;
-        impl SourcePlugin for Documents {
+        struct Documents<'a>(&'a AtomicBool);
+        impl SourcePlugin for Documents<'_> {
             fn stamp(&self) -> Result<Option<String>> {
-                Ok(Some("immutable documents".into()))
+                // Simulate a source change to trigger a refresh after the old
+                // covered blob becomes unavailable.
+                Ok(Some(format!(
+                    "immutable documents {}",
+                    self.0.load(Ordering::Relaxed)
+                )))
             }
 
             fn collect(&self, _: &Redactor) -> Result<SourceBatch> {
@@ -1255,27 +1257,42 @@ mod tests {
                     kind: FileKind::Doc,
                     body: BODY.into(),
                 };
+                let files = vec![
+                    file("repo", BASE, "plan.md"),
+                    file("repo", OVERLAY, "plan.md"),
+                    file("repo", BASE, "copied.md"),
+                    file("other", BASE, "plan.md"),
+                ];
+                let raw_source_digests = files
+                    .iter()
+                    .filter(|f| {
+                        !(f.repo == "repo" && f.rev == BASE && self.0.load(Ordering::Relaxed))
+                    })
+                    .map(|f| {
+                        let reference = FileRef {
+                            repo: &f.repo,
+                            rev: &f.rev,
+                            path: &f.path,
+                            lines: None,
+                            part: None,
+                        }
+                        .to_string();
+                        let mut raw = BODY.as_bytes().to_vec();
+                        if f.rev == OVERLAY {
+                            raw.push(b'\n');
+                        }
+                        (reference, format!("{:x}", Sha256::digest(&raw)))
+                    })
+                    .collect();
                 Ok(SourceBatch {
-                    files: vec![
-                        file("repo", BASE, "plan.md"),
-                        file("repo", OVERLAY, "plan.md"),
-                        file("repo", BASE, "copied.md"),
-                        file("other", BASE, "plan.md"),
-                    ],
+                    files,
+                    raw_source_digests,
                     revisions: BTreeMap::from([
                         ("repo".into(), vec![BASE.into(), OVERLAY.into()]),
                         ("other".into(), vec![BASE.into()]),
                     ]),
                     ..SourceBatch::default()
                 })
-            }
-
-            fn raw_file(&self, file: &SnapshotFile) -> Result<Option<Vec<u8>>> {
-                let mut bytes = BODY.as_bytes().to_vec();
-                if file.rev == OVERLAY {
-                    bytes.push(b'\n');
-                }
-                Ok(Some(bytes))
             }
         }
 
@@ -1352,7 +1369,8 @@ mod tests {
             model: "synthetic".into(),
             dimensions: 1,
         };
-        let sources: Vec<Box<dyn SourcePlugin>> = vec![Box::new(Documents)];
+        let missing_digest = AtomicBool::new(false);
+        let sources: Vec<Box<dyn SourcePlugin + '_>> = vec![Box::new(Documents(&missing_digest))];
         let rebuild = || {
             build(
                 &workspace,
@@ -1392,6 +1410,14 @@ mod tests {
             |row| row.get(0),
         )?;
         assert!(retained);
+
+        missing_digest.store(true, Ordering::Relaxed);
+        rebuild()?;
+        assert!(searchable("repo", BASE, "plan.md")?);
+        assert!(stale()?);
+        missing_digest.store(false, Ordering::Relaxed);
+        rebuild()?;
+        assert!(!searchable("repo", BASE, "plan.md")?);
 
         drop(conn);
         let hidden = note_path.with_extension("hidden");

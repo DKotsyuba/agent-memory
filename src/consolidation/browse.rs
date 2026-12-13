@@ -2,14 +2,14 @@
 
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
 };
 
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::Event;
+use super::{Event, archive_scan::Direction};
 
 const MAX_SESSION_BYTES: usize = 512;
 const MAX_EVENT_ID_BYTES: usize = 512;
@@ -31,8 +31,9 @@ struct Session<'a> {
 
 /// Return one session's transcript and every session matching the search.
 ///
-/// Callers must authorize the owner and load the redacted events for one scope
-/// before calling this function. Query terms match case-insensitively against
+/// The scanner must visit only authorized rows from one fixed read snapshot,
+/// in the specified timestamp and ID order. A session selection restricts its
+/// scan to that exact session. Query terms match case-insensitively against
 /// event text, event ID and session ID. All terms must match one event for its
 /// session to qualify. Ascending pages show all rows in a qualifying session.
 /// Descending pages apply the same query to transcript rows before pagination.
@@ -53,13 +54,121 @@ struct Session<'a> {
 ///
 /// Pages preserve full messages. An oversized session list
 /// returns an error so a successful response includes every matching session.
-pub(crate) fn browse(events: &[Event], args: &Value) -> Result<Value> {
+pub(super) fn browse(
+    args: &Value,
+    mut scan: impl FnMut(Option<&str>, Direction, &mut dyn FnMut(Event) -> Result<bool>) -> Result<()>,
+) -> Result<Value> {
     let args = Arguments::parse(args, false)?;
     let query = args.query.map_or_else(String::new, str::to_lowercase);
     let terms: Vec<_> = query.split_whitespace().collect();
-    render(events, &args, args.descending, |event| {
-        matches_query(event, &terms).then_some(0)
-    })
+
+    // Find matching sessions before keeping their summaries. A selective search
+    // must not accumulate headers for every session it rejects.
+    let mut matching = HashSet::new();
+    if !terms.is_empty() {
+        let mut bytes = 2;
+        scan(None, Direction::Descending, &mut |event| {
+            if !matching.contains(&event.session) && matches_query(&event, &terms) {
+                charge_session_id(&mut bytes, &event.session)?;
+                matching.insert(event.session);
+            }
+            Ok(true)
+        })?;
+    }
+
+    let mut groups = HashMap::<String, (i64, String, bool)>::new();
+    let mut bytes = 2;
+    if terms.is_empty() || !matching.is_empty() {
+        scan(None, Direction::Descending, &mut |event| {
+            if !terms.is_empty() && !matching.contains(&event.session) {
+                return Ok(true);
+            }
+            let native = is_native(&event);
+            match groups.get_mut(&event.session) {
+                None => {
+                    charge_session_id(&mut bytes, &event.session)?;
+                    groups.insert(event.session, (event.at, event.origin, native));
+                }
+                Some((_, origin, known_native)) if native && !*known_native => {
+                    *origin = event.origin;
+                    *known_native = true;
+                }
+                Some(_) => {}
+            }
+            Ok(true)
+        })?;
+    }
+    let mut sessions: Vec<_> = groups
+        .iter()
+        .map(|(id, (at, origin, _))| Session {
+            id,
+            origin,
+            at: *at,
+        })
+        .collect();
+    sessions.sort_unstable_by(|a, b| (b.at, b.id).cmp(&(a.at, a.id)));
+    let available = MAX_PAYLOAD_BYTES - session_list_bytes(&sessions)?;
+
+    let selected = match args.session {
+        Some(id) => groups.contains_key(id).then_some(id),
+        None => sessions.first().map(|session| session.id),
+    };
+    let mut page = TranscriptPage::new(args.limit, available);
+    let mut seen = 0;
+    let mut cursor_found = args.before.is_none();
+    let mut next = None;
+    if let Some(selected) = selected {
+        let direction = if args.descending {
+            Direction::Descending
+        } else {
+            Direction::Ascending
+        };
+        scan(Some(selected), direction, &mut |event| {
+            if args.descending && !matches_query(&event, &terms) {
+                return Ok(true);
+            }
+            if !cursor_found {
+                seen += 1;
+                cursor_found = args.before == Some(event.id.as_str());
+                return Ok(true);
+            }
+            if args.before.is_none() && seen < args.offset {
+                seen += 1;
+                return Ok(true);
+            }
+            if !page.push(&event)? {
+                next = Some(seen);
+                return Ok(false);
+            }
+            seen += 1;
+            Ok(true)
+        })?;
+    }
+    ensure!(
+        cursor_found,
+        "invalid browse cursor for selected transcript"
+    );
+    Ok(json!({ "rows": page.rows, "next": next, "sessions": sessions }))
+}
+
+/// Limit retained session IDs by a lower bound on their eventual serialized headers.
+fn charge_session_id(bytes: &mut usize, id: &str) -> Result<()> {
+    *bytes += serde_json::to_vec(id)?.len();
+    ensure!(
+        *bytes <= MAX_SESSION_LIST_BYTES,
+        "browse session list exceeds byte limit"
+    );
+    Ok(())
+}
+
+/// Calculate the exact wire budget shared by lexical and semantic browse.
+fn session_list_bytes(sessions: &[Session<'_>]) -> Result<usize> {
+    let bytes = serde_json::to_vec(sessions)?.len();
+    ensure!(
+        bytes <= MAX_SESSION_LIST_BYTES,
+        "browse session list exceeds byte limit"
+    );
+    Ok(bytes)
 }
 
 /// Validate the complete semantic browse request before encoding its query.
@@ -189,11 +298,7 @@ fn render(
             at: latest.at,
         })
         .collect();
-    let session_bytes = serde_json::to_vec(&sessions)?.len();
-    ensure!(
-        session_bytes <= MAX_SESSION_LIST_BYTES,
-        "browse session list exceeds byte limit"
-    );
+    let session_bytes = session_list_bytes(&sessions)?;
 
     let mut transcript = Vec::new();
     if let Some(selected) = selected {
@@ -288,17 +393,30 @@ fn chronological(a: &Event, b: &Event) -> Ordering {
         ))
 }
 
-/// Page between complete messages. A single large row may use the remaining
-/// frame space so a short page always advances the cursor without losing text.
-fn transcript_page(
-    transcript: &[&Event],
-    offset: usize,
+/// Page between complete messages, retaining the existing byte and row limits.
+struct TranscriptPage {
+    rows: Vec<Value>,
+    bytes: usize,
     limit: usize,
     available: usize,
-) -> Result<(Vec<Value>, Option<usize>)> {
-    let mut rows = Vec::new();
-    let mut bytes = 2; // JSON array delimiters.
-    for event in transcript.iter().skip(offset).take(limit) {
+}
+
+impl TranscriptPage {
+    /// Start a page with space for its JSON delimiters and the full session list.
+    fn new(limit: usize, available: usize) -> Self {
+        Self {
+            rows: Vec::new(),
+            bytes: 2,
+            limit,
+            available,
+        }
+    }
+
+    /// Retain a complete result row, or leave it as the first row of the next page.
+    fn push(&mut self, event: &Event) -> Result<bool> {
+        if self.rows.len() == self.limit {
+            return Ok(false);
+        }
         let row = json!({
             "id": event.id,
             "session": event.session,
@@ -308,23 +426,71 @@ fn transcript_page(
             "text": event.text,
             "kind": event.kind,
         });
-        let separator = if rows.is_empty() { 0 } else { 1 };
-        let cost = serde_json::to_vec(&row)?.len() + separator;
-        if rows.is_empty() {
-            ensure!(bytes + cost <= available, "browse row exceeds frame limit");
-        } else if bytes + cost > MAX_ROW_PAGE_BYTES {
+        let cost = serde_json::to_vec(&row)?.len() + usize::from(!self.rows.is_empty());
+        if self.rows.is_empty() {
+            ensure!(
+                self.bytes + cost <= self.available,
+                "browse row exceeds frame limit"
+            );
+        } else if self.bytes + cost > MAX_ROW_PAGE_BYTES {
+            return Ok(false);
+        }
+        self.rows.push(row);
+        self.bytes += cost;
+        Ok(true)
+    }
+}
+
+/// Render a page of semantic hits from the ranked snapshot.
+fn transcript_page(
+    transcript: &[&Event],
+    offset: usize,
+    limit: usize,
+    available: usize,
+) -> Result<(Vec<Value>, Option<usize>)> {
+    let mut page = TranscriptPage::new(limit, available);
+    for event in transcript.iter().skip(offset) {
+        if !page.push(event)? {
             break;
         }
-        rows.push(row);
-        bytes += cost;
     }
-    let next = offset + rows.len();
-    Ok((rows, (next < transcript.len()).then_some(next)))
+    let next = offset + page.rows.len();
+    Ok((page.rows, (next < transcript.len()).then_some(next)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run the production paging logic over a preauthorized fixture and compare its legacy output.
+    fn browse(events: &[Event], args: &Value) -> Result<Value> {
+        let page = super::browse(args, |session, direction, visit| {
+            let mut rows: Vec<_> = events
+                .iter()
+                .filter(|event| session.is_none_or(|session| session == event.session))
+                .collect();
+            rows.sort_unstable_by(|a, b| match direction {
+                Direction::Ascending => chronological(a, b),
+                Direction::Descending => chronological(b, a),
+            });
+            for event in rows {
+                if !visit(event.clone())? {
+                    break;
+                }
+            }
+            Ok(())
+        })?;
+        let args = Arguments::parse(args, false)?;
+        let query = args.query.map_or_else(String::new, str::to_lowercase);
+        let terms: Vec<_> = query.split_whitespace().collect();
+        assert_eq!(
+            page,
+            render(events, &args, args.descending, |event| {
+                matches_query(event, &terms).then_some(0)
+            })?
+        );
+        Ok(page)
+    }
 
     fn event(id: &str, session: &str, at: i64, text: &str) -> Event {
         Event {

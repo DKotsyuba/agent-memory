@@ -20,8 +20,8 @@ use agent_memory_core::{
     store,
 };
 use agent_memory_mcp::{
-    AuthorHint, BriefArgs, Method, NoteAddArgs, NoteLink, NoteListArgs, NoteUpdateArgs,
-    NoteVacuumArgs, Page, ReviewDigestArgs,
+    AuthorHint, BriefArgs, MAX_DOCUMENT_FRAME, Method, NoteAddArgs, NoteLink, NoteListArgs,
+    NoteUpdateArgs, NoteVacuumArgs, Page, ReviewDigestArgs,
 };
 use anyhow::{Context as _, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -810,6 +810,34 @@ fn digest_method(
     })
 }
 
+/// Read the non-document review queue without opening the writer or acknowledging a notice.
+pub(crate) fn notes_review_digest(
+    args: &ReviewDigestArgs,
+    cursor: Option<&str>,
+    workspace: &Workspace,
+) -> Result<Page> {
+    if args.ack.is_some() || cursor.is_some() {
+        let error = NoteError::invalid(
+            "review_digest",
+            "notes_only does not accept an acknowledgement or continuation",
+        );
+        return Ok(Page {
+            text: format!("{error}\n"),
+            cursor: None,
+            data: Some(json!({ "error": error })),
+        });
+    }
+    let data = match notes::open_readable(&notes::path_for(&workspace.db))? {
+        Some(conn) => vacuum::notes_review_digest(&conn, &workspace.name, notes::now_ms())?,
+        None => json!({ "notes_only": true, "unverified": 0, "sample": [], "notify": false }),
+    };
+    Ok(Page {
+        text: format!("{} unverified notes\n", data["unverified"]),
+        cursor: None,
+        data: Some(data),
+    })
+}
+
 /// `memory_note_list`: one page of notes matching the filters. Needs no index, so the
 /// in-process fallback answers it too.
 pub(crate) fn list_method(
@@ -818,6 +846,8 @@ pub(crate) fn list_method(
     workspace: &Workspace,
 ) -> Result<Page> {
     let query = ListQuery {
+        notes_only: args.notes_only == Some(true),
+        include_detail: args.include_detail == Some(true),
         category: args.category,
         state: args.state,
         status: args.status,
@@ -946,18 +976,37 @@ fn append_warning_lines(text: &mut String, warnings: &[dependencies::Warning]) {
 /// One list page from the notes store; an absent store lists nothing.
 fn list(path: &Path, query: &ListQuery, cursor: Option<&str>, workspace: &str) -> Result<Page> {
     let Some(conn) = notes::open_readable(path)? else {
+        let mut data = json!({ "items": [], "total": 0 });
+        if query.notes_only {
+            data["notes_only"] = true.into();
+        }
         return Ok(Page {
             text: "No notes yet.\n".into(),
             cursor: None,
-            data: Some(json!({ "items": [], "total": 0 })),
+            data: Some(data),
         });
     };
-    let page = read::list(&conn, query, cursor, workspace)?;
-    Ok(Page {
-        text: crate::reply::list(&page)?,
-        cursor: page.cursor.clone(),
-        data: Some(serde_json::to_value(&page)?),
-    })
+    let mut page = read::list(&conn, query, cursor, workspace)?;
+    loop {
+        let mut data = serde_json::to_value(&page)?;
+        if query.notes_only {
+            data["notes_only"] = true.into();
+        }
+        let result = Page {
+            text: crate::reply::list(&page)?,
+            cursor: page.cursor.clone(),
+            data: Some(data),
+        };
+        // Detailed pages may stop early at a row boundary. Leave space for the resident envelope.
+        if !query.include_detail || serde_json::to_vec(&result)?.len() < MAX_DOCUMENT_FRAME - 512 {
+            return Ok(result);
+        }
+        if page.items.len() <= 1 {
+            bail!("one note detail exceeds the resident frame limit");
+        }
+        page.items.pop();
+        page.cursor = Some(format!("o{}", page.offset + page.items.len()));
+    }
 }
 
 /// `memory_brief`: the project memory brief, or its one-line counts. Pure reads of the
@@ -1587,6 +1636,105 @@ mod tests {
             assert!(summary.contains(&format!("({source})")));
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    /// The note projection stays within the wire budget by returning whole rows and a cursor.
+    #[test]
+    fn notes_only_details_fit_the_frame_without_truncating_notes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        crate::config::init(
+            Some(root.path()),
+            None,
+            crate::config::InitOptions {
+                name: Some("notes-wire-test"),
+                embeddings: Some(false),
+                exclude: false,
+            },
+        )?;
+        let workspace = crate::config::discover(Some(root.path()), None, None)?;
+        let args = NoteListArgs {
+            notes_only: Some(true),
+            include_detail: Some(true),
+            limit: Some(20),
+            ..Default::default()
+        };
+        let path = notes::path_for(&workspace.db);
+        assert_eq!(
+            list_method(args.clone(), None, &workspace)?
+                .data
+                .context("empty page")?["notes_only"],
+            true
+        );
+        let empty = notes_review_digest(
+            &ReviewDigestArgs {
+                notes_only: Some(true),
+                ack: None,
+            },
+            None,
+            &workspace,
+        )?;
+        assert_eq!(empty.data.context("empty review digest")?["unverified"], 0);
+        assert!(!path.exists());
+
+        let mut conn = notes::open_writable(&path)?;
+        let tx = write::begin(&mut conn)?;
+        let redactor = Redactor::with_key(None)?;
+        let limits = Limits {
+            body_max_bytes: 20_000,
+            ..Limits::default()
+        };
+        let ctx = Context {
+            redactor: &redactor,
+            index: None,
+            limits: &limits,
+            now: notes::now_ms(),
+            workspace: &workspace.name,
+            batch: None,
+        };
+        let mut expected = std::collections::BTreeMap::new();
+        for index in 0..20 {
+            let body = format!("{} entry {index}", "\\".repeat(15_000));
+            let result = write::add(
+                &tx,
+                &ctx,
+                &Author::cli(0),
+                &Draft {
+                    category: "fact".into(),
+                    title: format!("Wire test note {index}"),
+                    body: body.clone(),
+                    ..Default::default()
+                },
+            )?;
+            expected.insert(format!("note-{}", result.id), body);
+        }
+        tx.commit()?;
+
+        let mut cursor = None;
+        for page_number in 0..20 {
+            let page = list_method(args.clone(), cursor.as_deref(), &workspace)?;
+            assert!(serde_json::to_vec(&page)?.len() < MAX_DOCUMENT_FRAME);
+            let result = page.data.context("missing detail page")?;
+            assert_eq!(result["total"], 20);
+            assert_eq!(result["notes_only"], true);
+            let items = result["items"].as_array().context("missing notes")?;
+            if page_number == 0 {
+                assert!(items.len() < 20);
+            }
+            assert!(!items.is_empty());
+            for item in items {
+                let id = item["id"].as_str().context("missing note ID")?;
+                let body = expected
+                    .remove(id)
+                    .context("duplicate note or unknown ID")?;
+                assert_eq!(item["detail"]["body"], body);
+            }
+            cursor = page.cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(cursor.is_none() && expected.is_empty());
         Ok(())
     }
 

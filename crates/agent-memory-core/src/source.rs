@@ -54,6 +54,8 @@ pub struct SourceBatch {
     pub files: Vec<SnapshotFile>,
     /// Canonical file references whose searchable chunks are covered by migrated notes.
     pub suppressed_files: BTreeSet<String>,
+    /// SHA-256 of exact pre-redaction bytes for requested canonical file references.
+    pub raw_source_digests: BTreeMap<String, String>,
     /// Verified file and hunk observations from committed history.
     pub changes: Vec<Change>,
     /// Immutable commits whose source changes can be collected separately.
@@ -127,10 +129,14 @@ pub trait SourcePlugin: Sync {
     /// Read and redact a source's snapshot, or return an error for a required source failure.
     fn collect(&self, redactor: &Redactor) -> Result<SourceBatch>;
 
-    /// Read the original bytes of an immutable file collected by this source.
-    /// A source without exact-byte verification returns `None`.
-    fn raw_file(&self, _file: &SnapshotFile) -> Result<Option<Vec<u8>>> {
-        Ok(None)
+    /// Collect a refresh with exact source SHA-256 digests for requested file paths.
+    fn collect_with_source_digests(
+        &self,
+        redactor: &Redactor,
+        known: &crate::work::SourceState,
+        _wants_digest: &(dyn Fn(&str, &str) -> bool + Sync),
+    ) -> Result<SourceBatch> {
+        self.collect_work(redactor, known)
     }
 }
 

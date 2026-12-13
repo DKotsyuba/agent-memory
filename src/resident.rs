@@ -172,7 +172,7 @@ pub(super) fn run(mut cli: Cli) -> Result<()> {
                             })
                         }
                         NotesCommand::ReviewDigest { ack, .. } => {
-                            Method::ReviewDigest(ReviewDigestArgs { ack: ack.clone() })
+                            Method::ReviewDigest(ReviewDigestArgs { ack: ack.clone(), notes_only: None })
                         }
                         _ => unreachable!(),
                     };
@@ -2229,13 +2229,20 @@ fn unbuilt_status(target: &Target, state: &WorkspaceState, cwd: Option<&Path>) -
     if let Some(repo) = cwd.and_then(|cwd| target.workspace.repo_of(cwd)) {
         data["repo"] = repo.into();
     }
+    let notes = agent_memory_core::notes::open_readable(&agent_memory_core::notes::path_for(
+        &target.workspace.db,
+    ));
+    match &notes {
+        Ok(Some(conn)) => {
+            if let Ok((_, summary)) = agent_memory_core::notes::read::status(conn) {
+                data["notes_summary"] = summary;
+            }
+        }
+        Ok(None) => data["notes_summary"] = serde_json::Value::Null,
+        Err(_) => {}
+    }
     if let Some(snapshot) = state.vacuum_snapshot() {
-        let notes = agent_memory_core::notes::open_readable(&agent_memory_core::notes::path_for(
-            &target.workspace.db,
-        ))
-        .ok()
-        .flatten();
-        data["vacuum"] = vacuum::data(&snapshot, notes.as_ref());
+        data["vacuum"] = vacuum::data(&snapshot, notes.as_ref().ok().and_then(Option::as_ref));
     }
     page.data = Some(data);
     Ok(page)
@@ -3514,6 +3521,15 @@ fn note_method(
     if let Method::NoteList(args) = request.method {
         return crate::notes::list_method(args, request.cursor.as_deref(), &target.workspace);
     }
+    if let Method::ReviewDigest(args) = &request.method
+        && args.notes_only == Some(true)
+    {
+        return crate::notes::notes_review_digest(
+            args,
+            request.cursor.as_deref(),
+            &target.workspace,
+        );
+    }
     if matches!(
         request.method,
         Method::DocumentList(_) | Method::DocumentGet(_) | Method::DocumentRevision(_)
@@ -3891,10 +3907,12 @@ fn render<'a>(
                 }
                 None => writeln!(text, "No completed build yet.")?,
             }
+            data["notes_summary"] = serde_json::Value::Null;
             if let Some(notes) = backend.notes {
-                let line = agent_memory_core::notes::read::status_line(notes)?;
-                writeln!(text, "{}", line.trim_end())?;
-                data["notes"] = line.trim_end().into();
+                let (line, summary) = agent_memory_core::notes::read::status(notes)?;
+                writeln!(text, "{line}")?;
+                data["notes"] = line.into();
+                data["notes_summary"] = summary;
             }
             if let Some(snapshot) = scheduler {
                 data["vacuum"] = vacuum::data(snapshot, backend.notes);

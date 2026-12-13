@@ -51,7 +51,8 @@ It expects the binary at `/usr/local/bin/agent-memory`, a dedicated unprivileged
 account separately from coordinator and worker accounts. Only clients with
 approved access need access to the socket group. A connection also requires a
 matching kernel peer UID and capability in both the server settings and the
-root-managed policy.
+root-managed policy. Server settings cap the operations configured at startup.
+The reloaded policy further restricts operations, sessions, and streams.
 
 Example server TOML for one native writer with session-scoped reads. Substitute
 the actual UIDs, scope and capability digest.
@@ -438,8 +439,12 @@ database and journal stay inside the resident.
   deliveries from Run are projected into their enrolled primary recipient.
   There is no complete Pool mirror or retention TTL.
 - The hook handles at most four batches per hint and commits complete lines.
-  A partial tail waits for a later hook. Archive reads fail above 20,000 events
-  or 32 MiB per scope even when requesting a small page. Live page offsets are
+  A partial tail waits for a later hook. An explicit-session `read` applies
+  the 20,000-event and 32 MiB limits only to that session through `as_of`.
+  Ordinary browse scans visible rows in bounded batches to return all matching
+  session headers and one transcript page. It retains the session-list and page
+  byte limits. Ranked semantic browse, unscoped read, and consolidation still
+  apply the full-snapshot limits across the scope. Live page offsets are
   positions over current data and can shift as the archive changes.
 
 ## Hub workspace settings on the reference host
@@ -512,7 +517,9 @@ restore boundary so a restore replays them.
 - **Order.** `forget` commits the intent first, then deletes. If deletion
   fails, archive access stays denied until reconciliation replays the intent.
   At startup and before each request the service replays outstanding intents
-  and requires the archive WAL checkpoint to complete.
+  and requires the archive WAL checkpoint to complete. When a concurrent
+  reader keeps the WAL busy, `forget` reports `wal_pending: true` and archive
+  access stays fenced until a later checkpoint completes.
 - **Restore.** Stop every archive process, restore the database, keep the
   current ledger and its journal in place, then start the service. Reconciliation
   reapplies each forgotten session to the restored data. A missing or damaged

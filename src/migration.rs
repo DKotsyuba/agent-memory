@@ -558,7 +558,7 @@ impl Plan {
 
     /// Report ordinary capacity with the actual notes DB and exact addition count.
     fn set_live_capacity(&mut self, conn: &Connection, additions: usize, limit: u32) -> Result<()> {
-        let projected = u64::from(apply::live_count(conn)?)
+        let projected = u64::from(notes::write::live_note_count(conn)?)
             .checked_add(u64::try_from(additions)?)
             .context("migration write count overflow")?;
         self.ordinary_live_capacity = Some(LiveCapacity {

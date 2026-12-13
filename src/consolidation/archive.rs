@@ -9,7 +9,7 @@ use super::{Event, Scope, archive_codec, storage};
 // Bound the scoped snapshot before applying visibility rules. Include native
 // rows as well as pinned Run and Pool rows, which have a separate policy cap.
 const READ_EVENT_LIMIT: usize = 20_000;
-const READ_BYTE_LIMIT: usize = 32 * 1024 * 1024;
+pub(super) const READ_BYTE_LIMIT: usize = 32 * 1024 * 1024;
 
 /// Decode a stored body and verify its original SHA-256 and length when present.
 pub(super) fn decode_body(body: &[u8], original: Option<(&[u8], i64)>) -> Result<Vec<u8>> {
@@ -253,30 +253,48 @@ pub(super) fn ingest_proven(
 
 /// Reads a scope in timestamp and event ID order, or errors if a limit is exceeded.
 pub(crate) fn read(db: &Connection, scope: &Scope) -> Result<Vec<Event>> {
-    use super::archive_scan::{self, Direction, PageLimits};
-    // Existing consumers require a complete, bounded snapshot. Keep their aggregate
-    // limits independent from the number of keyset pages used to obtain it.
-    let mut events = Vec::new();
-    let mut remaining = READ_BYTE_LIMIT;
-    archive_scan::visit(
+    read_bounded(db, scope, None)
+}
+
+/// Read only the requested session at or before the timestamp, under the same aggregate safety limits.
+pub(crate) fn read_session(
+    db: &Connection,
+    scope: &Scope,
+    session: &str,
+    as_of: i64,
+) -> Result<Vec<Event>> {
+    read_bounded(
         db,
         scope,
-        Direction::Ascending,
-        PageLimits {
-            events: 256,
-            bytes: READ_BYTE_LIMIT,
-        },
-        |event, size| {
-            ensure!(
-                events.len() < READ_EVENT_LIMIT,
-                "archive read exceeds event limit"
-            );
-            ensure!(size <= remaining, "archive read exceeds byte limit");
-            remaining -= size;
-            events.push(event);
-            Ok(())
-        },
-    )?;
+        Some(super::archive_scan::SessionWindow { session, as_of }),
+    )
+}
+
+/// Collect a complete bounded read without charging other sessions to a scoped request.
+fn read_bounded(
+    db: &Connection,
+    scope: &Scope,
+    window: Option<super::archive_scan::SessionWindow<'_>>,
+) -> Result<Vec<Event>> {
+    use super::archive_scan::{self, Direction, PageLimits};
+
+    let mut events = Vec::new();
+    let mut remaining = READ_BYTE_LIMIT;
+    let limits = PageLimits {
+        events: 256,
+        bytes: READ_BYTE_LIMIT,
+    };
+    let collect = |event, size| {
+        ensure!(
+            events.len() < READ_EVENT_LIMIT,
+            "archive read exceeds event limit"
+        );
+        ensure!(size <= remaining, "archive read exceeds byte limit");
+        remaining -= size;
+        events.push(event);
+        Ok(())
+    };
+    archive_scan::visit_window(db, scope, Direction::Ascending, limits, window, collect)?;
     Ok(events)
 }
 
