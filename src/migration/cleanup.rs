@@ -201,6 +201,11 @@ impl Checkout {
                 command.env_remove(key);
             }
         }
+        // Fixture repositories must not inherit the runner's Git LFS filters.
+        #[cfg(test)]
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null");
         command
             .current_dir(&self.path)
             .env("GIT_ALLOW_PROTOCOL", "")
@@ -1017,6 +1022,16 @@ mod tests {
             path.to_owned(),
             format!("{:x}", Sha256::digest(fs::read(repo.join(path))?)),
         ))
+    }
+
+    /// Local filters still block cleanup when global test settings are isolated.
+    #[test]
+    fn refuses_local_checkout_filter() -> Result<()> {
+        let (_tmp, repo, _) = fixture()?;
+        let checkout = Checkout::open(&repo)?;
+        checkout.git(&["config", "filter.fixture.clean", "cat"])?;
+        assert!(Checkout::open(&repo).is_err());
+        Ok(())
     }
 
     #[test]
