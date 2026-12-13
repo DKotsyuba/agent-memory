@@ -13,7 +13,10 @@ use regex::Regex;
 use rusqlite::{Transaction, params};
 use sha2::{Digest, Sha256};
 
-use super::publication::{CandidateRows, LiveRows, PendingEdge, PendingUnresolved};
+use super::{
+    parse_cache,
+    publication::{CandidateRows, LiveRows, PendingEdge, PendingUnresolved, insert_rows},
+};
 use crate::{
     chunk::{Chunk, Origin, Source, chunks, prefix},
     classify::FileKind,
@@ -71,6 +74,8 @@ struct File<'a> {
     plugin: Option<&'a dyn LanguagePlugin>,
     language: Option<&'static str>,
     facts: Facts,
+    /// Greatest declaration end through each index, in the same order as the symbols.
+    symbol_ends: Vec<usize>,
     extras: Vec<(&'a dyn LanguagePlugin, Facts)>,
     primary: bool,
     node: i64,
@@ -240,6 +245,7 @@ impl Staging {
 /// Child rows held back until every candidate node exists.
 #[derive(Default)]
 struct Pending {
+    spans: std::cell::RefCell<Vec<(Option<i64>, SpanKey)>>,
     roles: std::cell::RefCell<Vec<(i64, String)>>,
     edges: std::cell::RefCell<Vec<PendingEdge>>,
     unresolved: std::cell::RefCell<Vec<PendingUnresolved>>,
@@ -255,38 +261,6 @@ fn edge_values(edge: &PendingEdge) -> impl Iterator<Item = &dyn rusqlite::ToSql>
         &edge.confidence,
     ]
     .into_iter()
-}
-
-/// Rows per multi-row insert statement.
-const BATCH_ROWS: usize = 64;
-
-/// Insert rows with `columns` values each through multi-row `VALUES` statements.
-fn insert_rows<'r, T, I>(
-    tx: &Transaction<'_>,
-    head: &str,
-    columns: usize,
-    rows: &'r [T],
-    values: impl Fn(&'r T) -> I,
-) -> Result<()>
-where
-    I: Iterator<Item = &'r dyn rusqlite::ToSql>,
-{
-    let tuple = format!("({})", vec!["?"; columns].join(","));
-    let full = format!("{head} {}", vec![tuple.as_str(); BATCH_ROWS].join(","));
-    let (batches, remainder) = rows.as_chunks::<BATCH_ROWS>();
-    {
-        let mut statement = tx.prepare_cached(&full)?;
-        for batch in batches {
-            let parameters: Vec<_> = batch.iter().flat_map(&values).collect();
-            statement.execute(parameters.as_slice())?;
-        }
-    }
-    let mut single = tx.prepare_cached(&format!("{head} {tuple}"))?;
-    for row in remainder {
-        let parameters: Vec<_> = values(row).collect();
-        single.execute(parameters.as_slice())?;
-    }
-    Ok(())
 }
 
 struct Node<'a> {
@@ -352,19 +326,17 @@ impl Writer<'_> {
                     .get_mut(&location)
                     .and_then(Vec::pop)
             });
-            self.tx
-                .prepare_cached(
-                    "INSERT INTO spans(id,node_id,kind,first_line,last_line,first_byte,end_byte) VALUES(?,?,?,?,?,?,?)",
-                )?
-                .execute(params![
-                    reused,
-                    location.0,
-                    location.1,
-                    location.2,
-                    location.3,
-                    location.4,
-                    location.5,
-                ])?;
+            if self.staged.is_some() {
+                self.pending.spans.borrow_mut().push((reused, location));
+            } else {
+                self.tx
+                    .prepare_cached(
+                        "INSERT INTO spans(node_id,kind,first_line,last_line,first_byte,end_byte) VALUES(?,?,?,?,?,?)",
+                    )?
+                    .execute(params![
+                        location.0, location.1, location.2, location.3, location.4, location.5,
+                    ])?;
+            }
         }
         Ok(id)
     }
@@ -446,12 +418,37 @@ impl Writer<'_> {
         Ok(())
     }
 
+    /// Stage spans in declaration order. SQLite assigns new IDs above the reserved row.
+    fn flush_spans(&self) -> Result<()> {
+        insert_rows(
+            self.tx,
+            "INSERT INTO temp.spans(id,node_id,kind,first_line,last_line,first_byte,end_byte) VALUES",
+            7,
+            "",
+            &std::mem::take(&mut *self.pending.spans.borrow_mut()),
+            |(id, (node, kind, first, last, start, end))| {
+                [
+                    id as &dyn rusqlite::ToSql,
+                    node,
+                    kind,
+                    first,
+                    last,
+                    start,
+                    end,
+                ]
+                .into_iter()
+            },
+        )?;
+        Ok(())
+    }
+
     /// Finish the buffered roles, edges and unresolved observations once all nodes exist.
     /// Rows are deduplicated by key with the first observation kept, as `INSERT OR IGNORE`
     /// in observation order would. A staged refresh keeps them for publication to merge from
     /// memory and stages only the commit `changes` edges that work links read back; a direct
     /// index writes them all in key order in multi-row statements.
-    fn flush(&self) -> Result<Option<CandidateRows>> {
+    fn flush(&self, changes_needed: Option<&HashSet<i64>>) -> Result<Option<CandidateRows>> {
+        self.flush_spans()?;
         let mut roles = std::mem::take(&mut *self.pending.roles.borrow_mut());
         // Rows the table's checks reject are skipped, as `OR IGNORE` skips them.
         roles.retain(|(_, role)| {
@@ -470,12 +467,18 @@ impl Writer<'_> {
         unresolved.sort_by(|a, b| a.key().cmp(&b.key()));
         unresolved.dedup_by(|later, first| later.key() == first.key());
         if self.staged.is_some() {
-            let changes: Vec<&PendingEdge> =
-                edges.iter().filter(|edge| edge.kind == "changes").collect();
+            let changes: Vec<&PendingEdge> = edges
+                .iter()
+                .filter(|edge| {
+                    edge.kind == "changes"
+                        && changes_needed.is_none_or(|ids| ids.contains(&edge.src))
+                })
+                .collect();
             insert_rows(
                 self.tx,
                 "INSERT OR IGNORE INTO edges(src,type,dst,evidence,confidence) VALUES",
                 5,
+                "",
                 &changes,
                 |edge| edge_values(edge),
             )?;
@@ -490,6 +493,7 @@ impl Writer<'_> {
             self.tx,
             "INSERT OR IGNORE INTO node_roles(node_id,role) VALUES",
             2,
+            "",
             &roles,
             |(node, role)| [node as &dyn rusqlite::ToSql, role].into_iter(),
         )?;
@@ -497,6 +501,7 @@ impl Writer<'_> {
             self.tx,
             "INSERT OR IGNORE INTO edges(src,type,dst,evidence,confidence) VALUES",
             5,
+            "",
             &edges,
             edge_values,
         )?;
@@ -504,6 +509,7 @@ impl Writer<'_> {
             self.tx,
             "INSERT OR IGNORE INTO unresolved_links(owner,type,target,evidence,reason) VALUES",
             5,
+            "",
             &unresolved,
             |row| {
                 [
@@ -568,7 +574,7 @@ pub fn index_with_ready_chunks(
 /// A per-file stage of indexing that reports how many files it has finished.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IndexStage {
-    /// Parsing source files in parallel. The count is completions, in any order.
+    /// Preparing each file's language facts in parallel. The count is completions, in any order.
     Parse,
     /// Declaring each file's nodes, symbols and chunks in file order.
     Declare,
@@ -585,6 +591,47 @@ pub fn index_with_progress(
     progress: &(dyn Fn(IndexStage, usize) + Sync),
     ready: impl FnOnce(&[Chunk]) -> Result<Vec<Change>>,
 ) -> Result<ChunkLinks> {
+    index_with_options(
+        tx,
+        batch,
+        languages,
+        protocols,
+        redactor,
+        IndexOptions {
+            progress,
+            cache_file_facts: false,
+            history_change_readers: None,
+        },
+        ready,
+    )
+}
+
+/// Controls the file preparation pass of a graph refresh.
+pub struct IndexOptions<'a> {
+    /// Called once per completed file in each file stage. Parse calls may be concurrent.
+    pub progress: &'a (dyn Fn(IndexStage, usize) + Sync),
+    /// Reuse path-and-content language facts for the executable's stateless language registry.
+    pub cache_file_facts: bool,
+    /// Commits with consumers of their staged `changes` edges before publication.
+    /// `None` stages all such edges. Publication always receives every edge.
+    pub history_change_readers: Option<&'a HashSet<String>>,
+}
+
+/// Build the graph in snapshot order, optionally reusing file-local language facts.
+pub fn index_with_options(
+    tx: &Transaction<'_>,
+    batch: &mut SourceBatch,
+    languages: &[&dyn LanguagePlugin],
+    protocols: &[&dyn crate::protocol::ProtocolPlugin],
+    redactor: &Redactor,
+    options: IndexOptions<'_>,
+    ready: impl FnOnce(&[Chunk]) -> Result<Vec<Change>>,
+) -> Result<ChunkLinks> {
+    let IndexOptions {
+        progress,
+        cache_file_facts,
+        history_change_readers,
+    } = options;
     let staged: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema WHERE name='graph_sequence')",
         [],
@@ -622,11 +669,37 @@ pub fn index_with_progress(
         .collect();
     std::thread::scope(|scope| {
         let started = Instant::now();
+        let inputs = if staged && cache_file_facts {
+            parse_cache::namespace(languages)
+                .ok()
+                .map(|namespace| parse_cache::read(tx, files, namespace))
+                .transpose()?
+        } else {
+            None
+        };
+        if inputs.is_some() {
+            writer
+                .bindings
+                .1
+                .push(("language_cache_read", started.elapsed().as_secs_f64()));
+        }
+        let started = Instant::now();
         let parsed = std::sync::atomic::AtomicUsize::new(0);
         let prepared: Vec<_> = files
             .par_iter()
-            .map(|file| {
-                let analysis = analyze(file, languages);
+            .enumerate()
+            .map(|(i, file)| {
+                let hit = inputs.as_ref().and_then(|inputs| {
+                    parse_cache::decode(
+                        inputs[i].payload.as_deref()?,
+                        Path::new(&file.path),
+                        languages,
+                    )
+                });
+                let analysis = match hit {
+                    Some(facts) => Ok((facts, true)),
+                    None => analyze(file, languages).map(|facts| (facts, false)),
+                };
                 let done = parsed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 progress(IndexStage::Parse, done);
                 analysis
@@ -636,6 +709,14 @@ pub fn index_with_progress(
             .bindings
             .1
             .push(("language_parse", started.elapsed().as_secs_f64()));
+        if let Some(inputs) = inputs {
+            let started = Instant::now();
+            parse_cache::save(tx, &inputs, &prepared, languages)?;
+            writer
+                .bindings
+                .1
+                .push(("language_cache_write", started.elapsed().as_secs_f64()));
+        }
         if staged {
             writer.staged = Some(match identities.map(std::thread::JoinHandle::join) {
                 Some(Ok(Ok(staging))) => staging,
@@ -651,7 +732,8 @@ pub fn index_with_progress(
             (observed, started.elapsed().as_secs_f64())
         });
         let started = Instant::now();
-        for (i, (file, (plugin, language, facts, extras))) in files.iter().zip(prepared).enumerate()
+        for (i, (file, ((plugin, language, facts, extras), _))) in
+            files.iter().zip(prepared).enumerate()
         {
             let primary = primary[i];
             graph.paths.insert((&file.repo, &file.rev, &file.path), i);
@@ -675,6 +757,7 @@ pub fn index_with_progress(
                 file,
                 plugin,
                 language,
+                symbol_ends: symbol_ends(&facts.symbols),
                 facts,
                 extras,
                 primary,
@@ -683,11 +766,22 @@ pub fn index_with_progress(
             });
         }
 
-        for i in 0..graph.files.len() {
+        for (i, file) in files.iter().enumerate().take(graph.files.len()) {
+            let first_chunk = batch.chunks.len();
+            let first_binding = writer.bindings.0.len();
             graph.declare_file(i, &mut writer, &mut batch.chunks)?;
+            // Keep the source graph and anchors available for evidence reads.
+            if !batch.suppressed_files.is_empty()
+                && batch.suppressed_files.contains(&file_ref(file, None, None))
+            {
+                batch.chunks.truncate(first_chunk);
+                writer.bindings.0.truncate(first_binding);
+            }
             progress(IndexStage::Declare, i + 1);
         }
         graph.bind_prose(&mut writer, &batch.chunks)?;
+        // The ready callback sees the declared spans alongside their nodes.
+        writer.flush_spans()?;
         writer
             .bindings
             .1
@@ -740,7 +834,12 @@ pub fn index_with_progress(
             .1
             .push(("protocols", started.elapsed().as_secs_f64()));
         let started = Instant::now();
-        writer.bindings.2 = writer.flush()?;
+        let changes_needed = history_change_readers.map(|refs| {
+            refs.iter()
+                .filter_map(|reference| graph.commits.get(reference).copied())
+                .collect()
+        });
+        writer.bindings.2 = writer.flush(changes_needed.as_ref())?;
         writer
             .bindings
             .1
@@ -749,7 +848,7 @@ pub fn index_with_progress(
     })
 }
 
-type Analysis<'a> = (
+pub(super) type Analysis<'a> = (
     Option<&'a dyn LanguagePlugin>,
     Option<&'static str>,
     Facts,
@@ -889,7 +988,11 @@ impl<'a> Index<'a> {
         let mut symbols = Vec::new();
         let mut symbol_roles = Vec::new();
         for (ordinal, symbol) in parsed.facts.symbols.iter().enumerate() {
-            let parent = enclosing(&parsed.facts.symbols[..ordinal], symbol.site);
+            let parent = enclosing(
+                &parsed.facts.symbols[..ordinal],
+                &parsed.symbol_ends[..ordinal],
+                symbol.site,
+            );
             let role = if symbol.test || parent.is_some_and(|i| symbol_roles[i] == "test") {
                 "test"
             } else {
@@ -956,7 +1059,7 @@ impl<'a> Index<'a> {
         while let Some((ordinal, comment)) = comments.next() {
             let owner = comment
                 .owner
-                .and_then(|site| enclosing(&parsed.facts.symbols, site));
+                .and_then(|site| enclosing(&parsed.facts.symbols, &parsed.symbol_ends, site));
             let target = owner.map_or(node, |i| symbols[i]);
             let title = format!(
                 "{} {} {} doc comment",
@@ -1013,7 +1116,7 @@ impl<'a> Index<'a> {
             );
         }
 
-        for (ordinal, (i, span)) in selected_spans(&parsed.facts).into_iter().enumerate() {
+        for (ordinal, (i, span)) in selected_spans(parsed).into_iter().enumerate() {
             let title = format!(
                 "{} {} {} {}",
                 file.repo, file.path, parsed.facts.symbols[i].name, span.kind
@@ -1210,7 +1313,7 @@ impl<'a> Index<'a> {
                 if link.target.is_empty() || !safe_identifier(redactor, &link.target) {
                     continue;
                 }
-                let owner = enclosing(&file.facts.symbols, link.site);
+                let owner = enclosing(&file.facts.symbols, &file.symbol_ends, link.site);
                 let source = owner.map_or(file.node, |n| file.symbols[n]);
                 let context = Resolve {
                     catalog: self,
@@ -1565,23 +1668,48 @@ static BACKTICK: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap_or_else(|error| panic!("checked symbol regex: {error}"))
 });
 
-/// Choose the tightest enclosing declaration.
-fn enclosing(symbols: &[Symbol], site: Site) -> Option<usize> {
-    let before = symbols.partition_point(|symbol| symbol.site.start <= site.start);
-    symbols[..before]
+/// Compute the greatest byte end through each sorted declaration.
+fn symbol_ends(symbols: &[Symbol]) -> Vec<usize> {
+    let mut end = 0;
+    symbols
         .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, symbol)| symbol.site.contains(site))
-        .min_by_key(|(_, symbol)| symbol.site.end - symbol.site.start)
-        .map(|(index, _)| index)
+        .map(|symbol| {
+            end = end.max(symbol.site.end);
+            end
+        })
+        .collect()
+}
+
+/// Choose the tightest enclosing declaration, keeping the last ordinal on a tie.
+fn enclosing(symbols: &[Symbol], ends: &[usize], site: Site) -> Option<usize> {
+    let after = symbols.partition_point(|symbol| symbol.site.start <= site.start);
+    let first = ends[..after].partition_point(|&end| end < site.end);
+    let mut best = None;
+    let mut width = usize::MAX;
+    for i in (first..after).rev() {
+        let candidate = symbols[i].site;
+        // Every remaining declaration starts this far back or farther. To
+        // contain the site, it must be at least this wide.
+        if best.is_some() && site.end.saturating_sub(candidate.start) >= width {
+            break;
+        }
+        if candidate.contains(site) {
+            let candidate_width = candidate.end - candidate.start;
+            if best.is_none() || candidate_width < width {
+                best = Some(i);
+                width = candidate_width;
+            }
+        }
+    }
+    best
 }
 
 /// Select distinct whole-syntax spans for long definitions.
-fn selected_spans(facts: &Facts) -> Vec<(usize, &crate::language::SyntaxSpan)> {
+fn selected_spans<'a>(file: &'a File<'_>) -> Vec<(usize, &'a crate::language::SyntaxSpan)> {
+    let facts = &file.facts;
     let mut by_symbol = BTreeMap::<usize, Vec<&crate::language::SyntaxSpan>>::new();
     for span in &facts.spans {
-        if let Some(i) = enclosing(&facts.symbols, span.site) {
+        if let Some(i) = enclosing(&facts.symbols, &file.symbol_ends, span.site) {
             let parent = &facts.symbols[i];
             if matches!(parent.kind.as_str(), "function" | "method")
                 && parent.site.lines.last >= parent.site.lines.first + 22
@@ -1687,3 +1815,108 @@ fn external_name(name: &str) -> bool {
 
 #[path = "contracts.rs"]
 mod contracts;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stage only what work linking needs, keeping all historical observations for publication.
+    #[test]
+    fn stages_changes_for_requested_commits_and_publishes_all() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let mut conn = crate::store::writable(&directory.path().join("graph.sqlite"))?;
+        let tx = crate::refresh::begin(&mut conn)?;
+        let commits = [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ];
+        let readers = HashSet::from([format!("fixture@{}", commits[1])]);
+        let mut batch = SourceBatch::default();
+        for rev in commits {
+            batch.chunks.extend(chunks(
+                Origin::Commit {
+                    repo: "fixture",
+                    rev,
+                },
+                None,
+                "Fixture commit",
+                "Evidence",
+            ));
+            batch.changes.push(Change {
+                repo: "fixture".into(),
+                commit: rev.into(),
+                rev: rev.into(),
+                path: "src/lib.rs".into(),
+                ranges: Vec::new(),
+                body: None,
+                projection: None,
+            });
+        }
+        let mut links = index_with_options(
+            &tx,
+            &mut batch,
+            &[],
+            &[],
+            &Redactor::with_key(None)?,
+            IndexOptions {
+                progress: &|_, _| {},
+                cache_file_facts: false,
+                history_change_readers: Some(&readers),
+            },
+            |_| Ok(Vec::new()),
+        )?;
+        let staged: (i64, String) = tx.query_row(
+            "SELECT count(*), min(n.ref) FROM temp.edges e JOIN temp.nodes n ON n.id=e.src WHERE e.type='changes'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(staged, (1, format!("fixture@{}", commits[1])));
+        crate::refresh::finish(&tx, None, &mut links)?;
+        let published: i64 = tx.query_row(
+            "SELECT count(*) FROM main.edges WHERE type='changes'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(published, 2);
+        Ok(())
+    }
+
+    /// Containment keeps the nearest declaration and breaks equal-width ties by ordinal,
+    /// including for a zero-width protocol observation.
+    #[test]
+    fn enclosing_matches_the_reverse_scan() {
+        let site = |start, end| Site {
+            start,
+            end,
+            lines: Lines { first: 1, last: 1 },
+        };
+        let symbols: Vec<_> = [(0, 20), (1, 8), (2, 9), (3, 5), (3, 5), (21, 22)]
+            .into_iter()
+            .map(|(start, end)| Symbol {
+                name: String::new(),
+                kind: String::new(),
+                site: site(start, end),
+                owner: None,
+                keys: Vec::new(),
+                test: false,
+            })
+            .collect();
+        let ends = symbol_ends(&symbols);
+        for count in 0..=symbols.len() {
+            let symbols = &symbols[..count];
+            for start in 0..=23 {
+                for end in start..=23 {
+                    let site = site(start, end);
+                    let expected = symbols
+                        .iter()
+                        .enumerate()
+                        .rev()
+                        .filter(|(_, symbol)| symbol.site.contains(site))
+                        .min_by_key(|(_, symbol)| symbol.site.end - symbol.site.start)
+                        .map(|(ordinal, _)| ordinal);
+                    assert_eq!(enclosing(symbols, &ends[..count], site), expected);
+                }
+            }
+        }
+    }
+}

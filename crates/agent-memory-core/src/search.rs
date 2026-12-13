@@ -14,6 +14,7 @@ use crate::{
     query_cache::QueryCache,
     redact::Redactor,
     reference::Labels,
+    scope::Scope,
     store::{self, Hit},
 };
 
@@ -341,7 +342,7 @@ impl<'a> Search<'a> {
         limit: usize,
         expand: bool,
     ) -> Result<Vec<RankedHit>> {
-        Ok(self.retrieve(text, limit, expand, &[])?.0)
+        Ok(self.retrieve(text, limit, expand, &[], None)?.0)
     }
 
     /// Run the hybrid question once and retrieve each facet lexically in the same snapshot
@@ -353,6 +354,18 @@ impl<'a> Search<'a> {
         facets: &[Facet],
         limit: usize,
         expand: bool,
+    ) -> Result<FacetedHits> {
+        self.query_scoped(text, facets, limit, expand, None)
+    }
+
+    /// Apply a location preference across hybrid seeds and reserved facet evidence.
+    pub fn query_scoped(
+        &mut self,
+        text: &str,
+        facets: &[Facet],
+        limit: usize,
+        expand: bool,
+        scope: Option<&Scope>,
     ) -> Result<FacetedHits> {
         let facets: Vec<Facet> = facets
             .iter()
@@ -366,7 +379,7 @@ impl<'a> Search<'a> {
             })
             .collect();
         let expressions: Vec<_> = facets.iter().map(facet_expression).collect();
-        let (mut hits, candidates) = self.retrieve(text, limit, expand, &expressions)?;
+        let (mut hits, candidates) = self.retrieve(text, limit, expand, &expressions, scope)?;
         let redacted = self.redactor.text(text);
         let question = prefix(redacted.trim(), 4096);
         let prefer_code = !rationale_query(question) && code_query(question);
@@ -374,7 +387,7 @@ impl<'a> Search<'a> {
         for (facet, ids) in facets.iter().zip(&candidates) {
             let terms = facet_terms(&facet.query);
             // A main seed represents the facet only when it is the facet's own best candidate.
-            let at = match self.facet_seed(question, facet, &terms, ids, prefer_code)? {
+            let at = match self.facet_seed(question, facet, &terms, ids, prefer_code, scope)? {
                 Some(best) => Some(
                     hits.iter()
                         .position(|seed| same_location(seed, &best))
@@ -394,7 +407,7 @@ impl<'a> Search<'a> {
     }
 
     /// Choose a facet's best lexical candidate, ordered by facet rank, similarity to the whole
-    /// question, term coverage and the facet's repository and symbol hints.
+    /// question, term coverage, the facet hints and the whole-query location preference.
     fn facet_seed(
         &self,
         question: &str,
@@ -402,6 +415,7 @@ impl<'a> Search<'a> {
         terms: &BTreeSet<String>,
         ids: &[i64],
         prefer_code: bool,
+        scope: Option<&Scope>,
     ) -> Result<Option<RankedHit>> {
         let vector = self
             .cache
@@ -439,6 +453,9 @@ impl<'a> Search<'a> {
             let mut score = 1.0 / (RRF_OFFSET + (rank + 1) as f64);
             if let Some(position) = semantic.get(&id) {
                 score += 0.5 / (RRF_OFFSET + (*position + 1) as f64);
+            }
+            if let Some(scope) = scope {
+                score *= scope.weight(&hit.reference);
             }
             let text = format!("{}\n{}", hit.title, hit.body);
             score *= 0.5 + weighted_coverage(facet, terms, &text);
@@ -496,19 +513,26 @@ impl<'a> Search<'a> {
     }
 
     /// Fuse lexical and semantic rankings for the question and return the facet expressions'
-    /// lexical candidates from the same snapshot.
+    /// lexical candidates from the same snapshot, using scope as a relevance multiplier.
     fn retrieve(
         &mut self,
         text: &str,
         limit: usize,
         expand: bool,
         facets: &[String],
+        scope: Option<&Scope>,
     ) -> Result<(Vec<RankedHit>, Vec<Vec<i64>>)> {
         self.embedding_ms = None;
         let redacted = self.redactor.text(text);
         let text = prefix(redacted.trim(), 4096);
         ensure!(!text.is_empty(), "search query must be nonempty");
-        let candidates = (limit * 4).clamp(64, 400);
+        // Keep the original ranking prefixes and look deeper only for matching supplements.
+        let baseline = (limit * 4).clamp(64, 400);
+        let candidates = if scope.is_some() {
+            (limit * 8).clamp(128, 400)
+        } else {
+            baseline
+        };
         let lexical = || store::lexical(self.conn, &expression(text), candidates);
         let facet_lexical = || {
             facets
@@ -549,7 +573,7 @@ impl<'a> Search<'a> {
                                 && !query.is_finished()
                                 && let Some(Ok(ids)) = &lexical_result
                             {
-                                let _ = self.graph.warm(self.conn, ids);
+                                let _ = self.graph.warm(self.conn, &ids[..ids.len().min(baseline)]);
                             }
                             query
                                 .join()
@@ -607,8 +631,10 @@ impl<'a> Search<'a> {
             } else {
                 1.0
             };
+        let supplements = scope_supplements(self.conn, scope, baseline, &lexical, &semantic)?;
+        let eligible = |rank, id| rank < baseline || supplements.contains(&id);
         let mut ranked = Vec::new();
-        for (id, score) in rrf(&lexical, &semantic, semantic_weight) {
+        for (id, score) in rrf(&lexical, &semantic, semantic_weight, eligible) {
             let (mut id, mut also_in) = self.canonical(id)?;
             let (role, mut kind, tag, mut parent, owner) = self.details(id)?;
             let alias = if let Some(owner) = owner {
@@ -706,6 +732,9 @@ impl<'a> Search<'a> {
                 score *= multiplier;
                 priority = tier;
                 tag = label;
+            }
+            if let Some(scope) = scope {
+                score *= scope.weight(&hit.reference);
             }
             ranked.push((
                 priority,
@@ -862,6 +891,17 @@ impl<'a> Search<'a> {
         seeds: &[RankedHit],
         related: &[crate::graph::Related],
     ) -> Result<Vec<crate::graph::Chain>> {
+        self.chains_scoped(text, seeds, related, None)
+    }
+
+    /// Prefer paths that touch the scope, preserving cross-repository hops.
+    pub fn chains_scoped(
+        &self,
+        text: &str,
+        seeds: &[RankedHit],
+        related: &[crate::graph::Related],
+        scope: Option<&Scope>,
+    ) -> Result<Vec<crate::graph::Chain>> {
         let mut refs: Vec<_> = seeds
             .iter()
             .map(|seed| seed.parent.as_deref().unwrap_or(&seed.hit.reference))
@@ -896,6 +936,7 @@ impl<'a> Search<'a> {
                 Some(f64::from(self.vectors.score(index, vector)))
             },
             Some(&self.graph),
+            scope,
         )
     }
 
@@ -905,6 +946,17 @@ impl<'a> Search<'a> {
         text: &str,
         seeds: &[RankedHit],
         limit: usize,
+    ) -> Result<Vec<crate::graph::Related>> {
+        self.related_scoped(text, seeds, limit, None)
+    }
+
+    /// Rank reachable context with the same location preference as the seeds.
+    pub fn related_scoped(
+        &self,
+        text: &str,
+        seeds: &[RankedHit],
+        limit: usize,
+        scope: Option<&Scope>,
     ) -> Result<Vec<crate::graph::Related>> {
         let redacted = self.redactor.text(text);
         let query = prefix(redacted.trim(), 4096);
@@ -924,6 +976,7 @@ impl<'a> Search<'a> {
                 Some(f64::from(self.vectors.score(idx, vector)))
             },
             Some(&self.graph),
+            scope,
         )
     }
 
@@ -1710,17 +1763,52 @@ fn issue_id(question: &str) -> bool {
     false
 }
 
-/// Fuse rank lists with equal weight and prefer lexical position for equal scores.
-fn rrf(lexical: &[i64], semantic: &[i64], semantic_weight: f64) -> Vec<(i64, f64)> {
+/// Identify scope matches beyond the baseline depth of either retrieval lane.
+fn scope_supplements(
+    conn: &Connection,
+    scope: Option<&Scope>,
+    baseline: usize,
+    lexical: &[i64],
+    semantic: &[i64],
+) -> Result<BTreeSet<i64>> {
+    let mut matches = BTreeSet::new();
+    if let Some(scope) = scope {
+        let tail: BTreeSet<_> = lexical
+            .iter()
+            .skip(baseline)
+            .chain(semantic.iter().skip(baseline))
+            .copied()
+            .collect();
+        let mut reference = conn.prepare_cached("SELECT ref FROM chunks WHERE id=?")?;
+        for id in tail {
+            let value: String = reference.query_row([id], |row| row.get(0))?;
+            if scope.matches(&value) {
+                matches.insert(id);
+            }
+        }
+    }
+    Ok(matches)
+}
+
+/// Fuse eligible candidates at their original ranks and prefer lexical position on ties.
+fn rrf(
+    lexical: &[i64],
+    semantic: &[i64],
+    semantic_weight: f64,
+    eligible: impl Fn(usize, i64) -> bool,
+) -> Vec<(i64, f64)> {
     let mut scores = BTreeMap::<i64, f64>::new();
     for (ranking, weight) in [(lexical, 1.0), (semantic, semantic_weight)] {
         for (index, id) in ranking.iter().copied().enumerate() {
-            *scores.entry(id).or_insert(0.0) += weight / (RRF_OFFSET + (index + 1) as f64);
+            if eligible(index, id) {
+                *scores.entry(id).or_insert(0.0) += weight / (RRF_OFFSET + (index + 1) as f64);
+            }
         }
     }
     let lexical_rank: BTreeMap<_, _> = lexical
         .iter()
         .enumerate()
+        .filter(|&(rank, &id)| eligible(rank, id))
         .map(|(rank, id)| (*id, rank))
         .collect();
     let mut ranked: Vec<_> = scores.into_iter().collect();
@@ -1935,6 +2023,130 @@ mod tests {
         Ok(())
     }
 
+    /// Scope breaks near ties and still returns relevant outside evidence.
+    #[test]
+    fn scoped_search_prefers_relevant_files_without_filtering() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut conn = store::writable(&dir.path().join("scoped.sqlite"))?;
+        let tx = conn.transaction()?;
+        let kind = crate::classify::FileKind::Code;
+        let body = "const ZEPHYR_QUOTA: usize = 7;";
+        file(&tx, "client", "src/quota.rs", kind, body)?;
+        file(&tx, "server", "src/quota.rs", kind, body)?;
+        file(&tx, "server", "src/other.rs", kind, "fn unrelated() {}")?;
+        tx.commit()?;
+        let redactor = Redactor::with_key(None)?;
+        let mut search = Search::new(&conn, None, &redactor)?;
+        let refs = |hits: Vec<RankedHit>| {
+            hits.into_iter()
+                .map(|hit| hit.hit.reference)
+                .collect::<Vec<_>>()
+        };
+        let query = "ZEPHYR_QUOTA";
+        let baseline = refs(search.query(query, 5)?);
+        assert_eq!(baseline.len(), 2);
+        assert!(baseline[0].starts_with("client@"));
+        let preferred = Scope::compile(Some("server"), Some("src/*.rs"))?;
+        let scoped = refs(
+            search
+                .query_scoped(query, &[], 5, false, Some(&preferred))?
+                .hits,
+        );
+        assert_eq!(scoped, [baseline[1].clone(), baseline[0].clone()]);
+        let miss = Scope::compile(Some("server"), Some("src/other.rs"))?;
+        assert_eq!(
+            refs(search.query_scoped(query, &[], 5, false, Some(&miss))?.hits),
+            baseline
+        );
+        assert_eq!(refs(search.query(query, 5)?), baseline);
+        Ok(())
+    }
+
+    /// Two retrieval tails can agree strongly, but only a scope match may join the baseline.
+    #[test]
+    fn scoped_search_supplements_only_matching_candidates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut conn = store::writable(&dir.path().join("candidate-depth.sqlite"))?;
+        let tx = conn.transaction()?;
+        for i in 0..130 {
+            let repo = if i == 129 { "server" } else { "client" };
+            let body = if (64..128).contains(&i) {
+                "unrelated"
+            } else {
+                "ZEPHYR_QUOTA"
+            };
+            let rows = chunks(
+                Origin::GitFile {
+                    repo,
+                    rev: "0123456789012345678901234567890123456789",
+                    path: &format!("src/entry-{i}.rs"),
+                    kind: crate::classify::FileKind::Code,
+                },
+                None,
+                "fixture",
+                body,
+            );
+            store::insert(&tx, &rows, None)?;
+        }
+        tx.commit()?;
+        let ids = conn
+            .prepare("SELECT id FROM chunks ORDER BY id LIMIT -1 OFFSET 64")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        let client = Fixed {
+            calls: AtomicUsize::new(0),
+            provider: crate::embedding::Provider {
+                base_url: "https://test.invalid/v1".into(),
+                host: "test.invalid".into(),
+                model: "test".into(),
+                dimensions: 2,
+            },
+            drift: false,
+        };
+        let redactor = Redactor::with_key(None)?;
+        let mut search = Search::new(&conn, None, &redactor)?;
+        search.embedder = Some(&client);
+        search.vectors = Vectors {
+            ids,
+            exact: std::iter::repeat_n([1.0, 0.0], 64)
+                .chain([[0.0, 1.0]; 2])
+                .flatten()
+                .collect(),
+            dimensions: 2,
+            ..Vectors::default()
+        };
+        let query = "ZEPHYR_QUOTA";
+        search
+            .cache
+            .push_back((query.into(), QueryVector::new(vec![1.0, 0.0])?));
+        let snapshot = |hits: Vec<RankedHit>| {
+            hits.into_iter()
+                .map(|hit| (hit.hit.reference, hit.score))
+                .collect::<Vec<_>>()
+        };
+        let baseline = snapshot(search.query(query, 5)?);
+        assert_eq!(baseline.len(), 5);
+        assert!(
+            baseline
+                .iter()
+                .all(|(reference, _)| reference.starts_with("client@"))
+        );
+        let miss = Scope::compile(Some("server"), Some("src/missing.rs"))?;
+        assert_eq!(
+            snapshot(search.query_scoped(query, &[], 5, false, Some(&miss))?.hits),
+            baseline
+        );
+        let scope = Scope::compile(Some("server"), None)?;
+        let scoped = snapshot(
+            search
+                .query_scoped(query, &[], 5, false, Some(&scope))?
+                .hits,
+        );
+        assert!(scoped[0].0.starts_with("server@"));
+        assert_eq!(scoped[1..], baseline[..4]);
+        Ok(())
+    }
+
     /// A plain question keeps its fusion order and scores: no seed is boosted, demoted or
     /// moved between tiers.
     #[test]
@@ -2108,7 +2320,7 @@ mod tests {
     /// Verify agreement beats a single first-place hit and ties retain lexical order.
     #[test]
     fn fusion_and_expression() {
-        let ranked = rrf(&[8, 3, 5], &[7, 3], 1.0);
+        let ranked = rrf(&[8, 3, 5], &[7, 3], 1.0, |_, _| true);
         assert_eq!(
             ranked.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             [3, 8, 7, 5]

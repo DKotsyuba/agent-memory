@@ -12,6 +12,7 @@ pub(crate) struct Process {
     ticks: i64,
     namespace: i64,
     uid: u32,
+    dead: bool,
 }
 
 impl Process {
@@ -25,7 +26,8 @@ impl Process {
             .rposition(|b| *b == b')')
             .context("missing process name")?;
         let mut fields = std::str::from_utf8(&stat[end + 1..])?.split_ascii_whitespace();
-        let parent = fields.nth(1).context("missing parent")?.parse()?;
+        let state = fields.next().context("missing process state")?;
+        let parent = fields.next().context("missing parent")?.parse()?;
         let ticks = fields.nth(17).context("missing birth time")?.parse()?;
         Ok(Self {
             pid,
@@ -33,53 +35,153 @@ impl Process {
             ticks,
             namespace: i64::try_from(fs::metadata(format!("{path}/ns/pid"))?.ino())?,
             uid: fs::metadata(&path)?.uid(),
+            dead: matches!(state, "Z" | "X" | "x"),
         })
     }
 }
 
-/// Read only the active attempt for the bound execution. Historical launches stay
-/// bound after exit, so the attempt and cancellation predicates are essential.
+const LIVE_LAUNCH: &str =
+    "SELECT l.pid,l.start_ticks,l.pid_namespace_inode,l.launch_id,a.model,a.id,l.uid
+     FROM attempt_launches l JOIN attempts t ON t.id=l.attempt_id AND t.agent_id=l.execution_id
+     JOIN agents a ON a.id=t.agent_id AND a.sequence=l.sequence
+     WHERE l.boot_id=?1 AND l.state='bound'
+     AND t.ownership_active=1 AND t.finished_at IS NULL AND a.status IN ('starting','running')
+     AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.agent_id=a.id AND c.kind='cancel'
+                     AND c.state IN ('pending','claimed'))";
+
+struct Launch {
+    pid: i32,
+    ticks: i64,
+    namespace: i64,
+    id: String,
+    model: String,
+    #[cfg(feature = "source-run")]
+    execution: String,
+    uid: u32,
+}
+
+impl Launch {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            pid: row.get(0)?,
+            ticks: row.get(1)?,
+            namespace: row.get(2)?,
+            id: row.get(3)?,
+            model: row.get(4)?,
+            #[cfg(feature = "source-run")]
+            execution: row.get(5)?,
+            uid: row.get(6)?,
+        })
+    }
+
+    fn matches(&self, process: Process) -> bool {
+        !process.dead
+            && self.pid == process.pid
+            && self.ticks == process.ticks
+            && self.namespace == process.namespace
+            && self.uid == process.uid
+    }
+
+    fn ancestry(&self, chain: &[Process], uid: u32) -> Result<()> {
+        ensure!(
+            chain
+                .iter()
+                .all(|p| p.uid == uid && p.namespace == self.namespace),
+            "different launch principal"
+        );
+        ensure!(chain.last().is_some_and(|p| self.matches(*p)));
+        for process in chain.iter().rev() {
+            ensure!(Process::read(process.pid)? == *process);
+        }
+        Ok(())
+    }
+}
+
+/// Read-only checks against the current boot and Agent Run ownership.
+pub(crate) struct Live {
+    db: Connection,
+    boot: String,
+}
+
+impl Live {
+    pub(crate) fn open(home: &Path) -> Result<Self> {
+        // Recorded launch PIDs can only be used with the host's process view.
+        ensure!(fs::read_link("/proc/self")? == Path::new(&std::process::id().to_string()));
+        let db = Connection::open_with_flags(
+            home.join("state.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.busy_timeout(std::time::Duration::from_millis(250))?;
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+        Ok(Self { db, boot })
+    }
+
+    fn by_execution(&self, execution: &str) -> Result<Launch> {
+        let sql = format!("{LIVE_LAUNCH} AND a.id=?2");
+        let mut stmt = self.db.prepare_cached(&sql)?;
+        let mut rows = stmt.query(params![self.boot.trim(), execution])?;
+        let launch = Launch::read(rows.next()?.context("no active launch")?)?;
+        ensure!(rows.next()?.is_none());
+        Ok(launch)
+    }
+
+    /// Require current Run ownership and a live launch process with the recorded identity.
+    #[cfg(feature = "source-run")]
+    pub(crate) fn active(&self, execution: &str) -> bool {
+        self.by_execution(execution).is_ok_and(|launch| {
+            Process::read(launch.pid).is_ok_and(|process| launch.matches(process))
+        })
+    }
+
+    /// Identify the closest managed ancestor. Native hook data supplies no identity.
+    #[cfg(feature = "source-run")]
+    pub(crate) fn identify(&self, peer: Process, uid: u32) -> Result<String> {
+        let sql = format!(
+            "{LIVE_LAUNCH} AND l.uid=?2 AND l.pid=?3 AND l.start_ticks=?4 AND l.pid_namespace_inode=?5"
+        );
+        let mut stmt = self.db.prepare_cached(&sql)?;
+        let mut chain = vec![peer];
+        loop {
+            let process = *chain.last().context("missing peer")?;
+            ensure!(process.uid == uid && process.namespace == peer.namespace);
+            let mut rows = stmt.query(params![
+                self.boot.trim(),
+                uid,
+                process.pid,
+                process.ticks,
+                process.namespace
+            ])?;
+            if let Some(row) = rows.next()? {
+                let launch = Launch::read(row)?;
+                ensure!(rows.next()?.is_none());
+                launch.ancestry(&chain, uid)?;
+                return Ok(launch.execution);
+            }
+            ensure!(chain.len() < 64 && process.parent > 1, "no active launch");
+            chain.push(Process::read(process.parent)?);
+        }
+    }
+}
+
+/// Verify a claimed execution against the current socket peer's ancestry.
 pub(crate) fn verify(
     home: &Path,
     execution: &str,
     peer: Process,
     uid: u32,
 ) -> Result<(String, String)> {
-    ensure!(fs::read_link("/proc/self")? == Path::new(&std::process::id().to_string()));
-    let db = Connection::open_with_flags(home.join("state.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    db.busy_timeout(std::time::Duration::from_millis(500))?;
-    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
-    let mut statement = db.prepare(
-        "SELECT l.pid,l.start_ticks,l.pid_namespace_inode,l.launch_id,a.model
-         FROM attempt_launches l JOIN attempts t ON t.id=l.attempt_id AND t.agent_id=l.execution_id
-         JOIN agents a ON a.id=t.agent_id AND a.sequence=l.sequence
-         WHERE a.id=?1 AND l.uid=?2 AND l.boot_id=?3 AND l.state='bound'
-         AND t.ownership_active=1 AND t.finished_at IS NULL AND a.status IN ('starting','running')
-         AND NOT EXISTS (SELECT 1 FROM commands c WHERE c.agent_id=a.id AND c.kind='cancel'
-                         AND c.state IN ('pending','claimed'))",
-    )?;
-    let mut rows = statement.query(params![execution, uid, boot.trim()])?;
-    let row = rows.next()?.context("no active launch")?;
-    let leader: i32 = row.get(0)?;
-    let ticks: i64 = row.get(1)?;
-    let namespace: i64 = row.get(2)?;
-    let identity = (row.get(3)?, row.get(4)?);
-    ensure!(rows.next()?.is_none());
+    let launch = Live::open(home)?.by_execution(execution)?;
     let mut chain = vec![peer];
     loop {
         let process = *chain.last().context("missing peer")?;
-        ensure!(process.uid == uid && process.namespace == namespace);
-        if process.pid == leader {
-            ensure!(process.ticks == ticks);
-            break;
+        ensure!(process.uid == uid && process.namespace == launch.namespace);
+        if process.pid == launch.pid {
+            launch.ancestry(&chain, uid)?;
+            return Ok((launch.id, launch.model));
         }
         ensure!(chain.len() < 64 && process.parent > 1);
         chain.push(Process::read(process.parent)?);
     }
-    for process in chain.into_iter().rev() {
-        ensure!(Process::read(process.pid)? == process);
-    }
-    Ok(identity)
 }
 
 #[cfg(test)]
@@ -135,6 +237,290 @@ mod tests {
         assert!(check(peer).is_err());
         db.execute_batch("DELETE FROM commands; UPDATE attempts SET ownership_active=0")?;
         assert!(check(peer).is_err());
+        Ok(())
+    }
+
+    #[cfg(feature = "source-run")]
+    #[test]
+    fn checkpoint_restore_reconciles_exact_runs_and_handoff_with_verified_peer() -> Result<()> {
+        use crate::{checkpoint, config, registration::Peer};
+        use agent_memory_core::{
+            archive::{self, Record, RecordSource, RecordState},
+            redact::Redactor,
+        };
+        use agent_memory_mcp::{
+            CheckpointDraft, CheckpointEvent, CheckpointGetArgs, CheckpointLink,
+            CheckpointLinkKind, CheckpointRun, CheckpointSaveArgs, Method,
+        };
+
+        let root = tempfile::tempdir()?;
+        let run_home = tempfile::tempdir()?;
+        let foreign = tempfile::tempdir()?;
+        let nested = root.path().join("nested");
+        fs::create_dir(&nested)?;
+        config::init(
+            Some(root.path()),
+            None,
+            config::InitOptions {
+                name: Some("handoff"),
+                embeddings: Some(false),
+                exclude: false,
+            },
+        )?;
+        let mut ws = config::discover(Some(root.path()), None, None)?;
+        ws.run = config::RunConfig {
+            enabled: true,
+            home: run_home.path().to_owned(),
+            binary: run_home.path().join("not-executable"),
+            ..Default::default()
+        };
+        let db = Connection::open(run_home.path().join("state.db"))?;
+        db.execute_batch(
+            "CREATE TABLE agents(id PRIMARY KEY,sequence,model,status,finished_at,workdir);
+             CREATE TABLE attempts(id,agent_id,ownership_active,finished_at);
+             CREATE TABLE attempt_launches(execution_id,sequence,attempt_id,launch_id,state,boot_id,pid_namespace_inode,uid,pid,start_ticks);
+             CREATE TABLE commands(agent_id,kind,state);
+             INSERT INTO attempts VALUES ('active','ag-active',1,NULL);"
+        )?;
+        for (id, status, finished, dir) in [
+            ("ag-first", "succeeded", Some(1.0), nested.as_path()),
+            ("ag-second", "succeeded", Some(2.0), root.path()),
+            ("ag-active", "running", None, root.path()),
+            ("ag-review", "failed", Some(3.0), root.path()),
+            ("ag-foreign", "succeeded", Some(4.0), foreign.path()),
+        ] {
+            db.execute(
+                "INSERT INTO agents VALUES (?,1,'model',?,?,?)",
+                params![id, status, finished, dir.to_str().context("test path")?],
+            )?;
+        }
+        let process = Process::read(i32::try_from(std::process::id())?)?;
+        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+        db.execute(
+            "INSERT INTO attempt_launches VALUES ('ag-active',1,'active','launch','bound',?,?,?,?,?)",
+            params![boot.trim(), process.namespace, process.uid, process.pid, process.ticks],
+        )?;
+        let mut index = agent_memory_core::store::writable(&ws.db)?;
+        let tx = index.transaction()?;
+        archive::refresh(
+            &tx,
+            RecordSource::Report,
+            &[Record {
+                source: RecordSource::Report,
+                id: "ag-first".into(),
+                agent_id: Some("ag-first".into()),
+                kind: "run-answer".into(),
+                digest: "fixture".into(),
+                digest_kind: "answer-sha256",
+                completed_at: Some(1.0),
+                title: "Test report".into(),
+                body: std::sync::Arc::from("Verified archived result"),
+                repo: None,
+                state: RecordState::Live,
+            }],
+            &Default::default(),
+        )?;
+        tx.commit()?;
+        drop(index);
+
+        let peer = Peer {
+            uid: process.uid,
+            gid: 0,
+            pid: Some(process.pid),
+        };
+        let owner = checkpoint::Caller::new(peer, true);
+        let worker = checkpoint::Caller::new(peer, false);
+        let redactor = Redactor::with_key(None)?;
+        let mut save = CheckpointSaveArgs {
+            task: "handoff".into(),
+            execution: None,
+            expect_revision: 0,
+            checkpoint: CheckpointDraft {
+                goal: "Check run reports".into(),
+                assignee: "ag-active".into(),
+                stage: "Review".into(),
+                runs: [
+                    "ag-first",
+                    "ag-second",
+                    "ag-active",
+                    "ag-review",
+                    "ag-foreign",
+                ]
+                .into_iter()
+                .map(|id| CheckpointRun {
+                    id: id.into(),
+                    review_required: false,
+                })
+                .collect(),
+                experiments: vec!["note-1".into()],
+                links: vec![CheckpointLink {
+                    kind: CheckpointLinkKind::Report,
+                    reference: "ag-first".into(),
+                }],
+                remaining_checks: vec!["Read the first report".into()],
+            },
+        };
+        checkpoint::method(
+            &ws,
+            &[&ws],
+            &redactor,
+            Method::CheckpointSave(save.clone()),
+            &owner,
+        )?;
+        let get = |execution| {
+            Method::CheckpointGet(CheckpointGetArgs {
+                task: "handoff".into(),
+                execution: Some(execution),
+            })
+        };
+        let result = checkpoint::method(&ws, &[&ws], &redactor, get("ag-active".into()), &worker)?
+            .data
+            .context("missing checkpoint")?;
+        let states: Vec<_> = result["current"]["runs"]
+            .as_array()
+            .context("missing runs")?
+            .iter()
+            .map(|entry| entry["status"].as_str())
+            .collect();
+        assert_eq!(
+            states,
+            [
+                Some("completed"),
+                Some("completed"),
+                Some("active"),
+                Some("review"),
+                Some("unknown")
+            ]
+        );
+        assert_eq!(result["current"]["runs"][0]["report"], "ag-first");
+        assert!(result["current"]["runs"][1]["report"].is_null());
+        assert_eq!(result["current"]["experiments"][0]["status"], "unknown");
+        let self_get = || get("self".into());
+        let discovered = checkpoint::method(&ws, &[&ws], &redactor, self_get(), &worker)?
+            .data
+            .context("missing self checkpoint")?;
+        assert_eq!(discovered["saved"]["checkpoint"]["assignee"], "ag-active");
+        assert!(
+            checkpoint::method(&ws, &[&ws], &redactor, get("ag-first".into()), &worker).is_err()
+        );
+        let hint = checkpoint::method(
+            &ws,
+            &[&ws],
+            &redactor,
+            Method::CheckpointLifecycle(CheckpointEvent::SessionStart),
+            &worker,
+        )?;
+        assert!(
+            hint.text
+                .contains("2 completed, 1 active, 1 review, 1 unknown")
+        );
+        assert!(hint.text.contains("execution=\"self\""));
+        assert!(!hint.text.contains("Read the first report"));
+
+        // A newly registered nested project invalidates Run evidence even if the outer
+        // checkpoint and its archive still contain the prior observation.
+        config::init(
+            Some(&nested),
+            None,
+            config::InitOptions {
+                name: Some("nested"),
+                embeddings: Some(false),
+                exclude: false,
+            },
+        )?;
+        let nested_workspace = config::discover(Some(&nested), None, Some("nested"))?;
+        let registered = [&ws, &nested_workspace];
+        let resolved = checkpoint::method(
+            &ws,
+            &registered,
+            &redactor,
+            get("ag-active".into()),
+            &worker,
+        )?
+        .data
+        .context("missing reconciled checkpoint")?;
+        for snapshot in [&resolved["current"], &resolved["saved"]["last_capture"]] {
+            assert_eq!(snapshot["runs"][0]["status"], "unknown");
+            assert!(snapshot["runs"][0]["report"].is_null());
+            assert_eq!(snapshot["links"][0]["available"], false);
+            assert_eq!(snapshot["runs"][1]["status"], "completed");
+        }
+        db.execute(
+            "UPDATE agents SET workdir=? WHERE id='ag-active'",
+            [nested.to_str().context("test path")?],
+        )?;
+        assert!(checkpoint::method(&ws, &registered, &redactor, self_get(), &worker).is_err());
+        let hint = checkpoint::method(
+            &ws,
+            &registered,
+            &redactor,
+            Method::CheckpointLifecycle(CheckpointEvent::SessionStart),
+            &worker,
+        )?;
+        assert!(hint.text.is_empty());
+        db.execute(
+            "UPDATE agents SET workdir=? WHERE id='ag-active'",
+            [root.path().to_str().context("test path")?],
+        )?;
+
+        let mut worker_save = save.clone();
+        worker_save.execution = Some("self".into());
+        worker_save.expect_revision = 1;
+        worker_save.checkpoint.assignee = "ag-second".into();
+        assert!(
+            checkpoint::method(
+                &ws,
+                &[&ws],
+                &redactor,
+                Method::CheckpointSave(worker_save.clone()),
+                &worker,
+            )
+            .is_err()
+        );
+        worker_save.checkpoint.assignee = "ag-active".into();
+        worker_save.checkpoint.stage = "Ready for owner handoff".into();
+        let saved = checkpoint::method(
+            &ws,
+            &[&ws],
+            &redactor,
+            Method::CheckpointSave(worker_save.clone()),
+            &worker,
+        )?
+        .data
+        .context("missing worker save")?;
+        assert_eq!(saved["saved"]["revision"], 2);
+        assert_eq!(
+            saved["saved"]["checkpoint"]["stage"],
+            "Ready for owner handoff"
+        );
+        let stale = checkpoint::method(
+            &ws,
+            &[&ws],
+            &redactor,
+            Method::CheckpointSave(worker_save),
+            &worker,
+        )?
+        .data
+        .context("missing conflict")?;
+        assert_eq!(stale["error"], "checkpoint_revision_conflict");
+
+        save.expect_revision = 2;
+        save.checkpoint.stage = "Ready for owner handoff".into();
+        save.checkpoint.assignee = "ag-second".into();
+        checkpoint::method(&ws, &[&ws], &redactor, Method::CheckpointSave(save), &owner)?;
+        let former = checkpoint::method(&ws, &[&ws], &redactor, self_get(), &worker)?;
+        assert_eq!(
+            former.data.context("missing denial")?["error"],
+            "checkpoint_unavailable"
+        );
+        let hint = checkpoint::method(
+            &ws,
+            &[&ws],
+            &redactor,
+            Method::CheckpointLifecycle(CheckpointEvent::SessionStart),
+            &worker,
+        )?;
+        assert!(hint.text.is_empty());
         Ok(())
     }
 

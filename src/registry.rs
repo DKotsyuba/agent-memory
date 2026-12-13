@@ -86,31 +86,50 @@ fn git(workspace: &Workspace) -> agent_memory_source_git::GitSource<'_> {
 /// Register Agent Run only when the project enables it.
 #[cfg(feature = "source-run")]
 fn run(workspace: &Workspace) -> Result<Option<Box<dyn SourcePlugin + '_>>> {
+    if !workspace.run.enabled {
+        return Ok(None);
+    }
+    Ok(run_source(workspace, workspace.excluded_runs()?)?
+        .map(|source| Box::new(source) as Box<dyn SourcePlugin>))
+}
+
+#[cfg(feature = "source-run")]
+pub(crate) fn run_source(
+    workspace: &Workspace,
+    excluded: std::collections::BTreeSet<String>,
+) -> Result<Option<agent_memory_source_run::RunSource<'_>>> {
     Ok(if workspace.run.enabled {
-        #[allow(unused_mut)]
-        let mut checkout_dirs: Vec<_> = std::iter::once(workspace.root.clone())
-            .chain(workspace.repos.iter().flat_map(|repo| {
-                std::iter::once(repo.path.clone()).chain(repo.worktrees.iter().cloned())
-            }))
-            .collect();
-        #[cfg(feature = "source-git")]
-        if workspace.run.broker_socket.is_some() {
-            for repo in &workspace.repos {
-                checkout_dirs.extend(agent_memory_source_git::checkout_roots(&repo.path)?);
-            }
-        }
-        Some(Box::new(agent_memory_source_run::RunSource {
+        Some(agent_memory_source_run::RunSource {
             home: &workspace.run.home,
             binary: &workspace.run.binary,
             broker_socket: workspace.run.broker_socket.as_deref(),
             workdirs: &workspace.run.workdirs,
-            checkout_dirs,
+            checkout_dirs: run_checkout_dirs(workspace)?,
             member_repos: &workspace.repos,
-            excluded: workspace.excluded_runs()?,
-        }))
+            excluded,
+        })
     } else {
         None
     })
+}
+
+/// Checkout roots participating in Agent Run provenance, even for a competing workspace
+/// whose own Run source is disabled.
+#[cfg(feature = "source-run")]
+pub(crate) fn run_checkout_dirs(workspace: &Workspace) -> Result<Vec<std::path::PathBuf>> {
+    #[allow(unused_mut)]
+    let mut checkout_dirs: Vec<_> = std::iter::once(workspace.root.clone())
+        .chain(workspace.repos.iter().flat_map(|repo| {
+            std::iter::once(repo.path.clone()).chain(repo.worktrees.iter().cloned())
+        }))
+        .collect();
+    #[cfg(feature = "source-git")]
+    if workspace.run.broker_socket.is_some() {
+        for repo in &workspace.repos {
+            checkout_dirs.extend(agent_memory_source_git::checkout_roots(&repo.path)?);
+        }
+    }
+    Ok(checkout_dirs)
 }
 
 /// Resolve a full source file through its registered Git reader.

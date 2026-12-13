@@ -6,10 +6,10 @@ use std::{collections::BTreeSet, fmt::Write as _};
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::{
-    CATEGORIES, NoteError, State, category, category_names,
+    CATEGORIES, NoteError, State, category, category_names, dependencies, experiment,
     project::{NoteMeta, render},
     write::snapshot,
 };
@@ -17,6 +17,12 @@ use super::{
 /// Filters of `memory_note_list`.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct ListQuery {
+    /// Exclude documents before computing the count or page.
+    #[serde(default)]
+    pub notes_only: bool,
+    /// Include the structured detail of each non-document entry.
+    #[serde(default)]
+    pub include_detail: bool,
     /// One category.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
@@ -56,6 +62,9 @@ pub struct ListQuery {
     /// `updated` (default), `created` or `stale`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<String>,
+    /// Structured experiment selection and local comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment: Option<experiment::Filter>,
     /// Page size, 1 through 20 (default 10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
@@ -87,9 +96,24 @@ pub struct ListItem {
     /// Tracker id such as `AB-225`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
+    /// Current unresolved dependency warnings, independent of lifecycle state.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dependency_warnings: Vec<dependencies::Warning>,
+    /// Evidence for the metric selected by the experiment filter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metric: Option<experiment::SelectedMetric>,
+    /// Local review against the requested reference experiment.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<experiment::Comparison>,
+    /// Disagreements found among related live experiments on a list page.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub experiment_conflicts: Vec<experiment::Comparison>,
     /// Stale reason, when a refresh flagged the note.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale: Option<String>,
+    /// Details of this exact row revision, when requested and this row is a note.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<Value>,
 }
 
 /// One list page. Presentation text is rendered by the front end from these fields.
@@ -107,6 +131,9 @@ pub struct ListPage {
     /// Zero-based position of the first item.
     #[serde(skip)]
     pub offset: usize,
+    /// Structured experiment selection used on this page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub experiment: Option<experiment::Filter>,
     /// Items on this page.
     pub items: Vec<ListItem>,
     /// Matching notes in total.
@@ -117,42 +144,96 @@ pub struct ListPage {
 }
 
 /// List one page of notes. `cursor` is the offset from an earlier page.
+/// An experiment list without a comparison reference includes up to two discovered
+/// disagreements per listed run.
 pub fn list(
     conn: &Connection,
     query: &ListQuery,
     cursor: Option<&str>,
     workspace: &str,
 ) -> Result<ListPage> {
+    let category_name = query
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty());
+    // Keep comparison snapshots, applicable filters, counts and page items in one read view.
+    let consistent = ((query.notes_only
+        || query.include_detail
+        || query.experiment.is_some()
+        || category_name == Some(experiment::CATEGORY))
+        && conn.is_autocommit())
+    .then(|| conn.unchecked_transaction())
+    .transpose()?;
+    let conn = consistent.as_deref().unwrap_or(conn);
     let mut clauses: Vec<String> = Vec::new();
     let mut values: Vec<rusqlite::types::Value> = Vec::new();
     let mut bind = |value: rusqlite::types::Value| {
         values.push(value);
         format!("?{}", values.len())
     };
-    let category_name = query
-        .category
-        .as_deref()
-        .map(str::trim)
-        .filter(|c| !c.is_empty());
+    let comparison = if let Some(filter) = &query.experiment {
+        if category_name.is_some_and(|name| name != experiment::CATEGORY) {
+            return Err(NoteError::invalid(
+                "experiment",
+                "this filter selects the experiment category",
+            )
+            .into());
+        }
+        filter
+            .compare_id()?
+            .map(|id| experiment::comparison_origin(conn, workspace, id))
+            .transpose()?
+    } else {
+        None
+    };
+    let category_name = category_name.or(query.experiment.as_ref().map(|_| experiment::CATEGORY));
     if let Some(name) = category_name {
         let spec = category(name).ok_or_else(|| {
             NoteError::invalid("category", format!("use one of {}", category_names()))
         })?;
         clauses.push(format!("n.category={}", bind(spec.name.to_owned().into())));
     }
+    if query.notes_only {
+        clauses.push(format!(
+            "n.category!={}",
+            bind(super::document::CATEGORY.to_owned().into())
+        ));
+    }
     let state = query.state.as_deref().unwrap_or("active").trim();
     match state {
         "all" => {}
         "stale" => clauses.push("n.stale_since IS NOT NULL".into()),
+        "needs_recheck" => {
+            clauses.push(format!("n.workspace={}", bind(workspace.to_owned().into())));
+            clauses.push("n.state IN ('active','unverified')".into());
+            clauses.push(dependencies::affected_clause());
+        }
         other if State::parse(other).is_some() => {
             clauses.push(format!("n.state={}", bind(other.to_owned().into())));
         }
         _ => {
             return Err(NoteError::invalid(
                 "state",
-                "use active, unverified, stale, superseded, forgotten or all",
+                "use active, unverified, stale, needs_recheck, superseded, forgotten or all",
             )
             .into());
+        }
+    }
+    if category_name == Some(experiment::CATEGORY) {
+        clauses.push(format!("n.workspace={}", bind(workspace.to_owned().into())));
+        if state == "active" {
+            clauses.push("n.stale_since IS NULL".to_owned());
+            clauses.push(format!("NOT {}", dependencies::affected_clause()));
+        }
+        if let Some(filter) = &query.experiment {
+            let fields = filter.clauses(comparison.as_ref(), &mut bind);
+            if !fields.is_empty() {
+                clauses.push(format!(
+                    "EXISTS(SELECT 1 FROM note_experiment e WHERE e.note_id=n.id AND {})",
+                    fields.join(" AND ")
+                ));
+            }
         }
     }
     for (field, value) in [("status", &query.status), ("assignee", &query.assignee)] {
@@ -304,10 +385,44 @@ pub fn list(
         ))?
         .query_map(rusqlite::params_from_iter(values.iter()), |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
+    let reference_warnings = comparison
+        .as_ref()
+        .map(|origin| super::dependencies::warning_lines(conn, origin.id))
+        .transpose()?
+        .unwrap_or_default();
+    let mut discovery = experiment::Discovery::default();
     let mut items = Vec::new();
     for id in ids {
         if let Some(snap) = snapshot(conn, id)? {
-            items.push(item(snap));
+            let metric = query
+                .experiment
+                .as_ref()
+                .and_then(|filter| filter.metric.as_ref())
+                .map(|filter| experiment::SelectedMetric::load(&snap, filter))
+                .transpose()?
+                .flatten();
+            let review = comparison
+                .as_ref()
+                .map(|origin| {
+                    let candidate_warnings = super::dependencies::warning_lines(conn, snap.id)?;
+                    experiment::Comparison::between(
+                        origin,
+                        &reference_warnings,
+                        &snap,
+                        &candidate_warnings,
+                    )
+                })
+                .transpose()?;
+            let conflicts = if category_name == Some(experiment::CATEGORY) && comparison.is_none() {
+                discovery.for_run(conn, &snap, 2)?
+            } else {
+                Vec::new()
+            };
+            let mut item = item(conn, snap, query.include_detail)?;
+            item.metric = metric;
+            item.comparison = review;
+            item.experiment_conflicts = conflicts;
+            items.push(item);
         }
     }
     let end = offset + items.len();
@@ -317,6 +432,7 @@ pub fn list(
         category: category_name.map(str::to_owned),
         state: state.to_owned(),
         offset,
+        experiment: query.experiment.clone(),
         items,
         total,
         cursor,
@@ -324,14 +440,18 @@ pub fn list(
 }
 
 /// The list entry of a note.
-fn item(snap: super::write::Snapshot) -> ListItem {
+fn item(conn: &Connection, snap: super::write::Snapshot, include_detail: bool) -> Result<ListItem> {
+    let detail = (include_detail && snap.category != super::document::CATEGORY)
+        .then(|| detail(conn, &snap))
+        .transpose()?;
     let field = |name: &str| {
         snap.fields
             .get(name)
             .and_then(Value::as_str)
             .map(str::to_owned)
     };
-    ListItem {
+    Ok(ListItem {
+        dependency_warnings: dependencies::warnings(conn, snap.id, Some(snap.revision))?,
         id: format!("note-{}", snap.id),
         status: field("status"),
         priority: field("priority"),
@@ -342,8 +462,12 @@ fn item(snap: super::write::Snapshot) -> ListItem {
         state: snap.state,
         title: snap.title,
         labels: snap.labels,
+        metric: None,
+        comparison: None,
+        experiment_conflicts: Vec::new(),
         stale: snap.stale_reason,
-    }
+        detail,
+    })
 }
 
 /// Live notes of the workspace whose tracker id is exactly `text` (ASCII case-insensitive),
@@ -363,7 +487,7 @@ pub fn by_external_id(conn: &Connection, workspace: &str, text: &str) -> Result<
     let mut out = Vec::new();
     for id in ids {
         if let Some(snap) = snapshot(conn, id)? {
-            out.push(item(snap));
+            out.push(item(conn, snap, false)?);
         }
     }
     Ok(out)
@@ -389,6 +513,7 @@ pub fn show(
         snap.category, snap.state, snap.revision, snap.workspace
     );
     let _ = writeln!(out, "title: {}", snap.title);
+    dependencies::write_warnings(&mut out, conn, (&snap).into())?;
     let verified = if snap.author.verified {
         "verified"
     } else {
@@ -428,12 +553,7 @@ pub fn show(
         );
     }
     for (name, value) in &snap.fields {
-        let text = match value {
-            Value::String(text) => text.clone(),
-            Value::Number(n) if name == "parent" => format!("note-{n}"),
-            other => other.to_string(),
-        };
-        let _ = writeln!(out, "{name}: {text}");
+        let _ = writeln!(out, "{name}: {}", display_field(name, value));
     }
     if !snap.labels.is_empty() {
         let _ = writeln!(out, "labels: {}", snap.labels.join(", "));
@@ -441,8 +561,46 @@ pub fn show(
     out.push_str(&super::document::backlinks_line(conn, id)?);
     let _ = writeln!(out, "\n{}\n", snap.body.trim_end());
     explicit_links(&snap, labels, &mut out);
+    dependencies::write_links(&mut out, conn, (&snap).into())?;
     history(conn, &snap, &mut out)?;
     Ok(out)
+}
+
+/// Format a typed category value for display, keeping task parents as note references.
+fn display_field(name: &str, value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Number(n) if name == "parent" => format!("note-{n}"),
+        other => other.to_string(),
+    }
+}
+
+/// Structured display fields from the same snapshot used for the list row.
+fn detail(conn: &Connection, snap: &super::write::Snapshot) -> Result<Value> {
+    let field = |key| snap.fields.get(key).map(|value| display_field(key, value));
+    let fields = snap
+        .fields
+        .iter()
+        .filter(|(name, _)| !matches!(name.as_str(), "status" | "priority" | "assignee" | "parent"))
+        .map(|(name, value)| json!({ "name": name, "value": display_field(name, value) }))
+        .collect::<Vec<_>>();
+    let anchors = snap.links.iter().map(|link| {
+        json!({
+            "kind": link.kind, "target": link.target, "status": link.status, "symbol": link.symbol_key,
+            "excerpt": link.anchor_excerpt.as_deref().unwrap_or_default().lines().collect::<Vec<_>>(),
+        })
+    }).collect::<Vec<_>>();
+    Ok(json!({
+        "revision": snap.revision, "createdAt": super::date(snap.created_at), "updatedAt": super::date(snap.updated_at),
+        "authorKind": snap.author.kind, "verified": snap.author.verified, "client": snap.author.client,
+        "repo": snap.repo, "unverifiedReason": snap.unverified_reason,
+        "staleReason": snap.stale_reason, "staleSince": snap.stale_since.map(super::date),
+        "priority": field("priority"), "assignee": field("assignee"), "parent": field("parent"),
+        "fields": fields, "body": snap.body, "anchors": anchors,
+        "revisions": revision_labels(conn, snap.id)?,
+        "supersededBy": snap.superseded_by.map(|id| format!("note-{id}")),
+        "supersedes": superseded_notes(conn, snap.id, 12)?,
+    }))
 }
 
 /// The `Links` block of `memory_show`: every link of a note, or a document's own `about`
@@ -501,32 +659,43 @@ fn explicit_links(
     }
 }
 
-/// Revisions, supersede chain, similar notes and journal lines of `memory_show`.
-fn history(conn: &Connection, snap: &super::write::Snapshot, out: &mut String) -> Result<()> {
-    let id = snap.id;
+/// Up to eight newest revisions formatted as date and actor labels.
+fn revision_labels(conn: &Connection, id: i64) -> Result<Vec<String>> {
     let revisions: Vec<(i64, i64, String)> = conn
         .prepare_cached(
             "SELECT revision,at,actor FROM note_revisions WHERE note_id=? ORDER BY revision DESC LIMIT 8",
         )?
         .query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
+    Ok(revisions
+        .into_iter()
+        .map(|(rev, at, actor)| format!("r{rev} {} {actor}", super::date(at)))
+        .collect())
+}
+
+/// References replaced by this note, in ID order. A negative limit returns them all.
+fn superseded_notes(conn: &Connection, id: i64, limit: i64) -> Result<Vec<String>> {
+    Ok(conn
+        .prepare_cached("SELECT id FROM notes WHERE superseded_by=? ORDER BY id LIMIT ?")?
+        .query_map(params![id, limit], |row| {
+            Ok(format!("note-{}", row.get::<_, i64>(0)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Revisions, supersede chain, similar notes and journal lines of `memory_show`.
+fn history(conn: &Connection, snap: &super::write::Snapshot, out: &mut String) -> Result<()> {
+    let id = snap.id;
+    let revisions = revision_labels(conn, id)?;
     if !revisions.is_empty() {
-        let list: Vec<_> = revisions
-            .iter()
-            .map(|(rev, at, actor)| format!("r{rev} {} {actor}", super::date(*at)))
-            .collect();
-        let _ = writeln!(out, "Revisions: {}", list.join(" · "));
+        let _ = writeln!(out, "Revisions: {}", revisions.join(" · "));
     }
     if let Some(next) = snap.superseded_by {
         let _ = writeln!(out, "Superseded by note-{next}");
     }
-    let older: Vec<i64> = conn
-        .prepare_cached("SELECT id FROM notes WHERE superseded_by=? ORDER BY id")?
-        .query_map([id], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+    let older = superseded_notes(conn, id, -1)?;
     if !older.is_empty() {
-        let list: Vec<_> = older.iter().map(|o| format!("note-{o}")).collect();
-        let _ = writeln!(out, "Supersedes {}", list.join(", "));
+        let _ = writeln!(out, "Supersedes {}", older.join(", "));
     }
     let similar: Vec<(i64, f64)> = conn
         .prepare_cached(
@@ -619,45 +788,67 @@ pub fn journal(
     Ok(out)
 }
 
-/// One `memory_status` line.
-pub fn status_line(conn: &Connection) -> Result<String> {
-    let counts: Vec<(String, i64)> = conn
-        .prepare(
-            "SELECT category,count(*) FROM notes WHERE state IN ('active','unverified')
-             GROUP BY category ORDER BY category",
-        )?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<rusqlite::Result<_>>()?;
-    let live: i64 = counts.iter().map(|(_, n)| n).sum();
-    let (unverified, oldest): (i64, Option<i64>) = conn.query_row(
-        "SELECT count(*),min(updated_at) FROM notes WHERE state='unverified'",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+/// Produce the legacy status line and the structured non-document counts from one read snapshot.
+pub fn status(conn: &Connection) -> Result<(String, Value)> {
+    let consistent = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    let conn = consistent.as_deref().unwrap_or(conn);
+    let mut groups = conn.prepare(
+        "SELECT category,
+                count(CASE WHEN state IN ('active','unverified') THEN 1 END),
+                count(CASE WHEN state='unverified' THEN 1 END),
+                min(CASE WHEN state='unverified' THEN updated_at END),
+                count(CASE WHEN stale_since IS NOT NULL AND state IN ('active','unverified') THEN 1 END),
+                count(CASE WHEN projected_seq<seq THEN 1 END)
+         FROM notes GROUP BY category ORDER BY category",
     )?;
-    let stale: i64 = conn.query_row(
-        "SELECT count(*) FROM notes WHERE stale_since IS NOT NULL AND state IN ('active','unverified')",
+    let rows = groups.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, Option<i64>>(3)?,
+            row.get::<_, i64>(4)?,
+            row.get::<_, i64>(5)?,
+        ))
+    })?;
+    let (mut live, mut unverified, mut oldest, mut stale, mut pending) = (0, 0, None, 0, 0);
+    let (mut note_live, mut note_unverified, mut note_oldest, mut note_stale, mut note_pending) =
+        (0, 0, None, 0, 0);
+    let mut per = Vec::new();
+    let mut categories = Vec::new();
+    for row in rows {
+        let (category, count, queued, first, flagged, dirty) = row?;
+        live += count;
+        unverified += queued;
+        oldest = oldest.into_iter().chain(first).min();
+        stale += flagged;
+        pending += dirty;
+        if count > 0 {
+            per.push(format!("{category} {count}"));
+        }
+        if category != super::document::CATEGORY {
+            note_live += count;
+            note_unverified += queued;
+            note_oldest = note_oldest.into_iter().chain(first).min();
+            note_stale += flagged;
+            note_pending += dirty;
+            if count > 0 {
+                categories.push(json!({ "name": category, "count": count }));
+            }
+        }
+    }
+    // Backlog tasks are recorded wishes, counted apart from open work.
+    let (open_tasks, backlog): (i64, i64) = conn.query_row(
+        "SELECT count(CASE WHEN e.status IN ('open','in_progress','blocked') THEN 1 END),
+                count(CASE WHEN e.status='backlog' THEN 1 END)
+         FROM note_task e JOIN notes n ON n.id=e.note_id
+         WHERE n.state IN ('active','unverified')",
         [],
-        |r| r.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let pending: i64 = conn.query_row(
-        "SELECT count(*) FROM notes WHERE projected_seq<seq",
-        [],
-        |r| r.get(0),
-    )?;
-    let open_tasks: i64 = conn.query_row(
-        "SELECT count(*) FROM note_task e JOIN notes n ON n.id=e.note_id
-         WHERE n.state IN ('active','unverified') AND e.status IN ('open','in_progress','blocked')",
-        [],
-        |r| r.get(0),
-    )?;
-    // Backlog tasks are recorded wishes, not open work; reported apart from `open tasks`.
-    let backlog: i64 = conn.query_row(
-        "SELECT count(*) FROM note_task e JOIN notes n ON n.id=e.note_id
-         WHERE n.state IN ('active','unverified') AND e.status='backlog'",
-        [],
-        |r| r.get(0),
-    )?;
-    let per: Vec<_> = counts.iter().map(|(c, n)| format!("{c} {n}")).collect();
     let mut line = format!("Notes: {live} live");
     if !per.is_empty() {
         line.push_str(&format!(" ({})", per.join(", ")));
@@ -673,7 +864,12 @@ pub fn status_line(conn: &Connection) -> Result<String> {
     if pending > 0 {
         line.push_str(&format!(" · {pending} pending projection"));
     }
-    Ok(line)
+    let summary = json!({
+        "live": note_live, "unverified": note_unverified, "oldest": note_oldest.map(super::date),
+        "stale": note_stale, "pending": note_pending, "openTasks": open_tasks,
+        "backlogTasks": backlog, "categories": categories,
+    });
+    Ok((line, summary))
 }
 
 /// One dirty live note matched by the fresh lane.

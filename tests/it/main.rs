@@ -1153,7 +1153,7 @@ fn mcp_evidence_honors_budgets_ranges_and_typed_errors() -> Result<()> {
     )?)?;
     assert!(!skipped.contains("150  explicit start"), "{skipped}");
 
-    let mut args = json!({"refs":[file],"query":"pagination","budget":12000});
+    let mut args = json!({"refs":[file],"query":"pagination","budget":12000,"scope":{"repo":"evidence","path":"*.md"}});
     let mut previous = String::new();
     let mut collected = String::new();
     let mut finished = false;
@@ -1175,6 +1175,19 @@ fn mcp_evidence_honors_budgets_ranges_and_typed_errors() -> Result<()> {
         assert_ne!(cursor, previous);
         collected.push_str(text);
         previous = cursor.to_owned();
+        if i == 0 {
+            let mut changed = args.clone();
+            changed["scope"]["path"] = json!("guide.md");
+            changed["cursor"] = json!(cursor);
+            let failure = tool("memory_pack", changed)?;
+            assert_eq!(failure["result"]["isError"], true, "{failure}");
+            assert!(
+                failure["result"]["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Invalid or expired cursor")),
+                "{failure}"
+            );
+        }
         // Pagination works from the text alone: the same call plus the cursor.
         args["cursor"] = json!(cursor);
     }
@@ -1206,6 +1219,21 @@ fn mcp_evidence_honors_budgets_ranges_and_typed_errors() -> Result<()> {
             "memory_search",
             json!({"query":"marker","facets":[" "]}),
             "Invalid facets",
+        ),
+        (
+            "memory_search",
+            json!({"query":"marker","scope":{"repo":"missing-member"}}),
+            "Invalid scope",
+        ),
+        (
+            "memory_pack",
+            json!({"refs":[file],"query":"pagination","scope":{"path":"["}}),
+            "Invalid scope",
+        ),
+        (
+            "memory_trace",
+            json!({"reference":file,"scope":{}}),
+            "Invalid scope",
         ),
     ] {
         let failure = tool(name, args)?;

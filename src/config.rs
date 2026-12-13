@@ -23,6 +23,10 @@ use agent_memory_core::{
     store::private_file,
 };
 
+#[cfg(feature = "source-git")]
+#[path = "config/worktree_selection.rs"]
+mod worktree_selection;
+
 const FAMILY: &str = "/home/pluto/projects/agent-mcp";
 const FAMILY_REPOS: &[&str] = &[
     "agent-bridge",
@@ -139,18 +143,25 @@ impl BranchSettings {
         *self == Self::default()
     }
 
-    /// Discovery for the Git source with absolute, normalized roots; off when disabled.
+    /// Keep configured root paths so selection can resolve their current locations.
+    #[cfg(feature = "source-git")]
+    fn selection_roots(&self, root: &Path) -> Vec<PathBuf> {
+        if self.enabled {
+            self.roots.iter().map(|path| root.join(path)).collect()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Discovery for the Git source with absolute, normalized roots.
     #[cfg(feature = "source-git")]
     fn discovery(&self, root: &Path) -> agent_memory_source_git::Discovery {
         agent_memory_source_git::Discovery {
-            roots: if self.enabled {
-                self.roots
-                    .iter()
-                    .map(|path| normalized(&root.join(path)))
-                    .collect()
-            } else {
-                Vec::new()
-            },
+            roots: self
+                .selection_roots(root)
+                .iter()
+                .map(|path| normalized(path))
+                .collect(),
             max_overlays: self.max_overlays,
             max_files: self.max_files,
             idle_days: self.idle_days,
@@ -242,6 +253,9 @@ pub(crate) struct Workspace {
     /// Discovery and bounds of active work branches, with absolute roots.
     #[cfg(feature = "source-git")]
     pub branches: agent_memory_source_git::Discovery,
+    /// Configured roots before symlink resolution for live worktree selection.
+    #[cfg(feature = "source-git")]
+    branch_selection_roots: Vec<PathBuf>,
     excluded_run_ids: Vec<String>,
     excluded_runs_file: Option<PathBuf>,
     embedding: EmbeddingSettings,
@@ -251,7 +265,7 @@ pub(crate) struct Workspace {
     pub fetch_seconds: Option<u64>,
     /// Workspace `[notes]` overrides, layered over the service table by [`notes_limits`].
     notes: Option<toml::Table>,
-    /// `[agents]`: model chains and opt-ins of resident-started jobs; `None` disables them all.
+    /// `[agents]`: model chains and opt-ins of resident-started jobs; manual migration has its own default.
     pub agents: Option<crate::agents::AgentsConfig>,
 }
 
@@ -553,6 +567,8 @@ fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
         commit_days: settings.commit_days,
         #[cfg(feature = "source-git")]
         branches: settings.branches.discovery(root),
+        #[cfg(feature = "source-git")]
+        branch_selection_roots: settings.branches.selection_roots(root),
         excluded_run_ids: settings.excluded_run_ids,
         excluded_runs_file: settings.excluded_runs_file.map(|file| data.join(file)),
         embedding: settings.embedding,
@@ -564,25 +580,34 @@ fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
 }
 
 impl Workspace {
-    /// Match project ancestry and explicitly configured external worktrees.
+    /// Match the deepest project root, member checkout, or current linked worktree.
     pub(crate) fn selection_depth(&self, cwd: &Path) -> Option<usize> {
-        std::iter::once(&self.root)
-            .chain(
-                self.repos
-                    .iter()
-                    .flat_map(|repo| std::iter::once(&repo.path).chain(&repo.worktrees)),
-            )
-            .filter_map(|path| path.canonicalize().ok())
+        let canonical = cwd.canonicalize().ok();
+        let cwd = canonical.as_deref().unwrap_or(cwd);
+        let root_depth = self
+            .root
+            .canonicalize()
+            .ok()
             .filter(|root| cwd.starts_with(root))
-            .map(|path| path.components().count())
-            .max()
+            .map(|root| root.components().count());
+        root_depth.max(
+            self.repo_match(cwd, canonical.is_some())
+                .map(|(_, depth)| depth),
+        )
     }
 
-    /// The member repository whose checkout or configured worktree contains `cwd`; the
-    /// deepest match wins.
+    /// Return the member with the deepest checkout or verified linked worktree containing `cwd`.
     pub(crate) fn repo_of(&self, cwd: &Path) -> Option<&str> {
-        let cwd = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-        self.repos
+        let canonical = cwd.canonicalize().ok();
+        self.repo_match(canonical.as_deref().unwrap_or(cwd), canonical.is_some())
+            .map(|(name, _)| name)
+    }
+
+    /// Match member paths, giving explicit checkouts priority at equal depth. Discovery
+    /// requires an existing canonical caller path.
+    fn repo_match(&self, cwd: &Path, _canonical: bool) -> Option<(&str, usize)> {
+        let explicit = self
+            .repos
             .iter()
             .flat_map(|repo| {
                 std::iter::once(&repo.path)
@@ -591,13 +616,20 @@ impl Workspace {
             })
             .filter_map(|(name, path)| Some((name, path.canonicalize().ok()?)))
             .filter(|(_, path)| cwd.starts_with(path))
-            .max_by_key(|(_, path)| path.components().count())
-            .map(|(name, _)| name)
+            .map(|(name, path)| (name, path.components().count()))
+            .max_by_key(|&(_, depth)| depth);
+        #[cfg(feature = "source-git")]
+        if _canonical {
+            return worktree_selection::matching_member(self, cwd)
+                .into_iter()
+                .chain(explicit)
+                .max_by_key(|&(_, depth)| depth);
+        }
+        explicit
     }
 
-    /// Combine the permanent provenance exclusions with this workspace's list and the Run
-    /// executions of its vacuum batches.
-    pub(crate) fn excluded_runs(&self) -> Result<BTreeSet<String>> {
+    /// Exclusions from configuration, independent of the notes store schema.
+    pub(crate) fn configured_run_exclusions(&self) -> Result<BTreeSet<String>> {
         let mut ids = BTreeSet::new();
         add_ids(&mut ids, include_str!("../excluded-runs.txt"));
         for list in &self.excluded_run_ids {
@@ -607,6 +639,13 @@ impl Workspace {
             private_file(path)?;
             add_ids(&mut ids, &fs::read_to_string(path)?);
         }
+        Ok(ids)
+    }
+
+    /// Combine the permanent provenance exclusions with this workspace's list and the Run
+    /// executions of its vacuum batches.
+    pub(crate) fn excluded_runs(&self) -> Result<BTreeSet<String>> {
+        let mut ids = self.configured_run_exclusions()?;
         // Vacuum runs only tidy notes; their reports are housekeeping, not project memory.
         // Best effort: an unreadable notes store must not stop the build.
         let notes = agent_memory_core::notes::path_for(&self.db);
@@ -957,6 +996,9 @@ pub(crate) struct ResidentSettings {
     /// (`duplicate_check_start`), normally the Hub's operator. It must also be listed in
     /// `allowed_uids`. Absent: only the service UID may start it; readers never can.
     pub duplicate_check_uid: Option<u32>,
+    /// Exclusive checkpoint assignment UID. A shared socket requires an explicit
+    /// allowed owner distinct from the service that runs worker processes.
+    pub checkpoint_owner_uid: Option<u32>,
     pub workspaces: Vec<PathBuf>,
     pub refresh_seconds: u64,
     /// Seconds between periodic `git fetch` runs of each member's base branch; `0` disables.
@@ -980,6 +1022,7 @@ impl Default for ResidentSettings {
             consolidation_writer_config: None,
             allowed_uids: BTreeSet::new(),
             duplicate_check_uid: None,
+            checkpoint_owner_uid: None,
             workspaces: Vec::new(),
             refresh_seconds: 30,
             fetch_seconds: 300,
@@ -1016,6 +1059,12 @@ impl ResidentSettings {
             self.socket_gid.is_some()
                 || (self.socket_mode() == 0o600 && self.allowed_uids.is_empty()),
             "shared socket permissions and allowed_uids require socket_gid"
+        );
+        ensure!(
+            self.checkpoint_owner_uid.is_none_or(|uid| uid != u32::MAX
+                && Some(uid) != self.socket_uid
+                && self.allowed_uids.contains(&uid)),
+            "service.checkpoint_owner_uid must be a distinct allowed UID"
         );
         ensure!(
             self.duplicate_check_uid
@@ -1330,6 +1379,17 @@ mod tests {
     }
 
     /// The delegated duplicate-check starter is off by default, names exactly one UID and
+    #[test]
+    fn checkpoint_assignment_requires_an_explicit_distinct_allowed_uid() -> Result<()> {
+        for (uid, allowed) in [(1001, true), (1003, false), (1002, false)] {
+            let cfg: ServiceConfig = toml::from_str(&format!(
+                "[service]\nworkspaces = ['/project']\nsocket_uid = 1003\nsocket_gid = 986\nallowed_uids = [1001,1003]\ncheckpoint_owner_uid = {uid}"
+            ))?;
+            assert_eq!(cfg.service.validate().is_ok(), allowed);
+        }
+        Ok(())
+    }
+
     /// must already be an allowed peer.
     #[test]
     fn duplicate_check_uid_is_one_allowed_peer() -> Result<()> {
@@ -1736,6 +1796,145 @@ mod tests {
             format!("{config}\n[branches]\nidle_days = 0\n"),
         )?;
         assert!(discover(Some(&root), None, None).is_err());
+        Ok(())
+    }
+
+    /// Resident path selection and repository scoping require live, reciprocal Git registration.
+    #[cfg(feature = "source-git")]
+    #[test]
+    fn discovered_worktree_selection_checks_live_membership() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().join("project");
+        let other = temp.path().join("other");
+        repository(&project, "main")?;
+        repository(&other, "main")?;
+        let roots = temp.path().join("worktrees");
+        fs::create_dir(&roots)?;
+        let linked = roots.join("task space");
+        let nested = linked.join("nested");
+        let report = init(Some(&project), None, InitOptions::default())?;
+        init(Some(&other), None, InitOptions::default())?;
+        let workspace = discover(Some(&project), None, None)?;
+        let other_workspace = discover(Some(&other), None, None)?;
+        let linked_arg = linked.to_str().context("fixture path is not UTF-8")?;
+        git(&project, &["worktree", "add", "-q", "--detach", linked_arg])?;
+        fs::create_dir(&nested)?;
+        // A forged inner candidate leaves the real enclosing checkout eligible.
+        fs::copy(linked.join(".git"), nested.join(".git"))?;
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&nested, &alias)?;
+        let depth = linked.canonicalize()?.components().count();
+        assert_eq!(workspace.selection_depth(&alias), Some(depth));
+        assert_eq!(workspace.repo_of(&nested), Some("project"));
+        assert_eq!(other_workspace.selection_depth(&nested), None);
+        assert_eq!(other_workspace.repo_of(&nested), None);
+
+        let outside = temp.path().join("outside");
+        let outside_arg = outside.to_str().context("fixture path is not UTF-8")?;
+        git(
+            &project,
+            &["worktree", "add", "-q", "--detach", outside_arg],
+        )?;
+        assert_eq!(workspace.selection_depth(&outside), None);
+        assert_eq!(workspace.repo_of(&outside), None);
+
+        let copied = roots.join("copied");
+        fs::create_dir(&copied)?;
+        fs::copy(linked.join(".git"), copied.join(".git"))?;
+        assert_eq!(workspace.selection_depth(&copied), None);
+        assert_eq!(workspace.repo_of(&copied), None);
+
+        let config = fs::read_to_string(&report.config)?;
+        let disabled = format!("{config}\n[branches]\nenabled = false\n");
+        fs::write(&report.config, &disabled)?;
+        let disabled_workspace = discover(Some(&project), None, None)?;
+        assert_eq!(disabled_workspace.selection_depth(&nested), None);
+        assert_eq!(disabled_workspace.repo_of(&nested), None);
+        let manual = disabled.replace(
+            "path = \".\"",
+            "path = \".\"\nworktrees = [\"../worktrees/task space\"]",
+        );
+        fs::write(&report.config, manual)?;
+        let manual_workspace = discover(Some(&project), None, None)?;
+        assert_eq!(manual_workspace.selection_depth(&nested), Some(depth));
+        assert_eq!(manual_workspace.repo_of(&nested), Some("project"));
+
+        // Keep the member's administration entry to model an unpruned, stale registration.
+        fs::remove_dir_all(&linked)?;
+        assert_eq!(workspace.selection_depth(&nested), None);
+        assert_eq!(workspace.repo_of(&nested), None);
+        std::os::unix::fs::symlink(&copied, &linked)?;
+        assert_eq!(workspace.selection_depth(&linked), None);
+        fs::remove_file(&linked)?;
+        repository(&linked, "main")?;
+        assert_eq!(workspace.selection_depth(&linked), None);
+        assert_eq!(workspace.repo_of(&linked), None);
+        Ok(())
+    }
+
+    /// Resolve a configured root created or retargeted after workspace load.
+    #[cfg(feature = "source-git")]
+    #[test]
+    fn discovered_worktree_selection_follows_current_root_symlinks() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().join("project");
+        repository(&project, "main")?;
+        init(Some(&project), None, InitOptions::default())?;
+        let root = temp.path().join("worktrees");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        for target in [&first, &second] {
+            fs::create_dir(target)?;
+            let checkout = target.join("task");
+            let arg = checkout.to_str().context("fixture path is not UTF-8")?;
+            git(&project, &["worktree", "add", "-q", "--detach", arg])?;
+        }
+        let first_checkout = first.join("task");
+        let second_checkout = second.join("task");
+        let before_symlink = discover(Some(&project), None, None)?;
+        assert_eq!(before_symlink.repo_of(&first_checkout), None);
+        std::os::unix::fs::symlink(&first, &root)?;
+        assert_eq!(before_symlink.repo_of(&first_checkout), Some("project"));
+
+        let workspace = discover(Some(&project), None, None)?;
+        assert!(workspace.selection_depth(&first_checkout).is_some());
+        assert_eq!(workspace.selection_depth(&second_checkout), None);
+        fs::remove_file(&root)?;
+        std::os::unix::fs::symlink(&second, &root)?;
+        assert_eq!(workspace.selection_depth(&first_checkout), None);
+        assert_eq!(workspace.repo_of(&first_checkout), None);
+        assert!(workspace.selection_depth(&second_checkout).is_some());
+        assert_eq!(workspace.repo_of(&second_checkout), Some("project"));
+        Ok(())
+    }
+
+    /// Reject malformed linked or primary HEADs while accepting symbolic and detached forms.
+    #[cfg(feature = "source-git")]
+    #[test]
+    fn discovered_worktree_selection_validates_git_heads() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().join("project");
+        repository(&project, "main")?;
+        init(Some(&project), None, InitOptions::default())?;
+        let roots = temp.path().join("worktrees");
+        fs::create_dir(&roots)?;
+        let linked = roots.join("task");
+        let arg = linked.to_str().context("fixture path is not UTF-8")?;
+        git(&project, &["worktree", "add", "-q", "-b", "task", arg])?;
+        let workspace = discover(Some(&project), None, None)?;
+        assert_eq!(workspace.repo_of(&linked), Some("project"));
+        let head = project.join(".git/worktrees/task/HEAD");
+        for corrupt in ["", "not a head\n", "ref: refs/heads/task..bad\n"] {
+            fs::write(&head, corrupt)?;
+            assert_eq!(workspace.selection_depth(&linked), None);
+            assert_eq!(workspace.repo_of(&linked), None);
+        }
+        fs::write(&head, "ref: refs/heads/task\n")?;
+        git(&linked, &["checkout", "-q", "--detach", "HEAD"])?;
+        assert_eq!(workspace.repo_of(&linked), Some("project"));
+        fs::write(project.join(".git/HEAD"), "")?;
+        assert_eq!(workspace.selection_depth(&linked), None);
+        assert_eq!(workspace.repo_of(&linked), None);
         Ok(())
     }
 

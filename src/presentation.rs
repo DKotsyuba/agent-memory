@@ -93,7 +93,22 @@ pub(crate) fn search(result: &QueryResult, mcp: bool) -> Result<String> {
             output = render(&hits, &[], None)?;
         }
     }
-    Ok(output)
+    Ok(with_dependency_warnings(result, output))
+}
+
+fn with_dependency_warnings(result: &QueryResult, output: String) -> String {
+    if result.dependency_warnings.is_empty() {
+        return output;
+    }
+    let mut text = String::new();
+    for (reference, warnings) in &result.dependency_warnings {
+        for warning in warnings {
+            let _ = writeln!(text, "{reference} · {warning}");
+        }
+    }
+    text.push('\n');
+    text.push_str(&output);
+    text
 }
 
 /// Use the first two meaningful lines, with bounded UTF-8 snippets.
@@ -421,7 +436,7 @@ pub(crate) fn evidence_search(
             query,
         },
     )?;
-    Ok(out)
+    Ok(with_dependency_warnings(result, out))
 }
 
 /// List openable seeds with their reserved facets.

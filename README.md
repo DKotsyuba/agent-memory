@@ -249,6 +249,17 @@ numbered lines like `1. note-63 task · in_progress · p1 · Title (updated 2026
 and the continuation line. `memory_status` summarizes the state, last build,
 contents, members, warnings and note counts.
 Text replies stay within 8 KB.
+
+`memory_search`, `memory_pack`, and `memory_trace` accept an optional
+`scope` object, for example `{"repo":"agent-memory","path":"crates/**/*.rs"}`.
+Use an exact workspace repository name, a case-sensitive path prefix or glob
+relative to the repository root, or both. With both fields, the preference
+applies where both match. A path prefix such as `src` also matches `src/api.rs`,
+and `src/*.rs` matches only one level of files. Use `**` to match across
+directories. Repository names are limited to 128 UTF-8 bytes and paths to 256.
+Invalid scopes return an error. Relevant evidence and graph hops elsewhere
+remain eligible. Repeat the same scope when using a continuation cursor.
+
 `memory_show` defaults to focused evidence. Supply `query` to select relevant
 lines. `full: true` shows the complete requested range as numbered lines page
 by page, or searches all of it when `query` is present. An explicit reference
@@ -335,6 +346,39 @@ reads already-fetched refs and relies on the operator or stack to update them. T
 `refresh` command queues an immediate check, and `memory_status` reports its
 latest result. A failed refresh preserves the earlier committed index. An
 existing hybrid index requires the configured embedding credential to refresh.
+
+### Research and long-running tasks
+
+Use `agent-memory notes dependencies --help` on the owner host to link a note revision
+to a specific input, register a known issue or record a review. A warning does
+not edit the original result. List affected revisions with
+`memory_note_list {"state":"needs_recheck"}`. Ordinary mentions are not proof
+of dependency. An unregistered error cannot trigger a warning.
+
+Record independent runs as `experiment` notes with versioned inputs, parameters,
+metrics, evidence, limitations and a verdict. For example, use
+`memory_note_list {"experiment":{"market_regime":"sideways","metric":{"name":"return","unit":"R","min_exclusive":0,"after_costs":true}}}`.
+Active experiment queries exclude stale and flagged results. Add
+`"compare_to":"note-42"` inside the filter to compare with a known run.
+Comparison does not supersede either result.
+
+In the default MCP profile, use `memory_show_batch` with ordered `refs` and
+an optional byte `budget`. Continue with the same inputs and returned cursor.
+For `memory_note_add_batch` and `memory_note_update_batch`, supply an
+`idempotency_key` and `items` of the form `{"key":"a","note":{...}}`.
+Use `dry_run:true` to validate before committing an atomic batch. Updates need
+expected revisions. Retry an uncertain commit with the same key and payload.
+Normal write permissions and limits apply.
+
+Focus `memory_brief` with optional `task`, `repo` and `path` fields.
+Use `memory_checkpoint_save` with a task, expected revision and checkpoint,
+then `memory_checkpoint_get` to reconcile saved work against available evidence.
+The service owner controls assignment. Workers need a verified execution matching
+the assignment. Restoring a checkpoint does not restart any execution.
+
+Schema 5 upgrades the notes store on first open. Preserve the private
+`notes.sqlite.v4.bak` when upgrading from v4. A rollback to that snapshot
+does not include subsequent writes. Preserve the newer store before recovery.
 
 ### Agent notes
 
@@ -462,7 +506,7 @@ release reads at most 64 KiB per request, so it refuses a large document write.
 Storage: `notes.sqlite` schema version 4 adds the `note_document` table, a `label` column
 on `note_links` and `url` link targets. Older stores upgrade in place on the first open;
 the store is first copied to `notes.sqlite.v<N>.bak` (mode 0600, kept when present). An
-older binary refuses a version 4 store, so downgrade by restoring that copy.
+older binary may reject an upgraded store. See the schema 5 rollback guidance above.
 
 Links to code, files and symbols are anchored to the indexed revision with a
 fingerprint of the linked lines. Every refresh that rebuilds the index checks them
@@ -638,17 +682,16 @@ models = ["opencode-go/deepseek-v4.1-flash:max", "glm/glm-5.4:low"]  # primary, 
 allowed = []          # optional allowlist: "provider/model" or "provider/*"
 
 [agents.jobs.vacuum]
-enabled = true        # every job is off unless enabled here
+enabled = true        # scheduled vacuum requires explicit opt-in
 models = ["claude/claude-sonnet-5-5:high", "glm/glm-5.4:low"]  # optional per-job chain
 
 [agents.jobs.semantic_check]
 enabled = false
 ```
 
-- **Off by default.** A workspace without an `[agents]` section runs no job, and with
-  the section a job still needs `enabled = true`. Built-in chains are used only after
-  that opt-in, so a workspace under NDA never sends code to a provider it did not
-  choose.
+- Scheduled jobs and semantic checks still require explicit opt-in. Markdown migration is
+  available to authorized administrators by default, only on an explicit scan request.
+  Set `enabled = false` under `[agents.jobs.markdown_migration]` to disable it.
 - **Chain**, `provider/model[:effort]`: the job's `models`, else `[agents].models`, else
   the job's built-in chain (`vacuum`: `claude/claude-sonnet-5-5:high`, then
   `glm/glm-5.4:low`, because the vacuum rewrites notes), else the built-in default
@@ -799,7 +842,12 @@ State is kept in `duplicates.sqlite` next to the index.
   `offset`, `pairs` (`rank`, `similarity`, `cross_repo`, `a`/`b`: `reference`, `repo`,
   `path`, `name`, `lines`) and `more`. Computed once per index generation and cached:
   3.5 s for 6,599 functions and 0.75 s for 1,664 documentation chunks on agent-mcp.
-- `duplicate_check_start {corpus?, limit?}`: starts the semantic check. It takes the top
+- `duplicate_check_start {corpus?, limit?}`: starts the semantic check. The default is code.
+  Set `corpus` to `docs` for documents or `all` for one resumable check of both
+  sets on one index snapshot. The limit applies independently to each set.
+  Code and document pairs have distinct rubrics and are never compared across
+  sets. Either set may be empty. Only two empty sets refuse a combined start.
+  For each selected set the service takes the top
   `limit` candidates (default 300, at most 600), splits them into batches of at most 75 pairs
   (fewer when the texts are long; each side is cut to 60 lines and 3,000 bytes) and admits
   one Agent Run job per batch through `agent-run start-batch` of the workspace's `[run]`
@@ -831,7 +879,13 @@ State is kept in `duplicates.sqlite` next to the index.
   `agents` (`agent_id`, `batch`, `pairs`, `model`, `status`, `error`), `refusals` and
   `error`. `data.results`: `rank`, `similarity`, `cross_repo`, `a`, `b`, `label`,
   `confidence` (1 to 3) and `reason`; `label` filters them. `check` is `null` before the
-  first check. `data.last_completed` is the newest check that finished `done`, in the same
+  first check. `data.supports_combined` advertises the combined start.
+  `data.completed_by_corpus` reports the latest successful summaries keyed by
+  `code` and `docs`, including legacy jobs. A missing result is null. A check
+  that returned labels for only one nonempty set preserves the previous result
+  for the other. Each result pair reports its corpus. A combined check reports
+  aggregate totals and the same job timestamps on both summaries.
+  `data.last_completed` is the newest check that finished `done`, in the same
   shape as `check` (the same check when the latest is done; `null` before one): it stays
   while a later check runs or fails or a start is refused. Checks are never deleted.
   `data.can_start` is `true` only when the caller may start a check (see
@@ -1019,3 +1073,46 @@ ranked-out evidence, absent graph hops, and missed windows.
 ## Agent skill
 
 [`skills/agent-memory/SKILL.md`](skills/agent-memory/SKILL.md) tells a coding agent what this service is, what it enables and where its boundary lies.
+
+### Experiment conflicts and handoff
+
+Experiment lists discover related structured results locally. The nightly
+summary examines up to 16 recent runs and cites up to three disagreements.
+Differences in inputs or measurement basis are reported for review. Results
+never supersede an earlier note automatically. Free-text notes are outside
+this comparison.
+
+An assigned worker may supply `execution: "self"` on checkpoint reads and
+saves. The resident resolves it from a live, verified execution in one workspace.
+Assignment and revision checks still apply. See `tests/checkpoint_live.py --help`
+for the two-worker qualification and [local archive tiering](docs/conversations.md#local-archive-tiering)
+for explicit rehearsal and upgrade. See [encrypted cold backups](docs/conversations.md#opt-in-l4-and-l5-backups) for placement and recovery.
+
+On a shared resident with allowed peers, set `service.checkpoint_owner_uid`
+to one already allowed UID distinct from the service and its workers. Only
+this UID may omit the execution selector to create, reassign or inspect tasks.
+Without that setting, shared residents accept verified worker operations only.
+A private resident without allowed peers retains local service ownership.
+This setting does not grant registration or note-management privileges.
+When configured, unregistering with `--include-notes` also requires this
+checkpoint owner's UID because the purge deletes saved handoffs.
+
+## Reviewed Markdown migration
+
+After `agent-memory init` registers a project, use **Start migration** in Hub → Memory → Documents or run `agent-memory migrate` in the project as an authorized administrator. Both use the same resident and plan. Registration and viewing status do not start models. The resident needs Run access and note writes enabled. The workspace model chain and provider allowlist still apply.
+
+Use `agent-memory --root /path/to/project migrate --check` with local workspace access to count Markdown files, sections and planned model jobs. This reads the checkout and local configuration directly and leaves the saved plan untouched. It does not check provider availability or consume quota. The last scan status can describe an older checkout or a previous version.
+
+Use `agent-memory migrate --status` to review the plan. Eligible tracked Markdown sections are sent to the configured models in bounded batches and consume provider quota. Status reports durable progress by section and model job, with a remaining-time estimate once enough work settles. Follow the next review offset to see every page of the exact plan, including categories, states, protected paths, and duplicate targets.
+
+Confirm eligible rows in Hub or use `agent-memory migrate --apply TOKEN`. The preview counts the new note writes separately from duplicate pins and manual review. The ordinary note writer uses count limits scoped to the exact approved additions for that transaction. The configured limits remain in force for subsequent ordinary writes, and the preview shows when these additions would reach live-note capacity. Approval, source version, existing note revisions, and all content limits are verified before the atomic commit. Review rows and source files stay untouched. Changed evidence requires a fresh scan.
+
+If the resident stops during classification, rerun `agent-memory migrate` on the same workspace and source snapshot. It continues from saved classifier admissions in the original Run store. A source, model, or Run store change during an incomplete scan stops recovery. If application is interrupted, retry `agent-memory migrate --apply TOKEN` with the same approval. Keep the workspace's private migration state together with its original notes database for recovery, and preserve the matching binary version once it has written new checkpoints or receipts.
+
+For `legacy_interrupted`, review the previous classifier jobs in Run. From the resident service account, run `agent-memory migrate --workspace NAME --reconcile-interrupted` once the jobs have settled. The command records the reconciliation, checks the active Run listing, and returns the workspace to idle. It starts no jobs and writes no notes. Start a new scan separately when authorized.
+
+Application writes eligible notes and verifies their revisions. After refresh, an exact file version can disappear from text search only when current searchable notes cover every section and the sections together match all file bytes. Git evidence remains available by reference. Inbound reference checks, build dependencies and external links protect files from cleanup and still allow exact search coverage. Required documentation, ambiguous sources and incomplete migrations remain searchable. A changed file or note invalidates coverage on refresh. Successful nightly consolidation may flag overlap but never runs a migration.
+
+After application, copy the plan token from Hub. From the owning account run
+`agent-memory --root ROOT markdown-cleanup --repo NAME --plan TOKEN` to preview cleanup.
+Check external backlinks independently. Add `--apply` only after review to create a local deletion commit in a clean standalone checkout. No push is performed. Use Git revert to restore files. A new scan replaces the current plan.

@@ -80,6 +80,7 @@ fn options<'a>(repo: Option<&'a str>, budget: usize) -> Options<'a> {
         repo,
         budget,
         now: NOW,
+        focus: brief::Focus::default(),
     }
 }
 
@@ -756,5 +757,239 @@ fn brief_never_lists_backlog_tasks_only_counts_them() -> Result<()> {
     )?;
     let plain = brief::build(&g.notes, &options(None, 1800))?.context("brief")?;
     assert!(!plain.text.contains("Backlog"), "{}", plain.text);
+    Ok(())
+}
+
+/// Both task briefs share owner requirements and use the same byte budget in a noisy store.
+#[test]
+fn different_explicit_tasks_select_different_evidence() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let task_fields = json!({"status":"in_progress"});
+    let backtest = f.add(
+        "task",
+        "Review backtest",
+        task_fields.clone(),
+        Some("research"),
+    )?;
+    let ui = f.add("task", "Review interface", task_fields, Some("app"))?;
+    let blocker = f.add(
+        "gotcha",
+        "Stops execute at the wrong price",
+        json!({
+            "severity":"high", "workaround":"Recheck affected runs"
+        }),
+        Some("research"),
+    )?;
+    let check = f.add(
+        "task",
+        "Verify keyboard navigation",
+        json!({
+            "status":"open", "parent": format!("note-{ui}")
+        }),
+        Some("app"),
+    )?;
+    let plan = f.add(
+        "document",
+        "Planned order fill changes",
+        json!({
+            "doc_kind":"plan", "status":"current", "summary":"Future work"
+        }),
+        Some("research"),
+    )?;
+    let verified = f.add(
+        "howto",
+        "Fill report check",
+        json!({
+            "verified_at":"2026-12-11"
+        }),
+        Some("research"),
+    )?;
+    f.add(
+        "convention",
+        "Use synthetic data",
+        json!({"strength":"must"}),
+        None,
+    )?;
+    let owner = f.add(
+        "decision",
+        "Keep audit history",
+        json!({"status":"accepted"}),
+        None,
+    )?;
+    f.add(
+        "gotcha",
+        "Never share private results",
+        json!({"severity":"high"}),
+        None,
+    )?;
+    let lookalike = f.add(
+        "todo",
+        "Review similarly named folder",
+        json!({}),
+        Some("research"),
+    )?;
+    f.sql(&format!(
+        "UPDATE notes SET created_at=1 WHERE id={owner};
+         INSERT INTO note_links(note_id,kind,target_type,target,repo,rev,path,checked_gen) VALUES
+          ({backtest},'touches','code','research@abcdef123456:sim/stops.rs:4-8','research','abcdef123456','sim/stops.rs','generation'),
+          ({blocker},'triggered_by','code','research@abcdef123456:sim/stops.rs:4-8','research','abcdef123456','sim/stops.rs','generation'),
+          ({plan},'about','file','research@abcdef123456:sim/plan.md:1-5','research','abcdef123456','sim/plan.md',NULL),
+          ({verified},'uses','file','research@abcdef123456:sim/stops.rs:4-8','research','abcdef123456','sim/stops.rs',NULL),
+          ({lookalike},'touches','file','research@abcdef123456:sim-old/stops.rs:4-8','research','abcdef123456','sim-old/stops.rs',NULL),
+          ({ui},'touches','file','app@abcdef123456:ui/nav.rs:1-8','app','abcdef123456','ui/nav.rs',NULL);
+         INSERT INTO note_links(note_id,kind,target_type,target) VALUES
+          ({backtest},'blocked_by','note','note-{blocker}'),
+          ({verified},'verified_by','report','run-report-42'),
+          ({ui},'see','note','note-{blocker}');
+         INSERT INTO notes(category,title,body,repo,text_digest,created_at,updated_at,author_kind,author_uid,workspace,seq)
+         SELECT 'task','Irrelevant job ' || i,'irrelevant','research','noise-' || i,1,1,'owner',0,'ws',100+i
+         FROM (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<573)
+         SELECT i FROM n);
+         INSERT INTO note_task(note_id,status,priority)
+         SELECT id,'in_progress','p0' FROM notes WHERE title LIKE 'Irrelevant job %';"
+    ))?;
+    let build = |task, repo, path, budget| {
+        brief::build(
+            &f.notes,
+            &Options {
+                focus: brief::Focus { task, repo, path },
+                ..options(None, budget)
+            },
+        )?
+        .context("brief")
+    };
+    let backtest_ref = format!("note-{backtest}");
+    let ui_ref = format!("note-{ui}");
+    let research = build(Some(&backtest_ref), Some("research"), Some("sim"), 1800)?;
+    let interface = build(Some(&ui_ref), Some("app"), Some("ui"), 1800)?;
+
+    for result in [&research, &interface] {
+        assert_eq!(result.notes, 583);
+        assert!(result.bytes <= 1800);
+        assert_eq!(result.bytes, result.text.len());
+        assert!(result.text.contains("Use synthetic data"));
+        assert!(result.text.contains("Keep audit history"));
+        assert!(result.text.contains("Never share private results"));
+        assert!(!result.text.contains("Irrelevant job"));
+    }
+    assert!(research.text.contains("Stops execute at the wrong price"));
+    assert!(research.text.contains("explicit prerequisite"));
+    assert!(research.text.contains("abcdef123456"));
+    assert!(research.text.contains("matched index"));
+    assert!(research.text.contains("· plan"));
+    assert!(research.text.contains("recorded verification 2026-12-11"));
+    assert!(research.text.contains("run-report-42"));
+    assert!(!research.text.contains("similarly named folder"));
+    assert!(!research.text.contains("keyboard navigation"));
+    assert!(!interface.text.contains("Stops execute"));
+    assert!(!interface.text.contains("Planned order fill changes"));
+    assert!(
+        interface
+            .text
+            .contains(&format!("note-{check} Verify keyboard navigation"))
+    );
+    assert!(interface.text.contains("subtask"));
+    assert_ne!(research.digest, interface.digest);
+
+    let neutral = build(None, None, None, 1800)?;
+    assert_eq!(
+        build(Some("note-999999"), None, None, 1800)?.text,
+        neutral.text
+    );
+    assert_eq!(
+        build(None, Some("research"), Some("../sim"), 1800)?.text,
+        neutral.text
+    );
+    assert!(neutral.text.contains("Irrelevant job"));
+    for budget in [0, 17, 256, 420, 800] {
+        let fit = build(Some(&backtest_ref), Some("research"), Some("sim"), budget)?;
+        assert!(fit.bytes <= budget);
+        assert_eq!(fit.bytes, fit.text.len());
+        if budget >= 420 {
+            assert!(fit.text.contains("Keep audit history"));
+            assert!(fit.text.contains("Use synthetic data"));
+        }
+    }
+    Ok(())
+}
+
+/// Trimming a warned entry retains a visible, bounded warning count.
+#[test]
+fn focused_brief_reports_warnings_even_when_their_entry_does_not_fit() -> Result<()> {
+    use super::dependencies::{Kind, NoteVersion, Target, register_issue, set_link};
+
+    let mut fixture = Fixture::new()?;
+    let source_id = fixture.add("fact", "Baseline arithmetic", json!({}), None)?;
+    let dependent_id = fixture.add(
+        "task",
+        "Recalculate backtest from the recorded baseline",
+        json!({"status":"in_progress"}),
+        None,
+    )?;
+    fixture.add(
+        "decision",
+        "Keep an immutable record of all measured results",
+        json!({"status":"accepted"}),
+        None,
+    )?;
+    fixture.add(
+        "convention",
+        "Validate synthetic data before running the baseline",
+        json!({"strength":"must"}),
+        None,
+    )?;
+    let target = Target::Note(NoteVersion {
+        id: source_id,
+        revision: 1,
+    });
+    let tx = fixture.notes.transaction()?;
+    set_link(
+        &tx,
+        "ws",
+        &fixture.redactor,
+        NoteVersion {
+            id: dependent_id,
+            revision: 1,
+        },
+        Kind::BasedOn,
+        &target,
+        true,
+    )?;
+    register_issue(
+        &tx,
+        "ws",
+        &fixture.redactor,
+        &target,
+        "Incorrect baseline calculation",
+        NOW,
+    )?;
+    tx.commit()?;
+
+    let task = format!("note-{dependent_id}");
+    let build = |budget| {
+        brief::build(
+            &fixture.notes,
+            &Options {
+                focus: brief::Focus {
+                    task: Some(&task),
+                    ..brief::Focus::default()
+                },
+                ..options(None, budget)
+            },
+        )?
+        .context("brief")
+    };
+    let roomy = build(1800)?;
+    assert!(roomy.text.contains("Recalculate backtest"));
+    assert!(
+        roomy.text.contains("Incorrect baseline calculation"),
+        "{}",
+        roomy.text
+    );
+    assert!(!roomy.text.contains("Warnings omitted"));
+    let small = build(256)?;
+    assert!(small.bytes <= 256);
+    assert!(!small.text.contains("Recalculate backtest"));
+    assert!(small.text.contains("Warnings omitted: 1"), "{}", small.text);
     Ok(())
 }

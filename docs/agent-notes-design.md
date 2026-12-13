@@ -993,9 +993,22 @@ Run must not ingest the vacuum execution's report: memory excludes it itself onc
 execution id is bound, so no Run-side filter is needed. The owner reverts a whole run with
 `agent-memory notes undo <batch_id>` or `memory_note_undo {"batch":…}`.
 
-Hub (read-only): until `notes_overview` exists, the page can use `memory_note_list` (states
-`unverified`, `stale`), `agent-memory --json notes journal --batch <id>` for batch detail and
-`review-digest` for the header counts. Undo buttons wait for an authenticated write path (Q5).
+Hub reads the same resident methods with opt-in structured fields (0.8.49):
+
+- `status.data.notes_summary` is null when no notes store exists. Otherwise it holds
+  `live`, `unverified`, `oldest`, `stale`, `pending`, `openTasks`, `backlogTasks`
+  and `categories`, all excluding documents. The legacy status text is unchanged.
+- `note_list` accepts `notes_only: true`, applying the exclusion before pagination and
+  echoing `data.notes_only: true`, and `include_detail: true`, adding each note's
+  structured `items[].detail` from the row's revision. Pages may be shorter when
+  necessary to fit the 256 KiB frame. Follow the returned cursor until it is absent.
+- `review_digest` with `notes_only: true` returns the number, oldest date and sample
+  of unverified notes excluding documents. It echoes `data.notes_only: true` and
+  accepts no acknowledgement or cursor. It cannot change the store. A mixed queue
+  has `notify: false` and `why: null` because notice decisions cover the full queue.
+
+Old residents ignore the optional arguments and do not send the markers. Callers must
+check the marker before treating the returned values as notes-only.
 
 ## 22. Memory brief (0.8.3)
 

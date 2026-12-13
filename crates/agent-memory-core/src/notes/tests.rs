@@ -1,13 +1,13 @@
 //! Writer, journal, projection and ranking tests over private temporary stores.
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use rusqlite::Connection;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{
     Author, FieldKind, Limits, NoteError,
     project::fast_path,
-    read::{ListQuery, fresh, list, show, status_line},
+    read::{ListQuery, fresh, list, show, status},
     write::{self, Change, Context, Draft, LinkInput, UndoTarget},
 };
 use crate::redact::Redactor;
@@ -52,13 +52,24 @@ impl Fixture {
     }
 
     fn add(&mut self, author: &Author, draft: &Draft, now: i64) -> Result<write::Outcome> {
+        self.add_in("ws", author, draft, now)
+    }
+
+    /// Add a note under the selected workspace in the private store.
+    fn add_in(
+        &mut self,
+        workspace: &str,
+        author: &Author,
+        draft: &Draft,
+        now: i64,
+    ) -> Result<write::Outcome> {
         let tx = write::begin(&mut self.notes)?;
         let ctx = Context {
             redactor: &self.redactor,
             index: Some(&self.index),
             limits: &self.limits,
             now,
-            workspace: "ws",
+            workspace,
             batch: None,
         };
         let outcome = write::add(&tx, &ctx, author, draft)?;
@@ -130,7 +141,7 @@ fn code(error: &anyhow::Error) -> &'static str {
 fn validation_and_redaction() -> Result<()> {
     let mut f = Fixture::new()?;
     let a = agent();
-    assert_eq!(super::CATEGORIES.len(), 8);
+    assert_eq!(super::CATEGORIES.len(), 9);
     let bad = f.add(&a, &draft("rumor", "t", "b"), NOW).failure();
     assert_eq!(code(&bad), "note_invalid");
     assert!(bad.to_string().contains("task"));
@@ -283,7 +294,12 @@ fn validation_and_redaction() -> Result<()> {
          done_by(commit) blocked_by(note) see(note|code|file). \
          document: doc_kind=plan|research|analysis|review|spec (required), \
          status=draft|current|superseded (default draft), summary (required, ≤300 chars); \
-         links about(code|file|symbol|path_glob) see(note|code|file)."
+         links about(code|file|symbol|path_glob) see(note|code|file). \
+         experiment: subject (required), hypothesis (required), code_version (required), dataset_id (required), \
+         dataset_version (required), period_start (required), period_end (required), methodology (required), \
+         parameters=object (required), metrics=object (required), limitations (required), verdict (required), \
+         market_regime, cost_model; links run(report|pool|note) report(report|code|file|note) \
+         source(code|file|commit|report|pool|note) known_issue(note) fixes(note) rerun_of(note) see(note|code|file)."
     );
     assert_eq!(
         super::limits_help(),
@@ -301,7 +317,7 @@ fn validation_and_redaction() -> Result<()> {
                     let spelled = format!("{}={}", field.name, values.join("|"));
                     assert!(help.contains(&spelled), "{spelled}");
                 }
-                FieldKind::NoteRef(_) | FieldKind::Text => {
+                FieldKind::NoteRef(_) | FieldKind::Text | FieldKind::Object => {
                     assert!(help.contains(&format!(" {}", field.name)), "{}", field.name);
                 }
             }
@@ -519,7 +535,7 @@ fn update_supersede_forget_and_tasks() -> Result<()> {
         "ws",
     )?;
     assert_eq!(children.items[0].id, format!("note-{}", child.id));
-    assert!(status_line(&f.notes)?.contains("2 open tasks"));
+    assert!(status(&f.notes)?.0.contains("2 open tasks"));
     Ok(())
 }
 
@@ -627,7 +643,11 @@ fn backlog_status_is_stored_listed_and_not_open_work() -> Result<()> {
     let id = format!("note-{}", wish.id);
     assert_eq!(listed(&f, "backlog")?, vec![id.clone()]);
     assert_eq!(listed(&f, "open")?.len(), 1);
-    assert!(status_line(&f.notes)?.contains("1 open tasks · 1 backlog tasks"));
+    assert!(
+        status(&f.notes)?
+            .0
+            .contains("1 open tasks · 1 backlog tasks")
+    );
     // Every move to and from backlog is allowed.
     let mut now = NOW + 10;
     for status in [
@@ -1156,7 +1176,7 @@ fn notes_store_v2_upgrades_in_place() -> Result<()> {
     }
     let conn = super::open_readable(&path)?.ok_or_else(|| anyhow::anyhow!("store exists"))?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     assert!(
         dir.path().join("notes.sqlite.v2.bak").exists(),
         "the old store is copied before the upgrade"
@@ -1203,5 +1223,689 @@ fn notes_store_v2_upgrades_in_place() -> Result<()> {
             .as_deref(),
         Some("AB-1")
     );
+    Ok(())
+}
+
+fn experiment_draft(evidence: &str, metrics: Value) -> Draft {
+    let mut run = draft("experiment", "Synthetic baseline run", "Measured outcomes.");
+    run.fields = json!({
+        "subject": "stop-execution",
+        "hypothesis": "The strategy yields positive return",
+        "code_version": "strategy-1.0.0",
+        "dataset_id": "ticks",
+        "dataset_version": "ticks-build-13",
+        "period_start": "2026-01-01",
+        "period_end": "2026-02-01",
+        "methodology": "Replay stops against recorded bid and ask",
+        "parameters": {"window": 24, "folds": [1, 2]},
+        "metrics": metrics,
+        "limitations": "One instrument",
+        "verdict": "Positive return in the sample",
+    })
+    .as_object()
+    .cloned()
+    .unwrap_or_default();
+    run.links.push(LinkInput {
+        kind: "run".into(),
+        target: evidence.into(),
+    });
+    run
+}
+
+fn experiment_evidence(f: &mut Fixture, title: &str) -> Result<String> {
+    let note = f.add(
+        &agent(),
+        &draft("fact", title, "Recorded experiment output."),
+        NOW,
+    )?;
+    Ok(format!("note-{}", note.id))
+}
+
+fn return_metric(value: f64, source: &str, basis: Option<&str>) -> Value {
+    json!({"return": {"value": value, "unit": "R", "source": source, "cost_basis": basis}})
+}
+
+#[test]
+fn experiment_fields_require_reproducibility_and_round_trip() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let evidence = experiment_evidence(&mut f, "Synthetic benchmark report")?;
+    let original = experiment_draft(
+        &evidence,
+        json!({"latency": {"value": 1.25, "unit": "ms", "source": evidence}}),
+    );
+    for (field, invalid) in [
+        ("hypothesis", Value::Null),
+        ("code_version", json!("\n")),
+        ("parameters", json!("{}")),
+        ("metrics", json!({})),
+        ("period_start", json!("2026-01-32")),
+        ("period_end", json!("2026-01-01")),
+        ("period_end", json!("2026-02-01T04:00:00Z")),
+        ("period_end", json!("2026-02-01T04:00:00+00:00")),
+        ("verdict", Value::Null),
+    ] {
+        let mut bad = original.clone();
+        bad.fields.insert(field.into(), invalid);
+        assert_eq!(
+            code(&f.add(&agent(), &bad, NOW).failure()),
+            "note_invalid",
+            "{field}"
+        );
+    }
+    let mut no_source = original.clone();
+    no_source.links.clear();
+    assert_eq!(
+        code(&f.add(&agent(), &no_source, NOW).failure()),
+        "note_invalid"
+    );
+
+    let added = f.add(&agent(), &original, NOW)?;
+    let repeated = f.add(&agent(), &original, NOW + 1)?;
+    assert_ne!(added.id, repeated.id);
+    assert_eq!(repeated.action, "added");
+    let stored = write::snapshot(&f.notes, added.id)?.context("experiment was saved")?;
+    assert_eq!(stored.fields, original.fields);
+    let shown = show(&f.notes, added.id, None)?;
+    assert!(shown.contains("metrics: {\"latency\""), "{shown}");
+    assert!(shown.contains(&evidence), "{shown}");
+
+    let updated = f.update(
+        added.id,
+        &Change {
+            fields: json!({"parameters":{"window":48}}).as_object().cloned(),
+            expect_revision: Some(1),
+            ..Change::default()
+        },
+        NOW + 2,
+    )?;
+    assert_eq!(updated.revision, 2);
+    assert_eq!(
+        write::snapshot(&f.notes, repeated.id)?
+            .context("second run was saved")?
+            .fields,
+        original.fields
+    );
+    let cleared = f.update(
+        added.id,
+        &Change {
+            remove_links: vec![evidence.clone()],
+            ..Change::default()
+        },
+        NOW + 3,
+    );
+    assert_eq!(code(&cleared.failure()), "note_invalid");
+    assert_eq!(
+        write::snapshot(&f.notes, added.id)?
+            .context("experiment still exists")?
+            .revision,
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn experiment_filters_require_explicit_after_cost_measurements() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let evidence = experiment_evidence(&mut f, "Synthetic cost report")?;
+    let mut make_run = |value, basis, regime, state, model: bool| -> Result<write::Outcome> {
+        let mut run = experiment_draft(&evidence, return_metric(value, &evidence, basis));
+        run.fields.insert("market_regime".into(), json!(regime));
+        if model {
+            run.fields.insert(
+                "cost_model".into(),
+                json!("Fee 1 bp each side, zero slippage"),
+            );
+        }
+        run.state = state;
+        f.add(&agent(), &run, NOW)
+    };
+    assert_eq!(
+        code(&make_run(4.0, Some("after_costs"), "sideways", None, false).failure()),
+        "note_invalid"
+    );
+    let qualifying = make_run(4.0, Some("after_costs"), "sideways", None, true)?;
+    make_run(27.0, Some("before_costs"), "sideways", None, true)?;
+    make_run(7.0, None, "sideways", None, true)?;
+    make_run(0.0, Some("after_costs"), "sideways", None, true)?;
+    make_run(-3.0, Some("after_costs"), "sideways", None, true)?;
+    make_run(4.0, Some("after_costs"), "trend", None, true)?;
+    let doubtful = make_run(
+        4.0,
+        Some("after_costs"),
+        "sideways",
+        Some("unverified".into()),
+        true,
+    )?;
+    let stale = make_run(4.0, Some("after_costs"), "sideways", None, true)?;
+    f.notes.execute(
+        "UPDATE notes SET stale_since=?, stale_reason='review needed' WHERE id=?",
+        (NOW, stale.id),
+    )?;
+    let query: ListQuery = serde_json::from_value(json!({
+        "experiment": {
+            "subject": "stop-execution",
+            "market_regime": "sideways",
+            "metric": {"name": "return", "unit": "R", "min_exclusive": 0, "after_costs": true}
+        },
+        "limit": 1
+    }))?;
+    let result = serde_json::to_value(list(&f.notes, &query, None, "ws")?)?;
+    assert_eq!(result["total"], 1);
+    assert_eq!(result["items"][0]["id"], format!("note-{}", qualifying.id));
+    assert_eq!(result["items"][0]["metric"]["source"], evidence);
+    assert_eq!(result["items"][0]["metric"]["cost_basis"], "after_costs");
+    assert_eq!(result["experiment"]["metric"]["min_exclusive"], 0.0);
+    assert_eq!(
+        list(&f.notes, &query, None, "different-workspace")?.total,
+        0
+    );
+
+    // A version warning removes a matching run from current evidence, but keeps it reviewable.
+    {
+        use super::dependencies as deps;
+        let tx = write::begin(&mut f.notes)?;
+        let target = "data:bars@vendor-v1:2-200".parse()?;
+        let run = deps::NoteVersion {
+            id: qualifying.id,
+            revision: qualifying.revision,
+        };
+        deps::set_link(
+            &tx,
+            "ws",
+            &f.redactor,
+            run,
+            deps::Kind::UsesVersion,
+            &target,
+            true,
+        )?;
+        deps::register_issue(&tx, "ws", &f.redactor, &target, "Incorrect timestamps", NOW)?;
+        tx.commit()?;
+        assert_eq!(list(&f.notes, &query, None, "ws")?.total, 0);
+        let review: ListQuery =
+            serde_json::from_value(json!({"category":"experiment","state":"needs_recheck"}))?;
+        let rows = list(&f.notes, &review, None, "ws")?;
+        assert_eq!(rows.total, 1);
+        assert_eq!(rows.items[0].id, format!("note-{}", qualifying.id));
+        assert!(!rows.items[0].dependency_warnings.is_empty());
+    }
+
+    let query = ListQuery {
+        state: Some("unverified".into()),
+        ..query
+    };
+    let page = list(&f.notes, &query, None, "ws")?;
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].id, format!("note-{}", doubtful.id));
+    Ok(())
+}
+
+/// Discovers a disagreement outside the requested page with no explicit comparison.
+#[test]
+fn experiment_list_discovers_local_metric_disagreements() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let first_report = experiment_evidence(&mut f, "Baseline evidence")?;
+    let second_report = experiment_evidence(&mut f, "Replication evidence")?;
+    let mut baseline = experiment_draft(&first_report, return_metric(4.0, &first_report, None));
+    baseline.labels.push("baseline".into());
+    let reference = f.add(&agent(), &baseline, NOW)?;
+    let agreeing = experiment_draft(&second_report, return_metric(4.0, &second_report, None));
+    f.add(&agent(), &agreeing, NOW + 1)?;
+    let mut replication =
+        experiment_draft(&second_report, return_metric(-2.0, &second_report, None));
+    let candidate = f.add(&agent(), &replication, NOW + 2)?;
+    replication.repo = Some("other-repo".into());
+    f.add(&agent(), &replication, NOW + 3)?;
+    replication.repo = None;
+    replication
+        .fields
+        .insert("subject".into(), json!("other-subject"));
+    f.add(&agent(), &replication, NOW + 4)?;
+    replication
+        .fields
+        .insert("subject".into(), json!("stop-execution"));
+    replication.fields.insert(
+        "metrics".into(),
+        json!({"drawdown":{"value":-4.0,"unit":"R","source":second_report}}),
+    );
+    f.add(&agent(), &replication, NOW + 5)?;
+    let report = f.add_in(
+        "other-workspace",
+        &agent(),
+        &draft(
+            "fact",
+            "Isolated evidence",
+            "An unrelated workspace's run output.",
+        ),
+        NOW,
+    )?;
+    let other_report = format!("note-{}", report.id);
+    f.add_in(
+        "other-workspace",
+        &agent(),
+        &experiment_draft(&other_report, return_metric(-3.0, &other_report, None)),
+        NOW + 6,
+    )?;
+
+    let query = ListQuery {
+        category: Some("experiment".into()),
+        label: Some("baseline".into()),
+        limit: Some(1),
+        ..Default::default()
+    };
+    let before = f.notes.total_changes();
+    let page = list(&f.notes, &query, None, "ws")?;
+    assert_eq!(page.total, 1);
+    assert!(page.items[0].comparison.is_none());
+    let conflicts = &page.items[0].experiment_conflicts;
+    assert_eq!(conflicts.len(), 1);
+    let conflict = serde_json::to_value(&conflicts[0])?;
+    assert_eq!(conflict["relation"], "different_results");
+    assert_eq!(conflict["reference"], format!("note-{}", reference.id));
+    assert_eq!(conflict["candidate"], format!("note-{}", candidate.id));
+    assert_eq!(
+        conflict["measurements"][0]["reference"]["source"],
+        first_report
+    );
+    assert_eq!(
+        conflict["measurements"][0]["candidate"]["source"],
+        second_report
+    );
+    assert!(conflict["review_supersession_of"].is_null());
+    assert_eq!(f.notes.total_changes(), before);
+
+    let query = ListQuery {
+        category: Some("fact".into()),
+        ..Default::default()
+    };
+    let page = serde_json::to_value(list(&f.notes, &query, None, "ws")?)?;
+    assert!(page["items"][0].get("experiment_conflicts").is_none());
+    Ok(())
+}
+
+#[test]
+fn experiment_compares_corrective_reruns_and_explains_incomparable_periods() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let old_report = experiment_evidence(&mut f, "Initial run report")?;
+    let new_report = experiment_evidence(&mut f, "Corrective run report")?;
+    let issue = f.add(
+        &agent(),
+        &draft(
+            "gotcha",
+            "Stop bug",
+            "The stop filled at an unavailable price.",
+        ),
+        NOW,
+    )?;
+    let issue = format!("note-{}", issue.id);
+    let cost_model = json!("Fee 1 bp each side, zero slippage");
+    let mut initial = experiment_draft(
+        &old_report,
+        return_metric(27.0, &old_report, Some("after_costs")),
+    );
+    initial
+        .fields
+        .insert("cost_model".into(), cost_model.clone());
+    initial
+        .fields
+        .insert("market_regime".into(), json!("sideways"));
+    initial.links.push(LinkInput {
+        kind: "known_issue".into(),
+        target: issue.clone(),
+    });
+    let old = f.add(&agent(), &initial, NOW)?;
+    let old_ref = format!("note-{}", old.id);
+
+    let mut rerun = experiment_draft(
+        &new_report,
+        return_metric(4.0, &new_report, Some("after_costs")),
+    );
+    rerun
+        .fields
+        .insert("code_version".into(), json!("strategy-1.0.1"));
+    rerun.fields.insert("cost_model".into(), cost_model);
+    rerun
+        .fields
+        .insert("market_regime".into(), json!("sideways"));
+    rerun.links.extend([
+        LinkInput {
+            kind: "rerun_of".into(),
+            target: old_ref.clone(),
+        },
+        LinkInput {
+            kind: "fixes".into(),
+            target: issue.clone(),
+        },
+    ]);
+    let corrected = f.add(&agent(), &rerun, NOW + 1)?;
+    let corrected_ref = format!("note-{}", corrected.id);
+    let mut gross = rerun.clone();
+    gross.fields.insert(
+        "metrics".into(),
+        return_metric(6.0, &new_report, Some("before_costs")),
+    );
+    let gross_ref = format!("note-{}", f.add(&agent(), &gross, NOW + 2)?.id);
+    rerun
+        .fields
+        .insert("period_start".into(), json!("2026-01-15"));
+    rerun
+        .fields
+        .insert("period_end".into(), json!("2026-03-01"));
+    rerun.fields.insert("market_regime".into(), json!("trend"));
+    let different_period = f.add(&agent(), &rerun, NOW + 3)?;
+    let different_ref = format!("note-{}", different_period.id);
+
+    let query: ListQuery = serde_json::from_value(json!({"experiment": {"compare_to": old_ref}}))?;
+    let result = serde_json::to_value(list(&f.notes, &query, None, "ws")?)?;
+    let results = result["items"].as_array().context("comparison items")?;
+    let review = |id: &str| {
+        results
+            .iter()
+            .find(|item| item["id"] == id)
+            .map(|item| &item["comparison"])
+            .with_context(|| format!("comparison for {id}"))
+    };
+    let comparable = review(&corrected_ref)?;
+    assert_eq!(comparable["relation"], "possible_supersession");
+    assert_eq!(comparable["review_supersession_of"], old_ref);
+    assert_eq!(comparable["issue"], issue);
+    assert_eq!(comparable["reference_dependency_warnings"], json!([]));
+    assert_eq!(comparable["candidate_dependency_warnings"], json!([]));
+    let delta = &comparable["measurements"][0];
+    assert_eq!(delta["reference"]["value"], 27.0);
+    assert_eq!(delta["reference"]["source"], old_report);
+    assert_eq!(delta["candidate"]["value"], 4.0);
+    assert_eq!(delta["candidate"]["source"], new_report);
+    assert_eq!(delta["candidate"]["note"], corrected_ref);
+
+    let incomparable = review(&different_ref)?;
+    assert_eq!(incomparable["relation"], "incomparable");
+    assert!(incomparable["review_supersession_of"].is_null());
+    let differences = incomparable["differences"]
+        .as_array()
+        .context("scope differences")?;
+    assert!(
+        differences
+            .iter()
+            .any(|d| d["field"] == "period_start" && d["candidate"] == "2026-01-15")
+    );
+    assert!(
+        differences
+            .iter()
+            .any(|d| d["field"] == "market_regime" && d["candidate"] == "trend")
+    );
+
+    let gross_comparison = review(&gross_ref)?;
+    assert_eq!(gross_comparison["relation"], "incomparable");
+    assert_eq!(
+        gross_comparison["differences"][1]["field"],
+        "metrics.return.unit_or_cost_basis"
+    );
+    assert!(gross_comparison["review_supersession_of"].is_null());
+
+    let original = write::snapshot(&f.notes, old.id)?.context("initial run was preserved")?;
+    assert_eq!(original.state, "active");
+    assert_eq!(original.revision, 1);
+    assert!(original.superseded_by.is_none());
+    assert_eq!(original.fields["metrics"]["return"]["value"], 27.0);
+
+    let corrected =
+        write::snapshot(&f.notes, corrected.id)?.context("corrective rerun was preserved")?;
+    let old_warnings = vec!["The original stop model needs recheck.".to_owned()];
+    let new_warnings = vec!["The rerun depends on an invalid fee model.".to_owned()];
+    let review = super::experiment::Comparison::between(
+        &original,
+        &old_warnings,
+        &corrected,
+        &new_warnings,
+    )?;
+    let text = review.text();
+    assert!(text.contains(&format!(
+        "Dependency warning for {old_ref}: {}",
+        old_warnings[0]
+    )));
+    assert!(text.contains(&format!(
+        "Dependency warning for {corrected_ref}: {}",
+        new_warnings[0]
+    )));
+    assert!(!text.contains("Review whether to supersede"));
+    let review = serde_json::to_value(review)?;
+    assert_eq!(review["reference_dependency_warnings"], json!(old_warnings));
+    assert_eq!(review["candidate_dependency_warnings"], json!(new_warnings));
+    assert_eq!(review["relation"], "different_results");
+    assert!(review["review_supersession_of"].is_null());
+    assert_eq!(review["measurements"], comparable["measurements"]);
+
+    let reversed = super::experiment::Comparison::between(
+        &corrected,
+        &new_warnings,
+        &original,
+        &old_warnings,
+    )?;
+    let reversed = serde_json::to_value(reversed)?;
+    assert_eq!(reversed["relation"], "different_results");
+    assert_eq!(
+        reversed["reference_dependency_warnings"],
+        json!(new_warnings)
+    );
+    assert!(reversed["review_supersession_of"].is_null());
+
+    let cleared_rerun =
+        super::experiment::Comparison::between(&original, &old_warnings, &corrected, &[])?;
+    let cleared_rerun = serde_json::to_value(cleared_rerun)?;
+    assert_eq!(cleared_rerun["relation"], "possible_supersession");
+    assert_eq!(cleared_rerun["review_supersession_of"], old_ref);
+
+    let query = ListQuery {
+        category: Some("experiment".into()),
+        ..Default::default()
+    };
+    let page = list(&f.notes, &query, None, "ws")?;
+    let findings = page
+        .items
+        .into_iter()
+        .flat_map(|item| item.experiment_conflicts)
+        .map(serde_json::to_value)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    let correction = findings
+        .iter()
+        .filter(|finding| finding["reference"] == old_ref && finding["candidate"] == corrected_ref)
+        .collect::<Vec<_>>();
+    assert_eq!(correction, vec![comparable]);
+    assert!(findings.iter().any(|finding| {
+        finding["candidate"] == different_ref
+            && finding["relation"] == "incomparable"
+            && finding["review_supersession_of"].is_null()
+    }));
+
+    let before = f.notes.total_changes();
+    let lines = super::experiment::recent_conflict_lines(&f.notes, "ws")?;
+    assert_eq!(lines.len(), 3);
+    let first = &lines[0];
+    for expected in [&*old_report, &*new_report, &*issue, "possible_supersession"] {
+        assert!(first.contains(expected), "{first}");
+    }
+    assert_eq!(
+        lines,
+        super::experiment::recent_conflict_lines(&f.notes, "ws")?
+    );
+    assert!(super::experiment::recent_conflict_lines(&f.notes, "elsewhere")?.is_empty());
+    assert_eq!(f.notes.total_changes(), before);
+
+    // The automatic review still sees the rerun after it has left the active list.
+    use super::dependencies as deps;
+    let tx = write::begin(&mut f.notes)?;
+    let target = deps::Target::Note(deps::NoteVersion {
+        id: corrected.id,
+        revision: corrected.revision,
+    });
+    deps::register_issue(
+        &tx,
+        "ws",
+        &f.redactor,
+        &target,
+        "Fee model needs checking",
+        NOW,
+    )?;
+    tx.commit()?;
+    let page = list(&f.notes, &query, None, "ws")?;
+    assert!(!page.items.iter().any(|item| item.id == corrected_ref));
+    let findings = page
+        .items
+        .into_iter()
+        .flat_map(|item| item.experiment_conflicts)
+        .map(serde_json::to_value)
+        .collect::<serde_json::Result<Vec<_>>>()?;
+    let correction = findings
+        .iter()
+        .find(|finding| finding["reference"] == old_ref && finding["candidate"] == corrected_ref)
+        .context("review of flagged rerun")?;
+    assert_eq!(correction["relation"], "different_results");
+    assert!(correction["review_supersession_of"].is_null());
+    assert!(
+        correction["candidate_dependency_warnings"][0]
+            .as_str()
+            .is_some_and(|warning| warning.contains("Fee model needs checking"))
+    );
+    Ok(())
+}
+
+#[test]
+fn v4_upgrade_preserves_notes_and_registers_experiments() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("notes.sqlite");
+    {
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.write(true).create_new(true).open(&path)?;
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(include_str!("schema.sql"))?;
+        conn.execute_batch(include_str!("v2.sql"))?;
+        conn.execute_batch(include_str!("v3.sql"))?;
+        conn.execute_batch(include_str!("v4.sql"))?;
+        conn.execute_batch(
+            "PRAGMA application_id=1095585364; PRAGMA user_version=4;
+             INSERT INTO notes(category,title,body,text_digest,created_at,updated_at,author_kind,author_uid,workspace,seq)
+             VALUES('document','Historical report','Old result',x'12',1,1,'cli',1000,'ws',1);
+             INSERT INTO note_document(note_id,doc_kind,status,summary) VALUES(1,'research','current','Old summary');",
+        )?;
+    }
+    let backup = path.with_file_name("notes.sqlite.v4.bak");
+    std::fs::write(&backup, [])?;
+    assert!(super::open_readable(&path).is_err());
+    std::fs::remove_file(&backup)?;
+    let other = path.clone();
+    let concurrent = std::thread::spawn(move || super::open_writable(&other).map(drop));
+    let conn = super::open_readable(&path)?.context("upgraded store")?;
+    concurrent
+        .join()
+        .map_err(|_| anyhow::anyhow!("concurrent migration panicked"))??;
+    let snapshot = Connection::open(&backup)?;
+    assert_eq!(
+        snapshot.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+        4
+    );
+    assert_eq!(
+        snapshot.query_row("SELECT body FROM notes WHERE id=1", [], |r| r
+            .get::<_, String>(0))?,
+        "Old result"
+    );
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+        5
+    );
+    assert!(path.with_file_name("notes.sqlite.v4.bak").exists());
+    let count: i64 = conn.query_row("SELECT count(*) FROM v_experiment", [], |r| r.get(0))?;
+    assert_eq!(count, 0);
+    let old = write::snapshot(&conn, 1)?.context("migration kept the original document")?;
+    assert_eq!(old.fields["summary"], "Old summary");
+    assert_eq!(old.revision, 1);
+    Ok(())
+}
+
+/// Documents are removed before counting and paging. The same row's redacted detail stays intact.
+#[test]
+fn notes_only_list_and_status_share_the_selected_population() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let owner = Author::cli(0);
+    let mut document = draft("document", "Document awaiting review", "# Document");
+    document.fields = serde_json::from_value(json!({"doc_kind": "plan", "summary": "A plan."}))?;
+    document.state = Some("unverified".into());
+    let older_document = f.add(&owner, &document, NOW - 86_400_000)?;
+    let older_note = f.add(
+        &owner,
+        &draft("fact", "Oldest queued note", "Fact body"),
+        NOW,
+    )?;
+    let body = "Original note body.\n\nLinks\n  This is part of the body.";
+    let mut note = draft("task", "Task awaiting review", body);
+    note.fields = serde_json::from_value(
+        json!({"status": "in_progress", "priority": "p1", "assignee": "ag-worker"}),
+    )?;
+    let task = f.add(&owner, &note, NOW + 100)?;
+    document.title = "Another document".into();
+    document.body = "# Another document".into();
+    let newer_document = f.add(&owner, &document, NOW + 200)?;
+    for (id, updated_at) in [
+        (older_document.id, NOW - 86_400_000),
+        (older_note.id, NOW),
+        (task.id, NOW + 100),
+        (newer_document.id, NOW + 200),
+    ] {
+        f.notes.execute(
+            "UPDATE notes SET state='unverified',updated_at=?2,stale_since=?2 WHERE id=?1",
+            rusqlite::params![id, updated_at],
+        )?;
+    }
+    let mut query = ListQuery {
+        state: Some("unverified".into()),
+        limit: Some(1),
+        ..Default::default()
+    };
+    let legacy = list(&f.notes, &query, None, "ws")?;
+    assert_eq!(legacy.total, 4);
+    assert_eq!(legacy.items[0].category, "document");
+    assert!(legacy.items[0].detail.is_none());
+
+    query.notes_only = true;
+    query.include_detail = true;
+    let first = list(&f.notes, &query, None, "ws")?;
+    assert_eq!(first.total, 2);
+    assert_eq!(first.items[0].id, format!("note-{}", task.id));
+    assert_eq!(first.cursor.as_deref(), Some("o1"));
+    let detail = first.items[0]
+        .detail
+        .as_ref()
+        .context("missing task detail")?;
+    assert_eq!(detail["body"], body);
+    assert_eq!(detail["revision"], 1);
+    assert_eq!(detail["priority"], "p1");
+    assert_eq!(detail["assignee"], "ag-worker");
+    assert_eq!(detail["authorKind"], "cli");
+    assert_eq!(detail["staleSince"], super::date(NOW));
+    let second = list(&f.notes, &query, first.cursor.as_deref(), "ws")?;
+    assert_eq!(second.items[0].id, format!("note-{}", older_note.id));
+    assert!(second.cursor.is_none());
+
+    let (legacy_status, summary) = status(&f.notes)?;
+    assert!(legacy_status.starts_with("Notes: 4 live (document 2, fact 1, task 1)"));
+    assert_eq!(summary["live"], 2);
+    assert_eq!(summary["unverified"], 2);
+    assert_eq!(summary["oldest"], super::date(NOW));
+    assert_eq!(summary["stale"], 2);
+    assert_eq!(summary["openTasks"], 1);
+    assert_eq!(
+        summary["categories"],
+        json!([{"name":"fact","count":1},{"name":"task","count":1}])
+    );
+
+    let digest = super::vacuum::notes_review_digest(&f.notes, "ws", NOW + 250)?;
+    assert_eq!(digest["notes_only"], true);
+    assert_eq!(digest["unverified"], 2);
+    assert_eq!(digest["oldest_at"], super::vacuum::iso(NOW));
+    assert_eq!(digest["sample"][0]["id"], format!("note-{}", older_note.id));
+    assert_eq!(digest["sample"][1]["id"], format!("note-{}", task.id));
+    assert_eq!(digest["notify"], false);
+    assert!(digest["why"].is_null());
     Ok(())
 }

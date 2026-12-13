@@ -1,5 +1,6 @@
-Notes · {{ scope }} · {{ range }} · {{ workspace }}
+Notes · {{ scope }} · {{ range }} · {{ workspace }}{% if selection %}{{ "\n" }}{{ selection }}{% endif %}
+
 {% for item in items %}
-{{ item.n }}. {{ item.id }} {{ item.category }}{% if item.status %} · {{ item.status }}{% endif %}{% if item.priority %} · {{ item.priority }}{% endif %}{% if item.external_id %} · {{ item.external_id }}{% endif %} · {{ item.title }} (updated {{ item.updated }}){% if item.state %} · {{ item.state }}{% endif %}{% if item.stale %} · STALE {{ item.stale }}{% endif %}
+{{ item.n }}. {{ item.id }} {{ item.category }}{% if item.status %} · {{ item.status }}{% endif %}{% if item.priority %} · {{ item.priority }}{% endif %}{% if item.external_id %} · {{ item.external_id }}{% endif %} · {{ item.title }} (updated {{ item.updated }}){% if item.state %} · {{ item.state }}{% endif %}{% if item.stale %} · STALE {{ item.stale }}{% endif %}{% for warning in item.dependency_warnings %}{{ "\n" }}   {{ warning }}{% endfor %}{% if item.metric %}{{ "\n" }}   {{ item.metric }}{% endif %}{% if item.comparison %}{{ "\n" }}   {{ item.comparison }}{% endif %}{% for conflict in item.experiment_conflicts %}{{ "\n" }}   Experiment review · {{ conflict }}{% endfor %}
 
 {% endfor %}

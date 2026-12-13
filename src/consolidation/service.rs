@@ -1,5 +1,8 @@
 //! Per-workspace conversation service. Every operation requires a peer UID and a scoped grant.
 use super::*;
+#[cfg(test)]
+mod cold_scenario;
+mod maintenance;
 use anyhow::bail;
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
@@ -19,6 +22,24 @@ const SCHEDULER_CAPABILITIES: &str = "/etc/agent-memory-conversations/vacuum";
 /// Commands for an explicitly configured private archive.
 #[derive(clap::Subcommand)]
 pub(crate) enum Action {
+    /// Rehearse tier migration in a disposable copy, leaving active storage on v1.
+    ArchivePilot {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Atomically replace one stopped v1 archive with its verified v2 copy.
+    ArchiveUpgrade {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Recover authorized cold events into an empty offline archive.
+    ArchiveRecover {
+        /// Latest deletion receipt held independently of the restore set.
+        #[arg(long)]
+        forget_receipt: String,
+        #[arg(long)]
+        config: PathBuf,
+    },
     /// Serve one workspace and its authorized clients.
     Serve {
         #[arg(long)]
@@ -74,6 +95,7 @@ pub(crate) enum Action {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
+    cold: Option<cold::Config>,
     policy: PathBuf,
     archive_uid: u32,
     scope: Scope,
@@ -103,6 +125,9 @@ pub(super) struct Client {
     /// The archive principal whose promotions the resident scheduler may write as
     /// unverified notes. Absent keeps consolidation preview-only.
     principal: Option<String>,
+    /// Opt in separately from vacuum model admission.
+    #[serde(default)]
+    archive_maintenance: bool,
     pub(super) transcript: Option<PathBuf>,
     pub(super) root: Option<PathBuf>,
     pub(super) codex: Option<PathBuf>,
@@ -183,8 +208,25 @@ fn scheduler_scope_in(directory: &Path, workspace: &str) -> Result<Option<Scope>
 fn scheduler_operation(op: &str) -> bool {
     matches!(
         op,
-        "prepare" | "complete" | "promote" | "acknowledge" | "reconcile"
+        "archive_maintain" | "prepare" | "complete" | "promote" | "acknowledge" | "reconcile"
     )
+}
+
+/// Run a local batch even when model selection or quota checks will fail.
+pub(crate) fn scheduled_maintenance(
+    workspace: &str,
+    day: &str,
+    deadline: i64,
+) -> Result<Option<Value>> {
+    let request = json!({"op":"archive_maintain","day":day,"deadline_ms":deadline});
+    let Some(client) = scheduler_client(Path::new(SCHEDULER_CAPABILITIES), workspace, &request)?
+    else {
+        return Ok(None);
+    };
+    if !client.archive_maintenance {
+        return Ok(None);
+    }
+    Ok(Some(client.send(request)?))
 }
 
 /// Validate workspace and operation before opening the workspace-specific capability.
@@ -263,6 +305,7 @@ fn project_local(cfg: &Settings, state: &ArchiveState) -> Result<usize> {
             db,
             archive::read(db, &cfg.scope)?,
             Some(&policy),
+            false,
         )?;
         Ok((locked, lease, policy, events))
     };
@@ -358,6 +401,49 @@ fn stdin() -> Result<Value> {
 /// Isolate the MCP runtime from stdout locking and keep hook failures non-fatal.
 pub(crate) fn run(action: &Action) -> Result<()> {
     match action {
+        Action::ArchivePilot { config } | Action::ArchiveUpgrade { config } => {
+            let cfg: Settings = settings(config)?;
+            check_identity(&cfg)?;
+            writeln!(
+                io::stdout(),
+                "{}",
+                maintenance::pilot(&cfg, matches!(action, Action::ArchiveUpgrade { .. }))?
+            )?;
+            Ok(())
+        }
+        Action::ArchiveRecover {
+            config,
+            forget_receipt,
+        } => {
+            let cfg: Settings = settings(config)?;
+            check_identity(&cfg)?;
+            let _guard = guard(&cfg)?;
+            ensure!(
+                !cfg.socket.try_exists()?,
+                "stop the archive service before recovery"
+            );
+            let cold = cfg.cold.as_ref().context("missing cold configuration")?;
+            let mut ledger = restore::Ledger::open(
+                cfg.forget_ledger.as_deref().context("missing ledger")?,
+                &cfg.scope,
+            )?;
+            let bytes = policy::read_trusted(&cfg.policy)?;
+            let mut db = open(&cfg)?;
+            ledger.reconcile(&mut db)?;
+            ensure!(
+                cold::receipt(ledger.cold_db(&db, &cfg.scope)?)? == *forget_receipt,
+                "stale forget ledger or receipt"
+            );
+            let count = cold.recover(&mut db, &cfg.scope, &mut ledger, &bytes, || {
+                ensure!(
+                    policy::read_trusted(&cfg.policy)? == bytes,
+                    "policy changed during recovery"
+                );
+                Ok(())
+            })?;
+            writeln!(io::stdout(), "{}", json!({"recovered":count}))?;
+            Ok(())
+        }
         Action::Serve { config } => {
             let cfg: Settings = settings(config)?;
             check_identity(&cfg)?;
@@ -381,10 +467,7 @@ pub(crate) fn run(action: &Action) -> Result<()> {
                     .lock()
                     .map_err(|_| anyhow::anyhow!("archive unavailable"))?;
                 let lease = guard(&cfg)?;
-                let digest = format!(
-                    "{:x}",
-                    Sha256::digest(field(&envelope, "token")?.as_bytes())
-                );
+                let digest = capability_digest(&cfg.scope, &envelope)?;
                 let (request, policy_bytes) = policy::authorize_with_policy(
                     &cfg.policy,
                     &cfg.scope,
@@ -406,7 +489,7 @@ pub(crate) fn run(action: &Action) -> Result<()> {
                     &cfg,
                     db,
                     (uid, resident),
-                    &envelope,
+                    (&envelope["request"], &digest),
                     Some(&policy_bytes),
                     ledger.as_mut(),
                     Some(&lease),
@@ -569,6 +652,7 @@ fn guard(cfg: &Settings) -> Result<fs::File> {
         "unsafe archive operation lease"
     );
     fs2::FileExt::try_lock_exclusive(&file).context("archive maintenance in progress")?;
+    maintenance::cleanup(&cfg.directory)?;
     Ok(file)
 }
 
@@ -628,9 +712,9 @@ impl ForgetState {
             .forget(db, session)
             .and_then(|removed| Ok((removed, wal_pending(db)?)));
         match result {
-            Ok(result) => {
-                self.reconcile_pending = false;
-                Ok(result)
+            Ok((removed, pending)) => {
+                self.reconcile_pending = pending;
+                Ok((removed, pending))
             }
             Err(error) => {
                 self.recover(db)
@@ -693,11 +777,30 @@ fn field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
         .context("missing string")
 }
 
+/// Validate the scoped envelope and hash its capability once for both grants.
+fn capability_digest(scope: &Scope, envelope: &Value) -> Result<String> {
+    let token = field(envelope, "token")?;
+    ensure!(
+        token.len() >= 32 && field(envelope, "workspace")? == scope.workspace,
+        "invalid scope"
+    );
+    Ok(format!("{:x}", Sha256::digest(token.as_bytes())))
+}
+
 /// Exercise archive dispatch without a privileged policy file or peer socket. The
 /// caller is treated as the verified resident peer.
 #[cfg(test)]
 fn handle(cfg: &Settings, db: &mut Connection, uid: u32, envelope: &Value) -> Result<Value> {
-    dispatch_peer(cfg, db, (uid, true), envelope, None, None, None)
+    let digest = capability_digest(&cfg.scope, envelope)?;
+    dispatch_peer(
+        cfg,
+        db,
+        (uid, true),
+        (&envelope["request"], &digest),
+        None,
+        None,
+        None,
+    )
 }
 
 /// Exercise dispatch for a peer whose cgroup is not the verified resident unit.
@@ -710,11 +813,12 @@ fn dispatch(
     policy_bytes: Option<&[u8]>,
     forget_state: Option<&mut ForgetState>,
 ) -> Result<Value> {
+    let digest = capability_digest(&cfg.scope, envelope)?;
     dispatch_peer(
         cfg,
         db,
         (uid, false),
-        envelope,
+        (&envelope["request"], &digest),
         policy_bytes,
         forget_state,
         None,
@@ -728,13 +832,12 @@ fn dispatch_peer(
     cfg: &Settings,
     db: &mut Connection,
     (uid, resident): (u32, bool),
-    envelope: &Value,
+    (input, digest): (&Value, &str),
     policy_bytes: Option<&[u8]>,
     forget_state: Option<&mut ForgetState>,
     lease: Option<&fs::File>,
 ) -> Result<Value> {
     let scope = &cfg.scope;
-    let input = &envelope["request"];
     let op = field(input, "op")?;
     ensure!(
         input
@@ -752,37 +855,32 @@ fn dispatch_peer(
             || input["principal"].as_str() == Some(scope.principal.as_str()),
         "consolidation principal mismatch"
     );
-    let token = field(envelope, "token")?;
-    ensure!(
-        token.len() >= 32 && field(envelope, "workspace")? == scope.workspace,
-        "invalid scope"
-    );
-    let digest = format!("{:x}", Sha256::digest(token.as_bytes()));
+    // The startup grant remains a ceiling on the independently reloadable policy.
     ensure!(
         cfg.grants.iter().any(|g| g.uid == uid
             && g.token_sha256 == digest
             && g.permissions.iter().any(|p| p == op)),
         "permission denied"
     );
-    let allowed = if matches!(
-        op,
-        "browse"
-            | "read"
-            | "semantic"
-            | "prepare"
-            | "complete"
-            | "promote"
-            | "owner_apply"
-            | "pending"
-            | "review"
-            | "assert_owner"
-            | "timeline"
-    ) {
+    let semantic_browse = op == "browse" && input["args"]["mode"] == "semantic";
+    let allowed = if semantic_browse
+        || matches!(
+            op,
+            "semantic"
+                | "prepare"
+                | "complete"
+                | "promote"
+                | "owner_apply"
+                | "pending"
+                | "review"
+                | "assert_owner"
+                | "timeline"
+        ) {
         let events = archive::read(db, scope)?;
         let count = events.len();
-        let visible = visible(scope, db, events, policy_bytes)?;
+        let visible = visible(scope, db, events, policy_bytes, false)?;
         ensure!(
-            visible.len() == count || matches!(op, "browse" | "read" | "assert_owner" | "timeline"),
+            visible.len() == count || matches!(op, "browse" | "assert_owner" | "timeline"),
             "source revoked, invalidate derived state first"
         );
         visible
@@ -790,6 +888,61 @@ fn dispatch_peer(
         Vec::new()
     };
     match op {
+        "archive_maintain" => {
+            ensure!(
+                forget_state.is_some() && lease.is_some(),
+                "archive maintenance requires a guarded forget ledger"
+            );
+            ensure!(
+                input["deadline_ms"]
+                    .as_i64()
+                    .is_some_and(|deadline| crate::agents::now_ms() < deadline),
+                "maintenance window closed"
+            );
+            let mut report = maintenance::run(db, scope, field(input, "day")?)?;
+            if let Some(cold) = &cfg.cold
+                && report["complete"] == true
+            {
+                let bytes = policy_bytes.context("missing archive policy")?;
+                let state = forget_state.context("missing ledger")?;
+                let deadline = input["deadline_ms"].as_i64().context("missing deadline")?;
+                let result = cold.run(
+                    db,
+                    scope,
+                    &mut state.ledger,
+                    bytes,
+                    crate::agents::now_ms(),
+                    || {
+                        ensure!(
+                            crate::agents::now_ms() < deadline
+                                && policy::read_trusted(&cfg.policy)? == bytes,
+                            "cold maintenance lease or policy expired"
+                        );
+                        Ok(())
+                    },
+                )?;
+                report["complete"] = result["complete"].clone();
+                report["cold"] = result;
+            }
+            Ok(report)
+        }
+        "stats" => {
+            ensure!(
+                input.as_object().is_some_and(|fields| fields.len() == 1),
+                "stats accepts no arguments"
+            );
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+            let now_ms = i64::try_from(now.as_millis())?;
+            let mut result = archive_stats::read(db, scope, now_ms)?;
+            if cfg.cold.is_some() {
+                let ledger = &mut forget_state.context("missing cold ledger")?.ledger;
+                result["cold"] = cold::report(ledger.cold_db(db, scope)?)?;
+            }
+            result["as_of_ms"] = json!(now_ms);
+            result["dry_run"] = json!(true);
+            Ok(result)
+        }
+
         "checkpoint" => {
             let stream = field(input, "stream")?;
             let offset = archive::checkpoint(db, scope, stream)?;
@@ -799,11 +952,20 @@ fn dispatch_peer(
         "ingest" | "projection" => ingest(db, scope, input, op == "projection", policy_bytes),
         "forget" => {
             let session = field(input, "session")?;
-            let (removed, pending) = match forget_state {
+            let mut forget_state = forget_state;
+            let (removed, pending) = match forget_state.as_deref_mut() {
                 Some(state) => state.forget(db, session)?,
                 None => (storage::forget(db, scope, session)?, wal_pending(db)?),
             };
-            Ok(json!({"removed":removed,"wal_pending":pending}))
+            let mut answer = json!({"removed":removed,"wal_pending":pending});
+            if cfg.cold.is_some()
+                && let Some(state) = forget_state
+            {
+                let keys = state.ledger.cold_db(db, scope)?;
+                answer["forget_receipt"] = json!(cold::receipt(keys)?);
+                answer["pending_cold_deletes"] = cold::report(keys)?["pending_delete"].clone();
+            }
+            Ok(answer)
         }
         "prepare" => {
             let day = field(input, "day")?;
@@ -824,7 +986,7 @@ fn dispatch_peer(
                     policy_bytes.context("missing authenticated archive policy")?;
                 let check_policy = || {
                     let (_, current_policy) =
-                        policy::authorize_with_policy(&cfg.policy, scope, uid, &digest, input)?;
+                        policy::authorize_with_policy(&cfg.policy, scope, uid, digest, input)?;
                     ensure!(
                         current_policy == visibility_policy,
                         "archive policy changed during embedding"
@@ -894,7 +1056,7 @@ fn dispatch_peer(
             let policy_bytes = policy_bytes.context("missing authenticated owner policy")?;
             owner::execute(db, scope, &allowed, op, input, |request| {
                 let (_, current_policy) =
-                    policy::authorize_with_policy(&cfg.policy, scope, uid, &digest, input)?;
+                    policy::authorize_with_policy(&cfg.policy, scope, uid, digest, input)?;
                 ensure!(
                     current_policy == policy_bytes,
                     "archive policy changed during approval"
@@ -941,13 +1103,13 @@ fn dispatch_peer(
             semantic::purge(db, scope)?;
             Ok(json!({"cleared":true}))
         }
-        "browse" if input["args"]["mode"] == "semantic" => {
+        "browse" if semantic_browse => {
             let args = &input["args"];
             let query = local_index::semantic_query(args)?;
             let provider = cfg.embedding.as_ref().context("semantic search disabled")?;
             let vector = local_encoder::query(provider, query)?;
             let (_, current) =
-                policy::authorize_with_policy(&cfg.policy, scope, uid, &digest, input)?;
+                policy::authorize_with_policy(&cfg.policy, scope, uid, digest, input)?;
             ensure!(
                 Some(current.as_slice()) == policy_bytes,
                 "archive policy changed during search"
@@ -961,16 +1123,22 @@ fn dispatch_peer(
                 args,
             )
         }
-        "browse" => browse::browse(&allowed, &input["args"]),
+        "browse" => browse_archive(db, scope, &input["args"], policy_bytes),
         "read" => {
             let args = &input["args"];
-            let events = allowed;
+            let session = args["session"].as_str();
+            let as_of = args["as_of"].as_i64().unwrap_or(i64::MAX);
+            let events = match session {
+                Some(session) => archive::read_session(db, scope, session, as_of)?,
+                None => archive::read(db, scope)?,
+            };
+            let events = visible(scope, db, events, policy_bytes, session.is_some())?;
             let body = recall::render(
                 &events,
                 field(input, "tool")?,
                 args["query"].as_str().unwrap_or_default(),
-                args["session"].as_str(),
-                args["as_of"].as_i64().unwrap_or(i64::MAX),
+                session,
+                as_of,
                 usize::try_from(args["offset"].as_u64().unwrap_or(0))?,
                 usize::try_from(args["limit"].as_u64().unwrap_or(10))?,
             )?;
@@ -981,7 +1149,7 @@ fn dispatch_peer(
             if local_encoder::local(provider) {
                 let vector = local_encoder::query(provider, field(input, "query")?)?;
                 let (_, current) =
-                    policy::authorize_with_policy(&cfg.policy, scope, uid, &digest, input)?;
+                    policy::authorize_with_policy(&cfg.policy, scope, uid, digest, input)?;
                 ensure!(
                     Some(current.as_slice()) == policy_bytes,
                     "archive policy changed during search"
@@ -1084,26 +1252,100 @@ fn ingest(
     Ok(json!({"inserted":inserted}))
 }
 
-/// Filter previously captured rows using the same snapshot that authorized the request.
+/// Scan authorized rows and assemble one Hub response within a single database snapshot.
+fn browse_archive(
+    db: &Connection,
+    scope: &Scope,
+    args: &Value,
+    policy_bytes: Option<&[u8]>,
+) -> Result<Value> {
+    use archive_scan::{PageLimits, SessionWindow};
+
+    let tx = db.unchecked_transaction()?;
+    let scan = |mut visibility: Option<revocation::Visibility<'_>>| {
+        let mut proofs = tx.prepare_cached(
+            "SELECT proof FROM consolidation_evidence WHERE workspace=?1 AND principal=?2 AND id=?3",
+        )?;
+        let limits = PageLimits {
+            events: 256,
+            bytes: archive::READ_BYTE_LIMIT,
+        };
+        browse::browse(args, |session, direction, visit| {
+            let window = session.map(|session| SessionWindow {
+                session,
+                as_of: i64::MAX,
+            });
+            archive_scan::visit_until(&tx, scope, direction, limits, window, |event, _| {
+                if let Some(visibility) = &mut visibility {
+                    let proof: Option<String> = if visibility.needs_proof(&event) {
+                        proofs
+                            .query_row(params![scope.workspace, scope.principal, event.id], |r| {
+                                r.get(0)
+                            })
+                            .optional()?
+                    } else {
+                        None
+                    };
+                    if !visibility.allows(scope, &event, proof.as_deref()) {
+                        return Ok(true);
+                    }
+                }
+                visit(event)
+            })
+        })
+    };
+    let reply = match policy_bytes {
+        Some(bytes) => {
+            revocation::with_visibility(bytes, scope, |visibility| scan(Some(visibility)))?
+        }
+        #[cfg(test)]
+        None => scan(None)?,
+        #[cfg(not(test))]
+        None => bail!("missing authenticated archive policy"),
+    };
+    tx.commit()?;
+    Ok(reply)
+}
+
+/// Apply the request's policy snapshot and load only relevant proofs for session reads.
 fn visible(
     scope: &Scope,
     db: &Connection,
     events: Vec<Event>,
     policy_bytes: Option<&[u8]>,
+    selected_proofs_only: bool,
 ) -> Result<Vec<Event>> {
     #[cfg(test)]
     if policy_bytes.is_none() {
         return Ok(events);
     }
     let bytes = policy_bytes.context("missing authenticated archive policy")?;
-    let mut query = db.prepare(
-        "SELECT id,proof FROM consolidation_evidence WHERE workspace=?1 AND principal=?2",
-    )?;
-    let proofs = query
-        .query_map(params![scope.workspace, scope.principal], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?
-        .collect::<rusqlite::Result<std::collections::HashMap<String, String>>>()?;
+    let proofs = if selected_proofs_only {
+        let mut query = db.prepare_cached(
+            "SELECT proof FROM consolidation_evidence WHERE workspace=?1 AND principal=?2 AND id=?3",
+        )?;
+        let mut proofs = std::collections::HashMap::new();
+        for event in &events {
+            if let Some(proof) = query
+                .query_row(params![scope.workspace, scope.principal, event.id], |r| {
+                    r.get(0)
+                })
+                .optional()?
+            {
+                proofs.insert(event.id.clone(), proof);
+            }
+        }
+        proofs
+    } else {
+        let mut query = db.prepare(
+            "SELECT id,proof FROM consolidation_evidence WHERE workspace=?1 AND principal=?2",
+        )?;
+        query
+            .query_map(params![scope.workspace, scope.principal], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<rusqlite::Result<std::collections::HashMap<String, String>>>()?
+    };
     if proofs.is_empty() {
         revocation::filter(bytes, scope, events)
     } else {
@@ -1259,6 +1501,7 @@ mod scheduler_tests {
             }],
             forget_ledger: None,
             notes_writer: None,
+            cold: None,
             embedding: None,
         };
         let mut db = Connection::open_in_memory()?;
@@ -1340,6 +1583,7 @@ mod scheduler_tests {
             }],
             forget_ledger: None,
             notes_writer: None,
+            cold: None,
             embedding: None,
         };
         let mut db = Connection::open_in_memory()?;
@@ -1428,6 +1672,98 @@ mod scheduler_tests {
         );
         let settled = handle(&cfg, &mut db, uid, &promote)?;
         assert!(settled["applications"][0].get("recorded").is_some());
+        Ok(())
+    }
+}
+
+/// Resolve a Codex thread from the host's per-call metadata. A child never inherits
+/// the parent's session. The session selector is not a substitute for an archive grant.
+fn native_thread(meta: Option<&Value>) -> Result<String> {
+    let raw = meta.context("missing turn metadata")?;
+    let parsed;
+    let turn = if let Some(text) = raw.as_str() {
+        ensure!(text.len() <= 65536, "oversized metadata");
+        parsed = serde_json::from_str::<Value>(text)?;
+        &parsed
+    } else {
+        raw
+    };
+    let id = super::hook_dispatch::session_id(&turn["thread_id"]).context("missing thread")?;
+    ensure!(
+        turn["parent_thread_id"].as_str() != Some(id),
+        "ambiguous parent"
+    );
+    Ok(id.to_owned())
+}
+
+/// Use the same private per-session configuration as native capture. The default
+/// MCP never takes client paths or selects credentials from model arguments.
+pub(crate) fn conversation_handler(
+    explicit: Option<&Path>,
+    cwd: &Path,
+    workspace: Option<&str>,
+) -> Result<Option<agent_memory_mcp::ConversationHandler>> {
+    let workspace = workspace.map(str::to_owned);
+    let cwd = cwd.to_owned();
+    let explicit = explicit.map(Path::to_owned);
+    if let Some(path) = explicit.as_deref() {
+        let c: Client = settings(path)?;
+        ensure!(
+            workspace.as_ref().is_none_or(|name| name == &c.workspace),
+            "archive workspace mismatch"
+        );
+    } else if std::env::var_os("AGENT_MEMORY_HERMETIC").is_some() {
+        return Ok(None);
+    }
+    Ok(Some(std::sync::Arc::new(move |tool, mut args, meta| {
+        let c: Client = if let Some(path) = explicit.as_deref() {
+            settings(path)?
+        } else {
+            let id = native_thread(meta.as_ref())?;
+            ensure!(
+                args.get("session").is_none_or(|s| s == &id),
+                "session mismatch"
+            );
+            args["session"] = json!(id);
+            let uid = rustix::process::geteuid().as_raw();
+            let path = PathBuf::from(format!(
+                "/etc/agent-memory-conversations/clients/{uid}/{id}.toml"
+            ));
+            let c: Client = settings(&path)?;
+            let root = c.root.as_deref().context("missing project root")?;
+            ensure!(
+                root.is_absolute() && cwd.starts_with(root.canonicalize()?),
+                "archive root mismatch"
+            );
+            ensure!(c.codex.is_some(), "wrong host");
+            c
+        };
+        ensure!(
+            workspace.as_ref().is_none_or(|name| name == &c.workspace),
+            "archive workspace mismatch"
+        );
+        let text = c.send(json!({"op":"read","tool":tool,"args":args}))?;
+        Ok(text
+            .as_str()
+            .context("missing conversation text")?
+            .to_owned())
+    })))
+}
+
+#[cfg(test)]
+mod native_thread_tests {
+    use super::*;
+    #[test]
+    fn resolves_only_the_calling_thread() -> Result<()> {
+        let meta = json!({"thread_id":"child","parent_thread_id":"root"});
+        assert_eq!(native_thread(Some(&meta))?, "child");
+        assert_eq!(native_thread(Some(&json!(meta.to_string())))?, "child");
+        assert!(native_thread(Some(&json!({"parent_thread_id":"root"}))).is_err());
+        assert!(native_thread(Some(&json!({"thread_id":"../x"}))).is_err());
+        assert!(
+            native_thread(Some(&json!({"thread_id":"root","parent_thread_id":"root"}))).is_err()
+        );
+        assert!(native_thread(None).is_err());
         Ok(())
     }
 }

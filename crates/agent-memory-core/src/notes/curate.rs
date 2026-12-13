@@ -51,6 +51,9 @@ pub fn merge(
         .into());
     }
     let before = live(tx, survivor, "merge")?;
+    if before.category == super::experiment::CATEGORY {
+        return Err(NoteError::forbidden("each experiment keeps its own run and evidence").into());
+    }
     if before.category == super::document::CATEGORY {
         return Err(NoteError::forbidden(
             "documents are not merged; supersede one with memory_note_supersede",
@@ -125,7 +128,11 @@ pub fn merge(
         after.external_id = merged.iter().find_map(|snap| snap.external_id.clone());
     }
     super::stale::after_edit(&before, &mut after, ctx.limits, ctx.now);
-    after.revision += 1;
+    after.revision = write::next_revision(tx, &before)?;
+    let dependency_sources: Vec<_> = std::iter::once(&before)
+        .chain(&merged)
+        .map(super::dependencies::NoteVersion::from)
+        .collect();
     after.updated_at = ctx.now;
     check_quota(tx, ctx, author, false, &mut Vec::new())?;
     let batch = batch_for(tx, ctx, author)?;
@@ -156,6 +163,7 @@ pub fn merge(
     }
     store(tx, &after)?;
     revision(tx, &after, &author.kind)?;
+    super::dependencies::inherit(tx, &after, &dependency_sources)?;
     journal(
         tx,
         (&batch, ctx.now),

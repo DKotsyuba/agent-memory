@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "agent-mcp-delivery"
 version = "0.1.0"
 source = "git+https://github.com/DKotsyuba/agent-mcp-libs?rev=1da2084b9e8373e75789ce4d535f0188d0f8112c#1da2084b9e8373e75789ce4d535f0188d0f8112c"
@@ -26,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "agent-mcp-presentation",
  "agent-memory-core",
@@ -51,7 +57,9 @@ dependencies = [
  "clap",
  "fs2",
  "minijinja",
+ "miniz_oxide",
  "rayon",
+ "ring",
  "rusqlite",
  "rustix",
  "serde",
@@ -65,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-core"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "anyhow",
  "globset",
@@ -82,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-embed-openai"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -94,7 +102,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-css"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -108,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-go"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -118,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-html"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -131,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-python"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -144,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-rust"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -157,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-typescript"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -171,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-mcp"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "agent-mcp-presentation",
  "agent-memory-core",
@@ -185,7 +193,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-config"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -194,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-http"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -205,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-mcp"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -214,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-rpc"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -225,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-sql"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -233,18 +241,19 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-source-git"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "agent-memory-core",
  "anyhow",
  "rayon",
  "rusqlite",
+ "sha2 0.10.9",
  "tempfile",
 ]
 
 [[package]]
 name = "agent-memory-source-pool"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -256,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-source-run"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -1206,6 +1215,15 @@ checksum = "86886cf6dbf4e614b19c9a1eec9775f021869d7eadde0fc73921a81b90c9b4c9"
 dependencies = [
  "memo-map",
  "serde",
+]
+
+[[package]]
+name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
 ]
 
 [[package]]
@@ -2537,7 +2555,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.8.33"
+version = "0.8.50"
 dependencies = [
  "agent-mcp-delivery",
  "agent-memory-core",

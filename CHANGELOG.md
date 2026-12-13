@@ -1,5 +1,95 @@
 # Changelog
 
+## 0.8.50
+
+- Inspect local Markdown inventory and estimate classification jobs with `migrate --check` without submitting content or replacing an existing plan.
+- Distinguish repeated subsection headings in separate documents while retaining review for overlapping text and conflicting knowledge.
+
+## 0.8.49
+
+- Keep conversation archive access fenced until SQLite finishes checkpointing a committed deletion.
+- Scope explicit conversation reads to the requested session and source time before applying archive snapshot limits. Stream bounded pages for ordinary conversation browsing.
+- Verify Markdown search coverage from exact bytes returned by the existing Git batch reader.
+- Reuse ordinary note usage queries to estimate migration write budgets, and use Quota's model validity boundary for nightly consolidation.
+- Offer notes-only listing and review counts, with optional note detail in each list row.
+
+## 0.8.48
+
+- Scan workspaces at their full Markdown volume with bounded Run requests, durable per-wave recovery, paged review, and section and job progress estimates.
+- Index duplicate candidates and parse dense Markdown outlines efficiently.
+- Use exact, transaction-scoped note count budgets for approved migrations, with ordinary live-note capacity warnings and durable per-entry receipts.
+
+## 0.8.47
+
+- Classify Markdown with batch-local identifiers and accept structured results from the original verified Run execution.
+- Preserve classifier admissions across service shutdown and resume incomplete scans without duplicate starts. Retry the same approved import after interrupted or partial completion.
+- Let the resident owner reconcile a legacy interrupted scan after checking Run without admitting any new classifier jobs.
+- Keep oversized sections visible for review and suppress only exact, fully covered Markdown versions in search. Preserve Git cleanup protections.
+
+## 0.8.46
+
+- Recover Claude records from deleted project-local worktrees and scratch paths under verified project streams, retaining row, parent, path and ownership checks.
+
+## 0.8.45
+
+- Support up to 2,048 Markdown sections per plan, retain plans after note quota refusals and report bounded migration diagnostics.
+
+## 0.8.44
+
+- Offer administrator-requested Markdown scans by default after registration. Both Hub and `agent-memory migrate` use the resident plan and respect explicit disables, provider restrictions and note permissions.
+
+## 0.8.43
+
+- Preview Markdown imports with opt-in Run classification, pinned duplicate checks, transactional application, reversible search suppression and a separate guarded Git cleanup command.
+- Include bounded Markdown overlap hints in successful nightly consolidation reports.
+
+## 0.8.42
+
+- Combine duplicate checks for code and documents in one resumable job and preserve independent results from earlier checks.
+
+## 0.8.41
+
+- Add opt-in nightly L4 and L5 encrypted replicas, annual placement reports, session key revocation, queued physical removal and verified offline event recovery.
+
+## 0.8.40
+
+- Resolve configured sibling worktree roots before checking assignment without relaxing execution path validation.
+- Run authorized archive maintenance in the local window independently of model jobs.
+
+## 0.8.39
+
+- Separate checkpoint assignment from shared resident and worker credentials.
+  Shared deployments must name a distinct allowed checkpoint owner.
+
+## 0.8.38
+
+- Add bounded local experiment disagreement discovery to lists and scheduled reports.
+- Resolve checkpoint execution "self" through the verified Run peer.
+- Add a guarded offline archive pilot, an explicit schema upgrade and local tier maintenance.
+- Verify event integrity before reading, reclassifying or forgetting compressed evidence.
+
+## 0.8.37
+
+- Track revision-specific research dependencies, surface recheck warnings and compare structured experiments.
+- Add atomic note batches, ordered multi-reference reads, focused briefs and task checkpoints.
+- Upgrade notes to schema 5 with a pre-upgrade backup. Older binaries require restoring the matching backup.
+
+- Add an operator-only archive storage and event age report without changing event placement.
+
+## 0.8.36
+
+- Offer scoped conversation reads alongside the default MCP tools, preserving the separate replay and vacuum profiles.
+
+## 0.8.35
+
+- Reuse bounded file analysis across revisions and stage only history edges needed before publication.
+
+## 0.8.34
+
+- Recognize linked worktrees under configured discovery roots.
+- Prefer scoped evidence in search, packs and traces while retaining related results.
+- Batch graph publication and bound declaration lookups during incremental builds.
+
 ## 0.8.33
 
 - Include recent messages alongside older evidence when a backlog exceeds the daily budget.

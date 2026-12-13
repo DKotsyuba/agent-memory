@@ -23,8 +23,8 @@ const ROLLBACK_JOURNAL: &str = "forget.sqlite-journal";
 const APPLICATION_ID: i64 = 0x414d464c; // AMFL
 const SCHEMA_VERSION: i64 = 1;
 
-/// One archive's independently durable deletion intents. It contains only the
-/// scope, a random ledger identity, and validated session identifiers.
+/// One archive's independently durable deletion intents. Cold storage also
+/// keeps its catalog and revocable per-session keys in this database.
 pub(super) struct Ledger {
     db: Connection,
     directory: PathBuf,
@@ -125,8 +125,8 @@ impl Ledger {
         })
     }
 
-    /// Replay outstanding intents before serving the archive. Existing archive
-    /// tombstones are imported first to preserve deletions made before upgrade.
+    /// Replay outstanding intents against a legacy or migrated archive before
+    /// serving it. Import archive tombstones to preserve earlier deletions.
     /// An error can follow some completed purges. Keep the archive unavailable
     /// until a full retry succeeds. The caller must verify archive scope first.
     pub(super) fn reconcile(&mut self, archive: &mut Connection) -> Result<()> {
@@ -165,6 +165,7 @@ impl Ledger {
             tx.commit()?;
         }
 
+        storage::verify_sessions(archive, &self.scope)?;
         let mut query = self.db.prepare("SELECT session FROM forget_intents")?;
         let mut intents = query.query([])?;
         while let Some(row) = intents.next()? {
@@ -172,7 +173,7 @@ impl Ledger {
             validate_session(&self.redactor, &session)?;
             // storage::forget commits the archive tombstone and derivative
             // deletion in one transaction. Its committed tombstone is a receipt.
-            if !storage::forgotten(archive, &self.scope, &session)? {
+            if !storage::forgotten(archive, &self.scope, &session)? || (storage::has_tiers(archive)? && archive.query_row("SELECT EXISTS(SELECT 1 FROM consolidation_events WHERE workspace=? AND principal=? AND session=?)",rusqlite::params![self.scope.workspace,self.scope.principal,session],|r|r.get::<_,bool>(0))?) {
                 storage::forget(archive, &self.scope, &session)?;
             }
         }
@@ -193,6 +194,19 @@ impl Ledger {
         record(&tx, session)?;
         tx.commit()?;
         storage::forget(archive, &self.scope, session)
+    }
+
+    /// Only lend the independent store to the archive bound to this live ledger.
+    pub(super) fn cold_db(
+        &mut self,
+        archive: &Connection,
+        scope: &Scope,
+    ) -> Result<&mut Connection> {
+        ensure!(scope == &self.scope, "cold storage scope mismatch");
+        self.check_ledger_file()?;
+        self.check_archive_location(archive)?;
+        self.check_archive_identity(archive)?;
+        Ok(&mut self.db)
     }
 
     fn check_ledger_file(&self) -> Result<()> {
@@ -298,6 +312,7 @@ fn connect(path: &Path) -> Result<Connection> {
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
+    db.pragma_update(None, "secure_delete", "ON")?;
     db.busy_timeout(Duration::from_secs(5))?;
     db.pragma_update(None, "trusted_schema", "OFF")?;
     let mode: String = db.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
@@ -315,7 +330,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::consolidation::{Event, archive, cycle, review, semantic};
+    use crate::consolidation::{Event, archive, archive_tiers, cycle, review, semantic};
+
+    const CANARY: &str = "Synthetic body canary";
 
     fn scope(principal: &str) -> Scope {
         Scope {
@@ -332,7 +349,7 @@ mod tests {
             actor: "owner".into(),
             kind: "message".into(),
             at: 1,
-            text: "Synthetic body canary".into(),
+            text: CANARY.into(),
         }
     }
 
@@ -345,6 +362,16 @@ mod tests {
 
     #[test]
     fn replays_newer_forget_over_a_backup_with_derivatives() -> Result<()> {
+        replay_newer_forget_over_a_backup(false)
+    }
+
+    #[test]
+    fn replays_newer_forget_over_a_tiered_backup_with_derivatives() -> Result<()> {
+        replay_newer_forget_over_a_backup(true)
+    }
+
+    /// Restore a backup predating the forget and replay the private ledger.
+    fn replay_newer_forget_over_a_backup(tiered: bool) -> Result<()> {
         let root = tempfile::tempdir()?;
         let archive_dir = directory(root.path(), "archive")?;
         let ledger_dir = directory(root.path(), "ledger")?;
@@ -356,7 +383,10 @@ mod tests {
         let mut db = storage::open(&archive_dir)?;
         ledger.reconcile(&mut db)?;
 
-        let removed = event("event-drop", "same-session-id");
+        let mut removed = event("event-drop", "same-session-id");
+        if tiered {
+            removed.text = removed.text.repeat(80);
+        }
         let survivor = event("event-keep", "independent-session");
         let events = [removed.clone(), survivor.clone()];
         archive::ingest(&mut db, &owner, "stream", 0, 1, &events)?;
@@ -381,11 +411,16 @@ mod tests {
             &json!([{
                 "kind": "fact",
                 "target": "Synthetic finding",
-                "evidence": [{"id": removed.id, "quote": removed.text}]
+                "evidence": [{"id": removed.id, "quote": CANARY}]
             }]),
         )?;
         review::decide(&mut db, &owner, cycle_id, "accept", "fixture")?;
         assert_ne!(review::list(&db, &owner)?, json!([]));
+        if tiered {
+            archive_tiers::register(&db)?;
+            archive_tiers::migrate(&mut db, 2)?;
+            archive::compress_fixture_event(&db, &owner, &removed)?;
+        }
         let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
         assert_eq!(busy, 0);
         drop(db);
@@ -398,8 +433,8 @@ mod tests {
         let ledger_bytes = fs::read(ledger_dir.join(DATABASE))?;
         assert!(
             !ledger_bytes
-                .windows(removed.text.len())
-                .any(|window| window == removed.text.as_bytes())
+                .windows(CANARY.len())
+                .any(|window| window == CANARY.as_bytes())
         );
         fs::copy(&backup, &archive_file)?;
 
@@ -420,6 +455,12 @@ mod tests {
             [survivor.id]
         );
         assert_eq!(review::list(&db, &owner)?, json!([]));
+        if tiered {
+            let fresh = event("event-new", "fresh-session");
+            let fresh = std::slice::from_ref(&fresh);
+            assert_eq!(archive::ingest(&mut db, &owner, "fresh", 0, 1, fresh)?, 1);
+            assert_eq!(archive::read(&db, &owner)?[1..], *fresh);
+        }
         Ok(())
     }
 

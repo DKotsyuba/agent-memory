@@ -220,7 +220,7 @@ impl Stored {
 
 /// Derive a path-safe scope from trusted selection and the workspace state directory's
 /// identity. Updating the workspace config or replacing its SQLite index keeps the scope.
-fn scope(workspace: &Workspace) -> Result<String> {
+pub(crate) fn scope(workspace: &Workspace) -> Result<String> {
     let path = workspace
         .db
         .parent()

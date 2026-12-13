@@ -41,7 +41,7 @@ pub(crate) fn on_context(host: &str, payload: &Value) -> Option<String> {
 }
 
 /// Capture turn completion, explicit child and compaction hints within the lifecycle command's deadline.
-pub(crate) fn lifecycle(host: &str) {
+pub(crate) fn lifecycle(host: &str, select: crate::brief::Select) {
     if hermetic() || io::stdin().is_terminal() {
         return;
     }
@@ -54,7 +54,17 @@ pub(crate) fn lifecycle(host: &str) {
                 Some("Stop" | "SubagentStart" | "SubagentStop" | "PreCompact" | "PostCompact")
             )
         {
-            let _ = capture(&host, payload);
+            let checkpoint_cwd = (payload["hook_event_name"] == "PreCompact"
+                && target_session(&host, &payload).is_some())
+            .then(|| payload["cwd"].as_str().map(PathBuf::from))
+            .flatten()
+            .filter(|path| path.is_absolute());
+            std::thread::scope(|scope| {
+                if let Some(cwd) = checkpoint_cwd {
+                    scope.spawn(move || crate::checkpoint::hook::precompact(&select, &cwd));
+                }
+                let _ = capture(&host, payload);
+            });
         }
         let _ = send.send(());
     });
@@ -136,7 +146,7 @@ fn target_session<'a>(host: &str, payload: &'a Value) -> Option<&'a str> {
     Some(parent)
 }
 
-fn session_id(value: &Value) -> Option<&str> {
+pub(super) fn session_id(value: &Value) -> Option<&str> {
     value.as_str().filter(|id| {
         !id.is_empty()
             && id.len() <= 128

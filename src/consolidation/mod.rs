@@ -3,11 +3,19 @@
 
 pub(crate) mod application;
 mod archive;
+mod archive_codec;
+mod archive_plan;
+mod archive_scan;
+mod archive_stats;
+mod archive_tiers;
 mod authority;
 mod briefing;
 mod browse;
 mod budget;
 mod client;
+mod cold;
+mod cold_cipher;
+mod cold_replica;
 mod collector;
 mod correspondence;
 mod cycle;

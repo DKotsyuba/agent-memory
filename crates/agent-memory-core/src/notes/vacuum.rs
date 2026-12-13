@@ -511,6 +511,12 @@ fn forgettable(conn: &Connection, id: i64, days: u32, now: i64) -> Result<()> {
     let Some(snap) = super::write::snapshot(conn, id)? else {
         return Err(NoteError::not_found(id).into());
     };
+    if snap.category == super::experiment::CATEGORY {
+        return Err(NoteError::forbidden(
+            "the vacuum cannot forget independent experiment evidence",
+        )
+        .into());
+    }
     let old = snap.updated_at < now - i64::from(days) * DAY;
     let normalized = |text: &str| super::normalized(text);
     let duplicate = conn
@@ -826,13 +832,12 @@ fn latest_closed_vacuum(conn: &Connection) -> Result<Option<(String, i64, i64)>>
         .optional()?)
 }
 
-/// Build the review digest and decide whether a notice is due: never for an empty queue or
-/// an unchanged digest; once for each vacuum batch that queued notes after the last notice
-/// and review; otherwise not within 12 h of a review call, and at most one per 24 h unless
-/// the queue grew by 10.
-pub fn review_digest(conn: &Connection, workspace: &str, now: i64) -> Result<ReviewDigest> {
-    close_expired(conn, now)?;
-    let queue: Vec<(i64, String, String, Option<String>, i64)> = conn
+/// ID, category, title, reason and update time of one queued note.
+type QueuedNote = (i64, String, String, Option<String>, i64);
+
+/// Unverified entries of the workspace store, oldest first.
+fn review_queue(conn: &Connection) -> Result<Vec<QueuedNote>> {
+    Ok(conn
         .prepare(
             "SELECT id,category,title,unverified_reason,updated_at FROM notes
              WHERE state='unverified' ORDER BY updated_at,id",
@@ -840,22 +845,71 @@ pub fn review_digest(conn: &Connection, workspace: &str, now: i64) -> Result<Rev
         .query_map([], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })?
-        .collect::<rusqlite::Result<_>>()?;
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// An entry projected into the oldest-first review sample.
+fn sample_item((id, category, title, reason, _): &QueuedNote) -> Sample {
+    Sample {
+        id: format!("note-{id}"),
+        category: category.clone(),
+        title: title.clone(),
+        reason: reason.clone(),
+    }
+}
+
+/// A pure read of the non-document queue for Hub. The maintenance notification and its
+/// acknowledgements concern the full queue and are reported only when their scope matches.
+pub fn notes_review_digest(
+    conn: &Connection,
+    workspace: &str,
+    now: i64,
+) -> Result<serde_json::Value> {
+    let consistent = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    let conn = consistent.as_deref().unwrap_or(conn);
+    let queue = review_queue(conn)?;
+    let document = |row: &QueuedNote| row.1 == super::document::CATEGORY;
+    if queue.iter().any(document) {
+        let mut notes = queue.iter().filter(|row| !document(row));
+        let sample: Vec<_> = notes.by_ref().take(3).collect();
+        return Ok(serde_json::json!({
+            "notes_only": true, "unverified": sample.len() + notes.count(),
+            "oldest_at": sample.first().map(|row| iso(row.4)),
+            "sample": sample.into_iter().map(sample_item).collect::<Vec<_>>(),
+            "batch": latest_closed_vacuum(conn)?.map(|(id, _, _)| id),
+            "notify": false, "why": null,
+        }));
+    }
+    let mut result = serde_json::to_value(review_digest_for_queue(conn, workspace, now, &queue)?)?;
+    result["notes_only"] = true.into();
+    Ok(result)
+}
+
+/// Build the review digest and decide whether a notice is due: never for an empty queue or
+/// an unchanged digest; once for each vacuum batch that queued notes after the last notice
+/// and review; otherwise not within 12 h of a review call, and at most one per 24 h unless
+/// the queue grew by 10. Close expired batches as part of the maintenance operation.
+pub fn review_digest(conn: &Connection, workspace: &str, now: i64) -> Result<ReviewDigest> {
+    close_expired(conn, now)?;
+    review_digest_for_queue(conn, workspace, now, &review_queue(conn)?)
+}
+
+/// Calculate the existing maintenance notice for the full selected review queue.
+fn review_digest_for_queue(
+    conn: &Connection,
+    workspace: &str,
+    now: i64,
+    queue: &[QueuedNote],
+) -> Result<ReviewDigest> {
     let unverified = i64::try_from(queue.len())?;
     let mut ids: Vec<i64> = queue.iter().map(|row| row.0).collect();
     ids.sort_unstable();
     let joined = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
     let digest = format!("sha256:{:x}", Sha256::digest(joined.as_bytes()));
-    let sample: Vec<Sample> = queue
-        .iter()
-        .take(3)
-        .map(|(id, category, title, reason, _)| Sample {
-            id: format!("note-{id}"),
-            category: category.clone(),
-            title: title.clone(),
-            reason: reason.clone(),
-        })
-        .collect();
+    let sample: Vec<Sample> = queue.iter().take(3).map(sample_item).collect();
     let oldest = queue.first().map(|row| row.4);
     let vacuum = latest_closed_vacuum(conn)?;
     let last: Option<(i64, String, i64, Option<String>)> = conn

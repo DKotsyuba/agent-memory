@@ -18,13 +18,16 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     config::Workspace,
+    migration::coverage::Coverage,
     progress::{self, Phase},
 };
 use agent_memory_core::{
     archive::{self, RecordSource, RecordState},
     embedding::{Embedder, Fingerprint, Provider},
     graph,
+    notes::{self, project},
     redact::Redactor,
+    reference::FileRef,
     refresh,
     source::{SourceBatch, SourcePlugin},
     store, work,
@@ -270,6 +273,15 @@ pub(crate) fn build(
     };
     let mut store = store::writable(&workspace.db)?;
     let excluded = workspace.excluded_runs()?;
+    let notes_path = notes::path_for(&workspace.db);
+    let note_store = notes::open_readable(&notes_path);
+    let mut coverage_complete = note_store.is_ok();
+    let note_store = note_store.unwrap_or_else(|error| {
+        eprintln!("workspace {} notes unavailable: {error:#}", workspace.name);
+        None
+    });
+    let mut coverage = read_coverage(workspace, note_store.as_ref(), notes_limits.enabled);
+    let coverage_stamp = coverage.stamp()?;
     // The provider probe is a network round trip; it runs while the sources are stamped.
     let (stamp, probe, probe_seconds) = std::thread::scope(|scope| {
         let probing = client.map(|client| {
@@ -278,7 +290,14 @@ pub(crate) fn build(
                 (Fingerprint::sample(client), started.elapsed().as_secs_f64())
             })
         });
-        let stamp = stamp(workspace, provider, client.is_some(), plugins, &excluded);
+        let stamp = stamp(
+            workspace,
+            provider,
+            client.is_some(),
+            plugins,
+            &excluded,
+            coverage_stamp.as_deref(),
+        );
         let probe = probing.map(|job| {
             job.join()
                 .unwrap_or_else(|_| (Err(anyhow::anyhow!("embedding probe panicked")), 0.0))
@@ -331,6 +350,10 @@ pub(crate) fn build(
         !(preserve_vectors && client.is_some() && prior.is_some() && sampled.is_none()),
         "embedding probe failed; previous hybrid index retained"
     );
+    // Publication revisits index pages across the candidate diff passes. Give this
+    // short-lived writer room to retain them and spill fewer pages under load.
+    store.pragma_update(Some("main"), "cache_size", -32_768)?;
+    store.pragma_update(Some("temp"), "cache_size", -16_384)?;
     let previous: bool = store.query_row(
         "SELECT EXISTS(SELECT 1 FROM chunks WHERE input_digest IS NOT NULL)",
         [],
@@ -345,6 +368,21 @@ pub(crate) fn build(
     ]);
     let phase = Instant::now();
     let mut snapshot = SourceBatch::default();
+    // Load the projections used by this build before verifying any suppression.
+    let mut notes_plan = note_store
+        .as_ref()
+        .map_or_else(project::Plan::default, |conn| {
+            project::plan(conn, false).unwrap_or_else(|error| {
+                eprintln!(
+                    "workspace {} note projection unavailable: {error:#}",
+                    workspace.name
+                );
+                coverage_complete = false;
+                project::Plan::default()
+            })
+        });
+    coverage.retain_projected(&notes_plan);
+    drop(note_store);
     let mut excluded = workspace.excluded_runs()?;
     archive::exclude(&tx, RecordSource::Report, &excluded)?;
     archive::exclude(&tx, RecordSource::Pool, &workspace.pool.excluded_ids)?;
@@ -355,7 +393,11 @@ pub(crate) fn build(
     let mut observed_executions = HashSet::new();
     let mut pool_health = None;
     for plugin in plugins {
-        let batch = plugin.collect_work(redactor, &known)?;
+        let batch = plugin.collect_with_source_digests(redactor, &known, &|repo, path| {
+            coverage.digest(repo, path).is_some()
+        })?;
+        coverage_complete &=
+            suppress_covered_files(&coverage, &batch, &mut snapshot.suppressed_files);
         pool_health = batch.work_pool_health.or(pool_health);
         snapshot.chunks.extend(batch.chunks);
         snapshot.files.extend(batch.files);
@@ -446,17 +488,9 @@ pub(crate) fn build(
         .extend(archive::report_chunks(&tx, &archive)?);
     // Live agent notes are projected like any other source; their marks are recorded once
     // the index commits.
-    let notes_path = agent_memory_core::notes::path_for(&workspace.db);
-    let mut notes_plan = match agent_memory_core::notes::open_readable(&notes_path)? {
-        Some(notes) => agent_memory_core::notes::project::plan(&notes, false)?,
-        None => agent_memory_core::notes::project::Plan::default(),
-    };
-    snapshot.chunks.extend(
-        notes_plan
-            .live
-            .iter()
-            .flat_map(agent_memory_core::notes::project::Projection::chunks),
-    );
+    snapshot
+        .chunks
+        .extend(notes_plan.live.iter().flat_map(project::Projection::chunks));
     let file_count = snapshot.files.len();
     let cached = Instant::now();
     refresh::stage_sources(&tx, &snapshot.files, redactor)?;
@@ -479,6 +513,10 @@ pub(crate) fn build(
         refresh::prepare_vectors(&tx, model_id)?;
     }
     let commits = std::mem::take(&mut snapshot.commits);
+    let history_change_readers: HashSet<_> = work_commits
+        .iter()
+        .map(|work| format!("{}@{}", work.repo, work.commit))
+        .collect();
     let cancelled = AtomicBool::new(false);
     let mut history_commits_read = 0;
     let (mut bindings, generated, reused, tokens, current_stamp) =
@@ -487,12 +525,14 @@ pub(crate) fn build(
             // now. A change after this point leaves the recorded stamp stale and the next
             // source check refreshes again.
             let restamp = scope.spawn(|| {
+                let coverage = current_coverage_stamp(workspace, notes_limits.enabled)?;
                 self::stamp(
                     workspace,
                     provider,
                     client.is_some(),
                     plugins,
                     &workspace.excluded_runs()?,
+                    coverage.as_deref(),
                 )
             });
             let history = scope.spawn(|| {
@@ -533,13 +573,17 @@ pub(crate) fn build(
                     progress.files_finished(stage, done);
                 }
             };
-            let index = graph::index_with_progress(
+            let index = graph::index_with_options(
                 &tx,
                 &mut snapshot,
                 crate::registry::LANGUAGES,
                 crate::registry::PROTOCOLS,
                 redactor,
-                &on_file,
+                graph::IndexOptions {
+                    progress: &on_file,
+                    cache_file_facts: true,
+                    history_change_readers: Some(&history_change_readers),
+                },
                 |chunks| {
                     timings.insert("prepare_chunks".into(), phase.elapsed().as_secs_f64());
                     if let Some(progress) = progress {
@@ -742,10 +786,18 @@ pub(crate) fn build(
             client.and_then(|client| client.estimated_usd(tokens))
         },
     };
-    if let Some(signature) = stamp.as_ref().filter(|_| stamp == current_stamp) {
+    if let Some(signature) = stamp
+        .as_ref()
+        .filter(|_| coverage_complete && stamp == current_stamp)
+    {
         store::set_meta(&tx, "refresh_stamp", signature)?;
     } else {
         store::remove_meta(&tx, "refresh_stamp")?;
+    }
+    if let Some(signature) = coverage_stamp {
+        store::set_meta(&tx, "migration_coverage_stamp", &signature)?;
+    } else {
+        store::remove_meta(&tx, "migration_coverage_stamp")?;
     }
     store::set_meta(&tx, "last_build", &serde_json::to_string(&report)?)?;
     store::mark_generation(&tx)?;
@@ -893,15 +945,89 @@ pub(crate) fn needs_refresh(
     provider: &Provider,
     embedded: bool,
     plugins: &[Box<dyn SourcePlugin + '_>],
+    notes_enabled: bool,
 ) -> Result<bool> {
+    let coverage = current_coverage_stamp(workspace, notes_enabled)?;
     let current = stamp(
         workspace,
         provider,
         embedded,
         plugins,
         &workspace.excluded_runs()?,
+        coverage.as_deref(),
     )?;
     Ok(current.is_none() || current != store::meta(conn, "refresh_stamp")?)
+}
+
+/// Detect coverage changes independently of the stamps of other workspace sources.
+pub(crate) fn coverage_needs_refresh(
+    conn: &rusqlite::Connection,
+    workspace: &Workspace,
+    notes_enabled: bool,
+) -> Result<bool> {
+    Ok(current_coverage_stamp(workspace, notes_enabled)?
+        != store::meta(conn, "migration_coverage_stamp")?)
+}
+
+fn read_coverage(
+    workspace: &Workspace,
+    conn: Option<&rusqlite::Connection>,
+    enabled: bool,
+) -> Coverage {
+    if enabled && let Some(conn) = conn {
+        return Coverage::load(conn, &workspace.name).unwrap_or_else(|error| {
+            eprintln!(
+                "workspace {} migration coverage unavailable: {error:#}",
+                workspace.name
+            );
+            Coverage::default()
+        });
+    }
+    Coverage::default()
+}
+
+fn current_coverage_stamp(workspace: &Workspace, enabled: bool) -> Result<Option<String>> {
+    if !enabled {
+        return Ok(None);
+    }
+    let conn = match notes::open_readable(&notes::path_for(&workspace.db)) {
+        Ok(conn) => conn,
+        Err(error) => {
+            eprintln!("workspace {} notes unavailable: {error:#}", workspace.name);
+            None
+        }
+    };
+    read_coverage(workspace, conn.as_ref(), enabled).stamp()
+}
+
+/// Keep failed verifications searchable and retry them on the next source check.
+fn suppress_covered_files(
+    coverage: &Coverage,
+    batch: &SourceBatch,
+    suppressed: &mut BTreeSet<String>,
+) -> bool {
+    let mut complete = true;
+    for file in &batch.files {
+        let Some(expected) = coverage.digest(&file.repo, &file.path) else {
+            continue;
+        };
+        let reference = FileRef {
+            repo: &file.repo,
+            rev: &file.rev,
+            path: &file.path,
+            lines: None,
+            part: None,
+        }
+        .to_string();
+        match batch.raw_source_digests.get(&reference) {
+            Some(actual) if actual == expected => {
+                suppressed.insert(reference);
+            }
+            None => complete = false,
+            _ => {}
+        }
+    }
+    complete
 }
 
 fn stamp(
@@ -910,6 +1036,7 @@ fn stamp(
     embedded: bool,
     plugins: &[Box<dyn SourcePlugin + '_>],
     excluded: &BTreeSet<String>,
+    coverage: Option<&str>,
 ) -> Result<Option<String>> {
     let mut digest = Sha256::new();
     digest.update(b"agent-memory search snapshot labels refresh v4");
@@ -923,6 +1050,10 @@ fn stamp(
         crate::registry::PROTOCOLS.len(),
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() / 86_400,
     ))?);
+    if let Some(coverage) = coverage {
+        digest.update(b"migration coverage");
+        digest.update(coverage.as_bytes());
+    }
     for source in plugins {
         let Some(stamp) = source.stamp()? else {
             return Ok(None);
@@ -1096,6 +1227,228 @@ fn spool_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_coverage_suppresses_only_exact_git_bytes_and_restores_files() -> Result<()> {
+        use crate::migration::{Entry, Match, Proposal, Section, Source, coverage};
+        use agent_memory_core::{classify::FileKind, notes::write, source::SnapshotFile};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const BASE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const OVERLAY: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        const BODY: &str = "# Decision\n\nUse the selected build profile.\n";
+
+        struct Documents<'a>(&'a AtomicBool);
+        impl SourcePlugin for Documents<'_> {
+            fn stamp(&self) -> Result<Option<String>> {
+                // Simulate a source change to trigger a refresh after the old
+                // covered blob becomes unavailable.
+                Ok(Some(format!(
+                    "immutable documents {}",
+                    self.0.load(Ordering::Relaxed)
+                )))
+            }
+
+            fn collect(&self, _: &Redactor) -> Result<SourceBatch> {
+                let file = |repo: &str, rev: &str, path: &str| SnapshotFile {
+                    repo: repo.into(),
+                    rev: rev.into(),
+                    path: path.into(),
+                    kind: FileKind::Doc,
+                    body: BODY.into(),
+                };
+                let files = vec![
+                    file("repo", BASE, "plan.md"),
+                    file("repo", OVERLAY, "plan.md"),
+                    file("repo", BASE, "copied.md"),
+                    file("other", BASE, "plan.md"),
+                ];
+                let raw_source_digests = files
+                    .iter()
+                    .filter(|f| {
+                        !(f.repo == "repo" && f.rev == BASE && self.0.load(Ordering::Relaxed))
+                    })
+                    .map(|f| {
+                        let reference = FileRef {
+                            repo: &f.repo,
+                            rev: &f.rev,
+                            path: &f.path,
+                            lines: None,
+                            part: None,
+                        }
+                        .to_string();
+                        let mut raw = BODY.as_bytes().to_vec();
+                        if f.rev == OVERLAY {
+                            raw.push(b'\n');
+                        }
+                        (reference, format!("{:x}", Sha256::digest(&raw)))
+                    })
+                    .collect();
+                Ok(SourceBatch {
+                    files,
+                    raw_source_digests,
+                    revisions: BTreeMap::from([
+                        ("repo".into(), vec![BASE.into(), OVERLAY.into()]),
+                        ("other".into(), vec![BASE.into()]),
+                    ]),
+                    ..SourceBatch::default()
+                })
+            }
+        }
+
+        let temp = tempfile::tempdir()?;
+        crate::config::init(
+            Some(temp.path()),
+            None,
+            crate::config::InitOptions {
+                name: Some("coverage"),
+                ..crate::config::InitOptions::default()
+            },
+        )?;
+        let workspace = crate::config::discover(Some(temp.path()), None, None)?;
+        let note_path = notes::path_for(&workspace.db);
+        let mut conn = notes::open_writable(&note_path)?;
+        let redactor = Redactor::with_key(None)?;
+        let limits = notes::Limits::default();
+        let ctx = write::Context {
+            redactor: &redactor,
+            index: None,
+            limits: &limits,
+            now: notes::now_ms(),
+            workspace: &workspace.name,
+            batch: None,
+        };
+        let author = notes::Author::cli(1000);
+        let tx = write::begin(&mut conn)?;
+        let added = write::add(
+            &tx,
+            &ctx,
+            &author,
+            &write::Draft {
+                category: "fact".into(),
+                title: "Selected build profile".into(),
+                body: BODY.into(),
+                ..write::Draft::default()
+            },
+        )?;
+        tx.commit()?;
+        let key = "a".repeat(64);
+        let source = Source {
+            repo: "repo".into(),
+            path: "plan.md".into(),
+            head: BASE.into(),
+            digest: format!("{:x}", Sha256::digest(BODY.as_bytes())),
+            protected: Vec::new(),
+            sections: vec![Section {
+                key: key.clone(),
+                heading: "Decision".into(),
+                body: BODY.into(),
+                line: 1,
+            }],
+        };
+        let entry = Entry {
+            proposal: Proposal {
+                key,
+                category: "fact".into(),
+                title: "Selected build profile".into(),
+                body: BODY.into(),
+                status: None,
+                reason: String::new(),
+                review: false,
+            },
+            matched: Match {
+                action: "added".into(),
+                note: Some(added.id),
+                revision: Some(added.revision),
+                reason: String::new(),
+            },
+        };
+        let provider = Provider {
+            base_url: "https://example.invalid".into(),
+            host: "example.invalid".into(),
+            model: "synthetic".into(),
+            dimensions: 1,
+        };
+        let missing_digest = AtomicBool::new(false);
+        let sources: Vec<Box<dyn SourcePlugin + '_>> = vec![Box::new(Documents(&missing_digest))];
+        let rebuild = || {
+            build(
+                &workspace,
+                &redactor,
+                &provider,
+                None,
+                &sources,
+                Options {
+                    preserve_vectors: false,
+                    progress: None,
+                    notes: &limits,
+                },
+            )
+        };
+        rebuild()?;
+        coverage::record(&conn, &[source], &[entry])?;
+        let index = store::readable(&workspace.db)?;
+        let stale = || needs_refresh(&index, &workspace, &provider, false, &sources, true);
+        let searchable = |repo, rev, path| -> Result<bool> {
+            Ok(index.query_row(
+                "SELECT EXISTS(SELECT 1 FROM chunks WHERE repo=? AND rev=? AND path=?)",
+                rusqlite::params![repo, rev, path],
+                |row| row.get(0),
+            )?)
+        };
+        assert!(stale()?);
+        assert!(coverage_needs_refresh(&index, &workspace, true)?);
+        rebuild()?;
+        assert!(!stale()?);
+        assert!(!searchable("repo", BASE, "plan.md")?);
+        assert!(searchable("repo", OVERLAY, "plan.md")?);
+        assert!(searchable("repo", BASE, "copied.md")?);
+        assert!(searchable("other", BASE, "plan.md")?);
+        let retained: bool = index.query_row(
+            "SELECT EXISTS(SELECT 1 FROM source_files WHERE repo='repo' AND rev=? AND path='plan.md')",
+            [BASE],
+            |row| row.get(0),
+        )?;
+        assert!(retained);
+
+        missing_digest.store(true, Ordering::Relaxed);
+        rebuild()?;
+        assert!(searchable("repo", BASE, "plan.md")?);
+        assert!(stale()?);
+        missing_digest.store(false, Ordering::Relaxed);
+        rebuild()?;
+        assert!(!searchable("repo", BASE, "plan.md")?);
+
+        drop(conn);
+        let hidden = note_path.with_extension("hidden");
+        fs::rename(&note_path, &hidden)?;
+        assert!(stale()?);
+        rebuild()?;
+        assert!(searchable("repo", BASE, "plan.md")?);
+        fs::rename(hidden, &note_path)?;
+        assert!(stale()?);
+        rebuild()?;
+        assert!(!searchable("repo", BASE, "plan.md")?);
+
+        let mut conn = notes::open_writable(&note_path)?;
+        let tx = write::begin(&mut conn)?;
+        write::update(
+            &tx,
+            &ctx,
+            &author,
+            added.id,
+            &write::Change {
+                body: Some("The revised note supersedes the original wording.".into()),
+                ..write::Change::default()
+            },
+        )?;
+        tx.commit()?;
+        assert!(stale()?);
+        assert!(coverage_needs_refresh(&index, &workspace, true)?);
+        rebuild()?;
+        assert!(searchable("repo", BASE, "plan.md")?);
+        Ok(())
+    }
 
     /// A build's snapshot moves through the phases with a monotonic percent, counts files
     /// per stage, and measures an ETA only while embedding.

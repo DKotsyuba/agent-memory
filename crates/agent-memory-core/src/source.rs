@@ -1,6 +1,9 @@
 //! Snapshot contract shared by independently registered sources.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -49,6 +52,10 @@ pub struct SourceBatch {
     pub chunks: Vec<Chunk>,
     /// Committed files available for language indexing.
     pub files: Vec<SnapshotFile>,
+    /// Canonical file references whose searchable chunks are covered by migrated notes.
+    pub suppressed_files: BTreeSet<String>,
+    /// SHA-256 of exact pre-redaction bytes for requested canonical file references.
+    pub raw_source_digests: BTreeMap<String, String>,
     /// Verified file and hunk observations from committed history.
     pub changes: Vec<Change>,
     /// Immutable commits whose source changes can be collected separately.
@@ -121,6 +128,16 @@ pub trait SourcePlugin: Sync {
 
     /// Read and redact a source's snapshot, or return an error for a required source failure.
     fn collect(&self, redactor: &Redactor) -> Result<SourceBatch>;
+
+    /// Collect a refresh with exact source SHA-256 digests for requested file paths.
+    fn collect_with_source_digests(
+        &self,
+        redactor: &Redactor,
+        known: &crate::work::SourceState,
+        _wants_digest: &(dyn Fn(&str, &str) -> bool + Sync),
+    ) -> Result<SourceBatch> {
+        self.collect_work(redactor, known)
+    }
 }
 
 /// Tracked source file at an immutable snapshot, before language indexing.

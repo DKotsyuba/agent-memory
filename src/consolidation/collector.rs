@@ -49,6 +49,7 @@ pub(crate) fn collect(
     } else {
         None
     };
+    let historical = claude.is_some() && origin != "run" && project_directory(relative, &root);
     let mut handle = open_transcript(transcript_root, relative)?;
     let initial = handle.metadata()?;
     let offset = u64::try_from(offset).context("invalid transcript checkpoint")?;
@@ -89,7 +90,8 @@ pub(crate) fn collect(
             serde_json::from_slice(&line).ok()
         };
         let approved = if let Some(stream) = &claude {
-            row.as_ref().is_some_and(|row| stream.admits(row, &root))
+            row.as_ref()
+                .is_some_and(|row| stream.admits(row, &root, historical))
         } else {
             codex.admits(row.as_ref(), &root, session, origin)?
         };
@@ -250,6 +252,57 @@ fn inside_project(cwd: &Value, root: &Path) -> bool {
     })
 }
 
+/// Require the project-specific Claude directory in addition to the verified
+/// stream, row identity and absolute workspace prefix for historical records.
+fn project_directory(relative: &Path, root: &Path) -> bool {
+    let Some(name) = root.to_str() else {
+        return false;
+    };
+    let slug: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    matches!(relative.components().next(), Some(Component::Normal(first)) if first == slug.as_str())
+}
+
+/// Only recover messages under removed project-local scratch or worktree
+/// paths. Never open content at the recorded cwd. Reject ambiguous paths,
+/// symlinked ancestors and access failures even when a later part is absent.
+fn removed_checkout(cwd: &Value, root: &Path) -> bool {
+    let Some(name) = cwd.as_str() else {
+        return false;
+    };
+    let Ok(relative) = Path::new(name).strip_prefix(root) else {
+        return false;
+    };
+    if !matches!(relative.components().next(), Some(Component::Normal(first)) if first == "worktrees" || first == "tmp")
+        || relative.components().count() < 2
+        || name.chars().any(char::is_control)
+        || name
+            .split('/')
+            .skip(1)
+            .any(|s| matches!(s, "" | "." | ".."))
+    {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    let access = OFlags::PATH;
+    #[cfg(not(target_os = "linux"))]
+    let access = OFlags::RDONLY;
+    let flags = access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let Ok(mut dir) = openat(CWD, root, flags, Mode::empty()) else {
+        return false;
+    };
+    for part in relative {
+        match openat(&dir, part, flags, Mode::empty()) {
+            Ok(next) => dir = next,
+            Err(rustix::io::Errno::NOENT) => return true,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
 /// Deserialize only routing metadata until project membership is established.
 #[derive(Deserialize)]
 struct RecordScope {
@@ -391,13 +444,13 @@ impl<'a> ClaudeStream<'a> {
     }
 
     /// Check explicit row identity and cwd before calling the native parser.
-    fn admits(&self, row: &RecordScope, root: &Path) -> bool {
+    fn admits(&self, row: &RecordScope, root: &Path, historical: bool) -> bool {
         row.session == self.session
             && match self.child {
                 Some(child) => row.sidechain == true && (row.agent.is_null() || row.agent == child),
                 None => (row.sidechain.is_null() || row.sidechain == false) && row.agent.is_null(),
             }
-            && inside_project(&row.cwd, root)
+            && (inside_project(&row.cwd, root) || (historical && removed_checkout(&row.cwd, root)))
     }
 }
 
@@ -443,6 +496,37 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn deleted_claude_checkout_requires_project_local_unambiguous_history() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let root = project.path().canonicalize()?;
+        let work = root.join("worktrees");
+        fs::create_dir(&work)?;
+        let slug = root
+            .to_string_lossy()
+            .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+        assert!(project_directory(
+            &Path::new(&slug).join("session.jsonl"),
+            &root
+        ));
+        assert!(!project_directory(Path::new("other/session.jsonl"), &root));
+        assert!(removed_checkout(&json!(work.join("gone/subdir")), &root));
+        assert!(removed_checkout(&json!(root.join("tmp/gone")), &root));
+        symlink("/", work.join("link"))?;
+        for path in [
+            "worktrees/link/missing",
+            "worktrees/gone/../../outside",
+            "worktrees/./gone",
+            "other/gone",
+            "worktrees",
+            "tmp//bad",
+        ] {
+            assert!(!removed_checkout(&json!(root.join(path)), &root), "{path}");
+        }
+        assert!(!removed_checkout(&json!("/foreign/tmp/gone"), &root));
+        Ok(())
+    }
 
     /// Use synthetic sibling project roots and a private transcript directory.
     fn paths() -> Result<(tempfile::TempDir, std::path::PathBuf, std::path::PathBuf)> {

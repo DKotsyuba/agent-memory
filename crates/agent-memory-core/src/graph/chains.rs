@@ -12,6 +12,7 @@ use std::{
 
 use super::view::{Candidate, Neighborhoods, has_contracts, isolated_contracts, neighbors, words};
 use crate::reference::{FileRef, Lines};
+use crate::scope::Scope;
 
 /// One ranked path with source-backed directional hops and an optional stopping reason.
 #[derive(Debug, Clone, Serialize)]
@@ -121,6 +122,7 @@ struct Walk {
     visited: Vec<i64>,
     files: Vec<String>,
     score: f64,
+    in_scope: bool,
     first_contract: bool,
     focus: Option<Lines>,
 }
@@ -275,7 +277,18 @@ pub fn trace_roots(conn: &Connection, refs: &[&str]) -> Result<Vec<i64>> {
 
 /// Traverse at most two directional paths with a bounded typed beam.
 pub fn trace(conn: &Connection, refs: &[&str], query: &str, depth: usize) -> Result<Vec<Chain>> {
-    trace_ranked(conn, refs, query, depth, |_| None, None)
+    trace_scoped(conn, refs, query, depth, None)
+}
+
+/// Prefer graph walks that touch the scope, regardless of where their other hops lead.
+pub fn trace_scoped(
+    conn: &Connection,
+    refs: &[&str],
+    query: &str,
+    depth: usize,
+    scope: Option<&Scope>,
+) -> Result<Vec<Chain>> {
+    trace_ranked(conn, refs, query, depth, |_| None, None, scope)
 }
 
 /// Rank lexical evidence and reuse the search session's handler similarity when available.
@@ -286,9 +299,10 @@ pub(crate) fn trace_ranked(
     depth: usize,
     cosine: impl Fn(i64) -> Option<f64>,
     graph: Option<&Neighborhoods>,
+    scope: Option<&Scope>,
 ) -> Result<Vec<Chain>> {
     let intent = Intent::new(query);
-    let mut roots = roots(conn, refs, &intent, &cosine)?;
+    let mut roots = roots(conn, refs, &intent, &cosine, scope)?;
     rank(&mut roots);
     roots.truncate(5);
     let mut frontier = roots.clone();
@@ -322,7 +336,15 @@ pub(crate) fn trace_ranked(
             let mut candidates: Vec<_> = neighbors
                 .iter()
                 .filter_map(|node| {
-                    step(current, node, &intent, level, &cosine, &mut relevance_cache)
+                    step(
+                        current,
+                        node,
+                        &intent,
+                        level,
+                        &cosine,
+                        &mut relevance_cache,
+                        scope,
+                    )
                 })
                 .collect();
             rank(&mut candidates);
@@ -394,6 +416,7 @@ fn roots(
     refs: &[&str],
     intent: &Intent,
     cosine: &impl Fn(i64) -> Option<f64>,
+    scope: Option<&Scope>,
 ) -> Result<Vec<Walk>> {
     let mut roots = Vec::new();
     let mut visited = HashSet::new();
@@ -445,6 +468,7 @@ fn roots(
             + if production { 2.25 } else { 0.0 };
         roots.push(Walk {
             id,
+            in_scope: scope.is_some_and(|scope| scope.matches(&r)),
             root: r,
             hops: Vec::new(),
             visited: vec![id],
@@ -483,6 +507,7 @@ fn roots(
                     candidates.push(Walk {
                         id,
                         files: vec![file_of(&reference)],
+                        in_scope: scope.is_some_and(|scope| scope.matches(&reference)),
                         root: reference,
                         hops: Vec::new(),
                         visited: vec![id],
@@ -548,7 +573,7 @@ fn hop_weight(kind: &str) -> Option<f64> {
     })
 }
 
-/// Keep only real neighbors and contextually justified contract transitions.
+/// Keep only real neighbors and contextually justified transitions, tracking scope along the walk.
 fn step(
     current: &Walk,
     node: &Candidate,
@@ -556,6 +581,7 @@ fn step(
     level: usize,
     cosine: &impl Fn(i64) -> Option<f64>,
     relevance_cache: &mut HashMap<i64, usize>,
+    scope: Option<&Scope>,
 ) -> Option<Walk> {
     if current.visited.contains(&node.node) || node.test || !walk_target(node) {
         return None;
@@ -668,6 +694,7 @@ fn step(
     next.visited.push(node.node);
     next.files.push(file);
     next.first_contract |= node.contract_key.is_some();
+    next.in_scope |= scope.is_some_and(|scope| scope.matches(&node.item.reference));
     next.score += weight * node.item.confidence / (1.0 + 0.50 * level as f64);
     next.hops.push(Hop {
         target: node.item.reference.clone(),
@@ -678,8 +705,11 @@ fn step(
     Some(next)
 }
 
+/// Order walks with a one-time bonus for reaching the preferred scope.
 fn rank(paths: &mut [Walk]) {
-    let score = |path: &Walk| path.score + if path.first_contract { 2.0 } else { 0.0 };
+    let score = |path: &Walk| {
+        path.score + if path.first_contract { 2.0 } else { 0.0 } + f64::from(path.in_scope)
+    };
     paths.sort_by(|a, b| {
         score(b)
             .total_cmp(&score(a))
@@ -1013,6 +1043,37 @@ mod tests {
             [id],
         )?;
         Ok((id, reference))
+    }
+
+    /// A near-tied walk through the preferred repo leads and retains its outside root and hop.
+    #[test]
+    fn scoped_trace_retains_cross_repository_hops() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let conn = store::writable(&temp.path().join("scoped.sqlite"))?;
+        let (root, root_ref) = declaration(&conn, "client", "request.rs", 1, "request")?;
+        let (other, other_ref) = declaration(&conn, "alpha", "other.rs", 1, "handler")?;
+        let (wanted, wanted_ref) = declaration(&conn, "server", "handler.rs", 1, "handler")?;
+        let (storage, storage_ref) = declaration(&conn, "storage", "data.rs", 1, "persist")?;
+        for (src, dst) in [
+            (root, other),
+            (root, wanted),
+            (wanted, storage),
+            (other, storage),
+        ] {
+            conn.execute(
+                "INSERT INTO edges(src,dst,type,confidence,evidence) VALUES(?,?,'calls',1.0,'call')",
+                params![src, dst],
+            )?;
+        }
+        let unscoped = trace(&conn, &[&root_ref], "handler persist", 2)?;
+        assert_eq!(unscoped[0].hops[0].target, other_ref);
+        let scope = Scope::compile(Some("server"), None)?;
+        let paths = trace_scoped(&conn, &[&root_ref], "handler persist", 2, Some(&scope))?;
+        assert_eq!(paths[0].root, root_ref);
+        assert_eq!(paths[0].hops[0].target, wanted_ref);
+        assert_eq!(paths[0].hops[1].target, storage_ref);
+        assert_eq!(paths[1].hops[0].target, other_ref);
+        Ok(())
     }
 
     /// Register the consumer/provider projection at one exact protocol key.

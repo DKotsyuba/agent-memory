@@ -5,10 +5,9 @@
 //! English, bounded by a byte budget, and carries a digest of what it includes so a deliverer
 //! can skip a brief it already showed.
 //!
-//! Every section has a cap and a floor, so a long list in one section cannot starve the
-//! others: a section shows at most its cap and, however tight the budget, at least its top
-//! two items. Over budget, titles are shortened first, then the review line goes, then
-//! the bottom sections shrink toward their floors.
+//! Neutral sections keep their top entries when space allows. Focused briefs put owner decisions
+//! and critical constraints before task evidence. Both shorten detail before dropping entries
+//! and count dependency warnings omitted for space.
 
 use std::fmt::Write as _;
 
@@ -17,6 +16,9 @@ use rusqlite::{Connection, params};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+
+mod focus;
+pub use focus::Focus;
 
 /// Default byte budget of the brief.
 pub const DEFAULT_BUDGET: usize = 1800;
@@ -36,13 +38,14 @@ const MORE: &str = "More: memory_note_list(category=…) / memory_search.";
 pub const STALE_HINT: &str = "Stale: live notes whose anchored code changed since they were written. Triage with memory_note_list(state=stale), then re-anchor with memory_note_update add_links, or supersede or forget them.";
 
 /// Most items each section shows by default.
-const CAPS: [(&str, usize); 6] = [
+const CAPS: [(&str, usize); 7] = [
     ("Conventions", 6),
     ("Gotchas", 3),
     ("Tasks in progress", 4),
     ("Urgent open tasks", 3),
     ("Recent decisions", 3),
     ("Facts", 3),
+    ("Task focus", 12),
 ];
 
 /// What to brief.
@@ -56,6 +59,8 @@ pub struct Options<'a> {
     pub budget: usize,
     /// Current unix time in milliseconds (injected for tests).
     pub now: i64,
+    /// Explicit focus, if one is available.
+    pub focus: Focus<'a>,
 }
 
 /// One note in a section, as returned in the JSON form.
@@ -83,6 +88,15 @@ pub struct Entry {
     /// Gotcha severity.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub severity: Option<String>,
+    /// Reason this note was selected for an explicit focus.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    /// Recorded origin and freshness of the evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
+    /// Active dependency warnings shown with the entry.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// A finished brief.
@@ -126,6 +140,10 @@ struct Item {
     priority: Option<String>,
     assignee: Option<String>,
     severity: Option<String>,
+    reason: Option<&'static str>,
+    provenance: Option<String>,
+    warnings: Vec<String>,
+    warning_count: usize,
 }
 
 impl Item {
@@ -141,6 +159,10 @@ impl Item {
             priority: None,
             assignee: None,
             severity: None,
+            reason: None,
+            provenance: None,
+            warnings: Vec::new(),
+            warning_count: 0,
         }
     }
 
@@ -148,7 +170,7 @@ impl Item {
     fn line(&self, limit: usize) -> String {
         let title = cut(&self.title, limit);
         let id = self.id;
-        match self.kind {
+        let mut line = match self.kind {
             Kind::Rule => format!("- {title} [note-{id}]"),
             Kind::Gotcha => match &self.workaround {
                 Some(fix) => format!(
@@ -164,7 +186,14 @@ impl Item {
                     None => format!("- note-{id} {title} ({status})"),
                 }
             }
+        };
+        if let (Some(reason), Some(provenance)) = (self.reason, &self.provenance) {
+            let _ = write!(line, " · {reason} · {}", cut(provenance, limit));
         }
+        for warning in &self.warnings {
+            let _ = write!(line, "\n  ! {}", cut(warning, limit.max(64)));
+        }
+        line
     }
 
     fn entry(&self, limit: usize) -> Entry {
@@ -180,6 +209,13 @@ impl Item {
             priority: self.priority.clone(),
             assignee: self.assignee.clone(),
             severity: self.severity.clone(),
+            reason: self.reason,
+            provenance: self.provenance.as_deref().map(|text| cut(text, limit)),
+            warnings: self
+                .warnings
+                .iter()
+                .map(|warning| cut(warning, limit.max(64)))
+                .collect(),
         }
     }
 }
@@ -245,17 +281,41 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
     }
     let repo = options.repo;
     let since = options.now - DECISION_DAYS * 86_400_000;
-    let mut sections = vec![
-        Section::new("Conventions", conventions(conn, repo)?),
-        Section::new("Gotchas", gotchas(conn, repo)?),
-        Section::new("Tasks in progress", tasks(conn, "e.status='in_progress'")?),
-        Section::new(
-            "Urgent open tasks",
-            tasks(conn, "e.status='open' AND e.priority IN ('p0','p1')")?,
-        ),
-        Section::new("Recent decisions", decisions(conn, since)?),
-        Section::new("Facts", facts(conn, repo)?),
-    ];
+    let selection = focus::select(conn, options)?;
+    let focused = selection.is_some();
+    let mut sections = if let Some(sections) = selection {
+        sections
+    } else {
+        vec![
+            Section::new("Conventions", conventions(conn, repo)?),
+            Section::new("Gotchas", gotchas(conn, repo)?),
+            Section::new("Tasks in progress", tasks(conn, "e.status='in_progress'")?),
+            Section::new(
+                "Urgent open tasks",
+                tasks(conn, "e.status='open' AND e.priority IN ('p0','p1')")?,
+            ),
+            Section::new("Recent decisions", decisions(conn, since)?),
+            Section::new("Facts", facts(conn, repo)?),
+        ]
+    };
+    for section in &mut sections {
+        for item in &mut section.items[..section.keep] {
+            let warnings = super::dependencies::warning_lines(conn, item.id)?;
+            item.warning_count = warnings.len();
+            item.warnings = warnings
+                .iter()
+                .take(2)
+                .map(|warning| flat(warning))
+                .collect();
+            if warnings.len() > 2 {
+                item.warnings.push(format!(
+                    "+{} warnings; see note-{}",
+                    warnings.len() - 2,
+                    item.id
+                ));
+            }
+        }
+    }
     let (unverified, stale): (i64, i64) = conn.query_row(
         "SELECT coalesce(sum(state='unverified'),0),
                 coalesce(sum(stale_since IS NOT NULL),0)
@@ -272,6 +332,11 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
     let review = review_line(unverified, stale, backlog);
     // The stale hint belongs to the review line: both go together when the budget is tight.
     let hint = (stale > 0).then_some(STALE_HINT);
+    let repo = if focused {
+        options.focus.repo.or(repo)
+    } else {
+        repo
+    };
     let scope = repo.unwrap_or("all repos");
     // The digest is fixed-width, so the header can be sized before the digest is known.
     let head = |digest: &str| {
@@ -280,7 +345,11 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
             options.workspace
         )
     };
-    let tail = format!("{MORE}\n");
+    let tail = if focused {
+        "More: memory_show(note-N) / memory_search / larger brief budget.\n".to_owned()
+    } else {
+        format!("{MORE}\n")
+    };
     let fixed = head(&"0".repeat(16)).len() + tail.len();
     let review_bytes =
         review.as_ref().map_or(0, |line| line.len() + 1) + hint.map_or(0, |hint| hint.len() + 1);
@@ -289,6 +358,7 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
     let size = |sections: &[Section], keep_review: bool, limit: usize| {
         fixed
             + sections.iter().map(|s| s.size(limit)).sum::<usize>()
+            + omitted_warning_line(sections).map_or(0, |line| line.len() + 1)
             + if keep_review { review_bytes } else { 0 }
     };
 
@@ -300,15 +370,50 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
     if size(&sections, keep_review, limit) > options.budget {
         keep_review = false;
     }
-    for floor in [FLOOR, 1, 0] {
+    let warned = sections.iter().any(|section| {
+        section.items[..section.keep]
+            .iter()
+            .any(|item| !item.warnings.is_empty())
+    });
+    if (focused || warned) && size(&sections, keep_review, limit) > options.budget {
+        // Fit the required entries and warnings before spending context on optional detail.
+        for compact_limit in [48, 24] {
+            if size(&sections, keep_review, limit) > options.budget {
+                limit = compact_limit;
+            }
+        }
+        for section in sections.iter_mut().rev() {
+            section.items[..section.keep].sort_by_key(|item| item.warnings.is_empty());
+        }
         while size(&sections, keep_review, limit) > options.budget {
-            match sections
-                .iter_mut()
-                .rev()
-                .find(|section| section.keep > floor.min(section.items.len()))
+            let candidate = sections.iter_mut().rev().find(|section| {
+                section.keep > 0
+                    && !matches!(
+                        section.name,
+                        "Required context" | "Conventions" | "Recent decisions"
+                    )
+                    && section.items[section.keep - 1].warnings.is_empty()
+            });
+            if let Some(section) = candidate {
+                section.keep -= 1;
+            } else if let Some(section) = sections.iter_mut().rev().find(|section| section.keep > 0)
             {
-                Some(section) => section.keep -= 1,
-                None => break,
+                section.keep -= 1;
+            } else {
+                break;
+            }
+        }
+    } else {
+        for floor in [FLOOR, 1, 0] {
+            while size(&sections, keep_review, limit) > options.budget {
+                match sections
+                    .iter_mut()
+                    .rev()
+                    .find(|section| section.keep > floor.min(section.items.len()))
+                {
+                    Some(section) => section.keep -= 1,
+                    None => break,
+                }
             }
         }
     }
@@ -331,6 +436,9 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         for item in kept {
             let _ = writeln!(body, "{}", item.line(limit));
             hasher.update(format!(":{}@{}", item.id, item.revision));
+            if focused || !item.warnings.is_empty() {
+                hasher.update(item.line(limit));
+            }
         }
         if let Some(marker) = section.marker() {
             let _ = writeln!(body, "{marker}");
@@ -352,8 +460,19 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
             json!([{"unverified": unverified, "stale": stale, "backlog": backlog}]),
         );
     }
+    let omitted = omitted_warning_line(&sections);
+    if let Some(line) = &omitted {
+        let _ = writeln!(body, "{line}");
+        hasher.update(line);
+    }
     let digest = hex(&hasher.finalize())[..16].to_owned();
     let mut text = format!("{}{body}{tail}", head(&digest));
+    if text.len() > options.budget
+        && let Some(line) = omitted
+    {
+        // With an exceptionally small budget or long header, retain the safety notice first.
+        text = format!("{line}\n{tail}");
+    }
     if text.len() > options.budget {
         // Not even the header and pointer fit: keep a valid prefix.
         let end = text.floor_char_boundary(options.budget);
@@ -368,6 +487,21 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         sections: object,
         text,
     }))
+}
+
+/// Keep the total visible even if every warned note was dropped to satisfy the budget.
+fn omitted_warning_line(sections: &[Section]) -> Option<String> {
+    let count: usize = sections
+        .iter()
+        .map(|section| {
+            let first = if section.hidden { 0 } else { section.keep };
+            section.items[first..]
+                .iter()
+                .map(|item| item.warning_count)
+                .sum::<usize>()
+        })
+        .sum();
+    (count > 0).then(|| format!("Warnings omitted: {count}. Open relevant notes to review."))
 }
 
 /// `Review:` line of the unverified and stale counts, with the backlog task count as a

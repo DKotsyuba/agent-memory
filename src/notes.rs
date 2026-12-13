@@ -9,8 +9,9 @@ use std::path::Path;
 
 use agent_memory_core::{
     notes::{
-        self, Author, Limits, NoteError, brief,
+        self, Author, Limits, NoteError, batch, brief,
         curate::{self, Review, Triage},
+        dependencies, experiment,
         read::{self, ListQuery},
         vacuum::{self, Action},
         write::{self, Change, Context, Draft, LinkInput, UndoTarget},
@@ -19,7 +20,8 @@ use agent_memory_core::{
     store,
 };
 use agent_memory_mcp::{
-    AuthorHint, BriefArgs, Method, NoteLink, NoteListArgs, NoteVacuumArgs, Page, ReviewDigestArgs,
+    AuthorHint, BriefArgs, MAX_DOCUMENT_FRAME, Method, NoteAddArgs, NoteLink, NoteListArgs,
+    NoteUpdateArgs, NoteVacuumArgs, Page, ReviewDigestArgs,
 };
 use anyhow::{Context as _, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -190,9 +192,28 @@ impl Writer {
         })
     }
 
+    /// Reconcile research provenance at the daily maintenance boundary.
+    pub(crate) fn reconcile_dependencies(
+        &self,
+        workspace: &Workspace,
+        setup: impl FnOnce() -> Result<(Redactor, Limits)>,
+    ) -> Result<()> {
+        if !notes::path_for(&workspace.db).try_exists()? {
+            return Ok(());
+        }
+        self.with_connection(workspace, setup, |conn, _, limits| {
+            if limits.enabled {
+                let tx = write::begin(conn)?;
+                dependencies::reconcile(&tx, &workspace.name)?;
+                tx.commit()?;
+            }
+            Ok(())
+        })
+    }
+
     /// Resolve settings under the writer lock for every operation, then run `body` on
     /// the reusable connection. A failure from `body` closes the connection.
-    fn with_connection<T>(
+    pub(crate) fn with_connection<T>(
         &self,
         workspace: &Workspace,
         setup: impl FnOnce() -> Result<(Redactor, Limits)>,
@@ -280,6 +301,11 @@ fn run(
         None => opened.insert(notes::open_writable(&path)?),
     };
     let tx = write::begin(conn)?;
+    let dry_run = match &method {
+        Method::NoteAddBatch(args) => args.dry_run,
+        Method::NoteUpdateBatch(args) => args.dry_run,
+        _ => false,
+    };
     let page = match method {
         Method::NoteVacuum(args) => vacuum_method(&tx, &args, inputs, now)?,
         Method::ReviewDigest(args) => digest_method(&tx, &args, inputs, now)?,
@@ -298,7 +324,11 @@ fn run(
             mutate(&tx, &ctx, &author, method, inputs)?
         }
     };
-    tx.commit()?;
+    if dry_run {
+        tx.rollback()?;
+    } else {
+        tx.commit()?;
+    }
     Ok(page)
 }
 
@@ -307,6 +337,8 @@ fn hint_of(method: &Method) -> Option<&AuthorHint> {
     match method {
         Method::NoteAdd(args) => args.author.as_ref(),
         Method::NoteUpdate(args) => args.author.as_ref(),
+        Method::NoteAddBatch(args) => args.author.as_ref(),
+        Method::NoteUpdateBatch(args) => args.author.as_ref(),
         Method::NoteSupersede(args) => args.note.author.as_ref(),
         Method::NoteForget(args) => args.author.as_ref(),
         Method::NoteMerge(args) => args.author.as_ref(),
@@ -438,41 +470,63 @@ fn mutate(
     inputs: &Inputs<'_>,
 ) -> Result<Page> {
     let outcome = match method {
-        Method::NoteAdd(args) => {
-            let draft = Draft {
-                category: args.category,
-                title: args.title,
-                body: args.body,
-                labels: args.labels.unwrap_or_default(),
-                links: links(args.links),
-                fields: args.fields.unwrap_or_default(),
-                state: args.state,
-                repo: args.repo,
-                model: args.model,
-                external_id: args.external_id,
-            };
-            write::add(tx, ctx, author, &draft)?
-        }
+        Method::NoteAdd(args) => write::add(tx, ctx, author, &draft(args))?,
         Method::NoteUpdate(args) => {
             let id = notes::note_id(&args.id)?;
-            let change = Change {
-                title: args.title,
-                body: args.body,
-                append: args.append,
-                labels: args.labels,
-                add_labels: args.add_labels.unwrap_or_default(),
-                links: args.links.map(|links| self::links(Some(links))),
-                add_links: links(args.add_links),
-                remove_links: args.remove_links.unwrap_or_default(),
-                fields: args.fields,
-                category: args.category,
-                state: args.state,
-                reason: args.reason,
-                expect_revision: args.expect_revision,
-                external_id: args.external_id,
-                section: args.section,
-            };
-            write::update(tx, ctx, author, id, &change)?
+            write::update(tx, ctx, author, id, &change(args))?
+        }
+        Method::NoteAddBatch(args) => {
+            let items = args
+                .items
+                .into_iter()
+                .map(|item| {
+                    reject_item_author(item.note.author.as_ref())?;
+                    if item.note.model.as_deref().is_some_and(|model| {
+                        !agent_memory_core::redact::safe_identifier(ctx.redactor, model)
+                    }) {
+                        return Err(
+                            NoteError::invalid("model", "use a safe model identifier").into()
+                        );
+                    }
+                    Ok(batch::Item {
+                        key: item.key,
+                        mutation: batch::Mutation::Add(draft(item.note)),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return batch_page(batch::apply(
+                tx,
+                ctx,
+                author,
+                &args.idempotency_key,
+                args.dry_run,
+                items,
+            )?);
+        }
+        Method::NoteUpdateBatch(args) => {
+            let items = args
+                .items
+                .into_iter()
+                .enumerate()
+                .map(|(index, item)| {
+                    reject_item_author(item.note.author.as_ref())?;
+                    let id = notes::note_id(&item.note.id).map_err(|error| {
+                        NoteError::invalid(&format!("items[{index}].note.id"), error.reason)
+                    })?;
+                    Ok(batch::Item {
+                        key: item.key,
+                        mutation: batch::Mutation::Update(id, change(item.note)),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return batch_page(batch::apply(
+                tx,
+                ctx,
+                author,
+                &args.idempotency_key,
+                args.dry_run,
+                items,
+            )?);
         }
         Method::NoteSupersede(args) => {
             let note = args.note;
@@ -603,6 +657,7 @@ fn scheduled_batch(tx: &Connection, batch: &str) -> Result<bool> {
 }
 
 /// `note_vacuum`: plan, open (`apply`) or close a vacuum batch for the launcher.
+/// Scheduler close also summarizes dependency warnings and recent experiment conflicts.
 fn vacuum_method(
     tx: &rusqlite::Transaction<'_>,
     args: &NoteVacuumArgs,
@@ -657,13 +712,41 @@ fn vacuum_method(
                 )
                 .into());
             }
-            let closed = vacuum::close(
+            let mut closed = vacuum::close(
                 tx,
                 batch,
                 now,
                 args.reason.as_deref().unwrap_or("finished"),
                 args.execution.as_deref(),
             )?;
+            if inputs.scheduler {
+                let count = dependencies::affected_count(tx, &workspace.name)?;
+                if count > 0 {
+                    closed.summary.push_str(&format!(
+                        "\nResearch dependency warnings affect {count} notes."
+                    ));
+                    let query = ListQuery {
+                        state: Some("needs_recheck".into()),
+                        limit: Some(3),
+                        ..Default::default()
+                    };
+                    for item in read::list(tx, &query, None, &workspace.name)?.items {
+                        if let Some(warning) = item.dependency_warnings.first() {
+                            closed
+                                .summary
+                                .push_str(&format!("\n{} · {}", item.id, warning.line()));
+                        }
+                    }
+                }
+                let conflicts = experiment::recent_conflict_lines(tx, &workspace.name)?;
+                if !conflicts.is_empty() {
+                    closed.summary.push_str("\nExperiment conflicts for review");
+                    for conflict in conflicts {
+                        closed.summary.push('\n');
+                        closed.summary.push_str(&conflict);
+                    }
+                }
+            }
             Ok(Page {
                 text: format!("{}: {}\n", closed.batch, closed.summary),
                 cursor: None,
@@ -727,6 +810,34 @@ fn digest_method(
     })
 }
 
+/// Read the non-document review queue without opening the writer or acknowledging a notice.
+pub(crate) fn notes_review_digest(
+    args: &ReviewDigestArgs,
+    cursor: Option<&str>,
+    workspace: &Workspace,
+) -> Result<Page> {
+    if args.ack.is_some() || cursor.is_some() {
+        let error = NoteError::invalid(
+            "review_digest",
+            "notes_only does not accept an acknowledgement or continuation",
+        );
+        return Ok(Page {
+            text: format!("{error}\n"),
+            cursor: None,
+            data: Some(json!({ "error": error })),
+        });
+    }
+    let data = match notes::open_readable(&notes::path_for(&workspace.db))? {
+        Some(conn) => vacuum::notes_review_digest(&conn, &workspace.name, notes::now_ms())?,
+        None => json!({ "notes_only": true, "unverified": 0, "sample": [], "notify": false }),
+    };
+    Ok(Page {
+        text: format!("{} unverified notes\n", data["unverified"]),
+        cursor: None,
+        data: Some(data),
+    })
+}
+
 /// `memory_note_list`: one page of notes matching the filters. Needs no index, so the
 /// in-process fallback answers it too.
 pub(crate) fn list_method(
@@ -735,6 +846,8 @@ pub(crate) fn list_method(
     workspace: &Workspace,
 ) -> Result<Page> {
     let query = ListQuery {
+        notes_only: args.notes_only == Some(true),
+        include_detail: args.include_detail == Some(true),
         category: args.category,
         state: args.state,
         status: args.status,
@@ -748,6 +861,7 @@ pub(crate) fn list_method(
         external_id: args.external_id,
         since: args.since,
         sort: args.sort,
+        experiment: args.experiment,
         limit: args.limit,
     };
     list(
@@ -804,6 +918,7 @@ fn document_read(method: Method, cursor: Option<&str>, workspace: &Workspace) ->
                     "{} {} · {} · {}\n",
                     item.id, item.kind, item.status, item.title
                 ));
+                append_warning_lines(&mut text, &item.dependency_warnings);
             }
             Ok(Page {
                 text,
@@ -815,15 +930,17 @@ fn document_read(method: Method, cursor: Option<&str>, workspace: &Workspace) ->
             let id = notes::note_id(&args.id)?;
             let conn = conn.ok_or_else(|| NoteError::not_found(id))?;
             let document = notes::document::get(&conn, id)?;
+            let mut text = format!(
+                "{} · document · {} · {} · rev {} · {} bytes\n",
+                document.id,
+                document.kind,
+                document.status,
+                document.revision,
+                document.markdown.len()
+            );
+            append_warning_lines(&mut text, &document.dependency_warnings);
             Ok(Page {
-                text: format!(
-                    "{} · document · {} · {} · rev {} · {} bytes\n",
-                    document.id,
-                    document.kind,
-                    document.status,
-                    document.revision,
-                    document.markdown.len()
-                ),
+                text,
                 cursor: None,
                 data: Some(serde_json::to_value(&document)?),
             })
@@ -832,13 +949,15 @@ fn document_read(method: Method, cursor: Option<&str>, workspace: &Workspace) ->
             let id = notes::note_id(&args.id)?;
             let conn = conn.ok_or_else(|| NoteError::not_found(id))?;
             let revision = notes::document::revision(&conn, id, args.revision)?;
+            let mut text = format!(
+                "{} · rev {} · {} bytes\n",
+                revision.id,
+                revision.revision,
+                revision.markdown.len()
+            );
+            append_warning_lines(&mut text, &revision.dependency_warnings);
             Ok(Page {
-                text: format!(
-                    "{} · rev {} · {} bytes\n",
-                    revision.id,
-                    revision.revision,
-                    revision.markdown.len()
-                ),
+                text,
                 cursor: None,
                 data: Some(serde_json::to_value(&revision)?),
             })
@@ -847,21 +966,47 @@ fn document_read(method: Method, cursor: Option<&str>, workspace: &Workspace) ->
     }
 }
 
+fn append_warning_lines(text: &mut String, warnings: &[dependencies::Warning]) {
+    for warning in warnings {
+        text.push_str(&warning.line());
+        text.push('\n');
+    }
+}
+
 /// One list page from the notes store; an absent store lists nothing.
 fn list(path: &Path, query: &ListQuery, cursor: Option<&str>, workspace: &str) -> Result<Page> {
     let Some(conn) = notes::open_readable(path)? else {
+        let mut data = json!({ "items": [], "total": 0 });
+        if query.notes_only {
+            data["notes_only"] = true.into();
+        }
         return Ok(Page {
             text: "No notes yet.\n".into(),
             cursor: None,
-            data: Some(json!({ "items": [], "total": 0 })),
+            data: Some(data),
         });
     };
-    let page = read::list(&conn, query, cursor, workspace)?;
-    Ok(Page {
-        text: crate::reply::list(&page)?,
-        cursor: page.cursor.clone(),
-        data: Some(serde_json::to_value(&page)?),
-    })
+    let mut page = read::list(&conn, query, cursor, workspace)?;
+    loop {
+        let mut data = serde_json::to_value(&page)?;
+        if query.notes_only {
+            data["notes_only"] = true.into();
+        }
+        let result = Page {
+            text: crate::reply::list(&page)?,
+            cursor: page.cursor.clone(),
+            data: Some(data),
+        };
+        // Detailed pages may stop early at a row boundary. Leave space for the resident envelope.
+        if !query.include_detail || serde_json::to_vec(&result)?.len() < MAX_DOCUMENT_FRAME - 512 {
+            return Ok(result);
+        }
+        if page.items.len() <= 1 {
+            bail!("one note detail exceeds the resident frame limit");
+        }
+        page.items.pop();
+        page.cursor = Some(format!("o{}", page.offset + page.items.len()));
+    }
 }
 
 /// `memory_brief`: the project memory brief, or its one-line counts. Pure reads of the
@@ -884,27 +1029,44 @@ pub(crate) fn brief_method(
     let Some(conn) = notes::open_readable(&notes::path_for(&workspace.db))? else {
         return Ok(empty());
     };
+    let budget = args.budget.map_or(brief::DEFAULT_BUDGET, brief_budget);
     if args.counts == Some(true) {
         return Ok(match brief::counts(&conn, &workspace.name)? {
-            Some(counts) => Page {
-                text: counts.text.clone(),
-                cursor: None,
-                data: Some(serde_json::to_value(&counts)?),
-            },
+            Some(mut counts) => {
+                if args.budget.is_some() {
+                    counts
+                        .text
+                        .truncate(counts.text.floor_char_boundary(budget));
+                }
+                Page {
+                    text: counts.text.clone(),
+                    cursor: None,
+                    data: Some(serde_json::to_value(&counts)?),
+                }
+            }
             None => empty(),
         });
     }
-    let budget = args
-        .budget
-        .map_or(brief::DEFAULT_BUDGET, |budget| {
-            usize::try_from(budget).unwrap_or(brief::MAX_BUDGET)
-        })
-        .clamp(brief::MIN_BUDGET, brief::MAX_BUDGET);
+    let caller_repo = cwd.and_then(|cwd| workspace.repo_of(cwd));
+    let focus = if args
+        .repo
+        .as_deref()
+        .is_none_or(|name| workspace.repos.iter().any(|repo| repo.name == name))
+    {
+        brief::Focus {
+            task: args.task.as_deref(),
+            repo: args.repo.as_deref(),
+            path: args.path.as_deref(),
+        }
+    } else {
+        brief::Focus::default()
+    };
     let options = brief::Options {
         workspace: &workspace.name,
-        repo: cwd.and_then(|cwd| workspace.repo_of(cwd)),
+        repo: caller_repo,
         budget,
         now: notes::now_ms(),
+        focus,
     };
     Ok(match brief::build(&conn, &options)? {
         Some(brief) => Page {
@@ -916,14 +1078,28 @@ pub(crate) fn brief_method(
     })
 }
 
+/// Cap the requested text budget at the service limit without raising a caller's limit.
+fn brief_budget(budget: u64) -> usize {
+    usize::try_from(budget)
+        .unwrap_or(usize::MAX)
+        .min(brief::MAX_BUDGET)
+}
+
 /// The brief for a directory above the served workspaces: one counts line per workspace
 /// with notes, then a pointer to the per-workspace brief. `data.digest` covers all lines, so a
 /// hook can show the overview only when a count changed. The page is empty when no workspace
 /// has live notes.
-pub(crate) fn overview_method(workspaces: &[(&Workspace, bool)]) -> Result<Page> {
+pub(crate) fn overview_method(
+    workspaces: &[(&Workspace, bool)],
+    budget: Option<u64>,
+) -> Result<Page> {
+    const POINTER: &str = "More: memory_brief(workspace=<name>)\n";
+    let budget = budget.map_or(usize::MAX, brief_budget);
+    let mut has_notes = false;
     let counts = BriefArgs {
         budget: None,
         counts: Some(true),
+        ..BriefArgs::default()
     };
     let mut text = String::new();
     let mut entries = Vec::new();
@@ -933,18 +1109,22 @@ pub(crate) fn overview_method(workspaces: &[(&Workspace, bool)]) -> Result<Page>
         let Some(data) = page.data else {
             continue;
         };
+        has_notes = true;
+        if text.len() + page.text.len() + POINTER.len() > budget {
+            continue;
+        }
         text.push_str(&page.text);
         digests.push_str(data["digest"].as_str().unwrap_or_default());
         entries.push(data);
     }
-    if entries.is_empty() {
+    if !has_notes {
         return Ok(Page {
             text: String::new(),
             cursor: None,
             data: None,
         });
     }
-    text.push_str("More: memory_brief(workspace=<name>)\n");
+    text.push_str(&POINTER[..POINTER.floor_char_boundary(budget)]);
     let combined: String = sha2::Sha256::digest(digests.as_bytes())
         .iter()
         .take(8)
@@ -954,6 +1134,86 @@ pub(crate) fn overview_method(workspaces: &[(&Workspace, bool)]) -> Result<Page>
         text,
         cursor: None,
         data: Some(json!({ "overview": true, "digest": combined, "workspaces": entries })),
+    })
+}
+
+/// Convert add arguments using the same contract for single and batch writes.
+fn draft(args: NoteAddArgs) -> Draft {
+    Draft {
+        category: args.category,
+        title: args.title,
+        body: args.body,
+        labels: args.labels.unwrap_or_default(),
+        links: links(args.links),
+        fields: args.fields.unwrap_or_default(),
+        state: args.state,
+        repo: args.repo,
+        model: args.model,
+        external_id: args.external_id,
+    }
+}
+
+/// Convert update arguments using the same contract for single and batch writes.
+fn change(args: NoteUpdateArgs) -> Change {
+    Change {
+        title: args.title,
+        body: args.body,
+        append: args.append,
+        labels: args.labels,
+        add_labels: args.add_labels.unwrap_or_default(),
+        links: args.links.map(|links| self::links(Some(links))),
+        add_links: links(args.add_links),
+        remove_links: args.remove_links.unwrap_or_default(),
+        fields: args.fields,
+        category: args.category,
+        state: args.state,
+        reason: args.reason,
+        expect_revision: args.expect_revision,
+        external_id: args.external_id,
+        section: args.section,
+    }
+}
+
+/// Batch attribution belongs to the outer request only.
+fn reject_item_author(hint: Option<&AuthorHint>) -> Result<()> {
+    if hint.is_some() {
+        return Err(NoteError::invalid(
+            "items",
+            "attribution is supplied for the whole batch by the front end",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Render compact receipt lines for clients without structured content.
+fn batch_page(receipt: batch::Receipt) -> Result<Page> {
+    use std::fmt::Write as _;
+    let mut text = match (&receipt.batch, receipt.replayed, receipt.dry_run) {
+        (Some(batch), true, _) => {
+            format!("Replayed batch {batch} (memory_note_undo batch={batch})\n")
+        }
+        (Some(batch), false, _) => {
+            format!("Committed batch {batch} (memory_note_undo batch={batch})\n")
+        }
+        (None, true, _) => "Replayed batch with no note changes\n".into(),
+        (None, false, true) => "Dry run passed. No notes changed.\n".into(),
+        (None, false, false) => "Batch had no note changes\n".into(),
+    };
+    for item in &receipt.items {
+        match (item.id, item.revision) {
+            (Some(id), Some(revision)) => writeln!(
+                text,
+                "{} · {} · note-{id} rev {revision}",
+                item.key, item.action
+            )?,
+            _ => writeln!(text, "{} · would be {}", item.key, item.action)?,
+        }
+    }
+    Ok(Page {
+        text,
+        cursor: None,
+        data: Some(serde_json::to_value(receipt)?),
     })
 }
 
@@ -1064,6 +1324,7 @@ pub(crate) fn cli(
     workspace: &Workspace,
     command: &crate::NotesCommand,
     json_output: bool,
+    service_config: Option<&Path>,
 ) -> Result<()> {
     let path = notes::path_for(&workspace.db);
     let (text, data): (String, Value) = match command {
@@ -1117,6 +1378,9 @@ pub(crate) fn cli(
             let text = crate::reply::undo(&report, true)?;
             (text, serde_json::to_value(&report)?)
         }
+        crate::NotesCommand::Dependencies { action } => {
+            dependency_command(workspace, service_config, action)?
+        }
         crate::NotesCommand::Vacuum { .. } | crate::NotesCommand::ReviewDigest { .. } => {
             unreachable!("resident client commands")
         }
@@ -1131,6 +1395,99 @@ pub(crate) fn cli(
         }
     }
     Ok(())
+}
+
+fn dependency_command(
+    workspace: &Workspace,
+    service_config: Option<&Path>,
+    action: &crate::DependencyAction,
+) -> Result<(String, Value)> {
+    use crate::DependencyAction;
+    anyhow::ensure!(
+        crate::config::notes_limits(workspace, service_config)?.enabled,
+        NoteError::disabled()
+    );
+    let store = notes::path_for(&workspace.db);
+    let embedding = crate::config::EmbeddingConfig::resolve(workspace, service_config)?;
+    let redactor = Redactor::with_key(
+        embedding.read_key(store.parent().context("missing notes state directory")?)?,
+    )?;
+    let mut conn = notes::open_writable(&store)?;
+    let tx = write::begin(&mut conn)?;
+    let name = &workspace.name;
+    let validate = |target: &dependencies::Target| -> Result<()> {
+        if let Some(repo) = target.repo() {
+            anyhow::ensure!(
+                workspace.repos.iter().any(|member| member.name == repo),
+                "dependency code must name a workspace member repository"
+            );
+        }
+        Ok(())
+    };
+    let now = notes::now_ms();
+    let (text, data) = match action {
+        DependencyAction::Link {
+            note,
+            kind,
+            target,
+            remove,
+        } => {
+            validate(target)?;
+            dependencies::set_link(&tx, name, &redactor, *note, *kind, target, !*remove)?;
+            let action = if *remove { "removed" } else { "recorded" };
+            (
+                format!("{note}: dependency {action}"),
+                json!({ "action": action }),
+            )
+        }
+        DependencyAction::Issue { target, reason } => {
+            validate(target)?;
+            let id = dependencies::register_issue(&tx, name, &redactor, target, reason, now)?;
+            (format!("Recorded issue-{id}"), json!({ "issue": id }))
+        }
+        DependencyAction::Review {
+            note,
+            issue,
+            evidence,
+            exclude: _,
+            reopen,
+            reason,
+        } => {
+            let action = if let Some(evidence) = evidence {
+                dependencies::Review::Rechecked(*evidence)
+            } else if *reopen {
+                dependencies::Review::Reopened
+            } else {
+                dependencies::Review::Excluded
+            };
+            dependencies::review(&tx, name, &redactor, (*note, *issue), action, reason, now)?;
+            (
+                format!("{note}: reviewed issue-{issue}"),
+                json!({ "issue": issue }),
+            )
+        }
+        DependencyAction::IssueStatus {
+            issue,
+            restore,
+            reason,
+        } => {
+            dependencies::set_issue_status(&tx, name, &redactor, *issue, *restore, reason, now)?;
+            let action = if *restore { "restored" } else { "withdrew" };
+            (
+                format!("{action} issue-{issue}"),
+                json!({ "issue": issue, "active": restore }),
+            )
+        }
+        DependencyAction::Reconcile => {
+            dependencies::reconcile(&tx, name)?;
+            ("Reconciled dependency warnings".into(), json!({}))
+        }
+    };
+    let affected = dependencies::affected_count(&tx, name)?;
+    tx.commit()?;
+    let mut data = data;
+    data["affected_notes"] = affected.into();
+    Ok((format!("{text}\n{affected} affected notes"), data))
 }
 
 /// `b-…` names a batch; `j-N` or a bare number names one journal entry.
@@ -1149,6 +1506,237 @@ fn undo_target(text: &str) -> Result<UndoTarget> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The ordinary note list and scheduler close cite the reports from both experiments.
+    #[test]
+    fn vacuum_and_list_report_experiment_disagreements() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        crate::config::init(
+            Some(root.path()),
+            None,
+            crate::config::InitOptions {
+                name: Some("experiment-review-test"),
+                embeddings: Some(false),
+                exclude: false,
+            },
+        )?;
+        let workspace = crate::config::discover(Some(root.path()), None, None)?;
+        let redactor = Redactor::with_key(None)?;
+        let limits = Limits::default();
+        let now = notes::now_ms();
+        let path = notes::path_for(&workspace.db);
+        let mut conn = notes::open_writable(&path)?;
+        let tx = write::begin(&mut conn)?;
+        let ctx = Context {
+            redactor: &redactor,
+            index: None,
+            limits: &limits,
+            now,
+            workspace: &workspace.name,
+            batch: None,
+        };
+        let author = Author::cli(0);
+        let mut sources = Vec::new();
+        for value in [4.0, -2.0] {
+            let report = write::add(
+                &tx,
+                &ctx,
+                &author,
+                &Draft {
+                    category: "fact".into(),
+                    title: format!("Run report for {value}"),
+                    body: format!("Measured return was {value} R."),
+                    ..Draft::default()
+                },
+            )?;
+            let evidence = format!("note-{}", report.id);
+            write::add(
+                &tx,
+                &ctx,
+                &author,
+                &Draft {
+                    category: "experiment".into(),
+                    title: format!("Run yielding {value} R"),
+                    body: "Synthetic experiment outcome.".into(),
+                    fields: serde_json::from_value(json!({
+                        "subject": "return",
+                        "hypothesis": "The strategy yields positive return",
+                        "code_version": "strategy-1",
+                        "dataset_id": "ticks",
+                        "dataset_version": "ticks-13",
+                        "period_start": "2026-01-01",
+                        "period_end": "2026-02-01",
+                        "methodology": "Replay recorded prices",
+                        "parameters": {},
+                        "metrics": {"return":{"value":value,"unit":"R","source":evidence}},
+                        "limitations": "One instrument",
+                        "verdict": format!("Measured return {value} R"),
+                    }))?,
+                    links: vec![LinkInput {
+                        kind: "report".into(),
+                        target: evidence.clone(),
+                    }],
+                    ..Draft::default()
+                },
+            )?;
+            sources.push(evidence);
+        }
+        tx.commit()?;
+
+        let query = ListQuery {
+            category: Some("experiment".into()),
+            ..Default::default()
+        };
+        let listed = list(&path, &query, None, &workspace.name)?;
+        assert_eq!(listed.text.matches("Experiment review").count(), 1);
+        for source in &sources {
+            assert!(listed.text.contains(&format!("({source})")));
+        }
+
+        let inputs = Inputs {
+            workspace: &workspace,
+            redactor: &redactor,
+            limits: &limits,
+            uid: 0,
+            owner: 0,
+            run_home: None,
+            scheduler: true,
+            #[cfg(target_os = "linux")]
+            peer: None,
+        };
+        let tx = write::begin(&mut conn)?;
+        let plan = vacuum_method(
+            &tx,
+            &NoteVacuumArgs {
+                action: "apply".into(),
+                force: true,
+                ..Default::default()
+            },
+            &inputs,
+            now,
+        )?;
+        let plan: vacuum::Plan = serde_json::from_value(plan.data.context("vacuum plan")?)?;
+        let closed = vacuum_method(
+            &tx,
+            &NoteVacuumArgs {
+                action: "close".into(),
+                batch: Some(plan.batch_id.context("opened batch")?),
+                ..Default::default()
+            },
+            &inputs,
+            now + 1,
+        )?;
+        let data = closed.data.context("scheduler close result")?;
+        let summary = data["summary"]
+            .as_str()
+            .context("scheduler close summary")?;
+        assert!(summary.contains("Experiment conflicts for review"));
+        assert!(summary.contains("different_results"));
+        for source in &sources {
+            assert!(summary.contains(&format!("({source})")));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The note projection stays within the wire budget by returning whole rows and a cursor.
+    #[test]
+    fn notes_only_details_fit_the_frame_without_truncating_notes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        crate::config::init(
+            Some(root.path()),
+            None,
+            crate::config::InitOptions {
+                name: Some("notes-wire-test"),
+                embeddings: Some(false),
+                exclude: false,
+            },
+        )?;
+        let workspace = crate::config::discover(Some(root.path()), None, None)?;
+        let args = NoteListArgs {
+            notes_only: Some(true),
+            include_detail: Some(true),
+            limit: Some(20),
+            ..Default::default()
+        };
+        let path = notes::path_for(&workspace.db);
+        assert_eq!(
+            list_method(args.clone(), None, &workspace)?
+                .data
+                .context("empty page")?["notes_only"],
+            true
+        );
+        let empty = notes_review_digest(
+            &ReviewDigestArgs {
+                notes_only: Some(true),
+                ack: None,
+            },
+            None,
+            &workspace,
+        )?;
+        assert_eq!(empty.data.context("empty review digest")?["unverified"], 0);
+        assert!(!path.exists());
+
+        let mut conn = notes::open_writable(&path)?;
+        let tx = write::begin(&mut conn)?;
+        let redactor = Redactor::with_key(None)?;
+        let limits = Limits {
+            body_max_bytes: 20_000,
+            ..Limits::default()
+        };
+        let ctx = Context {
+            redactor: &redactor,
+            index: None,
+            limits: &limits,
+            now: notes::now_ms(),
+            workspace: &workspace.name,
+            batch: None,
+        };
+        let mut expected = std::collections::BTreeMap::new();
+        for index in 0..20 {
+            let body = format!("{} entry {index}", "\\".repeat(15_000));
+            let result = write::add(
+                &tx,
+                &ctx,
+                &Author::cli(0),
+                &Draft {
+                    category: "fact".into(),
+                    title: format!("Wire test note {index}"),
+                    body: body.clone(),
+                    ..Default::default()
+                },
+            )?;
+            expected.insert(format!("note-{}", result.id), body);
+        }
+        tx.commit()?;
+
+        let mut cursor = None;
+        for page_number in 0..20 {
+            let page = list_method(args.clone(), cursor.as_deref(), &workspace)?;
+            assert!(serde_json::to_vec(&page)?.len() < MAX_DOCUMENT_FRAME);
+            let result = page.data.context("missing detail page")?;
+            assert_eq!(result["total"], 20);
+            assert_eq!(result["notes_only"], true);
+            let items = result["items"].as_array().context("missing notes")?;
+            if page_number == 0 {
+                assert!(items.len() < 20);
+            }
+            assert!(!items.is_empty());
+            for item in items {
+                let id = item["id"].as_str().context("missing note ID")?;
+                let body = expected
+                    .remove(id)
+                    .context("duplicate note or unknown ID")?;
+                assert_eq!(item["detail"]["body"], body);
+            }
+            cursor = page.cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert!(cursor.is_none() && expected.is_empty());
+        Ok(())
+    }
 
     /// Apply a lower quota and then raise it again while the same writer stays open.
     #[test]
@@ -1241,6 +1829,312 @@ mod tests {
         assert_eq!(verify_run(dir.path(), "L3", 1000)?, None, "unknown agent");
         assert_eq!(verify_run(dir.path(), "missing", 1000)?, None);
         assert_eq!(verify_run(&dir.path().join("none"), "L1", 1000)?, None);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A fixture with a durable notes database and a caller subject to ordinary quotas.
+    struct Fixture {
+        workspace: Workspace,
+        _root: tempfile::TempDir,
+        limits: Limits,
+    }
+
+    impl Fixture {
+        fn new(adds_per_hour: u32) -> Result<Self> {
+            let root = tempfile::tempdir()?;
+            crate::config::init(
+                Some(root.path()),
+                None,
+                crate::config::InitOptions {
+                    name: Some("batch-test"),
+                    embeddings: Some(false),
+                    exclude: false,
+                },
+            )?;
+            Ok(Self {
+                workspace: crate::config::discover(Some(root.path()), None, None)?,
+                _root: root,
+                limits: Limits {
+                    adds_per_hour,
+                    ..Limits::default()
+                },
+            })
+        }
+
+        /// Reopen on each call, modelling a retry after the resident lost its connection.
+        fn call(&self, request: Value) -> Result<Value> {
+            self.call_as(1001, request)
+        }
+
+        /// Submit a batch as a specific authenticated peer.
+        fn call_as(&self, uid: u32, request: Value) -> Result<Value> {
+            Writer::default()
+                .write(
+                    &self.workspace,
+                    || Ok((Redactor::with_key(None)?, self.limits.clone())),
+                    serde_json::from_value(request)?,
+                    Caller {
+                        uid,
+                        owner: 1000,
+                        scheduler: false,
+                        run_home: None,
+                        #[cfg(target_os = "linux")]
+                        peer: None,
+                    },
+                )?
+                .data
+                .context("batch result data")
+        }
+
+        /// The durable note, journal, and receipt counts must change together.
+        fn counts(&self) -> Result<(i64, i64, i64)> {
+            let conn = notes::open_readable(&notes::path_for(&self.workspace.db))?
+                .context("notes store")?;
+            Ok(conn.query_row(
+                "SELECT (SELECT count(*) FROM notes),
+                        (SELECT count(*) FROM note_journal),
+                        (SELECT count(*) FROM note_write_receipts)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        }
+    }
+
+    /// Build a wire add item with a deterministic, distinct body.
+    fn add_item(key: &str, body: &str) -> Value {
+        json!({"key":key, "note":{"category":"fact","title":"Note","body":body}})
+    }
+
+    /// Build a request through the same tagged method contract the resident receives.
+    fn add_request(key: &str, items: Vec<Value>, dry_run: bool) -> Value {
+        json!({"method":"note_add_batch", "arguments":{"idempotency_key":key,"items":items,"dry_run":dry_run}})
+    }
+
+    /// Failed validation and quota checking undo even the first staged insert.
+    #[test]
+    fn batch_rolls_back_invalid_and_over_quota_items() -> Result<()> {
+        let fixture = Fixture::new(1)?;
+        let first = add_item("one", "First");
+        let invalid = fixture.call(add_request(
+            "retry",
+            vec![first.clone(), add_item("two", "")],
+            false,
+        ))?;
+        assert_eq!(invalid["error"]["code"], "note_invalid");
+        assert_eq!(fixture.counts()?, (0, 0, 0));
+
+        let denied = fixture.call(add_request(
+            "retry",
+            vec![first.clone(), add_item("two", "Second")],
+            false,
+        ))?;
+        assert_eq!(denied["error"]["code"], "note_quota");
+        assert!(
+            denied["error"]["reason"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("item 2:"))
+        );
+        assert_eq!(fixture.counts()?, (0, 0, 0));
+        let committed = fixture.call(add_request("retry", vec![first], false))?;
+        assert_eq!(committed["items"][0]["id"], 1);
+        assert_eq!(fixture.counts()?, (1, 1, 1));
+        Ok(())
+    }
+
+    /// Preview reserves no key or IDs. Committed retries recover the original receipt
+    /// after reconnect, quota exhaustion and undo.
+    #[test]
+    fn batch_replays_after_commit_and_undo_without_charging_quota() -> Result<()> {
+        let fixture = Fixture::new(1)?;
+        let first = add_item("one", "First");
+        let duplicate = json!({"key":"same","note":{"title":"Note","category":"fact","body":"First","labels":["extra"]}});
+        let request =
+            |dry_run| add_request("retry", vec![first.clone(), duplicate.clone()], dry_run);
+        let preview = fixture.call(request(true))?;
+        assert_eq!(preview["dry_run"], true);
+        assert!(preview["items"][0]["id"].is_null());
+        assert_eq!(fixture.counts()?, (0, 0, 0));
+        let committed = fixture.call(request(false))?;
+        assert_eq!(committed["items"][0]["action"], "added");
+        assert_eq!(committed["items"][1]["action"], "duplicate");
+        assert_eq!(committed["items"][0]["id"], committed["items"][1]["id"]);
+        assert_eq!(fixture.counts()?, (1, 2, 1));
+        let batch = committed["batch"].as_str().context("journal batch")?;
+        let replay = fixture.call(request(false))?;
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["items"], committed["items"]);
+        assert_eq!(replay["batch"], batch);
+        let refused = fixture.call(add_request(
+            "retry",
+            vec![add_item("one", "Changed")],
+            false,
+        ))?;
+        assert_eq!(refused["error"]["code"], "note_conflict");
+        assert_eq!(fixture.counts()?, (1, 2, 1));
+        fixture.call(json!({"method":"note_undo","arguments":{"batch":batch}}))?;
+        assert_eq!(fixture.counts()?, (1, 4, 1));
+        let conn = notes::open_readable(&notes::path_for(&fixture.workspace.db))?
+            .context("notes store")?;
+        assert!(write::snapshot(&conn, 1)?.is_some_and(|snapshot| snapshot.state == "forgotten"));
+        let late = fixture.call(request(false))?;
+        assert_eq!(late["items"], replay["items"]);
+        assert_eq!(fixture.counts()?, (1, 4, 1));
+        Ok(())
+    }
+
+    /// Reconnecting with different attribution replays under the same peer principal.
+    #[test]
+    fn batch_receipts_are_scoped_to_peer_and_workspace() -> Result<()> {
+        let fixture = Fixture::new(1)?;
+        let other_workspace = Fixture::new(1)?;
+        let mut request = add_request("retry", vec![add_item("one", "First")], false);
+        request["arguments"]["author"] = json!({"session_id":"session-1","client":"client/1"});
+        let committed = fixture.call(request.clone())?;
+
+        request["arguments"]["author"] = json!({"launch_id":"launch-2","client":"client/2"});
+        let replay = fixture.call(request.clone())?;
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["batch"], committed["batch"]);
+        assert_eq!(replay["items"], committed["items"]);
+        assert_eq!(fixture.counts()?, (1, 1, 1));
+
+        request["arguments"]["items"][0]["note"]["body"] = "Second".into();
+        let same_peer = fixture.call(request.clone())?;
+        assert_eq!(same_peer["error"]["code"], "note_conflict");
+        let other_peer = fixture.call_as(1002, request.clone())?;
+        assert_eq!(other_peer["items"][0]["action"], "added");
+        assert_eq!(fixture.counts()?, (2, 2, 2));
+        let other = other_workspace.call(request)?;
+        assert_eq!(other["items"][0]["action"], "added");
+        assert_eq!(other_workspace.counts()?, (1, 1, 1));
+        Ok(())
+    }
+
+    /// A preview runs current write validation even when its retry key is already committed.
+    #[test]
+    fn batch_preview_bypasses_committed_receipts() -> Result<()> {
+        let fixture = Fixture::new(1)?;
+        let first = fixture.call(add_request("seed", vec![add_item("one", "First")], false))?;
+        let id = first["items"][0]["id"].as_i64().context("note ID")?;
+        let mut update = json!({"method":"note_update_batch","arguments":{
+            "idempotency_key":"update",
+            "items":[{"key":"one","note":{"id":format!("note-{id}"),"expect_revision":1,"body":"Updated"}}]
+        }});
+        let committed = fixture.call(update.clone())?;
+        assert_eq!(committed["items"][0]["revision"], 2);
+
+        update["arguments"]["dry_run"] = true.into();
+        let stale_preview = fixture.call(update.clone())?;
+        assert_eq!(stale_preview["error"]["code"], "note_conflict");
+        assert!(
+            stale_preview["error"]["reason"]
+                .as_str()
+                .is_some_and(|s| s.contains("revision 2"))
+        );
+
+        update["arguments"]["items"][0]["note"]["expect_revision"] = 2.into();
+        update["arguments"]["items"][0]["note"]["body"] = "Previewed".into();
+        let preview = fixture.call(update)?;
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["replayed"], false);
+        assert_eq!(preview["items"][0]["revision"], 3);
+        assert!(preview["batch"].is_null());
+        assert_eq!(fixture.counts()?, (1, 2, 2));
+
+        let quota = fixture.call(add_request("seed", vec![add_item("two", "Second")], true))?;
+        assert_eq!(quota["error"]["code"], "note_quota");
+        assert_eq!(fixture.counts()?, (1, 2, 2));
+        Ok(())
+    }
+
+    /// A conflicting revision on a later update leaves earlier items untouched.
+    #[test]
+    fn batch_update_preserves_intervening_edit_and_never_reuses_revision() -> Result<()> {
+        let fixture = Fixture::new(10)?;
+        fixture.call(add_request(
+            "seed",
+            vec![add_item("one", "First"), add_item("two", "Second")],
+            false,
+        ))?;
+        let intervening = fixture.call(json!({"method":"note_update","arguments":{"id":"note-2","body":"Intervening edit","expect_revision":1}}))?;
+        assert_eq!(intervening["revision"], 2);
+        let update = |key, revision| {
+            json!({"method":"note_update_batch","arguments":{
+                "idempotency_key":key,
+                "items":[
+                    {"key":"one","note":{"id":"note-1","expect_revision":1,"body":"Updated first"}},
+                    {"key":"two","note":{"id":"note-2","expect_revision":revision,"body":"Updated second"}}
+                ]
+            }})
+        };
+        let conflict = fixture.call(update("changes", 1))?;
+        assert_eq!(conflict["error"]["code"], "note_conflict");
+        assert!(
+            conflict["error"]["reason"]
+                .as_str()
+                .is_some_and(|s| s.contains("note-2"))
+        );
+        assert_eq!(fixture.counts()?, (2, 3, 1));
+
+        let committed = fixture.call(update("changes", 2))?;
+        assert_eq!(committed["items"][0]["revision"], 2);
+        assert_eq!(committed["items"][1]["revision"], 3);
+        fixture.call(json!({"method":"note_undo","arguments":{"batch":committed["batch"]}}))?;
+        let revised = fixture.call(update("after-undo", 2))?;
+        assert_eq!(revised["items"][0]["revision"], 3);
+        assert_eq!(revised["items"][1]["revision"], 4);
+        Ok(())
+    }
+
+    /// The migration quota permits the example import in bounded calls, with a durable
+    /// receipt for every chunk and no duplicate notes when each call is retried.
+    #[test]
+    fn batch_imports_583_synthetic_notes_in_bounded_calls() -> Result<()> {
+        let mut fixture = Fixture::new(2500)?;
+        fixture.limits.mutations_per_hour = 5000;
+        fixture.limits.adds_per_day = 3000;
+        let items: Vec<_> = (1..=583)
+            .map(|number| {
+                add_item(
+                    &format!("row-{number}"),
+                    &format!("Synthetic record {number}."),
+                )
+            })
+            .collect();
+        let mut ids = std::collections::BTreeSet::new();
+        for (index, chunk) in items.chunks(batch::MAX_ITEMS).enumerate() {
+            let request = add_request(&format!("import-{index}"), chunk.to_vec(), false);
+            let result = fixture.call(request.clone())?;
+            let items = result["items"].as_array().context("import receipt")?;
+            assert_eq!(items.len(), chunk.len());
+            for item in items {
+                assert_eq!(item["action"], "added");
+                assert!(ids.insert(item["id"].as_i64().context("import note id")?));
+            }
+            let replay = fixture.call(request)?;
+            assert_eq!(replay["items"], result["items"]);
+            assert_eq!(replay["replayed"], true);
+        }
+        assert_eq!(ids.len(), 583);
+        assert_eq!(fixture.counts()?, (583, 583, 30));
+        Ok(())
+    }
+
+    /// Vacuum attribution on a batch is refused even when it reaches the writer directly.
+    #[test]
+    fn batch_writes_refuse_vacuum_attribution() -> Result<()> {
+        let fixture = Fixture::new(1)?;
+        let mut request = add_request("restricted", vec![add_item("one", "First")], false);
+        request["arguments"]["author"] = json!({"batch":"open"});
+        let denied = fixture.call(request)?;
+        assert_eq!(denied["error"]["code"], "note_forbidden");
+        assert_eq!(fixture.counts()?, (0, 0, 0));
         Ok(())
     }
 }

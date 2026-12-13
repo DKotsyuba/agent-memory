@@ -471,6 +471,49 @@ fn notes_are_written_found_listed_superseded_forgotten_and_undone() -> Result<()
         json!({"category":"howto","state":"unverified"}),
     )?;
     ensure!(mine["total"] == 1, "{mine}");
+    // A structured experiment moves through MCP validation, persistence and list rendering.
+    let (_, experiment) = owner.call(
+        "memory_note_add",
+        json!({
+            "category":"experiment",
+            "title":"Synthetic replay",
+            "body":"Local replay fixture",
+            "links":[{"kind":"run","target":fact_ref}],
+            "fields":{
+                "subject":"stop-execution",
+                "hypothesis":"The price replay yields a positive return",
+                "code_version":"replay-1.0.0",
+                "dataset_id":"ticks",
+                "dataset_version":"ticks-13",
+                "period_start":"2026-01-01",
+                "period_end":"2026-02-01",
+                "methodology":"Replay against recorded bid and ask",
+                "parameters":{"stop_window":24},
+                "metrics":{"net_return":{"value":4.0,"unit":"R","source":fact_ref,"cost_basis":"after_costs"}},
+                "limitations":"Synthetic sample",
+                "verdict":"Positive measured return",
+                "market_regime":"sideways",
+                "cost_model":"Fee 1 bp each side"
+            }
+        }),
+    )?;
+    let experiment_ref = note_ref(&experiment)?;
+    let (page, runs) = owner.call(
+        "memory_note_list",
+        json!({"experiment":{
+            "market_regime":"sideways",
+            "metric":{"name":"net_return","unit":"R","min_exclusive":0,"after_costs":true}
+        }}),
+    )?;
+    ensure!(runs["total"] == 1, "{runs}");
+    ensure!(runs["items"][0]["id"] == experiment_ref, "{runs}");
+    ensure!(runs["items"][0]["metric"]["source"] == fact_ref, "{runs}");
+    ensure!(
+        page.contains("sideways") && page.contains("4 R") && page.contains(&fact_ref),
+        "{page}"
+    );
+    let (shown, _) = owner.call("memory_show", json!({"reference":experiment_ref}))?;
+    ensure!(shown.contains("metrics: {\"net_return\""), "{shown}");
     Ok(())
 }
 
@@ -1409,6 +1452,80 @@ fn documents_are_written_found_by_section_and_read_by_the_hub() -> Result<()> {
             .as_str()
             .is_some_and(|m| !m.contains("Owner signed off.")),
         "{first}"
+    );
+    let (_, sections) = client.call(
+        "memory_show_batch",
+        json!({"refs":[section, format!("{doc_ref}#appendix")], "budget":131072}),
+    )?;
+    let content = sections["content"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing section text"))?;
+    ensure!(
+        sections["complete"] == true
+            && sections["items"][0]["revision"] == 2
+            && sections["items"][1]["revision"] == 2
+            && matches!((content.find("Owner signed off."), content.find("Filler ")),
+                (Some(rollout), Some(appendix)) if rollout < appendix),
+        "ordered sections did not fit the requested budget"
+    );
+
+    let add_batch = json!({"idempotency_key":"rollout-import","items":[
+        {"key":"next","note":{"category":"fact","title":"Rollout milestone","body":"Milestone reported."}}
+    ]});
+    let (_, added) = client.call("memory_note_add_batch", add_batch.clone())?;
+    let (_, replay) = client.call("memory_note_add_batch", add_batch)?;
+    ensure!(
+        replay["replayed"] == true
+            && replay["items"] == added["items"]
+            && replay["batch"] == added["batch"],
+        "{replay}"
+    );
+    let (_, changed) = client.call(
+        "memory_note_update_batch",
+        json!({"idempotency_key":"rollout-edit","items":[
+            {"key":"rollout","note":{"id":doc_ref,"expect_revision":2,"section":"wombat-rollout","append":"Ready to deploy."}}
+        ]}),
+    )?;
+    ensure!(changed["items"][0]["revision"] == 3, "{changed}");
+    let fact_version = format!("{fact_ref}@1");
+    let doc_version = format!("{doc_ref}@3");
+    execute(memory().args([
+        "notes",
+        "dependencies",
+        "link",
+        &doc_version,
+        "based_on",
+        &fact_version,
+    ]))?;
+    execute(memory().args([
+        "notes",
+        "dependencies",
+        "issue",
+        &fact_version,
+        "--reason",
+        "Retry data from a faulty run",
+    ]))?;
+    let (shown, _) = client.call("memory_show", json!({"reference": section}))?;
+    assert!(
+        shown.contains("Needs recheck") && shown.contains(&fact_version),
+        "{shown}"
+    );
+    let (warned, _) = client.call("memory_search", json!({"query":"wombat importer rollout"}))?;
+    assert!(
+        warned.contains("Needs recheck") && warned.contains("Retry data from a faulty run"),
+        "{warned}"
+    );
+    let affected = call("document_list", json!({"state":"needs_recheck"}))?;
+    let item = &affected["result"]["data"]["items"][0];
+    assert_eq!(item["id"], doc_ref.as_str());
+    assert_eq!(
+        item["dependency_warnings"][0]["trace"][0]["target"],
+        fact_version.as_str()
+    );
+    assert!(
+        call("document_revision", json!({"id": doc_ref, "revision":1}))?["result"]["data"]
+            .get("dependency_warnings")
+            .is_none()
     );
     let missing = call("document_get", json!({"id": fact_ref}))?;
     ensure!(

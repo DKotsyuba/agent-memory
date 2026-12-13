@@ -143,6 +143,8 @@ pub(crate) trait Batches {
     /// Apply the archive-reserved drafts as unverified notes through the resident writer
     /// and acknowledge them; `None` keeps the cycle preview-only.
     fn promote(&self, workspace: &str, completion: &Completion) -> Result<Option<Promoted>>;
+    /// Check indexed Markdown against notes after successful consolidation.
+    fn markdown_warnings(&self) -> Result<Option<String>>;
 }
 
 /// One workspace's configuration as the scheduler reads it on a tick.
@@ -447,10 +449,16 @@ fn finish_consolidation(
         let promoted = batches
             .promote(workspace, &completion)
             .map_err(|_| "cannot apply unverified promotions; archived review remains available")?;
-        Ok((
-            JobState::Finished,
-            consolidation_summary(&note_summary, promoted.as_ref()),
-        ))
+        let mut summary = consolidation_summary(&note_summary, promoted.as_ref());
+        match batches.markdown_warnings() {
+            Ok(Some(warnings)) => {
+                summary.push_str("; ");
+                summary.push_str(&warnings);
+            }
+            Ok(None) => {}
+            Err(_) => summary.push_str("; Markdown/note duplicate check unavailable"),
+        }
+        Ok((JobState::Finished, summary))
     })();
     match result {
         Ok((state, summary)) => {
@@ -665,6 +673,7 @@ fn status(
 /// The notes store of a served workspace, through its single writer.
 struct Store<'a> {
     target: &'a Target,
+    workspace: &'a crate::config::Workspace,
     writer: &'a crate::notes::Writer,
 }
 
@@ -747,6 +756,8 @@ impl daily::Notes for Store<'_> {
 
 impl Batches for Store<'_> {
     fn reconcile(&self, workspace: &str) -> Result<()> {
+        self.writer
+            .reconcile_dependencies(&self.target.workspace, || self.setup())?;
         daily::reconcile(workspace, self).map(drop)
     }
 
@@ -796,6 +807,45 @@ impl Batches for Store<'_> {
     fn promote(&self, workspace: &str, completion: &Completion) -> Result<Option<Promoted>> {
         daily::promote(workspace, completion, self)
     }
+
+    fn markdown_warnings(&self) -> Result<Option<String>> {
+        let (_, redactor) = self.target.context(false)?;
+        let repos: Vec<_> = self
+            .workspace
+            .repos
+            .iter()
+            .map(|repo| repo.name.as_str())
+            .collect();
+        crate::migration::nightly::report(
+            &self.workspace.db,
+            &self.workspace.name,
+            &repos,
+            &redactor,
+        )
+    }
+}
+
+/// Local archive maintenance is authorized by its own server-side capability.
+/// Keep model admission off and do not create a vacuum job for a local-only workspace.
+fn archive_only_status(enabled: bool, existing: bool, line: &mut Option<String>) -> Option<Status> {
+    (!enabled && !existing).then(|| Status {
+        lines: line.take().into_iter().collect(),
+        snapshot: Snapshot::default(),
+    })
+}
+
+#[test]
+fn local_archive_maintenance_keeps_model_jobs_off() {
+    let mut line = Some("Archive maintenance: done".to_owned());
+    let result = archive_only_status(false, false, &mut line);
+    assert!(result.is_some_and(
+        |status| !status.snapshot.enabled && status.lines == ["Archive maintenance: done"]
+    ));
+    assert!(
+        archive_only_status(false, false, &mut None).is_some_and(|status| status.lines.is_empty())
+    );
+    assert!(archive_only_status(true, false, &mut None).is_none());
+    assert!(archive_only_status(false, true, &mut None).is_none());
 }
 
 /// One tick for a served workspace, with its config read again so opt-ins and windows take
@@ -809,21 +859,41 @@ fn tick_target(target: &Target, writer: &crate::notes::Writer) -> Result<Status>
         .parent()
         .context("workspace index has no state directory")?;
     let log = JobLog::new(dir);
-    // A workspace that never opted in and has no record pays nothing more per tick.
-    if !enabled && !dir.join(format!("job-{JOB}.json")).exists() {
-        return Ok(Status {
-            lines: Vec::new(),
-            // Never opted in and no launch record: off, nothing attempted.
-            snapshot: Snapshot::default(),
-        });
-    }
     let limits = crate::config::notes_limits(&workspace, target.service_config.as_deref())?;
     let run = agents::RunCli {
         binary: workspace.run.binary.clone(),
         home: workspace.run.home.clone(),
         broker_socket: workspace.run.broker_socket.clone(),
     };
-    tick(
+    let now = chrono::Local::now().naive_local();
+    let mut maintenance = None;
+    if let Ok(window) = Window::parse(limits.vacuum.schedule.as_deref())
+        && let Some(day) = window.containing(now)
+    {
+        maintenance = match crate::consolidation::service::scheduled_maintenance(
+            &workspace.name,
+            &day.to_string(),
+            window
+                .closes(day)
+                .and_local_timezone(chrono::Local)
+                .earliest()
+                .map_or(0, |t| t.timestamp_millis()),
+        ) {
+            Ok(Some(report)) => Some(format!("Archive maintenance: {report}")),
+            Ok(None) => None,
+            Err(_) => Some(
+                "Archive maintenance failed; check the archive service and permissions".to_owned(),
+            ),
+        };
+    }
+    if let Some(status) = archive_only_status(
+        enabled,
+        dir.join(format!("job-{JOB}.json")).exists(),
+        &mut maintenance,
+    ) {
+        return Ok(status);
+    }
+    let mut status = tick(
         &Inputs {
             workspace: &workspace.name,
             workdir: &workspace.root,
@@ -832,8 +902,12 @@ fn tick_target(target: &Target, writer: &crate::notes::Writer) -> Result<Status>
         },
         &log,
         &run,
-        &Store { target, writer },
-        (chrono::Local::now().naive_local(), agents::now_ms()),
+        &Store {
+            target,
+            workspace: &workspace,
+            writer,
+        },
+        (now, agents::now_ms()),
         &|local| {
             use chrono::TimeZone as _;
             chrono::Local
@@ -841,7 +915,9 @@ fn tick_target(target: &Target, writer: &crate::notes::Writer) -> Result<Status>
                 .earliest()
                 .map(|at| at.timestamp_millis())
         },
-    )
+    )?;
+    status.lines.extend(maintenance);
+    Ok(status)
 }
 
 /// Check the schedule every minute and publish the status lines. Never returns; it stops
@@ -894,6 +970,8 @@ mod tests {
         transcripts: bool,
         empty_archive: bool,
         preview_only: bool,
+        markdown_checks: RefCell<usize>,
+        markdown_report: Option<String>,
         calls: RefCell<Vec<&'static str>>,
         reviews: RefCell<Vec<(String, String, String, String)>>,
         saved: RefCell<BTreeSet<String>>,
@@ -1027,6 +1105,11 @@ mod tests {
             }
             Ok(Some(promoted))
         }
+
+        fn markdown_warnings(&self) -> Result<Option<String>> {
+            *self.markdown_checks.borrow_mut() += 1;
+            Ok(self.markdown_report.clone())
+        }
     }
 
     struct Fixture {
@@ -1127,6 +1210,7 @@ mod tests {
         fx.tick(&run, &batches, "2026-12-11 03:10")?;
         let pending = fx.log.load(JOB)?.context("missing retry record")?;
         assert_eq!(pending.state, JobState::Started);
+        assert_eq!(*batches.markdown_checks.borrow(), 0);
         assert_eq!(
             pending.consolidation_retry_since,
             Some(utc_ms("2026-12-11 03:10")?)
@@ -1156,6 +1240,7 @@ mod tests {
             BTreeSet::from(["first".into(), "second".into()])
         );
         assert_eq!(run.starts.borrow().len(), 1);
+        assert_eq!(*batches.markdown_checks.borrow(), 1);
         Ok(())
     }
 
@@ -1373,6 +1458,7 @@ mod tests {
         let batches = FakeBatches {
             transcripts: true,
             preview_only: true,
+            markdown_report: Some("review Markdown/note duplicates: docs.md ↔ note-1@2".into()),
             ..FakeBatches::default()
         };
         fx.tick(&run, &batches, "2026-12-11 03:00")?;
@@ -1386,8 +1472,11 @@ mod tests {
             record
                 .result
                 .unwrap_or_default()
-                .ends_with("consolidation review archived, assisted promotion off")
+                .contains("consolidation review archived, assisted promotion off")
         );
+        let lines = fx.tick(&run, &batches, "2026-12-11 03:11")?;
+        assert!(lines.iter().any(|line| line.contains("docs.md ↔ note-1@2")));
+        assert_eq!(*batches.markdown_checks.borrow(), 1);
         assert!(batches.saved.borrow().is_empty());
         Ok(())
     }

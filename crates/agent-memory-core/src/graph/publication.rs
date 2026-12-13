@@ -1,7 +1,7 @@
 //! Reconcile graph observations while keeping unaffected rows and node identities.
 
 use anyhow::Result;
-use rusqlite::{Transaction, params};
+use rusqlite::{ToSql, Transaction, params};
 
 const TABLES: [&str; 7] = [
     "nodes",
@@ -12,6 +12,46 @@ const TABLES: [&str; 7] = [
     "contract_hops",
     "unresolved_links",
 ];
+
+/// Insert in observation order using fixed-size statements and count affected rows.
+/// The suffix supplies any conflict handling after the VALUES tuples.
+pub(super) fn insert_rows<'r, T, I>(
+    tx: &Transaction<'_>,
+    head: &str,
+    columns: usize,
+    suffix: &str,
+    rows: &'r [T],
+    values: impl Fn(&'r T) -> I,
+) -> Result<u64>
+where
+    I: Iterator<Item = &'r dyn ToSql>,
+{
+    const BATCH_ROWS: usize = 64;
+    let (batches, remainder) = rows.as_chunks::<BATCH_ROWS>();
+    let mut written = 0;
+    if rows.is_empty() {
+        return Ok(written);
+    }
+
+    let tuple = format!("({})", vec!["?"; columns].join(","));
+    if !batches.is_empty() {
+        let full = format!("{head} {}{suffix}", [tuple.as_str(); BATCH_ROWS].join(","));
+        let mut statement = tx.prepare_cached(&full)?;
+        let mut parameters = Vec::with_capacity(BATCH_ROWS * columns);
+        for batch in batches {
+            parameters.extend(batch.iter().flat_map(&values));
+            written += statement.execute(parameters.as_slice())? as u64;
+            parameters.clear();
+        }
+    }
+    if !remainder.is_empty() {
+        let mut single = tx.prepare_cached(&format!("{head} {tuple}{suffix}"))?;
+        for row in remainder {
+            written += single.execute(rusqlite::params_from_iter(values(row)))? as u64;
+        }
+    }
+    Ok(written)
+}
 
 /// Build the candidate graph separately so readers keep seeing the committed graph.
 pub(crate) fn stage(tx: &Transaction<'_>) -> Result<()> {
@@ -416,44 +456,38 @@ impl Merged {
 
     /// Write the new and changed rows of a merged table; `None` for the other tables.
     fn upsert(&mut self, tx: &Transaction<'_>, table: &str) -> Result<Option<u64>> {
-        let mut written = 0;
-        match table {
-            "node_roles" => {
-                let mut insert = tx.prepare(
-                    "INSERT INTO main.node_roles(node_id,role) VALUES(?,?) ON CONFLICT DO NOTHING",
-                )?;
-                for (node, role) in std::mem::take(&mut self.roles.0) {
-                    written += insert.execute(params![node, role])? as u64;
-                }
-            }
-            "edges" => {
-                let mut insert = tx.prepare(
-                    "INSERT INTO main.edges(src,type,dst,evidence,confidence,evidence_span)
-                     VALUES(?,?,?,?,?,?) ON CONFLICT(src,type,dst,evidence) DO UPDATE SET
-                     confidence=excluded.confidence,evidence_span=excluded.evidence_span",
-                )?;
-                for ((src, kind, dst, evidence), confidence, span) in
-                    std::mem::take(&mut self.edges.0)
-                {
-                    written +=
-                        insert.execute(params![src, kind, dst, evidence, confidence, span])? as u64;
-                }
-            }
-            "unresolved_links" => {
-                let mut insert = tx.prepare(
-                    "INSERT INTO main.unresolved_links(owner,type,target,evidence,reason)
-                     VALUES(?,?,?,?,?) ON CONFLICT(owner,type,target,evidence) DO UPDATE SET
-                     reason=excluded.reason",
-                )?;
-                for ((owner, kind, target, evidence), reason) in
-                    std::mem::take(&mut self.unresolved.0)
-                {
-                    written +=
-                        insert.execute(params![owner, kind, target, evidence, reason])? as u64;
-                }
-            }
+        let written = match table {
+            "node_roles" => insert_rows(
+                tx,
+                "INSERT INTO main.node_roles(node_id,role) VALUES",
+                2,
+                " ON CONFLICT DO NOTHING",
+                &std::mem::take(&mut self.roles.0),
+                |(node, role)| [node as &dyn ToSql, role].into_iter(),
+            )?,
+            "edges" => insert_rows(
+                tx,
+                "INSERT INTO main.edges(src,type,dst,evidence,confidence,evidence_span) VALUES",
+                6,
+                " ON CONFLICT(src,type,dst,evidence) DO UPDATE SET
+                   confidence=excluded.confidence,evidence_span=excluded.evidence_span",
+                &std::mem::take(&mut self.edges.0),
+                |((src, kind, dst, evidence), confidence, span)| {
+                    [src as &dyn ToSql, kind, dst, evidence, confidence, span].into_iter()
+                },
+            )?,
+            "unresolved_links" => insert_rows(
+                tx,
+                "INSERT INTO main.unresolved_links(owner,type,target,evidence,reason) VALUES",
+                5,
+                " ON CONFLICT(owner,type,target,evidence) DO UPDATE SET reason=excluded.reason",
+                &std::mem::take(&mut self.unresolved.0),
+                |((owner, kind, target, evidence), reason)| {
+                    [owner as &dyn ToSql, kind, target, evidence, reason].into_iter()
+                },
+            )?,
             _ => return Ok(None),
-        }
+        };
         Ok(Some(written))
     }
 
@@ -618,6 +652,10 @@ mod tests {
             ],
             live: None,
         };
+        for i in 0..65 {
+            rows.edges
+                .push(edge(10, "calls", 12, &format!("extra {i:02}"), 1.0));
+        }
         rows.roles.sort();
         rows.edges.sort_by(|a, b| a.key().cmp(&b.key()));
         rows.unresolved.sort_by(|a, b| a.key().cmp(&b.key()));
@@ -676,7 +714,7 @@ mod tests {
         assert_eq!(
             staged_delta,
             GraphDelta {
-                written: 5,
+                written: 70,
                 removed: 6
             }
         );

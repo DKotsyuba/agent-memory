@@ -63,7 +63,7 @@ pub(crate) struct AgentsConfig {
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct JobConfig {
-    /// The resident starts this job only when it is `true`; every job is off by default so
+    /// Declared jobs need an explicit opt-in. Scheduled jobs default to off so
     /// a workspace under NDA never sends code to a provider it did not choose.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub enabled: bool,
@@ -260,6 +260,18 @@ impl AgentsConfig {
         }
         Ok(allowed)
     }
+}
+
+/// Only an explicit administrator migration request gets this default.
+/// Preserve a declared job (including disabled) and all workspace model restrictions.
+pub(crate) fn migration_chain(agents: Option<&AgentsConfig>) -> Result<Vec<ModelChoice>> {
+    let mut policy = agents.cloned().unwrap_or_default();
+    let job = "markdown_migration";
+    policy.jobs.entry(job.into()).or_insert(JobConfig {
+        enabled: true,
+        models: None,
+    });
+    policy.chain_for(job)
 }
 
 /// Whether a workspace runs the job: it needs an `[agents]` section and the job's opt-in.

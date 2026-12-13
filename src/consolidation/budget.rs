@@ -147,11 +147,9 @@ struct Model {
     model: String,
     native_model: String,
     state: String,
-    evidence: String,
     state_validity: StateValidity,
     newest_observed_at: f64,
     remaining_percent: f64,
-    reset_at: f64,
     pools: [String; 1],
 }
 
@@ -234,11 +232,11 @@ impl Account {
             model.provider == "codex" && model.model == MODEL && model.native_model == MODEL,
             "unexpected consolidation quota model scope"
         );
+        // Quota v2 derives the model state and its validity boundary together.
+        // Check the physical windows separately for Memory's same-sample policy.
         ensure!(
-            model.evidence == "fresh"
-                && model.state_validity.kind == "until"
+            model.state_validity.kind == "until"
                 && now < model.state_validity.at
-                && now < model.reset_at
                 && valid_percent(model.remaining_percent),
             "consolidation quota model evidence is stale or unknown"
         );
@@ -413,10 +411,10 @@ mod tests {
                 "account": ACCOUNT,
                 "models": [{
                     "provider": "codex", "model": MODEL, "native_model": MODEL,
-                    "state": "known", "evidence": "fresh",
+                    "state": "known",
                     "state_validity": {"kind": "until", "at": 10_100.0},
                     "newest_observed_at": 9_900.0, "remaining_percent": 73.0,
-                    "reset_at": 18_000.0, "pools": ["codex-native::codex"]
+                    "pools": ["codex-native::codex"]
                 }],
                 "windows": [window("five_hour", 18_000.0), window("seven_day", 130_000.0)],
                 "latches": [{"active": false}],
@@ -491,7 +489,7 @@ mod tests {
             ("/accounts/0/latches/0/active", json!(true)),
             ("/accounts/0/models/0/state", json!("exhausted")),
             ("/accounts/0/models/0/state", json!("unknown")),
-            ("/accounts/0/models/0/evidence", json!("stale")),
+            ("/accounts/0/models/0/state_validity/kind", json!("unknown")),
             ("/accounts/0/models/0/state_validity/at", json!(NOW)),
             ("/accounts/0/models/0/remaining_percent", json!(30.0)),
             ("/accounts/0/windows/1/observed_at", json!(9_899.0)),
@@ -576,7 +574,7 @@ mod tests {
                 "/accounts/0/models/0/native_model",
                 json!("synthetic-model"),
             ),
-            ("/accounts/0/models/0/evidence", json!("stale")),
+            ("/accounts/0/models/0/state_validity/at", json!(NOW)),
             ("/accounts/0/models/0/state", json!("exhausted")),
             ("/accounts/0/windows/1/last_remaining_percent", json!(0)),
             ("/accounts/0/windows/1/valid_until", json!(NOW)),
@@ -652,7 +650,7 @@ mod tests {
             ("/accounts/0/windows/0/forecast/observed_at", json!(9_899.0)),
             ("/accounts/0/models/0/pools", json!(["codex-native::other"])),
             ("/accounts/0/models/0/newest_observed_at", json!(9_899.0)),
-            ("/accounts/0/models/0/evidence", json!("stale")),
+            ("/accounts/0/models/0/state_validity/at", json!(NOW)),
             ("/accounts/0/windows", json!([])),
         ] {
             let mut candidate = weekly_only();

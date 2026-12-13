@@ -9,12 +9,12 @@ use std::collections::HashMap;
 use agent_memory_core::redact::Redactor;
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, types::ValueRef};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use super::{
-    Event, Scope, native, storage,
+    Event, Scope, archive, native, storage,
     timeline::{
         DecisionAssertion, DecisionScope, DecisionTime, DecisionTimeError, LinkEvidence,
         SupersessionLink, TimeProvenance, VerifiedOwnerAssertion, parse_legacy_time,
@@ -216,15 +216,26 @@ fn check_event(db: &Connection, scope: &Scope, event: &Event, digest: &str) -> R
         "ineligible or changed owner review evidence"
     );
     ensure!(
-        !storage::forgotten(db, scope, &event.session)?
-            && db.query_row(
-                "SELECT EXISTS (
-                     SELECT 1 FROM consolidation_events
-                     WHERE workspace = ?1 AND principal = ?2 AND id = ?3 AND at = ?4 AND body = ?5
-                 )",
-                params![scope.workspace, scope.principal, event.id, event.at, body],
-                |row| row.get::<_, bool>(0),
-            )?,
+        !storage::forgotten(db, scope, &event.session)?,
+        "owner review evidence is unavailable"
+    );
+    let tiered = storage::has_tiers(db)?;
+    let mut statement = db.prepare(&format!(
+        "SELECT {} FROM consolidation_events e
+         WHERE workspace = ?1 AND principal = ?2 AND id = ?3 AND at = ?4",
+        archive::body_columns(tiered)
+    ))?;
+    let mut rows = statement.query(params![
+        scope.workspace,
+        scope.principal,
+        event.id,
+        event.at
+    ])?;
+    let row = rows
+        .next()?
+        .context("owner review evidence is unavailable")?;
+    ensure!(
+        archive::read_body(row, tiered)? == body,
         "owner review evidence is unavailable"
     );
     Ok(())
@@ -407,7 +418,7 @@ struct ActiveAssertion {
 }
 
 /// Read a single SQLite snapshot. Keep only reviews whose evidence is still
-/// visible, untombstoned and byte-for-byte identical to the reviewed revision.
+/// visible, untombstoned and identical to the reviewed revision after decoding.
 fn active(
     db: &Connection,
     scope: &Scope,
@@ -418,8 +429,9 @@ fn active(
         .iter()
         .map(|event| (event.id.as_str(), event))
         .collect();
-    let mut statement = db.prepare(
-        "SELECT a.seq, a.id, e.id, e.body, a.event_sha256, a.project, a.subject,
+    let tiered = storage::has_tiers(db)?;
+    let mut statement = db.prepare(&format!(
+        "SELECT {}, a.seq, a.id, e.id, e.at, a.event_sha256, a.project, a.subject,
                 a.statement_start, a.statement_end, a.reviewed_at, a.effective_at, a.protected,
                 (SELECT json_group_array(predecessor_seq ORDER BY predecessor_seq)
                  FROM consolidation_owner_supersessions WHERE assertion_seq = a.seq)
@@ -430,14 +442,9 @@ fn active(
            AND NOT EXISTS (
                SELECT 1 FROM consolidation_owner_withdrawals WHERE assertion_seq = a.seq
            )
-           AND NOT EXISTS (
-               SELECT 1 FROM consolidation_tombstones t
-               WHERE t.workspace = e.workspace AND t.principal = e.principal
-                 AND t.session = json_extract(CAST(e.body AS TEXT), '$.session')
-           )
-           AND e.at = json_extract(CAST(e.body AS TEXT), '$.at')
          ORDER BY a.seq",
-    )?;
+        archive::body_columns(tiered)
+    ))?;
     let mut rows = statement.query(params![
         scope.workspace,
         scope.principal,
@@ -445,32 +452,36 @@ fn active(
     ])?;
     let mut assertions = Vec::new();
     while let Some(row) = rows.next()? {
-        let id = row.get_ref(2)?.as_str()?;
+        let id = row.get_ref(6)?.as_str()?;
         let Some(event) = visible.get(id).filter(|event| eligible(event)) else {
             continue;
         };
-        let body = row.get_ref(3)?.as_blob()?;
-        let pinned = row.get_ref(4)?.as_str()?;
-        if sha256(body) != pinned || event_digest(event)? != pinned {
+        if !matches!(row.get_ref(7)?, ValueRef::Integer(at) if at == event.at)
+            || storage::forgotten(db, scope, &event.session)?
+        {
             continue;
         }
-        let start = usize::try_from(row.get::<_, i64>(7)?)?;
-        let end = usize::try_from(row.get::<_, i64>(8)?)?;
+        let pinned = row.get_ref(8)?.as_str()?;
+        if event_digest(event)? != pinned || sha256(&archive::read_body(row, tiered)?) != pinned {
+            continue;
+        }
+        let start = usize::try_from(row.get::<_, i64>(11)?)?;
+        let end = usize::try_from(row.get::<_, i64>(12)?)?;
         let statement = event
             .text
             .get(start..end)
             .context("invalid stored owner review statement span")?;
         assertions.push(ActiveAssertion {
-            seq: u64::try_from(row.get::<_, i64>(0)?)?,
-            id: row.get(1)?,
-            project: row.get(5)?,
-            subject: row.get(6)?,
+            seq: u64::try_from(row.get::<_, i64>(4)?)?,
+            id: row.get(5)?,
+            project: row.get(9)?,
+            subject: row.get(10)?,
             statement: statement.to_owned(),
             source_at: event.at,
-            reviewed_at: row.get(9)?,
-            effective_at: row.get(10)?,
-            protected: row.get(11)?,
-            predecessors: serde_json::from_str(row.get_ref(12)?.as_str()?)?,
+            reviewed_at: row.get(13)?,
+            effective_at: row.get(14)?,
+            protected: row.get(15)?,
+            predecessors: serde_json::from_str(row.get_ref(16)?.as_str()?)?,
         });
     }
     Ok(assertions)
@@ -537,9 +548,9 @@ pub(super) fn verified_assertions(
 
 #[cfg(test)]
 mod tests {
+    use super::super::archive_tiers;
     use super::super::timeline::TimePrecision;
     use super::*;
-    use crate::consolidation::archive;
     use serde_json::json;
 
     const POLICY: &[u8] = b"synthetic authorized scope policy";
@@ -653,6 +664,40 @@ mod tests {
         assert_eq!(active(&db, &scope, POLICY, &events)?.len(), 1);
         db.execute("UPDATE consolidation_events SET at = at + 1", [])?;
         assert!(active(&db, &scope, POLICY, &events)?.is_empty());
+        Ok(())
+    }
+
+    /// Authority pins the original bytes and excludes a tombstoned compressed event.
+    #[test]
+    fn owner_evidence_pins_and_filters_decoded_tiered_events() -> Result<()> {
+        let (mut db, scope) = setup()?;
+        db.pragma_update(None, "trusted_schema", "OFF")?;
+        db.pragma_update(None, "user_version", 1)?;
+        archive_tiers::register(&db)?;
+        archive_tiers::migrate(&mut db, 20)?;
+        let mut stored = event("30", 10);
+        stored.text = "Retain history for 30 days. ".repeat(512);
+        let events = std::slice::from_ref(&stored);
+        insert(&mut db, &scope, events)?;
+        archive::compress_fixture_event(&db, &scope, &stored)?;
+
+        let owner = issuer(&scope);
+        let mut review = input("retention", &stored)?;
+        review.statement = "Retain history for 30 days.".into();
+        assert!(assert_owner(&mut db, &owner, events, review)?);
+        let reviews = active(&db, &scope, POLICY, events)?;
+        assert_eq!(reviews.len(), 1);
+        assert_eq!(reviews[0].statement, "Retain history for 30 days.");
+
+        db.execute(
+            "INSERT INTO consolidation_tombstones (workspace, principal, session)
+             VALUES (?1, ?2, ?3)",
+            params![scope.workspace, scope.principal, stored.session],
+        )?;
+        assert!(active(&db, &scope, POLICY, events)?.is_empty());
+        assert!(assert_owner(&mut db, &owner, events, input("later", &stored)?).is_err());
+        assert_eq!(storage::forget(&mut db, &scope, &stored.session)?, 1);
+        assert!(existing(&db, &scope, "retention")?.is_none());
         Ok(())
     }
 

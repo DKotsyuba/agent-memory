@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     Author, Category, FieldKind, Limits, NoteError, State, TargetType, category, category_names,
-    document, normalized, terms,
+    document, experiment, normalized, terms,
 };
 use crate::{
     redact::{Redactor, safe_identifier},
@@ -51,7 +51,7 @@ pub struct LinkInput {
 }
 
 /// A new note as submitted by an author.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Draft {
     /// Category name.
     pub category: String,
@@ -76,7 +76,7 @@ pub struct Draft {
 }
 
 /// A refinement of an existing note.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Change {
     /// New title.
     pub title: Option<String>,
@@ -545,6 +545,7 @@ pub(crate) fn clean_fields(
                 }
                 Value::String(text)
             }
+            FieldKind::Object => experiment::clean_object(ctx, name, value, count)?,
             FieldKind::Choice(values) => {
                 let text = value
                     .as_str()
@@ -942,7 +943,7 @@ fn prepare(ctx: &Context<'_>, tx: &Connection, draft: &Draft) -> Result<Prepared
     let title = clean_title(ctx, &draft.title, &mut redacted)?;
     let body = clean_body(ctx, category.name, &draft.body, &mut redacted)?;
     let labels = clean_labels(ctx, &draft.labels)?;
-    let fields = clean_fields(
+    let mut fields = clean_fields(
         ctx,
         tx,
         category,
@@ -954,6 +955,9 @@ fn prepare(ctx: &Context<'_>, tx: &Connection, draft: &Draft) -> Result<Prepared
     let mut links = resolve_links(ctx, tx, category, &draft.links)?;
     if category.name == document::CATEGORY {
         links.extend(document::derive_links(ctx, tx, None, &body, &[])?);
+    }
+    if category.name == experiment::CATEGORY {
+        experiment::validate(tx, ctx, None, &mut fields, &links)?;
     }
     let state = parse_state(draft.state.as_deref(), State::Active)?;
     let external_id = match draft.external_id.as_deref() {
@@ -1149,6 +1153,16 @@ pub(crate) fn read_fields(
                     rusqlite::types::Value::Integer(n) => {
                         fields.insert(field.name.into(), n.into());
                     }
+                    rusqlite::types::Value::Text(text) if field.kind == FieldKind::Object => {
+                        let decoded = serde_json::from_str(&text).map_err(|error| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                i,
+                                rusqlite::types::Type::Text,
+                                Box::new(error),
+                            )
+                        })?;
+                        fields.insert(field.name.into(), decoded);
+                    }
                     rusqlite::types::Value::Text(text) => {
                         fields.insert(field.name.into(), text.into());
                     }
@@ -1238,6 +1252,9 @@ pub(crate) fn write_parts(tx: &Connection, snap: &Snapshot) -> Result<()> {
         values.push(match snap.fields.get(field.name) {
             Some(Value::Number(n)) => n.as_i64().map_or(rusqlite::types::Value::Null, Into::into),
             Some(Value::String(text)) => text.clone().into(),
+            Some(value @ Value::Object(_)) if field.kind == FieldKind::Object => {
+                value.to_string().into()
+            }
             _ => rusqlite::types::Value::Null,
         });
     }
@@ -1389,9 +1406,18 @@ pub(crate) fn store(tx: &Connection, snap: &Snapshot) -> Result<()> {
     write_parts(tx, snap)
 }
 
+/// Keep historical revision numbers reserved when undo restores an earlier snapshot.
+pub(crate) fn next_revision(tx: &Connection, snap: &Snapshot) -> Result<i64> {
+    Ok(tx.query_row(
+        "SELECT max(coalesce(max(revision),0),?2)+1 FROM note_revisions WHERE note_id=?1",
+        params![snap.id, snap.revision],
+        |row| row.get(0),
+    )?)
+}
+
 pub(crate) fn revision(tx: &Connection, snap: &Snapshot, actor: &str) -> Result<()> {
     tx.execute(
-        "INSERT OR REPLACE INTO note_revisions(note_id,revision,at,actor,title,body,fields)
+        "INSERT INTO note_revisions(note_id,revision,at,actor,title,body,fields)
          VALUES(?,?,?,?,?,?,?)",
         params![
             snap.id,
@@ -1410,23 +1436,77 @@ pub(crate) fn revision(tx: &Connection, snap: &Snapshot, actor: &str) -> Result<
     Ok(())
 }
 
-/// A unique-index violation on the live digest means another live note already says this.
+/// Find another live note with the same digest, except for independent experiments.
 pub(crate) fn duplicate_of(
     tx: &Connection,
     category: &str,
     title: &str,
     body: &str,
 ) -> Result<Option<i64>> {
+    if category == experiment::CATEGORY {
+        return Ok(None);
+    }
     Ok(tx
         .query_row(
-            "SELECT id FROM notes WHERE text_digest=? AND state IN ('active','unverified')",
+            "SELECT id FROM notes WHERE text_digest=? AND state IN ('active','unverified') AND category<>'experiment'",
             [text_digest(category, title, body)],
             |r| r.get(0),
         )
         .optional()?)
 }
 
-/// Enforce hourly and workspace quotas from the journal; `None` for exempt authors.
+/// Count active and unverified notes charged to the ordinary live capacity.
+pub fn live_note_count(conn: &Connection) -> Result<u32> {
+    Ok(conn.query_row(
+        "SELECT count(*) FROM notes WHERE state IN ('active','unverified')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Author's metered additions and mutations in the trailing hour.
+pub struct HourlyUsage {
+    /// All mutations, including additions.
+    pub mutations: u32,
+    /// Additions alone.
+    pub adds: u32,
+    oldest_mutation: Option<i64>,
+    oldest_add: Option<i64>,
+}
+
+/// Count an author's hourly journal usage and retain the oldest rows for reset hints.
+pub fn hourly_usage(conn: &Connection, author: &Author, now: i64) -> Result<HourlyUsage> {
+    let metered = super::batch::metered_journal_batch_sql();
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT count(*), min(j.at), count(*) FILTER (WHERE j.op='add'),
+                min(j.at) FILTER (WHERE j.op='add')
+         FROM note_journal j JOIN note_batches b ON b.id=j.batch_id
+         WHERE b.actor_id=? AND j.at>=? AND {metered}"
+        ))?
+        .query_row(params![author.key(), now.saturating_sub(HOUR)], |r| {
+            Ok(HourlyUsage {
+                mutations: r.get(0)?,
+                oldest_mutation: r.get(1)?,
+                adds: r.get(2)?,
+                oldest_add: r.get(3)?,
+            })
+        })?)
+}
+
+/// Count metered additions across the workspace in the trailing day.
+pub fn daily_add_count(conn: &Connection, now: i64) -> Result<u32> {
+    let metered = super::batch::metered_journal_batch_sql();
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT count(*) FROM note_journal j JOIN note_batches b ON b.id=j.batch_id
+         WHERE j.op='add' AND j.at>=? AND b.actor_id NOT LIKE 'exempt:%' AND {metered}"
+        ))?
+        .query_row([now.saturating_sub(DAY)], |r| r.get(0))?)
+}
+
+/// Enforce hourly and workspace quotas. Confirmed migration batches count toward
+/// live storage and use separate rate accounting; exempt authors return `None`.
 pub(crate) fn check_quota(
     tx: &Connection,
     ctx: &Context<'_>,
@@ -1435,11 +1515,7 @@ pub(crate) fn check_quota(
     warnings: &mut Vec<String>,
 ) -> Result<Option<Quota>> {
     let limits = ctx.limits;
-    let live: u32 = tx.query_row(
-        "SELECT count(*) FROM notes WHERE state IN ('active','unverified')",
-        [],
-        |r| r.get(0),
-    )?;
+    let live = live_note_count(tx)?;
     if adding && u64::from(live) * 5 >= u64::from(limits.max_live) * 4 {
         warnings.push(format!(
             "{live} of {} live notes; vacuum or forget outdated notes",
@@ -1449,47 +1525,31 @@ pub(crate) fn check_quota(
     if author.exempt {
         return Ok(None);
     }
-    let key = author.key();
-    let since = ctx.now - HOUR;
-    let count = |op: Option<&str>| -> Result<(u32, Option<i64>)> {
-        Ok(tx.query_row(
-            "SELECT count(*),min(j.at) FROM note_journal j JOIN note_batches b ON b.id=j.batch_id
-             WHERE b.actor_id=? AND j.at>=? AND (?3 IS NULL OR j.op=?3)",
-            params![key, since, op],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?)
-    };
+    let hourly = hourly_usage(tx, author, ctx.now)?;
     let reset = |oldest: Option<i64>| {
         let minutes = (oldest.unwrap_or(ctx.now) + HOUR - ctx.now).max(0) / 60_000 + 1;
         format!("resets in {minutes} min")
     };
-    let (mutations, oldest) = count(None)?;
-    if mutations >= limits.mutations_per_hour {
+    if hourly.mutations >= limits.mutations_per_hour {
         return Err(NoteError::quota(format!(
             "{} note changes per hour reached for this author; {}",
             limits.mutations_per_hour,
-            reset(oldest)
+            reset(hourly.oldest_mutation)
         ))
         .into());
     }
     if !adding {
         return Ok(None);
     }
-    let (adds, oldest) = count(Some("add"))?;
-    if adds >= limits.adds_per_hour {
+    if hourly.adds >= limits.adds_per_hour {
         return Err(NoteError::quota(format!(
             "{} new notes per hour reached for this author; {}. Update an existing note instead (memory_note_update)",
             limits.adds_per_hour,
-            reset(oldest)
+            reset(hourly.oldest_add)
         ))
         .into());
     }
-    let day: u32 = tx.query_row(
-        "SELECT count(*) FROM note_journal j JOIN note_batches b ON b.id=j.batch_id
-         WHERE j.op='add' AND j.at>=? AND b.actor_id NOT LIKE 'exempt:%'",
-        [ctx.now - DAY],
-        |r| r.get(0),
-    )?;
+    let day = daily_add_count(tx, ctx.now)?;
     if day >= limits.adds_per_day {
         return Err(NoteError::quota(format!(
             "{} new notes per day reached for this workspace",
@@ -1505,13 +1565,16 @@ pub(crate) fn check_quota(
         .into());
     }
     Ok(Some(Quota {
-        used: adds + 1,
+        used: hourly.adds + 1,
         limit: limits.adds_per_hour,
     }))
 }
 
 /// Near-duplicate candidates of the same category, recorded in `note_similar`.
 fn near_duplicates(tx: &Connection, snap: &Snapshot, now: i64) -> Result<Vec<Similar>> {
+    if snap.category == experiment::CATEGORY {
+        return Ok(Vec::new());
+    }
     let own = terms(&format!("{}\n{}", snap.title, snap.body));
     let expression = own
         .iter()
@@ -1639,9 +1702,12 @@ fn merge_duplicate(
     let batch = if after == before {
         String::new()
     } else {
+        after.revision = next_revision(tx, &before)?;
         after.updated_at = ctx.now;
         let batch = batch_for(tx, ctx, author)?;
         store(tx, &after)?;
+        revision(tx, &after, &author.kind)?;
+        super::dependencies::inherit_exact_duplicate(tx, &before, &after)?;
         journal(
             tx,
             (&batch, ctx.now),
@@ -1775,6 +1841,13 @@ pub(crate) fn update_as(
         None => lookup_category(&before.category)?,
     };
     let moved = category.name != before.category;
+    if moved && (category.name == experiment::CATEGORY || before.category == experiment::CATEGORY) {
+        return Err(NoteError::invalid(
+            "category",
+            "experiments have their own run identity; create a separate experiment or explicitly supersede the existing note",
+        )
+        .into());
+    }
     if moved && (category.name == document::CATEGORY || before.category == document::CATEGORY) {
         return Err(NoteError::invalid(
             "category",
@@ -1929,6 +2002,17 @@ pub(crate) fn update_as(
             )?);
         }
     }
+    if category.name == experiment::CATEGORY {
+        experiment::validate(tx, ctx, Some(id), &mut after.fields, &links)?;
+        if author.kind == "vacuum"
+            && (after.fields != before.fields || links != before.links || reworded)
+        {
+            return Err(NoteError::forbidden(
+                "the vacuum may flag an experiment for review but cannot rewrite its evidence",
+            )
+            .into());
+        }
+    }
     after.links = links;
     if let Some(text) = change.external_id.as_deref() {
         after.external_id = clean_external_id(ctx, text)?;
@@ -1960,11 +2044,12 @@ pub(crate) fn update_as(
         .into());
     }
     check_quota(tx, ctx, author, false, &mut Vec::new())?;
-    after.revision += 1;
+    after.revision = next_revision(tx, &before)?;
     after.updated_at = ctx.now;
     let batch = batch_for(tx, ctx, author)?;
     store(tx, &after)?;
     revision(tx, &after, &author.kind)?;
+    super::dependencies::inherit(tx, &after, &[(&before).into()])?;
     let mut ignored = 0;
     let reason = change
         .reason
@@ -1997,6 +2082,12 @@ pub fn supersede(
         draft.category = before.category.clone();
     }
     let mut prepared = prepare(ctx, tx, &draft)?;
+    if author.kind == "vacuum"
+        && (before.category == experiment::CATEGORY
+            || prepared.category.name == experiment::CATEGORY)
+    {
+        return Err(NoteError::forbidden("the vacuum cannot supersede an experiment").into());
+    }
     if let Some(other) = duplicate_of(tx, prepared.category.name, &prepared.title, &prepared.body)?
         && other != id
     {

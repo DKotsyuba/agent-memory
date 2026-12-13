@@ -3,6 +3,7 @@
 mod agents;
 mod brief;
 mod build;
+mod checkpoint;
 mod config;
 mod consolidation;
 mod dupes;
@@ -13,6 +14,7 @@ mod history_cache;
 mod human;
 mod limit_settings;
 mod limit_usage;
+pub(crate) mod migration;
 mod notes;
 mod nudge;
 mod presentation;
@@ -23,6 +25,7 @@ mod reply;
 mod resident;
 
 use std::{
+    collections::BTreeMap,
     fs,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
@@ -59,8 +62,8 @@ struct Cli {
     /// Service-level TOML defaults. Overrides AGENT_MEMORY_CONFIG.
     #[arg(long, global = true)]
     service_config: Option<PathBuf>,
-    /// Print machine-readable JSON instead of text, for `build`, `status`, `graph-stats` and
-    /// `eval`. The JSON is the stable interface for scripts; the text may change between versions.
+    /// Print machine-readable JSON instead of text, for `build`, `status`, `graph-stats`,
+    /// `eval` and `migrate`. The JSON is the stable interface for scripts and the text may change.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -86,7 +89,7 @@ pub(crate) enum NotesCommand {
         /// One category (fact, decision, convention, gotcha, howto, todo, task).
         #[arg(long)]
         category: Option<String>,
-        /// active (default), unverified, stale, superseded, forgotten or all.
+        /// active (default), unverified, stale, needs_recheck, superseded, forgotten or all.
         #[arg(long)]
         state: Option<String>,
         /// Status field of decisions, todos and tasks (tasks: backlog, open, in_progress, blocked, done, cancelled).
@@ -104,6 +107,11 @@ pub(crate) enum NotesCommand {
         /// Continue from the cursor printed by an earlier page.
         #[arg(long)]
         cursor: Option<String>,
+    },
+    /// Record typed research dependencies and review invalidated results in the local store.
+    Dependencies {
+        #[command(subcommand)]
+        action: DependencyAction,
     },
     /// Show journal entries, newest first.
     Journal {
@@ -142,6 +150,63 @@ pub(crate) enum NotesCommand {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+}
+
+/// Owner-local research dependency operations.
+#[derive(Subcommand)]
+pub(crate) enum DependencyAction {
+    /// Declare provenance on one note revision.
+    Link {
+        /// Dependent note-N@REVISION.
+        note: agent_memory_core::notes::dependencies::NoteVersion,
+        /// uses_version, based_on, corrects or replaces.
+        kind: agent_memory_core::notes::dependencies::Kind,
+        /// note-N@REVISION, code:REPO@SHA:PATH[:FIRST-LAST], or data:ID@VERSION[:FIRST-LAST].
+        target: agent_memory_core::notes::dependencies::Target,
+        /// Remove an erroneous link that does not appear in a warning trace.
+        #[arg(long)]
+        remove: bool,
+    },
+    /// Register a defect or correction to a specific result, code version or dataset version.
+    Issue {
+        /// Exact affected target in the same format as link.
+        target: agent_memory_core::notes::dependencies::Target,
+        /// Explanation displayed on every affected result.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Recheck, exclude, or reopen one cause on one revision.
+    Review {
+        /// Affected note-N@REVISION.
+        note: agent_memory_core::notes::dependencies::NoteVersion,
+        /// Numeric issue ID printed in the warning.
+        issue: i64,
+        /// Evidence note-N@REVISION for a recheck.
+        #[arg(long, required_unless_present_any = ["exclude", "reopen"], conflicts_with_all = ["exclude", "reopen"])]
+        evidence: Option<agent_memory_core::notes::dependencies::NoteVersion>,
+        /// Record an evidence-backed exclusion in the reason.
+        #[arg(long, conflicts_with = "reopen")]
+        exclude: bool,
+        /// Undo a prior clearance of this cause.
+        #[arg(long)]
+        reopen: bool,
+        /// Describe the recheck, exclusion, or reason for reopening the warning.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Withdraw a mistaken issue from all affected notes, or restore it.
+    IssueStatus {
+        /// Numeric issue ID printed in the warning.
+        issue: i64,
+        /// Restore a withdrawn issue.
+        #[arg(long)]
+        restore: bool,
+        /// Explain the change.
+        #[arg(long)]
+        reason: String,
+    },
+    /// Rebuild the warning projection from stored links and issue registrations.
+    Reconcile,
 }
 
 /// `notes vacuum` actions.
@@ -184,6 +249,31 @@ enum NotesProfile {
 /// Local workspace actions.
 #[derive(Subcommand)]
 enum Operation {
+    /// Scan tracked Markdown and apply an explicitly reviewed notes migration.
+    ///
+    /// Run from a workspace registered by `agent-memory init`, or select it with `--workspace`.
+    /// With no action flags, start a background scan. Eligible Markdown is sent to the configured
+    /// models and consumes quota. The scan requires Agent Run access and enabled notes.
+    ///
+    /// Use `--status` to read the plan and `--status --offset N` to continue at the reported
+    /// offset. After reviewing all pages, use `--apply TOKEN` to submit that exact plan. Applying
+    /// writes eligible notes and preserves Markdown files. If the evidence changes, scan again.
+    /// With `--json`, `next` is the next offset and `plan` is the token.
+    #[cfg(feature = "source-git")]
+    Migrate(resident::migrate::Args),
+    /// Preview or commit removal of verified, fully covered Markdown in one repository.
+    #[cfg(feature = "source-git")]
+    MarkdownCleanup {
+        /// Name of the repository within the selected workspace.
+        #[arg(long)]
+        repo: String,
+        /// Exact approved and committed preview token.
+        #[arg(long)]
+        plan: String,
+        /// Create the dedicated local cleanup commit. Without this, only preview.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Run a scoped conversation archive, hook or read-only client.
     Conversations {
         #[command(subcommand)]
@@ -225,10 +315,10 @@ enum Operation {
     /// Stop the resident service from serving a registered project.
     Unregister {
         /// Also delete the project's .agent-memory index once its workers stop. Agent notes
-        /// (notes.sqlite) are kept unless --include-notes is given.
+        /// and task checkpoints are kept unless --include-notes is given.
         #[arg(long)]
         delete_index: bool,
-        /// With --delete-index, delete the agent notes too.
+        /// With --delete-index, delete the agent notes and task checkpoints too.
         #[arg(long, requires = "delete_index")]
         include_notes: bool,
         /// Override the configured socket path.
@@ -389,6 +479,9 @@ enum Operation {
     },
     /// Expose read tools over MCP stdio.
     Mcp {
+        /// Bind conversation reads to a private archive client instead of native session discovery.
+        #[arg(long)]
+        conversations_config: Option<PathBuf>,
         /// Override the configured socket path.
         #[arg(long)]
         socket: Option<PathBuf>,
@@ -439,6 +532,8 @@ struct QueryResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     embedding_ms: Option<f64>,
     hits: Vec<search::RankedHit>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    dependency_warnings: BTreeMap<String, Vec<String>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     related: Vec<graph::Related>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -448,21 +543,64 @@ struct QueryResult {
     facets: Vec<Option<usize>>,
 }
 
+impl QueryResult {
+    fn annotate_dependencies(&mut self, notes: Option<&rusqlite::Connection>) -> Result<()> {
+        let Some(notes) = notes else {
+            return Ok(());
+        };
+        use agent_memory_core::notes::{dependencies, document, parse_ref};
+        for reference in self
+            .hits
+            .iter()
+            .map(|seed| &seed.hit.reference)
+            .chain(self.related.iter().map(|related| &related.reference))
+        {
+            if !reference.starts_with("note-") || self.dependency_warnings.contains_key(reference) {
+                continue;
+            }
+            if let Some(id) = parse_ref(reference)
+                .or_else(|| document::parse_section_ref(reference).map(|(id, _)| id))
+            {
+                let warnings = dependencies::warning_lines(notes, id)?;
+                if !warnings.is_empty() {
+                    self.dependency_warnings.insert(reference.clone(), warnings);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Dispatch the CLI and handle errors at the terminal boundary.
 fn main() -> ExitCode {
     let cli = Cli::parse();
     // Hooks run blindly: every outcome exits successfully.
     match &cli.command {
         Operation::Hook {
-            command: brief::HookCommand::Context { host },
+            command:
+                brief::HookCommand::Context {
+                    host,
+                    task,
+                    repo,
+                    path,
+                },
         } => {
-            brief::hook(&cli, *host);
+            brief::hook(
+                &cli,
+                *host,
+                agent_memory_mcp::BriefArgs {
+                    task: task.clone(),
+                    repo: repo.clone(),
+                    path: path.clone(),
+                    ..Default::default()
+                },
+            );
             return ExitCode::SUCCESS;
         }
         Operation::Hook {
             command: brief::HookCommand::Lifecycle { host },
         } => {
-            consolidation::hook_dispatch::lifecycle(host.name());
+            consolidation::hook_dispatch::lifecycle(host.name(), brief::Select::of(&cli));
             return ExitCode::SUCCESS;
         }
         Operation::Hook {
@@ -474,29 +612,24 @@ fn main() -> ExitCode {
         _ => {}
     }
     // The async MCP writer must acquire stdout on its own thread.
-    let result = if let Operation::Conversations { action } = &cli.command {
-        consolidation::service::run(action)
-    } else if let Operation::ConsolidationReplay {
-        mcp_fixture: Some(path),
-        structured,
-    } = &cli.command
-    {
-        consolidation::serve(path, *structured)
-    } else if matches!(
-        cli.command,
+    let result = match &cli.command {
+        Operation::Conversations { action } => consolidation::service::run(action),
+        Operation::ConsolidationReplay {
+            mcp_fixture: Some(path),
+            structured,
+        } => consolidation::serve(path, *structured),
+        #[cfg(feature = "source-git")]
+        Operation::Migrate(_) => resident::run(cli),
         Operation::Serve { .. }
-            | Operation::Mcp { .. }
-            | Operation::Refresh { .. }
-            | Operation::Init { .. }
-            | Operation::Unregister { .. }
-            | Operation::Status { follow: true, .. }
-            | Operation::Notes {
-                command: NotesCommand::Vacuum { .. } | NotesCommand::ReviewDigest { .. }
-            }
-    ) {
-        resident::run(cli)
-    } else {
-        run(cli, &mut io::stdout().lock())
+        | Operation::Mcp { .. }
+        | Operation::Refresh { .. }
+        | Operation::Init { .. }
+        | Operation::Unregister { .. }
+        | Operation::Status { follow: true, .. }
+        | Operation::Notes {
+            command: NotesCommand::Vacuum { .. } | NotesCommand::ReviewDigest { .. },
+        } => resident::run(cli),
+        _ => run(cli, &mut io::stdout().lock()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -630,7 +763,13 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
         return Ok(());
     }
     if let Operation::Notes { command } = &cli.command {
-        return notes::cli(out, &workspace, command, cli.json);
+        return notes::cli(
+            out,
+            &workspace,
+            command,
+            cli.json,
+            cli.service_config.as_deref(),
+        );
     }
     if let Operation::Duplicates {
         min_lines,
@@ -718,16 +857,18 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             let mut conn = store::readable(&workspace.db)?;
             let db_snapshot = conn.transaction()?;
             let mut search = search::Search::new(&db_snapshot, client.as_deref(), &redactor)?;
+            let note_store = agent_memory_core::notes::open_readable(
+                &agent_memory_core::notes::path_for(&workspace.db),
+            )?;
             if stdin {
                 for line in io::stdin().lock().lines() {
                     let line = line?;
                     if line.trim().is_empty() {
                         continue;
                     }
-                    json_line(
-                        out,
-                        &run_query(&mut search, &line, limit as usize, !no_graph)?,
-                    )?;
+                    let mut result = run_query(&mut search, &line, limit as usize, !no_graph)?;
+                    result.annotate_dependencies(note_store.as_ref())?;
+                    json_line(out, &result)?;
                     out.flush()?;
                 }
             } else {
@@ -739,8 +880,15 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                         ..search::Facet::default()
                     })
                     .collect();
-                let result =
-                    run_faceted_query(&mut search, query, &facets, limit as usize, !no_graph)?;
+                let mut result = run_faceted_query(
+                    &mut search,
+                    query,
+                    &facets,
+                    limit as usize,
+                    !no_graph,
+                    None,
+                )?;
+                result.annotate_dependencies(note_store.as_ref())?;
                 if evidence {
                     let redacted: Vec<_> = facets
                         .iter()
@@ -790,6 +938,15 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 cli.json,
             )?;
         }
+        #[cfg(feature = "source-git")]
+        Operation::MarkdownCleanup { repo, plan, apply } => {
+            let limits = config::notes_limits(&workspace, cli.service_config.as_deref())?;
+            writeln!(
+                out,
+                "{}",
+                migration::cleanup_plan(&workspace, &repo, &plan, apply, &redactor, &limits)?
+            )?;
+        }
         Operation::ImportPrototype { database } => {
             let count = registry::import_prototype(&workspace, &database, &redactor)?;
             writeln!(out, "Imported {count} prototype reports")?;
@@ -800,7 +957,18 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             query,
         } => {
             let conn = store::readable(&workspace.db)?;
-            render_trace(out, &workspace, &conn, &redactor, &reference, &query, depth)?;
+            render_trace(
+                out,
+                &workspace,
+                &conn,
+                &redactor,
+                &reference,
+                TraceOptions {
+                    query: &query,
+                    depth,
+                    scope: None,
+                },
+            )?;
         }
         Operation::Pack {
             refs,
@@ -847,6 +1015,8 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 },
             )?;
         }
+        #[cfg(feature = "source-git")]
+        Operation::Migrate(_) => unreachable!(),
         Operation::Conversations { .. }
         | Operation::ConsolidationReplay { .. }
         | Operation::Init { .. }
@@ -1043,15 +1213,21 @@ fn render_show(
     Ok(())
 }
 
-/// Render typed paths using the same displayed ref syntax as search.
+/// Ranking and depth controls for a trace rooted at explicit refs.
+struct TraceOptions<'a> {
+    query: &'a str,
+    depth: u32,
+    scope: Option<&'a agent_memory_core::scope::Scope>,
+}
+
+/// Render typed paths, applying a soft scope preference when requested.
 fn render_trace(
     out: &mut impl Write,
     workspace: &config::Workspace,
     conn: &rusqlite::Connection,
     redactor: &Redactor,
     reference: &str,
-    query: &str,
-    depth: u32,
+    options: TraceOptions<'_>,
 ) -> Result<()> {
     let labels = Labels::from_snapshot(conn)?;
     let explicit = if FileRef::parse(reference).is_ok() {
@@ -1064,7 +1240,13 @@ fn render_trace(
         .map(|reference| labels.pin(reference))
         .collect();
     let roots: Vec<_> = pinned.iter().map(String::as_str).collect();
-    let paths = graph::trace(conn, &roots, &redactor.text(query), depth as usize)?;
+    let paths = graph::trace_scoped(
+        conn,
+        &roots,
+        &redactor.text(options.query),
+        options.depth as usize,
+        options.scope,
+    )?;
     if paths.is_empty() {
         let reference = explicit.first().map_or(reference, String::as_str);
         let source = evidence_source(workspace, conn, redactor, reference)?;
@@ -1089,27 +1271,28 @@ fn run_query(
     limit: usize,
     expand: bool,
 ) -> Result<QueryResult> {
-    run_faceted_query(search, query, &[], limit, expand)
+    run_faceted_query(search, query, &[], limit, expand, None)
 }
 
-/// Time faceted seeds and optional graph expansion over all of them as one operation.
+/// Time faceted seeds and optional graph expansion with a shared location preference.
 fn run_faceted_query(
     search: &mut search::Search<'_>,
     query: &str,
     facets: &[search::Facet],
     limit: usize,
     expand: bool,
+    scope: Option<&agent_memory_core::scope::Scope>,
 ) -> Result<QueryResult> {
     let started = Instant::now();
     let search::FacetedHits { mut hits, facets } =
-        search.query_faceted(query, facets, limit, expand)?;
+        search.query_scoped(query, facets, limit, expand, scope)?;
     let mut related = if expand {
-        search.related(query, &hits, limit.min(10))?
+        search.related_scoped(query, &hits, limit.min(10), scope)?
     } else {
         Vec::new()
     };
     let mut chains = if expand {
-        search.chains_with_related(query, &hits, &related)?
+        search.chains_scoped(query, &hits, &related, scope)?
     } else {
         Vec::new()
     };
@@ -1131,6 +1314,7 @@ fn run_faceted_query(
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
         embedding_ms: search.embedding_ms(),
         hits,
+        dependency_warnings: BTreeMap::new(),
         related,
         chains,
         facets,

@@ -125,6 +125,8 @@ struct Grant {
 enum Operation {
     Read,
     Browse,
+    Stats,
+    ArchiveMaintain,
     Semantic,
     Forget,
     Review,
@@ -389,6 +391,7 @@ fn validate(
         !matches!(
             op,
             Operation::AssertOwner
+                | Operation::Stats
                 | Operation::WithdrawOwner
                 | Operation::Review
                 | Operation::OwnerApply
@@ -463,6 +466,8 @@ fn validate_grant(grant: &Grant, streams: &HashMap<&str, &Stream>) -> Result<()>
             );
         }
         Operation::Browse
+        | Operation::Stats
+        | Operation::ArchiveMaintain
         | Operation::Semantic
         | Operation::Forget
         | Operation::Review
@@ -1053,6 +1058,7 @@ mod tests {
         let mut policy = fixture();
         let grants = policy["grants"].as_array_mut().context("fixture grants")?;
         let operations = [
+            "stats",
             "assert_owner",
             "withdraw_owner",
             "review",

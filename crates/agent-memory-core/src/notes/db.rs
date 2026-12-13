@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 const APPLICATION_ID: i32 = 0x414D_4E54; // AMNT
-const VERSION: i32 = 4;
+const VERSION: i32 = 5;
 
 /// The notes store that belongs to a workspace index.
 pub fn path_for(index: &Path) -> PathBuf {
@@ -41,37 +41,55 @@ pub fn open_writable(path: &Path) -> Result<Connection> {
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    backup_before_upgrade(&conn, path)?;
-    migrate(&mut conn)?;
+    migrate(&mut conn, path)?;
     Ok(conn)
 }
 
-/// Copy a store of an older schema version to `notes.sqlite.v<N>.bak` (mode 0600) before its
-/// in-place upgrade, so an older binary can be restored. An existing copy is kept.
-fn backup_before_upgrade(conn: &Connection, path: &Path) -> Result<()> {
-    let identity: i32 = conn.pragma_query_value(None, "application_id", |row| row.get(0))?;
-    let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if identity != APPLICATION_ID || !(1..VERSION).contains(&version) {
-        return Ok(());
-    }
+/// Validate an existing rollback copy before allowing the schema transition.
+fn validate_backup(path: &Path, version: i32) -> Result<()> {
+    crate::store::private_file(path)?;
+    let copy = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let app: i32 = copy.pragma_query_value(None, "application_id", |r| r.get(0))?;
+    let schema: i32 = copy.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let check: String = copy.pragma_query_value(None, "quick_check", |r| r.get(0))?;
+    ensure!(
+        app == APPLICATION_ID && schema == version && check == "ok",
+        "invalid notes backup for schema {version}"
+    );
+    copy.prepare("SELECT id, revision FROM notes LIMIT 1")?;
+    Ok(())
+}
+
+/// The caller holds BEGIN IMMEDIATE. Use an independent reader for VACUUM INTO,
+/// then publish the verified snapshot without replacing any previous backup.
+fn backup_before_upgrade(path: &Path, version: i32) -> Result<()> {
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".v{version}.bak"));
     let backup = path.with_file_name(name);
-    let mut options = OpenOptions::new();
+    if backup.try_exists()? {
+        return validate_backup(&backup, version);
+    }
+    let tmp = tempfile::NamedTempFile::new_in(dir)?;
+    let reader = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    reader.execute(
+        "VACUUM INTO ?",
+        [tmp.path().to_str().context("non-UTF8 backup path")?],
+    )?;
+    validate_backup(tmp.path(), version)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(&backup)?;
     #[cfg(unix)]
-    options.mode(0o600);
-    match options.write(true).create_new(true).open(&backup) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
-        Err(error) => return Err(error).context("create the notes store backup"),
-    }
-    let target = backup
-        .to_str()
-        .context("notes store backup path is not UTF-8")?;
-    if let Err(error) = conn.execute("VACUUM INTO ?", [target]) {
-        let _ = fs::remove_file(&backup);
-        return Err(error).context("copy the notes store before its upgrade");
-    }
+    fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
@@ -114,7 +132,7 @@ pub fn open_readable(path: &Path) -> Result<Option<Connection>> {
     }
 }
 
-fn migrate(conn: &mut Connection) -> Result<()> {
+fn migrate(conn: &mut Connection, path: &Path) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let identity: i32 = tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
     let version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -127,10 +145,14 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             tx.execute_batch(include_str!("v2.sql"))?;
             tx.execute_batch(include_str!("v3.sql"))?;
             tx.execute_batch(include_str!("v4.sql"))?;
+            tx.execute_batch(include_str!("v5_dependencies.sql"))?;
+            tx.execute_batch(include_str!("v5_experiments.sql"))?;
+            tx.execute_batch(include_str!("v5_receipts.sql"))?;
             tx.pragma_update(None, "application_id", APPLICATION_ID)?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
         (APPLICATION_ID, version @ 1..VERSION) => {
+            backup_before_upgrade(path, version)?;
             // Existing rows keep their values (external_id and link labels are NULL).
             if version < 2 {
                 tx.execute_batch(include_str!("v2.sql"))?;
@@ -138,7 +160,12 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             if version < 3 {
                 tx.execute_batch(include_str!("v3.sql"))?;
             }
-            tx.execute_batch(include_str!("v4.sql"))?;
+            if version < 4 {
+                tx.execute_batch(include_str!("v4.sql"))?;
+            }
+            tx.execute_batch(include_str!("v5_dependencies.sql"))?;
+            tx.execute_batch(include_str!("v5_experiments.sql"))?;
+            tx.execute_batch(include_str!("v5_receipts.sql"))?;
             tx.pragma_update(None, "user_version", VERSION)?;
         }
         (APPLICATION_ID, VERSION) => {}

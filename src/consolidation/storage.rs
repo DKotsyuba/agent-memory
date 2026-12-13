@@ -9,7 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 
-use super::{Scope, archive};
+use super::{Scope, archive, archive_tiers};
 
 const DATABASE: &str = "sessions.sqlite";
 const SIDECARS: [&str; 3] = [
@@ -19,6 +19,7 @@ const SIDECARS: [&str; 3] = [
 ];
 const APPLICATION_ID: i64 = 0x414d5353; // AMSS
 const SCHEMA_VERSION: i64 = 1;
+const TIERED_SCHEMA_VERSION: i64 = 2;
 
 fn validate_file(path: &Path, uid: u32) -> Result<bool> {
     let metadata = match path.symlink_metadata() {
@@ -36,7 +37,7 @@ fn validate_file(path: &Path, uid: u32) -> Result<bool> {
     Ok(true)
 }
 
-/// Open an archive in a preprovisioned private directory under stable ancestors.
+/// Open a legacy or migrated archive under stable, private ancestors. New archives use v1.
 pub(crate) fn open(dir: &Path) -> Result<Connection> {
     ensure!(dir.is_absolute(), "archive directory must be absolute");
     ensure!(
@@ -105,9 +106,17 @@ pub(crate) fn open(dir: &Path) -> Result<Connection> {
             "foreign archive application ID"
         );
         ensure!(
-            version == SCHEMA_VERSION,
+            matches!(version, SCHEMA_VERSION | TIERED_SCHEMA_VERSION),
             "unsupported archive schema version"
         );
+    }
+    if version == TIERED_SCHEMA_VERSION {
+        tx.prepare(
+            "SELECT session, original_hash, original_len, tier
+             FROM main.consolidation_events LIMIT 0",
+        )
+        .context("invalid tiered archive schema")?;
+        archive_tiers::register(&tx)?;
     }
     archive::init(&tx)?;
     tx.execute_batch(
@@ -131,12 +140,34 @@ pub(crate) fn open(dir: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+/// Whether this connection uses the migrated archive metadata columns.
+pub(super) fn has_tiers(db: &Connection) -> Result<bool> {
+    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    Ok(version == TIERED_SCHEMA_VERSION)
+}
+
 fn table_exists(db: &Connection, name: &str) -> Result<bool> {
     Ok(db.query_row(
         "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
         [name],
         |row| row.get(0),
     )?)
+}
+
+/// Do not select destructive targets from an unchecked secondary session index.
+pub(super) fn verify_sessions(db: &Connection, scope: &Scope) -> Result<()> {
+    if !has_tiers(db)? {
+        return Ok(());
+    }
+    let mut statement = db.prepare(&format!(
+        "SELECT {} FROM consolidation_events e WHERE workspace=? AND principal=?",
+        archive::body_columns(true)
+    ))?;
+    let mut rows = statement.query(params![scope.workspace, scope.principal])?;
+    while let Some(row) = rows.next()? {
+        archive::read_body(row, true)?;
+    }
+    Ok(())
 }
 
 /// Atomically tombstone a scoped session and return the number of events removed.
@@ -147,6 +178,16 @@ pub(crate) fn forget(db: &mut Connection, scope: &Scope, session: &str) -> Resul
     db.pragma_update(None, "secure_delete", "ON")?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let target = params![scope.workspace, scope.principal, session];
+    verify_sessions(&tx, scope)?;
+    let session_column = if has_tiers(&tx)? {
+        "session"
+    } else {
+        "json_extract(CAST(body AS TEXT), '$.session')"
+    };
+    let session_events = format!(
+        "SELECT id FROM consolidation_events
+         WHERE workspace = ?1 AND principal = ?2 AND {session_column} = ?3"
+    );
     tx.execute(
         "INSERT INTO consolidation_tombstones (workspace, principal, session)
          VALUES (?1, ?2, ?3)
@@ -156,24 +197,18 @@ pub(crate) fn forget(db: &mut Connection, scope: &Scope, session: &str) -> Resul
     // Resolve derived rows while the archive still maps event IDs to sessions.
     if table_exists(&tx, "consolidation_vectors")? {
         tx.execute(
-            "DELETE FROM consolidation_vectors
-             WHERE workspace = ?1 AND principal = ?2 AND event_id IN (
-                 SELECT id FROM consolidation_events
-                 WHERE workspace = ?1 AND principal = ?2
-                   AND json_extract(CAST(body AS TEXT), '$.session') = ?3
-             )",
+            &format!(
+                "DELETE FROM consolidation_vectors
+                 WHERE workspace = ?1 AND principal = ?2 AND event_id IN ({session_events})"
+            ),
             target,
         )?;
     }
     if table_exists(&tx, "consolidation_cycle_members")? {
-        let mut affected = tx.prepare(
+        let mut affected = tx.prepare(&format!(
             "SELECT DISTINCT cycle_id FROM consolidation_cycle_members
-             WHERE workspace = ?1 AND principal = ?2 AND event_id IN (
-                 SELECT id FROM consolidation_events
-                 WHERE workspace = ?1 AND principal = ?2
-                   AND json_extract(CAST(body AS TEXT), '$.session') = ?3
-             )",
-        )?;
+             WHERE workspace = ?1 AND principal = ?2 AND event_id IN ({session_events})"
+        ))?;
         let cycles = affected
             .query_map(target, |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -199,9 +234,10 @@ pub(crate) fn forget(db: &mut Connection, scope: &Scope, session: &str) -> Resul
         }
     }
     let removed = tx.execute(
-        "DELETE FROM consolidation_events
-         WHERE workspace = ?1 AND principal = ?2
-           AND json_extract(CAST(body AS TEXT), '$.session') = ?3",
+        &format!(
+            "DELETE FROM consolidation_events
+             WHERE workspace = ?1 AND principal = ?2 AND {session_column} = ?3"
+        ),
         target,
     )?;
     tx.commit()?;
@@ -474,7 +510,11 @@ mod tests {
         let dir = private_dir()?;
         let path = dir.path().canonicalize()?;
         let db = open(&path)?;
-        db.pragma_update(None, "user_version", SCHEMA_VERSION + 1)?;
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            SCHEMA_VERSION
+        );
+        db.pragma_update(None, "user_version", TIERED_SCHEMA_VERSION + 1)?;
         drop(db);
         assert!(open(&path).is_err());
 

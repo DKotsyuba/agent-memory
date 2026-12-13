@@ -13,15 +13,28 @@ use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 const TOOLS: [(&str, &str); 5] = [
-    ("memory_sessions", "List recorded sessions in the replay."),
+    ("memory_sessions", "List accessible conversation sessions."),
     ("memory_transcript", "Read recorded transcript entries."),
-    ("memory_decisions", "List recorded decisions in the replay."),
-    ("memory_recall", "Search recorded memory in the replay."),
+    ("memory_decisions", "Find recorded decision evidence."),
+    ("memory_recall", "Search accessible conversation excerpts."),
     (
         "memory_restore",
         "Read context for resuming a recorded session.",
     ),
 ];
+
+/// Check whether a tool belongs to the read-only transcript surface.
+pub(crate) fn is_tool(name: &str) -> bool {
+    TOOLS.iter().any(|(tool, _)| *tool == name)
+}
+
+/// Build the shared replay and transcript tool definitions.
+pub(crate) fn tools() -> impl Iterator<Item = Tool> {
+    let schema = input_schema();
+    TOOLS
+        .iter()
+        .map(move |&(name, description)| Tool::new(name, description, Arc::clone(&schema)))
+}
 
 fn input_schema() -> Arc<Map<String, Value>> {
     Arc::new(Map::from_iter([
@@ -47,7 +60,10 @@ fn parse_cursor(cursor: &str) -> Option<usize> {
     cursor.parse().ok()
 }
 
-fn handler_arguments(mut arguments: Map<String, Value>) -> std::result::Result<Value, ErrorData> {
+/// Validate filters and translate a wire cursor into a handler offset.
+pub(crate) fn handler_arguments(
+    mut arguments: Map<String, Value>,
+) -> std::result::Result<Value, ErrorData> {
     let invalid = || ErrorData::invalid_params("Invalid replay arguments.", None);
     for (field, value) in &arguments {
         let valid = match field.as_str() {
@@ -67,6 +83,18 @@ fn handler_arguments(mut arguments: Map<String, Value>) -> std::result::Result<V
         arguments.insert("offset".into(), json!(offset));
     }
     Ok(Value::Object(arguments))
+}
+
+/// Format a handler result without exposing internal errors on the wire.
+pub(crate) fn handler_result(
+    result: Result<String>,
+    arguments: Map<String, Value>,
+    structured: bool,
+) -> CallToolResult {
+    match result {
+        Ok(text) => tool_result(text, arguments, structured),
+        Err(_) => CallToolResult::error(vec![ContentBlock::text("Replay request failed.")]),
+    }
 }
 
 fn tool_result(
@@ -108,14 +136,15 @@ where
         name: &str,
         arguments: Map<String, Value>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        if !TOOLS.iter().any(|(tool, _)| *tool == name) {
+        if !is_tool(name) {
             return Err(ErrorData::invalid_params("Unknown replay tool.", None));
         }
         let handler_arguments = handler_arguments(arguments.clone())?;
-        Ok(match (self.handler)(name, handler_arguments) {
-            Ok(text) => tool_result(text, arguments, self.structured),
-            Err(_) => CallToolResult::error(vec![ContentBlock::text("Replay request failed.")]),
-        })
+        Ok(handler_result(
+            (self.handler)(name, handler_arguments),
+            arguments,
+            self.structured,
+        ))
     }
 }
 
@@ -128,13 +157,7 @@ where
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> std::result::Result<ListToolsResult, ErrorData> {
-        let schema = input_schema();
-        Ok(ListToolsResult::with_all_items(
-            TOOLS
-                .iter()
-                .map(|&(name, description)| Tool::new(name, description, Arc::clone(&schema)))
-                .collect(),
-        ))
+        Ok(ListToolsResult::with_all_items(tools().collect()))
     }
 
     async fn call_tool(
