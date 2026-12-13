@@ -1,5 +1,8 @@
 //! Per-workspace conversation service. Every operation requires a peer UID and a scoped grant.
 use super::*;
+#[cfg(test)]
+mod cold_scenario;
+mod maintenance;
 use anyhow::bail;
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
@@ -19,6 +22,24 @@ const SCHEDULER_CAPABILITIES: &str = "/etc/agent-memory-conversations/vacuum";
 /// Commands for an explicitly configured private archive.
 #[derive(clap::Subcommand)]
 pub(crate) enum Action {
+    /// Rehearse tier migration in a disposable copy, leaving active storage on v1.
+    ArchivePilot {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Atomically replace one stopped v1 archive with its verified v2 copy.
+    ArchiveUpgrade {
+        #[arg(long)]
+        config: PathBuf,
+    },
+    /// Recover authorized cold events into an empty offline archive.
+    ArchiveRecover {
+        /// Latest deletion receipt held independently of the restore set.
+        #[arg(long)]
+        forget_receipt: String,
+        #[arg(long)]
+        config: PathBuf,
+    },
     /// Serve one workspace and its authorized clients.
     Serve {
         #[arg(long)]
@@ -74,6 +95,7 @@ pub(crate) enum Action {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
+    cold: Option<cold::Config>,
     policy: PathBuf,
     archive_uid: u32,
     scope: Scope,
@@ -103,6 +125,9 @@ pub(super) struct Client {
     /// The archive principal whose promotions the resident scheduler may write as
     /// unverified notes. Absent keeps consolidation preview-only.
     principal: Option<String>,
+    /// Opt in separately from vacuum model admission.
+    #[serde(default)]
+    archive_maintenance: bool,
     pub(super) transcript: Option<PathBuf>,
     pub(super) root: Option<PathBuf>,
     pub(super) codex: Option<PathBuf>,
@@ -183,8 +208,25 @@ fn scheduler_scope_in(directory: &Path, workspace: &str) -> Result<Option<Scope>
 fn scheduler_operation(op: &str) -> bool {
     matches!(
         op,
-        "prepare" | "complete" | "promote" | "acknowledge" | "reconcile"
+        "archive_maintain" | "prepare" | "complete" | "promote" | "acknowledge" | "reconcile"
     )
+}
+
+/// Run a local batch even when model selection or quota checks will fail.
+pub(crate) fn scheduled_maintenance(
+    workspace: &str,
+    day: &str,
+    deadline: i64,
+) -> Result<Option<Value>> {
+    let request = json!({"op":"archive_maintain","day":day,"deadline_ms":deadline});
+    let Some(client) = scheduler_client(Path::new(SCHEDULER_CAPABILITIES), workspace, &request)?
+    else {
+        return Ok(None);
+    };
+    if !client.archive_maintenance {
+        return Ok(None);
+    }
+    Ok(Some(client.send(request)?))
 }
 
 /// Validate workspace and operation before opening the workspace-specific capability.
@@ -358,6 +400,49 @@ fn stdin() -> Result<Value> {
 /// Isolate the MCP runtime from stdout locking and keep hook failures non-fatal.
 pub(crate) fn run(action: &Action) -> Result<()> {
     match action {
+        Action::ArchivePilot { config } | Action::ArchiveUpgrade { config } => {
+            let cfg: Settings = settings(config)?;
+            check_identity(&cfg)?;
+            writeln!(
+                io::stdout(),
+                "{}",
+                maintenance::pilot(&cfg, matches!(action, Action::ArchiveUpgrade { .. }))?
+            )?;
+            Ok(())
+        }
+        Action::ArchiveRecover {
+            config,
+            forget_receipt,
+        } => {
+            let cfg: Settings = settings(config)?;
+            check_identity(&cfg)?;
+            let _guard = guard(&cfg)?;
+            ensure!(
+                !cfg.socket.try_exists()?,
+                "stop the archive service before recovery"
+            );
+            let cold = cfg.cold.as_ref().context("missing cold configuration")?;
+            let mut ledger = restore::Ledger::open(
+                cfg.forget_ledger.as_deref().context("missing ledger")?,
+                &cfg.scope,
+            )?;
+            let bytes = policy::read_trusted(&cfg.policy)?;
+            let mut db = open(&cfg)?;
+            ledger.reconcile(&mut db)?;
+            ensure!(
+                cold::receipt(ledger.cold_db(&db, &cfg.scope)?)? == *forget_receipt,
+                "stale forget ledger or receipt"
+            );
+            let count = cold.recover(&mut db, &cfg.scope, &mut ledger, &bytes, || {
+                ensure!(
+                    policy::read_trusted(&cfg.policy)? == bytes,
+                    "policy changed during recovery"
+                );
+                Ok(())
+            })?;
+            writeln!(io::stdout(), "{}", json!({"recovered":count}))?;
+            Ok(())
+        }
         Action::Serve { config } => {
             let cfg: Settings = settings(config)?;
             check_identity(&cfg)?;
@@ -569,6 +654,7 @@ fn guard(cfg: &Settings) -> Result<fs::File> {
         "unsafe archive operation lease"
     );
     fs2::FileExt::try_lock_exclusive(&file).context("archive maintenance in progress")?;
+    maintenance::cleanup(&cfg.directory)?;
     Ok(file)
 }
 
@@ -790,6 +876,61 @@ fn dispatch_peer(
         Vec::new()
     };
     match op {
+        "archive_maintain" => {
+            ensure!(
+                forget_state.is_some() && lease.is_some(),
+                "archive maintenance requires a guarded forget ledger"
+            );
+            ensure!(
+                input["deadline_ms"]
+                    .as_i64()
+                    .is_some_and(|deadline| crate::agents::now_ms() < deadline),
+                "maintenance window closed"
+            );
+            let mut report = maintenance::run(db, scope, field(input, "day")?)?;
+            if let Some(cold) = &cfg.cold
+                && report["complete"] == true
+            {
+                let bytes = policy_bytes.context("missing archive policy")?;
+                let state = forget_state.context("missing ledger")?;
+                let deadline = input["deadline_ms"].as_i64().context("missing deadline")?;
+                let result = cold.run(
+                    db,
+                    scope,
+                    &mut state.ledger,
+                    bytes,
+                    crate::agents::now_ms(),
+                    || {
+                        ensure!(
+                            crate::agents::now_ms() < deadline
+                                && policy::read_trusted(&cfg.policy)? == bytes,
+                            "cold maintenance lease or policy expired"
+                        );
+                        Ok(())
+                    },
+                )?;
+                report["complete"] = result["complete"].clone();
+                report["cold"] = result;
+            }
+            Ok(report)
+        }
+        "stats" => {
+            ensure!(
+                input.as_object().is_some_and(|fields| fields.len() == 1),
+                "stats accepts no arguments"
+            );
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
+            let now_ms = i64::try_from(now.as_millis())?;
+            let mut result = archive_stats::read(db, scope, now_ms)?;
+            if cfg.cold.is_some() {
+                let ledger = &mut forget_state.context("missing cold ledger")?.ledger;
+                result["cold"] = cold::report(ledger.cold_db(db, scope)?)?;
+            }
+            result["as_of_ms"] = json!(now_ms);
+            result["dry_run"] = json!(true);
+            Ok(result)
+        }
+
         "checkpoint" => {
             let stream = field(input, "stream")?;
             let offset = archive::checkpoint(db, scope, stream)?;
@@ -799,11 +940,20 @@ fn dispatch_peer(
         "ingest" | "projection" => ingest(db, scope, input, op == "projection", policy_bytes),
         "forget" => {
             let session = field(input, "session")?;
-            let (removed, pending) = match forget_state {
+            let mut forget_state = forget_state;
+            let (removed, pending) = match forget_state.as_deref_mut() {
                 Some(state) => state.forget(db, session)?,
                 None => (storage::forget(db, scope, session)?, wal_pending(db)?),
             };
-            Ok(json!({"removed":removed,"wal_pending":pending}))
+            let mut answer = json!({"removed":removed,"wal_pending":pending});
+            if cfg.cold.is_some()
+                && let Some(state) = forget_state
+            {
+                let keys = state.ledger.cold_db(db, scope)?;
+                answer["forget_receipt"] = json!(cold::receipt(keys)?);
+                answer["pending_cold_deletes"] = cold::report(keys)?["pending_delete"].clone();
+            }
+            Ok(answer)
         }
         "prepare" => {
             let day = field(input, "day")?;
@@ -1259,6 +1409,7 @@ mod scheduler_tests {
             }],
             forget_ledger: None,
             notes_writer: None,
+            cold: None,
             embedding: None,
         };
         let mut db = Connection::open_in_memory()?;
@@ -1340,6 +1491,7 @@ mod scheduler_tests {
             }],
             forget_ledger: None,
             notes_writer: None,
+            cold: None,
             embedding: None,
         };
         let mut db = Connection::open_in_memory()?;
@@ -1428,6 +1580,98 @@ mod scheduler_tests {
         );
         let settled = handle(&cfg, &mut db, uid, &promote)?;
         assert!(settled["applications"][0].get("recorded").is_some());
+        Ok(())
+    }
+}
+
+/// Resolve a Codex thread from the host's per-call metadata. A child never inherits
+/// the parent's session. The session selector is not a substitute for an archive grant.
+fn native_thread(meta: Option<&Value>) -> Result<String> {
+    let raw = meta.context("missing turn metadata")?;
+    let parsed;
+    let turn = if let Some(text) = raw.as_str() {
+        ensure!(text.len() <= 65536, "oversized metadata");
+        parsed = serde_json::from_str::<Value>(text)?;
+        &parsed
+    } else {
+        raw
+    };
+    let id = super::hook_dispatch::session_id(&turn["thread_id"]).context("missing thread")?;
+    ensure!(
+        turn["parent_thread_id"].as_str() != Some(id),
+        "ambiguous parent"
+    );
+    Ok(id.to_owned())
+}
+
+/// Use the same private per-session configuration as native capture. The default
+/// MCP never takes client paths or selects credentials from model arguments.
+pub(crate) fn conversation_handler(
+    explicit: Option<&Path>,
+    cwd: &Path,
+    workspace: Option<&str>,
+) -> Result<Option<agent_memory_mcp::ConversationHandler>> {
+    let workspace = workspace.map(str::to_owned);
+    let cwd = cwd.to_owned();
+    let explicit = explicit.map(Path::to_owned);
+    if let Some(path) = explicit.as_deref() {
+        let c: Client = settings(path)?;
+        ensure!(
+            workspace.as_ref().is_none_or(|name| name == &c.workspace),
+            "archive workspace mismatch"
+        );
+    } else if std::env::var_os("AGENT_MEMORY_HERMETIC").is_some() {
+        return Ok(None);
+    }
+    Ok(Some(std::sync::Arc::new(move |tool, mut args, meta| {
+        let c: Client = if let Some(path) = explicit.as_deref() {
+            settings(path)?
+        } else {
+            let id = native_thread(meta.as_ref())?;
+            ensure!(
+                args.get("session").is_none_or(|s| s == &id),
+                "session mismatch"
+            );
+            args["session"] = json!(id);
+            let uid = rustix::process::geteuid().as_raw();
+            let path = PathBuf::from(format!(
+                "/etc/agent-memory-conversations/clients/{uid}/{id}.toml"
+            ));
+            let c: Client = settings(&path)?;
+            let root = c.root.as_deref().context("missing project root")?;
+            ensure!(
+                root.is_absolute() && cwd.starts_with(root.canonicalize()?),
+                "archive root mismatch"
+            );
+            ensure!(c.codex.is_some(), "wrong host");
+            c
+        };
+        ensure!(
+            workspace.as_ref().is_none_or(|name| name == &c.workspace),
+            "archive workspace mismatch"
+        );
+        let text = c.send(json!({"op":"read","tool":tool,"args":args}))?;
+        Ok(text
+            .as_str()
+            .context("missing conversation text")?
+            .to_owned())
+    })))
+}
+
+#[cfg(test)]
+mod native_thread_tests {
+    use super::*;
+    #[test]
+    fn resolves_only_the_calling_thread() -> Result<()> {
+        let meta = json!({"thread_id":"child","parent_thread_id":"root"});
+        assert_eq!(native_thread(Some(&meta))?, "child");
+        assert_eq!(native_thread(Some(&json!(meta.to_string())))?, "child");
+        assert!(native_thread(Some(&json!({"parent_thread_id":"root"}))).is_err());
+        assert!(native_thread(Some(&json!({"thread_id":"../x"}))).is_err());
+        assert!(
+            native_thread(Some(&json!({"thread_id":"root","parent_thread_id":"root"}))).is_err()
+        );
+        assert!(native_thread(None).is_err());
         Ok(())
     }
 }

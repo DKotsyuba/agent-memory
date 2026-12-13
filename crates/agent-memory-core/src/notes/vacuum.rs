@@ -511,6 +511,12 @@ fn forgettable(conn: &Connection, id: i64, days: u32, now: i64) -> Result<()> {
     let Some(snap) = super::write::snapshot(conn, id)? else {
         return Err(NoteError::not_found(id).into());
     };
+    if snap.category == super::experiment::CATEGORY {
+        return Err(NoteError::forbidden(
+            "the vacuum cannot forget independent experiment evidence",
+        )
+        .into());
+    }
     let old = snap.updated_at < now - i64::from(days) * DAY;
     let normalized = |text: &str| super::normalized(text);
     let duplicate = conn

@@ -43,7 +43,7 @@ fn read_path(path: &Path, now: i64) -> Result<Value> {
         identity == NOTES_APPLICATION_ID && version >= 1,
         "database is not an agent-memory notes store"
     );
-    let usage = Usage::query(&tx, now)?;
+    let usage = Usage::query(&tx, now, version)?;
     tx.commit()?;
     Ok(usage.json())
 }
@@ -61,15 +61,22 @@ struct Usage {
 
 impl Usage {
     /// Match the write quota's journal windows and count live and unverified states.
+    /// Confirmed migration batches count toward storage and use separate rate accounting.
     /// Hourly metrics can peak for different authors. Tied add counts use the earliest release.
-    fn query(conn: &Connection, now: i64) -> Result<Self> {
+    fn query(conn: &Connection, now: i64, version: i32) -> Result<Self> {
+        let metered = if version >= 5 {
+            notes::batch::metered_journal_batch_sql()
+        } else {
+            "1"
+        };
         Ok(conn.query_row(
-            "WITH hourly AS (
+            &format!(
+                "WITH hourly AS (
                  SELECT count(*) AS mutations,
                         count(*) FILTER (WHERE j.op = 'add') AS adds,
                         min(j.at) FILTER (WHERE j.op = 'add') AS oldest_add
                  FROM note_journal j JOIN note_batches b ON b.id = j.batch_id
-                 WHERE j.at >= ?1 AND b.actor_id NOT LIKE 'exempt:%'
+                 WHERE j.at >= ?1 AND b.actor_id NOT LIKE 'exempt:%' AND {metered}
                  GROUP BY b.actor_id
              ), busiest_adds AS (
                  SELECT adds, oldest_add FROM hourly WHERE adds > 0
@@ -77,7 +84,7 @@ impl Usage {
              ), daily AS (
                  SELECT count(*) AS adds, min(j.at) AS oldest_add
                  FROM note_journal j JOIN note_batches b ON b.id = j.batch_id
-                 WHERE j.at >= ?2 AND j.op = 'add' AND b.actor_id NOT LIKE 'exempt:%'
+                 WHERE j.at >= ?2 AND j.op = 'add' AND b.actor_id NOT LIKE 'exempt:%' AND {metered}
              ), live AS (
                  SELECT count(*) AS total,
                         count(*) FILTER (WHERE state = 'unverified') AS unverified
@@ -87,7 +94,8 @@ impl Usage {
                     coalesce((SELECT max(mutations) FROM hourly), 0),
                     daily.adds, live.total, live.unverified,
                     busiest_adds.oldest_add, daily.oldest_add
-             FROM daily CROSS JOIN live LEFT JOIN busiest_adds ON true",
+             FROM daily CROSS JOIN live LEFT JOIN busiest_adds ON true"
+            ),
             params![now - HOUR_MS, now - DAY_MS],
             |row| {
                 Ok(Self {
@@ -141,6 +149,65 @@ mod tests {
             })
         );
         assert!(!path.exists());
+        Ok(())
+    }
+
+    /// Only a reserved batch receipt bound to its exact committed plan removes
+    /// a journal write from the quota windows. Older schemas are tested below.
+    #[test]
+    fn quota_counts_require_a_matching_migration_plan_receipt() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("notes.sqlite");
+        let conn = notes::open_writable(&path)?;
+        let now = 2 * DAY_MS;
+        let fingerprint = [1_u8; 32];
+        let other_fingerprint = [2_u8; 32];
+        conn.execute(
+            "INSERT INTO note_write_receipts(actor,request_key,fingerprint,receipt) VALUES(?,?,?,'null')",
+            params![
+                notes::batch::MARKDOWN_MIGRATION_PLAN_ACTOR,
+                "reviewed-plan",
+                fingerprint.as_slice()
+            ],
+        )?;
+        for (batch, receipt_actor, receipt_fingerprint, plan) in [
+            (
+                "b-verified",
+                notes::batch::MARKDOWN_MIGRATION_BATCH_ACTOR,
+                fingerprint,
+                "reviewed-plan",
+            ),
+            ("b-ordinary", "123", fingerprint, "reviewed-plan"),
+            (
+                "b-different-fingerprint",
+                notes::batch::MARKDOWN_MIGRATION_BATCH_ACTOR,
+                other_fingerprint,
+                "reviewed-plan",
+            ),
+            (
+                "b-missing-plan",
+                notes::batch::MARKDOWN_MIGRATION_BATCH_ACTOR,
+                fingerprint,
+                "absent-plan",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO note_batches(id,actor_kind,actor_id,kind,started_at) VALUES(?,'session','uid:123','write',?)",
+                params![batch, now],
+            )?;
+            conn.execute(
+                "INSERT INTO note_journal(batch_id,at,op,note_id) VALUES(?,?,'add',1)",
+                params![batch, now],
+            )?;
+            conn.execute(
+                "INSERT INTO note_write_receipts(actor,request_key,fingerprint,receipt) VALUES(?,?,?,?)",
+                params![receipt_actor, batch, receipt_fingerprint.as_slice(), plan],
+            )?;
+        }
+        let usage = read_path(&path, now)?;
+        assert_eq!(usage["adds_per_hour"], 3);
+        assert_eq!(usage["mutations_per_hour"], 3);
+        assert_eq!(usage["adds_per_day"], 3);
         Ok(())
     }
 

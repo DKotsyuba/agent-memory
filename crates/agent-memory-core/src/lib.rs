@@ -14,6 +14,7 @@ pub mod query_cache;
 pub mod redact;
 pub mod reference;
 pub mod refresh;
+pub mod scope;
 pub mod search;
 pub mod semantic;
 pub mod source;

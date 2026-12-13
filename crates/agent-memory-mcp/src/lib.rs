@@ -1,6 +1,12 @@
 //! MCP transport and the authenticated version-one Agent Memory socket contract.
 
+mod checkpoint;
 pub mod replay;
+
+pub use checkpoint::{
+    CheckpointDraft, CheckpointEvent, CheckpointGetArgs, CheckpointLink, CheckpointLinkKind,
+    CheckpointRun, CheckpointSaveArgs,
+};
 
 use agent_memory_core::duplicates::Mode as DuplicateMode;
 use anyhow::{Result, bail, ensure};
@@ -120,6 +126,35 @@ impl From<FacetInput> for Facet {
     }
 }
 
+/// A soft location preference shared by search, pack and trace.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScopeArgs {
+    /// Exact workspace repository name.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub repo: Option<String>,
+    /// A repository-relative path prefix or glob.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub path: Option<String>,
+}
+
+/// Permit omission through the field default while rejecting explicit null.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 /// Search options shared by MCP and the socket API.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SearchArgs {
@@ -132,6 +167,13 @@ pub struct SearchArgs {
     /// Up to three distinct subqueries, each reserved one seed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facets: Option<Vec<Facet>>,
+    /// Prefer relevant evidence at this location across the whole question.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scope: Option<ScopeArgs>,
 }
 /// Exact evidence lookup.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -146,6 +188,22 @@ pub struct ShowArgs {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub links: Option<bool>,
 }
+/// Maximum refs rendered together under a single workspace snapshot.
+pub const MAX_SHOW_BATCH_REFS: usize = 24;
+/// Maximum text-only batch payload, with room for its summary and continuation.
+pub const SHOW_BATCH_INLINE_BYTES: usize = MAX_TEXT - 512;
+/// Maximum batch payload when the client supports structured content.
+pub const SHOW_BATCH_MAX_BYTES: usize = 128 * 1024;
+
+/// Ordered reference reads. A budget applies across all refs, in UTF-8 bytes.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ShowBatchArgs {
+    /// Note IDs, section refs and ordinary show refs in the desired order.
+    pub refs: Vec<String>,
+    /// Requested byte budget. The default is 6 KiB.
+    pub budget: Option<u64>,
+}
+
 /// Query-focused evidence across several references.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PackArgs {
@@ -158,6 +216,13 @@ pub struct PackArgs {
     /// Refs with line ranges already displayed. Matching lines are skipped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen: Option<Vec<String>>,
+    /// Prefer relevant windows at this location.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scope: Option<ScopeArgs>,
 }
 /// Typed graph walk rooted in one reference.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -168,6 +233,13 @@ pub struct TraceArgs {
     pub depth: Option<u32>,
     /// Query to guide path selection.
     pub query: Option<String>,
+    /// Prefer paths that reach this location.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub scope: Option<ScopeArgs>,
 }
 
 /// Ask the resident to serve a project root, creating its private state as the service user.
@@ -321,7 +393,7 @@ pub struct DocumentListArgs {
     /// One label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Note state: active (default), unverified, superseded, forgotten, live or all.
+    /// Note state: active (default), unverified, superseded, forgotten, live, needs_recheck or all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
     /// Page size 1–100 (default 50).
@@ -356,6 +428,54 @@ pub struct NoteSupersedeArgs {
     /// Why the claim changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// A keyed item in a batch, carrying the ordinary add or update arguments.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(
+    deny_unknown_fields,
+    bound(deserialize = "T: serde::de::DeserializeOwned")
+)]
+pub struct NoteBatchItem<T> {
+    /// Caller-provided correlation key, unique in the batch.
+    pub key: String,
+    /// Single-note arguments. Workspace and attribution are batch-level only.
+    #[serde(deserialize_with = "batch_item_note")]
+    pub note: T,
+}
+
+/// Refuse per-item selection or authority on both MCP and raw socket requests.
+fn batch_item_note<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    if ["workspace", "cwd", "cursor", "author"]
+        .iter()
+        .any(|field| value.get(*field).is_some())
+    {
+        return Err(serde::de::Error::custom(
+            "batch item carries a selection, cursor or author",
+        ));
+    }
+    serde_json::from_value(value).map_err(serde::de::Error::custom)
+}
+
+/// One atomic workspace write, or its rollback-only preview.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(bound(deserialize = "T: serde::de::DeserializeOwned"))]
+pub struct NoteBatchArgs<T> {
+    /// Durable retry key scoped to the workspace and caller.
+    pub idempotency_key: String,
+    /// Preview validation and quota results without committing any notes or receipt.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Ordered mutation inputs.
+    pub items: Vec<NoteBatchItem<T>>,
+    /// Attribution supplied by the MCP front end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<AuthorHint>,
 }
 
 /// Replacement note of a supersede; like [`NoteAddArgs`] with an optional category.
@@ -436,6 +556,9 @@ pub struct NoteListArgs {
     /// `updated`, `created` or `stale`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<String>,
+    /// Structured experiment selection and local comparison.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experiment: Option<agent_memory_core::notes::experiment::Filter>,
     /// Page size 1–20.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
@@ -576,6 +699,15 @@ pub struct BriefArgs {
     /// Only the one-line counts summary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counts: Option<bool>,
+    /// Explicit focus, within the selected workspace. A task may also reference an experiment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// Member repository name to focus, independent of the caller's working directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Literal repository-relative file or directory prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// Arguments of the socket method `duplicates` (the CLI's `agent-memory duplicates`). Not an
@@ -631,14 +763,27 @@ pub struct DuplicateCandidatesArgs {
     pub limit: Option<u64>,
 }
 
+/// A start may combine both sets. Candidate reads still require one set.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DuplicateCheckCorpus {
+    /// Production code only.
+    #[default]
+    Code,
+    /// Documents only.
+    Docs,
+    /// One persisted check with separate code and document rubrics.
+    All,
+}
+
 /// Arguments of the socket method `duplicate_check_start`: label the semantic candidates
 /// with one Agent Run job. Not an MCP tool.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct DuplicateCheckStartArgs {
-    /// `code` (default) or `docs`.
+    /// `code` (default), `docs` or `all`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub corpus: Option<DuplicateCorpus>,
-    /// Candidate pairs to label, most similar first, 1 through 600 (default 300).
+    pub corpus: Option<DuplicateCheckCorpus>,
+    /// Candidate pairs per corpus to label, most similar first, 1 through 600 (default 300).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u64>,
 }
@@ -666,14 +811,30 @@ pub struct UnregisterArgs {
     pub include_notes: bool,
 }
 
+/// Explicit owner operation for a single workspace. Never advertised as an MCP tool.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarkdownMigrationArgs {
+    /// One of status, scan, apply, reconcile_interrupted.
+    pub action: String,
+    /// Exact approved preview token, required only for apply.
+    pub plan: Option<String>,
+    /// Read-only preview pagination.
+    pub offset: Option<usize>,
+}
+
 /// The closed resident method set. MCP only exposes the read variants.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "method", content = "arguments", rename_all = "snake_case")]
 pub enum Method {
+    /// Read or explicitly advance a Markdown migration.
+    MarkdownMigration(MarkdownMigrationArgs),
     /// Hybrid retrieval with optional expansion.
     Search(SearchArgs),
     /// Committed or archived evidence.
     Show(ShowArgs),
+    /// Several full references in order under one response budget.
+    ShowBatch(ShowBatchArgs),
     /// Budgeted evidence pack.
     Pack(PackArgs),
     /// Typed paths from a reference.
@@ -690,12 +851,22 @@ pub enum Method {
     NoteAdd(NoteAddArgs),
     /// Refine a note (new revision).
     NoteUpdate(NoteUpdateArgs),
+    /// Add several notes atomically in one workspace.
+    NoteAddBatch(NoteBatchArgs<NoteAddArgs>),
+    /// Update several notes atomically with mandatory revision checks.
+    NoteUpdateBatch(NoteBatchArgs<NoteUpdateArgs>),
     /// Replace a note with a new one.
     NoteSupersede(NoteSupersedeArgs),
     /// List notes.
     NoteList(NoteListArgs),
     /// The project memory brief. Reads `notes.sqlite` only.
     Brief(BriefArgs),
+    /// Restore one checkpoint with current workspace evidence.
+    CheckpointGet(CheckpointGetArgs),
+    /// Save a revision of a task checkpoint.
+    CheckpointSave(CheckpointSaveArgs),
+    /// Capture checkpoint metadata for the live socket peer. Hook-only.
+    CheckpointLifecycle(CheckpointEvent),
     /// Duplicate code blocks across files and repositories. Report only; the CLI's tool, not
     /// offered through MCP.
     Duplicates(DuplicatesArgs),
@@ -743,6 +914,14 @@ pub enum Method {
 }
 
 impl Method {
+    /// Checkpoint operations require the resident's authenticated peer.
+    pub fn is_checkpoint_method(&self) -> bool {
+        matches!(
+            self,
+            Self::CheckpointGet(_) | Self::CheckpointSave(_) | Self::CheckpointLifecycle(_)
+        )
+    }
+
     /// Whether the method changes `notes.sqlite`. Vacuum and digest calls may close
     /// expired batches, so they count as writes.
     pub fn writes_notes(&self) -> bool {
@@ -750,6 +929,8 @@ impl Method {
             self,
             Self::NoteAdd(_)
                 | Self::NoteUpdate(_)
+                | Self::NoteAddBatch(_)
+                | Self::NoteUpdateBatch(_)
                 | Self::NoteSupersede(_)
                 | Self::NoteForget(_)
                 | Self::NoteMerge(_)
@@ -777,7 +958,9 @@ impl Method {
     /// The largest reply frame of the method: document reads carry a whole Markdown body.
     pub fn reply_limit(&self) -> usize {
         match self {
-            Self::DocumentGet(_) | Self::DocumentRevision(_) => MAX_DOCUMENT_FRAME,
+            Self::DocumentGet(_) | Self::DocumentRevision(_) | Self::ShowBatch(_) => {
+                MAX_DOCUMENT_FRAME
+            }
             _ => MAX_FRAME,
         }
     }
@@ -787,6 +970,8 @@ impl Method {
         match self {
             Self::NoteAdd(args) => args.author = Some(hint),
             Self::NoteUpdate(args) => args.author = Some(hint),
+            Self::NoteAddBatch(args) => args.author = Some(hint),
+            Self::NoteUpdateBatch(args) => args.author = Some(hint),
             Self::NoteSupersede(args) => args.note.author = Some(hint),
             Self::NoteForget(args) => args.author = Some(hint),
             Self::NoteMerge(args) => args.author = Some(hint),
@@ -942,6 +1127,8 @@ pub enum ResidentError {
     Query,
     /// Invalid facets. Provide at most 3 short subqueries with optional repo and symbol hints.
     Facets,
+    /// Invalid scope. Supply a workspace repository, a relative path prefix or glob, or both.
+    Scope,
     /// Invalid k. Choose an integer from 1 through 20.
     Limit,
     /// Invalid depth. Choose an integer from 1 through 6.
@@ -1003,6 +1190,7 @@ impl ResidentError {
             Self::References,
             Self::Query,
             Self::Facets,
+            Self::Scope,
             Self::Limit,
             Self::Depth,
             Self::Budget,
@@ -1067,6 +1255,10 @@ impl ResidentError {
             Self::Facets => (
                 "invalid_facets",
                 "Invalid facets. Provide at most 3 short subqueries (1–256 bytes each) as strings or {query, repo, symbol} objects.",
+            ),
+            Self::Scope => (
+                "invalid_scope",
+                "Invalid scope. Supply repo (a workspace repository name, up to 128 bytes), path (a repository-relative prefix or valid glob, up to 256 bytes), or both.",
             ),
             Self::Limit => (
                 "invalid_k",
@@ -1326,6 +1518,17 @@ pub async fn exchange_page(
 pub type Backend =
     Arc<dyn Fn(Request) -> Pin<Box<dyn Future<Output = Result<Page>> + Send>> + Send + Sync>;
 
+/// Blocking read-only transcript handler, bound by the caller.
+///
+/// Receives the tool name, validated replay filters and optional raw Codex turn metadata.
+pub type ConversationHandler = Arc<
+    dyn Fn(&str, serde_json::Value, Option<serde_json::Value>) -> anyhow::Result<String>
+        + Send
+        + Sync,
+>;
+
+const CODEX_TURN_METADATA: &str = "x-codex-turn-metadata";
+
 #[derive(Deserialize)]
 struct ToolArgs<T> {
     #[serde(flatten)]
@@ -1387,6 +1590,7 @@ struct Memory {
     /// Also send each result's data as MCP `structuredContent`. Hosts such as Claude Code show
     /// it to the model instead of the text, so it is off unless a tool or test asks for it.
     structured: bool,
+    conversations: Option<ConversationHandler>,
 }
 
 /// Bounded attribution value from the environment or client info.
@@ -1588,13 +1792,10 @@ fn category_schema(categories: &[String]) -> serde_json::Value {
 
 fn link_schema() -> serde_json::Value {
     serde_json::json!({"type":"array","maxItems":16,"items":{"type":"object","properties":{
-        "kind":{"type":"string","description":"A kind the note's category accepts; see the tool description."},
-        "target":{"type":"string","description":"repo@rev:path:A-B, repo@rev:path, symbol:<key>, repo@<sha>, repo:<glob>, ag-…, pool-… or note-N"}
+        "kind":{"type":"string"},
+        "target":{"type":"string"}
     },"required":["kind","target"]}})
 }
-
-/// The `external_id` argument of the note write tools.
-const EXTERNAL_ID_HELP: &str = "Tracker id of the issue or merge request the note records, such as AB-225 or !386 (≤64 bytes, no spaces). At most one live note of the workspace holds an id: a second is refused with the holder's note-N. memory_note_list external_id finds it exactly; update with an empty string clears it; supersede keeps it unless you pass another.";
 
 /// Shared note properties of add, update and supersede.
 fn note_properties(categories: &[String], add: bool) -> serde_json::Value {
@@ -1602,14 +1803,14 @@ fn note_properties(categories: &[String], add: bool) -> serde_json::Value {
     let mut properties = json!({
         "category": category_schema(categories),
         "title":{"type":"string","maxLength":120},
-        "body":{"type":"string","description":"At most 4000 bytes, one claim per note; a document: Markdown up to 64 KB."},
+        "body":{"type":"string"},
         "labels":{"type":"array","maxItems":8,"items":{"type":"string"}},
         "links": link_schema(),
-        "fields":{"type":"object","description":"Category fields. decision: status accepted|rejected|proposed, decided_by, decided_at, rationale, alternatives. convention: strength must|should. gotcha: symptom, trigger, workaround, severity low|med|high. howto: command, verified_at, verified_by, prereqs. todo (tech debt only; wishes and ideas are task/backlog): status open|done. task: status backlog|open|in_progress|blocked|done|cancelled (backlog = recorded idea or owner wish not yet decided; open = decided, waiting in the queue), priority p0-p3, assignee, parent (note-N of a task). fact: source_hint. document: doc_kind plan|research|analysis|review|spec, status draft|current|superseded, summary (≤300 chars)."},
+        "fields":{"type":"object"},
         "state":{"type":"string","enum":["active","unverified"]},
         "repo":{"type":"string"},
-        "external_id":{"type":"string","description":EXTERNAL_ID_HELP},
-        "model":{"type":"string","description":"Your model name, for attribution."}
+        "external_id":{"type":"string"},
+        "model":{"type":"string"}
     });
     if !add && let Some(map) = properties.as_object_mut() {
         map.remove("model");
@@ -1617,18 +1818,73 @@ fn note_properties(categories: &[String], add: bool) -> serde_json::Value {
     properties
 }
 
-/// The size limits, category fields and link kinds of a note, derived from the writer's
-/// validation tables. One text for the add, update and supersede tools.
+/// Properties common to single and batched note updates.
+fn note_update_properties(categories: &[String]) -> serde_json::Value {
+    use serde_json::json;
+    let mut properties = note_properties(categories, false);
+    if let Some(map) = properties.as_object_mut() {
+        map.insert("id".into(), json!({"type":"string","description":"note-N"}));
+        for field in ["add_labels", "remove_links"] {
+            map.insert(
+                field.into(),
+                json!({"type":"array","items":{"type":"string"}}),
+            );
+        }
+        map.insert("add_links".into(), link_schema());
+        map.insert(
+            "append".into(),
+            json!({"type":"string","description":"Append a paragraph. Supply either body or append."}),
+        );
+        map.insert(
+            "section".into(),
+            json!({"type":"string","description":"Document heading slug. Replace section and subsections with body, or append at section end."}),
+        );
+        map.insert("reason".into(), json!({"type":"string"}));
+        map.insert(
+            "expect_revision".into(),
+            json!({"type":"integer","minimum":1}),
+        );
+        map.remove("repo");
+    }
+    properties
+}
+
+/// Nested mutation schema, with one workspace selection and retry key for the whole call.
+fn note_batch_properties(note: serde_json::Value, required: &[&str]) -> serde_json::Value {
+    use agent_memory_core::notes::batch::{MAX_ITEMS, MAX_KEY_BYTES};
+    use serde_json::json;
+    let key = json!({"type":"string","minLength":1,"maxLength":MAX_KEY_BYTES,"pattern":"^[A-Za-z0-9._:-]+$"});
+    json!({
+        "idempotency_key":key,
+        "dry_run":{"type":"boolean","default":false},
+        "items":{"type":"array","minItems":1,"maxItems":MAX_ITEMS,"items":{
+            "type":"object","additionalProperties":false,"required":["key","note"],
+            "properties":{
+                "key":key,
+                "note":{"type":"object","additionalProperties":false,"properties":note,"required":required}
+            }
+        }}
+    })
+}
+
+/// The common rules appear once in each profile, alongside the full category guide.
 fn note_shape() -> String {
     format!(
-        "Limits: {}. Category fields and link kinds (link kind: accepted target types): {}. \
-         Target types: {}. {}.",
+        "Limits: {}. Category fields and links (kind(target types)): {}. \
+         Target types: {}. {}. {}",
         agent_memory_core::notes::limits_help(),
         agent_memory_core::notes::shape_help().trim_end_matches('.'),
         agent_memory_core::notes::target_help(),
-        agent_memory_core::notes::document_help()
+        agent_memory_core::notes::document_help(),
+        agent_memory_core::notes::experiment::FIELD_HELP
     )
 }
+
+const NOTE_TRACKER_ID_HELP: &str = "external_id (e.g. AB-225 or !386, ≤64 bytes, no spaces) is unique among live workspace notes. Conflicts name the holder. Find it with memory_note_list.";
+
+const NOTE_UPDATE_HELP: &str = "Revise the same claim. add_links with a current ref replaces a stale anchor of the same kind on that file or symbol. An empty external_id clears it. Supersede changed claims and accepted decisions.";
+
+const NOTE_BATCH_HELP: &str = "Choose one workspace and unique item keys. Max 192 KiB. dry_run checks validity and quotas without writing. Retry identical inputs as the same caller with the same idempotency_key. Undo the committed batch with memory_note_undo.";
 
 /// Construct the common selection schema and method-specific properties.
 fn definition(
@@ -1652,110 +1908,176 @@ fn definition(
     Tool::new(name, description, Arc::new(schema))
 }
 
+/// The common input contract for a whole-query evidence preference.
+fn scope_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type":"object",
+        "description":"Prefer matches (AND), retain other evidence.",
+        "minProperties":1,
+        "additionalProperties":false,
+        "properties":{
+            "repo":{"type":"string","minLength":1,"maxLength":128},
+            "path":{"type":"string","minLength":1,"maxLength":256,"description":"Repo-relative prefix or glob."}
+        }
+    })
+}
+
 impl Memory {
     /// Every tool of the profile with its description and schema.
     fn tools(&self) -> Vec<Tool> {
         use serde_json::json;
+        // Keep the full note guide on a tool offered by the current profile.
+        let vacuum = matches!(&self.profile, Profile::Vacuum { .. });
+        let note_guide = if vacuum {
+            "memory_note_update"
+        } else {
+            "memory_note_add"
+        };
+        let shape = note_shape();
         let tools = vec![
             definition(
                 "memory_search",
-                "Use this FIRST for any question about this project's code, docs, history or past decisions, before grep/rg or opening files: one call searches every repository of the workspace (code, docs, commits, Agent Run/Pool reports and agent notes) and returns the exact numbered source lines of the best matches plus the definitions of referenced constants and callees, usually enough to answer without reading files. Pass the whole question; add up to 3 facets naming its distinct parts (component, producer/consumer, exact symbol; optional repo/symbol hints). Notes from earlier agents (gotchas, conventions, decisions) appear among the results; a query that is exactly a tracker id (external_id such as AB-225) names the note holding it first. Search again only for a facet reported missing. Ref format repo@commit:path:A-B: repository, git commit of the indexed snapshot (short hash or base branch), file path from the repo root, lines A-B inclusive; the local file may differ, so read refs with memory_show/memory_pack, not as file paths.",
+                "Search first for project questions, before grep/rg or opening files. Searches workspace code, docs, commits, Run/Pool reports and notes. Pass the whole question and up to 3 facets with optional repo/symbol hints. Retry only missing facets. An exact external_id finds its note first. Read repo@commit:path:A-B snapshot refs (inclusive lines) with memory_show or memory_pack. Local files may differ.",
                 &["query"],
                 json!({
-                    "query":{"type":"string"}, "k":{"type":"integer","minimum":1,"maximum":20,"default":5}, "graph":{"type":"boolean","default":true},
+                    "query":{"type":"string"}, "k":{"type":"integer","minimum":1,"maximum":20,"default":5}, "graph":{"type":"boolean","default":true}, "scope":scope_schema(),
                     "facets":{"type":"array","maxItems":MAX_FACETS,"items":{"anyOf":[{"type":"string"},{"type":"object","properties":{"query":{"type":"string"},"repo":{"type":"string"},"symbol":{"type":"string"}},"required":["query"]}]}}
                 }),
             ),
             definition(
                 "memory_show",
-                "Read one ref from a search result (repo@commit:path:A-B, note-N or a document section note-N#slug) instead of opening the file: default shows the focused evidence lines; full: the complete range (paged); query: only the matching lines inside it; links: the graph links of that code (callers, callees, routes, tests).",
+                "Read repo@commit:path:A-B, note-N or note-N#slug. Shows focused lines by default. full pages the whole range, query shows matching lines, and links shows callers, callees, routes and tests.",
                 &["reference"],
                 json!({
                     "reference":{"type":"string"}, "query":{"type":"string"}, "full":{"type":"boolean","default":false}, "links":{"type":"boolean","default":false}
                 }),
             ),
             definition(
+                "memory_show_batch",
+                "Read full refs, notes or document sections in order under one byte budget. Large budgets require structured output. Results include refs and applicable note revisions. Continue with the same refs and budget plus cursor. If a result changes, restart without cursor.",
+                &["refs"],
+                json!({
+                    "refs":{"type":"array","minItems":1,"maxItems":MAX_SHOW_BATCH_REFS,"items":{"type":"string","maxLength":8192}},
+                    "budget":{"type":"integer","minimum":128,"maximum":SHOW_BATCH_MAX_BYTES,"default":DEFAULT_PACK_BYTES}
+                }),
+            ),
+            definition(
                 "memory_pack",
-                "Read several refs in ONE call instead of opening many files: pass every outstanding ref from search results with your query; it returns the decisive lines of each within a byte budget (default 6144, 3072 for one ref, max 8192). seen: ranges you already have are skipped. A reply with more pages ends in the line `Next cursor: <value>`: pass that value as cursor with the same arguments.",
+                "Get decisive lines from outstanding refs for your query in one call. seen skips known ranges. Default 6144 bytes (3072 for one ref), max 8192. A paged reply ends in the line `Next cursor: <value>`: pass that value as cursor with the same arguments.",
                 &["refs", "query"],
                 json!({
                     "refs":{"type":"array","items":{"type":"string"}}, "query":{"type":"string"}, "budget":{"type":"integer","minimum":128,"default":DEFAULT_PACK_BYTES},
-                    "seen":{"type":"array","items":{"type":"string"}}
+                    "seen":{"type":"array","items":{"type":"string"}}, "scope":scope_schema()
                 }),
             ),
             definition(
                 "memory_trace",
-                "Follow how code connects across files and repositories from a ref: who calls a function and what it calls, HTTP route to handler, RPC/MCP request to implementation, SQL to migration, config key to its readers, commit or agent report to the code it changed. Use it to answer \"where is this used / what does this reach\" without grepping; depth limits the hops.",
+                "Trace cross-repo calls, HTTP, RPC, SQL, config and history from a ref. Depth limits hops.",
                 &["reference"],
                 json!({
-                    "reference":{"type":"string"}, "query":{"type":"string"}, "depth":{"type":"integer","minimum":1,"maximum":6,"default":4}
+                    "reference":{"type":"string"}, "query":{"type":"string"}, "depth":{"type":"integer","minimum":1,"maximum":6,"default":4}, "scope":scope_schema()
                 }),
             ),
             definition(
                 "memory_status",
-                "Report the workspace state, last build (contents, members, warnings) and note counts as compact text.",
+                "Report workspace state, last build (contents, members, warnings) and note counts.",
                 &[],
                 json!({}),
             ),
             definition(
                 "memory_brief",
-                "Compact project memory brief for this session: all active conventions, top gotchas, tasks in progress and urgent open tasks, recent decisions, confirmed facts and the review queue size, within a byte budget (default 1800). Read it after a context reset or compaction. counts: true returns only the one-line task and review counts. Empty when the workspace has no notes.",
+                "Read after context reset or compaction. Summarizes active conventions, top gotchas, in-progress and urgent open tasks, recent decisions, confirmed facts and review counts. counts returns only task and review counts. With no matching focus, returns the general brief. Empty when there are no notes.",
                 &[],
                 json!({
                     "budget":{"type":"integer","minimum":256,"maximum":16384,"default":1800},
-                    "counts":{"type":"boolean","default":false}
+                    "counts":{"type":"boolean","default":false},
+                    "task":{"type":"string","description":"Active task or experiment note reference (note-N)"},
+                    "repo":{"type":"string","description":"Member repository name"},
+                    "path":{"type":"string","description":"Literal path relative to the focused repository or the caller's repository"}
+                }),
+            ),
+            definition(
+                "memory_checkpoint_get",
+                "Reconcile a task checkpoint with current evidence, read-only. The assigned worker supplies its exact execution ID or 'self'.",
+                &["task"],
+                json!({
+                    "task":{"type":"string","maxLength":80},
+                    "execution":{"type":"string","maxLength":128}
+                }),
+            ),
+            definition(
+                "memory_checkpoint_save",
+                "Save shareable handoff facts and refs at milestones or before handoff. Owner-only creation and assignment. Assigned workers supply their exact execution ID or 'self'. expect_revision is 0 to create or the last read revision to replace.",
+                &["task", "expect_revision", "checkpoint"],
+                json!({
+                    "task":{"type":"string","maxLength":80},
+                    "expect_revision":{"type":"integer","minimum":0},
+                    "execution":{"type":"string","maxLength":128},
+                    "checkpoint":{
+                        "type":"object","additionalProperties":false,
+                        "required":["goal","assignee","stage"],
+                        "properties":{
+                            "goal":{"type":"string","maxLength":600},
+                            "assignee":{"type":"string","maxLength":128},
+                            "stage":{"type":"string","maxLength":240},
+                            "runs":{"type":"array","maxItems":8,"items":{
+                                "type":"object","additionalProperties":false,"required":["id"],
+                                "properties":{"id":{"type":"string","maxLength":128},"review_required":{"type":"boolean"}}
+                            }},
+                            "experiments":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":32}},
+                            "links":{"type":"array","maxItems":8,"items":{
+                                "type":"object","additionalProperties":false,"required":["kind","reference"],
+                                "properties":{"kind":{"enum":["report","file","note"]},"reference":{"type":"string","maxLength":256}}
+                            }},
+                            "remaining_checks":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":240}}
+                        }
+                    }
                 }),
             ),
             definition(
                 "memory_note_add",
                 format!(
-                    "Save what the next agent would otherwise rediscover. Call it when you find non-obvious behaviour or a trap (gotcha), learn a fact about the project, make or receive a decision, follow a project rule (convention), verify a procedure (howto), notice tech debt (todo), record an owner wish or idea as a task with status backlog, or take on a work item (task, status open once decided) — and before you finish a task. One atomic claim per note; link the code with refs copied from memory_search. Secrets are redacted; exact duplicates are merged. Use state unverified when unsure. {shape}",
-                    shape = note_shape()
+                    "Record one reusable claim per note before finishing or handing off. Link refs from memory_search. Secrets are redacted and exact duplicates merge. Use state unverified when unsure. Use todo for tech debt and task for work (backlog for wishes or ideas, open once decided). model names your model for attribution. {NOTE_TRACKER_ID_HELP} {shape}"
                 ),
                 &["category", "title", "body"],
                 note_properties(&self.categories, true),
             ),
             definition(
                 "memory_note_update",
-                format!(
-                    "Refine the same claim of a note (wording, fields, labels, links, task status) as a new revision. Pass append to add a paragraph to the body without rewriting it (not with body). Re-anchor a STALE note by passing the current code ref in add_links: it replaces the broken link of the same kind on that file or symbol. Documents: section edits one heading's section. Use memory_note_supersede when the claim itself changed; accepted decisions must be superseded. {shape}",
-                    shape = note_shape()
-                ),
-                &["id"],
-                {
-                    let mut properties = note_properties(&self.categories, false);
-                    if let Some(map) = properties.as_object_mut() {
-                        map.insert("id".into(), json!({"type":"string","description":"note-N"}));
-                        for field in ["add_labels", "remove_links"] {
-                            map.insert(
-                                field.into(),
-                                json!({"type":"array","items":{"type":"string"}}),
-                            );
-                        }
-                        map.insert("add_links".into(), link_schema());
-                        map.insert(
-                            "append".into(),
-                            json!({"type":"string","description":"A paragraph appended to the body after a blank line; the body must stay within 4000 bytes. Not with body."}),
-                        );
-                        map.insert(
-                            "section".into(),
-                            json!({"type":"string","description":"Document heading slug: body replaces that section's text (subsections included), append adds to its end."}),
-                        );
-                        map.insert("reason".into(), json!({"type":"string"}));
-                        map.insert(
-                            "expect_revision".into(),
-                            json!({"type":"integer","minimum":1}),
-                        );
-                        map.remove("repo");
-                    }
-                    properties
+                if vacuum {
+                    format!("{NOTE_UPDATE_HELP} {NOTE_TRACKER_ID_HELP} {shape}")
+                } else {
+                    format!("{NOTE_UPDATE_HELP} See {note_guide} for fields, links and limits.")
                 },
+                &["id"],
+                note_update_properties(&self.categories),
+            ),
+            definition(
+                "memory_note_add_batch",
+                format!(
+                    "Add notes atomically with memory_note_add arguments in items[].note. Reports exact duplicates. {NOTE_BATCH_HELP}"
+                ),
+                &["idempotency_key", "items"],
+                note_batch_properties(
+                    note_properties(&self.categories, true),
+                    &["category", "title", "body"],
+                ),
+            ),
+            definition(
+                "memory_note_update_batch",
+                format!(
+                    "Update distinct notes atomically with memory_note_update arguments in items[].note. See memory_note_add for fields and links. Supply each expect_revision. Any conflict rejects the batch. {NOTE_BATCH_HELP}"
+                ),
+                &["idempotency_key", "items"],
+                note_batch_properties(
+                    note_update_properties(&self.categories),
+                    &["id", "expect_revision"],
+                ),
             ),
             definition(
                 "memory_note_supersede",
                 format!(
-                    "Replace a note whose claim changed: creates a new note and marks the old one superseded (kept for history, out of search). {shape}",
-                    shape = note_shape()
+                    "Replace a changed claim with a new note. The old note stays in history and leaves search. Category and external_id carry over by default. See {note_guide} for fields, links and limits."
                 ),
                 &["id", "title", "body"],
                 {
@@ -1772,28 +2094,44 @@ impl Memory {
             ),
             definition(
                 "memory_note_list",
-                "List notes of one category or all (limit 1–20 per page): filter by state (active default, unverified, stale, superseded, forgotten, all), status (decision/todo/task), assignee, parent task, label, author, repo, ref (anchored in a file or span), external_id (exact tracker id such as AB-225) or query. A reply with more pages ends in the line `Next cursor: <value>`: pass that value as cursor with the same arguments.",
+                "List notes. state defaults to active, status filters decisions, todos or tasks, and ref matches file or span anchors. Set state to review stale, unverified or superseded experiments. A paged reply ends in the line `Next cursor: <value>`: pass that value as cursor with the same arguments.",
                 &[],
                 json!({
                     "category": category_schema(&self.categories),
-                    "state":{"type":"string","enum":["active","unverified","stale","superseded","forgotten","all"]},
+                    "state":{"type":"string","enum":["active","unverified","stale","needs_recheck","superseded","forgotten","all"]},
                     "status":{"type":"string"}, "assignee":{"type":"string"}, "parent":{"type":"string"},
                     "label":{"type":"string"}, "author":{"type":"string"}, "repo":{"type":"string"},
                     "ref":{"type":"string"}, "query":{"type":"string"}, "since":{"type":"string","description":"YYYY-MM-DD"},
-                    "external_id":{"type":"string","description":"Exact tracker id such as AB-225 (case-insensitive)."},
+                    "external_id":{"type":"string","description":"Exact tracker id, case-insensitive."},
                     "sort":{"type":"string","enum":["updated","created","stale"]},
+                    "experiment": {
+                        "type":"object", "additionalProperties":false,
+                        "properties":{
+                            "subject":{"type":"string","description":"Exact stable subject."},
+                            "market_regime":{"type":"string","description":"Exact market regime."},
+                            "compare_to":{"type":"string","description":"Compare with experiment note-N in the same subject and repository."},
+                            "metric":{
+                                "type":"object","additionalProperties":false,"required":["name","unit"],
+                                "properties":{
+                                    "name":{"type":"string"}, "unit":{"type":"string"},
+                                    "min_exclusive":{"type":"number","description":"Strict lower bound (0 for positive)."},
+                                    "after_costs":{"type":"boolean","description":"Require an after-cost metric with a fee model."}
+                                }
+                            }
+                        }
+                    },
                     "limit":{"type":"integer","minimum":1,"maximum":20,"default":10}
                 }),
             ),
             definition(
                 "memory_note_forget",
-                "Soft-delete a wrong or obsolete note with a reason. It leaves search and lists but stays in history; the owner can undo it.",
+                "Soft-delete a wrong or obsolete note with a reason. It stays in history and the owner can undo it.",
                 &["id", "reason"],
                 json!({"id":{"type":"string","description":"note-N"}, "reason":{"type":"string"}}),
             ),
             definition(
                 "memory_note_review",
-                "Record the owner's decision on a note, usually from the unverified queue: confirm (active and protected from vacuum changes), fix (new revision with title/body/fields/links, then confirm), reject (stays unverified with your reason; the vacuum may forget it) or delete (forget). Use only with the owner's decision.",
+                "Record the owner's decision. confirm makes the note active and protects it from vacuum changes. fix revises then confirms. reject keeps it unverified and eligible for vacuum cleanup. delete forgets it. See memory_note_add for fields and links.",
                 &["id", "action"],
                 json!({
                     "id":{"type":"string","description":"note-N"},
@@ -1834,10 +2172,69 @@ impl Memory {
                 }),
             ),
         ];
-        tools
+        let mut tools: Vec<_> = tools
             .into_iter()
             .filter(|tool| self.profile.offers(&tool.name))
-            .collect()
+            .collect();
+        if self.conversation_handler().is_some() {
+            tools.extend(replay::tools());
+        }
+        tools
+    }
+
+    /// The standard profile can expose transcript tools when the caller provides a handler.
+    fn conversation_handler(&self) -> Option<&ConversationHandler> {
+        match self.profile {
+            Profile::Default => self.conversations.as_ref(),
+            Profile::Vacuum { .. } => None,
+        }
+    }
+
+    /// Dispatch a transcript request with metadata provided by the MCP transport.
+    async fn call_conversation(
+        &self,
+        request: CallToolRequestParams,
+        context_metadata: Option<&serde_json::Value>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        let handler = self.conversation_handler().cloned().ok_or_else(|| {
+            ErrorData::invalid_params("Conversation tools are unavailable.", None)
+        })?;
+        let request_metadata = request
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.0.0.get(CODEX_TURN_METADATA));
+        if let (Some(context), Some(request)) = (context_metadata, request_metadata)
+            && context != request
+        {
+            return Err(ErrorData::invalid_params(
+                "Conflicting Codex turn metadata.",
+                None,
+            ));
+        }
+        let metadata = context_metadata.or(request_metadata).cloned();
+        let arguments = request.arguments.unwrap_or_default();
+        let handler_arguments = replay::handler_arguments(arguments.clone())?;
+        let name = request.name;
+        // A timed-out blocking read retains its permit until the transport returns.
+        static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let Ok(permit) = READS.try_acquire() else {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "Conversation reads busy. Retry later.",
+            )]));
+        };
+        let read = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            handler(&name, handler_arguments, metadata)
+        });
+        match tokio::time::timeout(Duration::from_secs(12), read).await {
+            Ok(Ok(Ok(text))) => Ok(replay::handler_result(Ok(text), arguments, self.structured)),
+            Err(_) => Ok(CallToolResult::error(vec![ContentBlock::text(
+                "Conversation read timed out.",
+            )])),
+            _ => Ok(CallToolResult::error(vec![ContentBlock::text(
+                "Conversation unavailable. Check session enrollment or --conversations-config.",
+            )])),
+        }
     }
 }
 
@@ -1855,6 +2252,12 @@ impl ServerHandler for Memory {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, ErrorData> {
+        if replay::is_tool(&request.name) {
+            return self
+                .call_conversation(request, ctx.meta.0.0.get(CODEX_TURN_METADATA))
+                .await
+                .map(Into::into);
+        }
         if !self.profile.offers(&request.name) {
             return Err(ErrorData::invalid_params(
                 "This memory tool is not offered by this MCP profile.",
@@ -1927,8 +2330,14 @@ impl ServerHandler for Memory {
             "memory_search" => &["query"][..],
             "memory_show" | "memory_trace" => &["reference"][..],
             "memory_pack" => &["refs", "query"][..],
+            "memory_show_batch" => &["refs"][..],
+            "memory_note_add_batch" | "memory_note_update_batch" => {
+                &["idempotency_key", "items"][..]
+            }
             "memory_note_add" => &["category", "title", "body"][..],
             "memory_note_update" => &["id"][..],
+            "memory_checkpoint_get" => &["task"][..],
+            "memory_checkpoint_save" => &["task", "expect_revision", "checkpoint"][..],
             "memory_note_supersede" => &["id", "title", "body"][..],
             "memory_note_forget" => &["id", "reason"][..],
             "memory_note_review" => &["id", "action"][..],
@@ -1960,6 +2369,7 @@ impl ServerHandler for Memory {
         let (selection, cursor, method) = match request.name.as_ref() {
             "memory_search" => read!(Search, SearchArgs),
             "memory_show" => read!(Show, ShowArgs),
+            "memory_show_batch" => read!(ShowBatch, ShowBatchArgs),
             "memory_pack" => read!(Pack, PackArgs),
             "memory_trace" => read!(Trace, TraceArgs),
             "memory_status" => {
@@ -1968,9 +2378,13 @@ impl ServerHandler for Memory {
             }
             "memory_note_add" => read!(NoteAdd, NoteAddArgs),
             "memory_note_update" => read!(NoteUpdate, NoteUpdateArgs),
+            "memory_note_add_batch" => read!(NoteAddBatch, NoteBatchArgs<NoteAddArgs>),
+            "memory_note_update_batch" => read!(NoteUpdateBatch, NoteBatchArgs<NoteUpdateArgs>),
             "memory_note_supersede" => read!(NoteSupersede, NoteSupersedeArgs),
             "memory_note_list" => read!(NoteList, NoteListArgs),
             "memory_brief" => read!(Brief, BriefArgs),
+            "memory_checkpoint_get" => read!(CheckpointGet, CheckpointGetArgs),
+            "memory_checkpoint_save" => read!(CheckpointSave, CheckpointSaveArgs),
             // `duplicates` stays a socket method of the CLI; no `memory_duplicates` tool.
             "memory_note_forget" => read!(NoteForget, NoteForgetArgs),
             "memory_note_review" => read!(NoteReview, NoteReviewArgs),
@@ -1980,6 +2394,12 @@ impl ServerHandler for Memory {
             _ => return Err(ErrorData::invalid_params("unknown memory tool", None)),
         };
         let mut method = method;
+        if let Method::ShowBatch(args) = &mut method
+            && !self.structured
+            && let Some(budget) = args.budget
+        {
+            args.budget = Some(budget.min(SHOW_BATCH_INLINE_BYTES as u64));
+        }
         if method.writes_notes() {
             let mut hint = author_hint(&ctx);
             if let Method::NoteAdd(NoteAddArgs { model, .. })
@@ -2037,12 +2457,26 @@ pub async fn serve_with_profile(
     profile: Profile,
     structured: bool,
 ) -> Result<()> {
+    serve_with_conversations(backend, cwd, categories, profile, structured, None).await
+}
+
+/// Run MCP over stdio with the selected profile and optional read-only transcript tools.
+/// A supplied handler runs on Tokio's blocking pool and is exposed by the default profile.
+pub async fn serve_with_conversations(
+    backend: Backend,
+    cwd: PathBuf,
+    categories: Vec<String>,
+    profile: Profile,
+    structured: bool,
+    conversations: Option<ConversationHandler>,
+) -> Result<()> {
     let server = Memory {
         backend,
         cwd,
         categories,
         profile,
         structured,
+        conversations,
     }
     .serve(rmcp::transport::stdio())
     .await?;
@@ -2054,6 +2488,174 @@ pub async fn serve_with_profile(
 mod tests {
     use super::*;
     use anyhow::Context as _;
+
+    fn memory_with_conversations(
+        profile: Profile,
+        structured: bool,
+        conversations: Option<ConversationHandler>,
+    ) -> Memory {
+        Memory {
+            backend: Arc::new(|_| unreachable!()),
+            cwd: PathBuf::new(),
+            categories: Vec::new(),
+            profile,
+            structured,
+            conversations,
+        }
+    }
+
+    #[tokio::test]
+    async fn conversation_tools_are_available_only_with_a_default_profile_handler() {
+        let handler: ConversationHandler = Arc::new(|_, _, _| unreachable!());
+        let mut default = memory_with_conversations(Profile::Default, false, None);
+        let mut vacuum = memory_with_conversations(
+            Profile::Vacuum {
+                batch: "b-1".into(),
+            },
+            false,
+            None,
+        );
+        let default_tools = default.tools();
+        let vacuum_tools = vacuum.tools();
+        vacuum.conversations = Some(Arc::clone(&handler));
+        for server in [&default, &vacuum] {
+            assert!(
+                server
+                    .tools()
+                    .iter()
+                    .all(|tool| !replay::is_tool(&tool.name))
+            );
+            assert!(
+                server
+                    .call_conversation(CallToolRequestParams::new("memory_sessions"), None)
+                    .await
+                    .is_err()
+            );
+        }
+        default.conversations = Some(handler);
+        let tools = default.tools();
+        assert_eq!(
+            tools[default_tools.len()..]
+                .iter()
+                .map(|tool| tool.name.as_ref())
+                .collect::<Vec<_>>(),
+            [
+                "memory_sessions",
+                "memory_transcript",
+                "memory_decisions",
+                "memory_recall",
+                "memory_restore",
+            ]
+        );
+        assert!(
+            tools[..default_tools.len()]
+                .iter()
+                .map(|tool| &tool.name)
+                .eq(default_tools.iter().map(|tool| &tool.name))
+        );
+        assert!(
+            vacuum
+                .tools()
+                .iter()
+                .map(|tool| &tool.name)
+                .eq(vacuum_tools.iter().map(|tool| &tool.name))
+        );
+    }
+
+    #[tokio::test]
+    async fn conversation_calls_forward_cursor_and_transport_metadata() -> Result<()> {
+        use serde_json::json;
+
+        let executor_thread = std::thread::current().id();
+        let metadata = json!({"turn": "example"});
+        let expected_metadata = metadata.clone();
+        let mut server = memory_with_conversations(
+            Profile::Default,
+            true,
+            Some(Arc::new(move |name, arguments, metadata| {
+                assert_ne!(std::thread::current().id(), executor_thread);
+                assert_eq!(name, "memory_recall");
+                assert_eq!(arguments, json!({"query": "term", "limit": 1, "offset": 5}));
+                assert_eq!(metadata.as_ref(), Some(&expected_metadata));
+                Ok("Page\n\nNext cursor: 10".into())
+            })),
+        );
+        let request: CallToolRequestParams = serde_json::from_value(json!({
+            "name": "memory_recall",
+            "arguments": {"query": "term", "limit": 1, "cursor": "5"},
+            "_meta": {"x-codex-turn-metadata": metadata}
+        }))?;
+        let mut context_only = request.clone();
+        context_only.meta = None;
+        for (request, context) in [
+            (request.clone(), None),
+            (request.clone(), Some(&metadata)),
+            (context_only, Some(&metadata)),
+        ] {
+            let result = server.call_conversation(request, context).await?;
+            assert_eq!(
+                result.structured_content,
+                Some(json!({
+                    "text": "Page\n\nNext cursor: 10",
+                    "cursor": "10",
+                    "next_arguments": {"query": "term", "limit": 1, "cursor": "10"}
+                }))
+            );
+        }
+        server.structured = false;
+        let result = serde_json::to_value(server.call_conversation(request, None).await?)?;
+        assert_eq!(result["content"][0]["text"], "Page\n\nNext cursor: 10");
+        assert!(result.get("structuredContent").is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn conversation_calls_reject_invalid_arguments_and_conflicting_metadata() -> Result<()> {
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let handler_calls = Arc::clone(&calls);
+        let server = memory_with_conversations(
+            Profile::Default,
+            true,
+            Some(Arc::new(move |_, _, metadata| {
+                handler_calls.fetch_add(1, Ordering::Relaxed);
+                assert!(metadata.is_none());
+                bail!("internal handler error");
+            })),
+        );
+        for params in [
+            json!({"name": "memory_sessions", "arguments": {"cursor": "invalid"}}),
+            json!({"name": "memory_sessions", "arguments": {"x-codex-turn-metadata": "spoof"}}),
+        ] {
+            let request = serde_json::from_value(params)?;
+            assert!(server.call_conversation(request, None).await.is_err());
+        }
+        let request = serde_json::from_value(json!({
+            "name": "memory_sessions",
+            "_meta": {"x-codex-turn-metadata": "request"}
+        }))?;
+        assert!(
+            server
+                .call_conversation(request, Some(&json!("context")))
+                .await
+                .is_err()
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        let response = serde_json::to_value(
+            server
+                .call_conversation(CallToolRequestParams::new("memory_sessions"), None)
+                .await?,
+        )?;
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(response["isError"], true);
+        assert_eq!(
+            response["content"][0]["text"],
+            "Conversation unavailable. Check session enrollment or --conversations-config."
+        );
+        Ok(())
+    }
 
     /// The cursor line is separate, last and stable whatever the text ends with.
     #[test]
@@ -2245,6 +2847,63 @@ mod tests {
         );
         Ok(())
     }
+
+    /// Each tool advertises and round-trips the same optional scope for replay.
+    #[test]
+    fn scope_wire_shapes() -> Result<()> {
+        use serde_json::json;
+        let tools = Memory {
+            cwd: PathBuf::new(),
+            categories: Vec::new(),
+            profile: Profile::Default,
+            structured: false,
+            conversations: None,
+            backend: Arc::new(|_| unreachable!()),
+        }
+        .tools();
+        for (method, arguments) in [
+            ("search", json!({"query":"quota"})),
+            ("pack", json!({"query":"quota","refs":["note-1"]})),
+            ("trace", json!({"reference":"note-1"})),
+        ] {
+            let name = format!("memory_{method}");
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name.as_str())
+                .context(name)?;
+            assert_eq!(tool.input_schema["properties"]["scope"], scope_schema());
+            let bare = json!({"method":method,"arguments":arguments});
+            let plain: Method = serde_json::from_value(bare.clone())?;
+            assert!(
+                serde_json::to_value(plain)?["arguments"]
+                    .get("scope")
+                    .is_none()
+            );
+            let mut scoped = bare.clone();
+            scoped["arguments"]["scope"] = json!({"repo":"demo","path":"src/**/*.rs"});
+            let parsed: Method = serde_json::from_value(scoped.clone())?;
+            assert_eq!(
+                serde_json::to_value(parsed)?["arguments"]["scope"],
+                scoped["arguments"]["scope"]
+            );
+            for scope in [
+                json!(null),
+                json!("demo"),
+                json!({"repo":13}),
+                json!({"repo":null}),
+                json!({"paths":"src"}),
+            ] {
+                scoped["arguments"]["scope"] = scope;
+                assert!(serde_json::from_value::<Method>(scoped.clone()).is_err());
+            }
+        }
+        assert_eq!(
+            ResidentError::from_code("invalid_scope").code(),
+            "invalid_scope"
+        );
+        Ok(())
+    }
+
     /// Note methods travel as tagged resident methods; supersede flattens the replacement,
     /// and only the front end's hint becomes the author.
     #[test]
@@ -2284,6 +2943,84 @@ mod tests {
         assert!(!list.writes_notes());
         assert_eq!(filters.reference.as_deref(), Some("r@main:a.rs"));
         assert_eq!(filters.status.as_deref(), Some("blocked"));
+        Ok(())
+    }
+
+    /// The batch methods are offered only by the default MCP profile and share the socket types.
+    #[test]
+    fn note_batch_tools_use_the_default_profile() -> Result<()> {
+        let default = memory_with_conversations(Profile::Default, false, None).tools();
+        let vacuum = memory_with_conversations(
+            Profile::Vacuum {
+                batch: "b-1".into(),
+            },
+            false,
+            None,
+        )
+        .tools();
+        for name in [
+            "memory_note_add_batch",
+            "memory_note_update_batch",
+            "memory_show_batch",
+        ] {
+            assert!(default.iter().any(|tool| tool.name == name));
+            assert!(!vacuum.iter().any(|tool| tool.name == name));
+        }
+        for (single_name, batch_name, required) in [
+            (
+                "memory_note_add",
+                "memory_note_add_batch",
+                serde_json::json!(["category", "title", "body"]),
+            ),
+            (
+                "memory_note_update",
+                "memory_note_update_batch",
+                serde_json::json!(["id", "expect_revision"]),
+            ),
+        ] {
+            let single = default
+                .iter()
+                .find(|tool| tool.name == single_name)
+                .context(single_name)?;
+            let batch = default
+                .iter()
+                .find(|tool| tool.name == batch_name)
+                .context(batch_name)?;
+            let item = &batch.input_schema["properties"]["items"]["items"];
+            assert_eq!(item["required"], serde_json::json!(["key", "note"]));
+            let note = &item["properties"]["note"];
+            assert_eq!(note["required"], required);
+            assert_eq!(note["additionalProperties"], false);
+            let mut expected = single.input_schema["properties"].clone();
+            let properties = expected.as_object_mut().context("single note properties")?;
+            for field in ["workspace", "cwd", "cursor"] {
+                properties.remove(field);
+            }
+            assert_eq!(note["properties"], expected);
+        }
+        let mut update: Method = serde_json::from_value(serde_json::json!({
+            "method":"note_update_batch",
+            "arguments":{
+                "idempotency_key":"batch-1",
+                "items":[{"key":"one","note":{"id":"note-7","expect_revision":2,"body":"An updated claim."}}]
+            }
+        }))?;
+        assert!(update.is_note_method() && update.writes_notes());
+        update.set_author(AuthorHint {
+            session_id: Some("session-1".into()),
+            ..Default::default()
+        });
+        let wire = serde_json::to_value(update)?;
+        assert_eq!(wire["arguments"]["author"]["session_id"], "session-1");
+        assert_eq!(wire["arguments"]["items"][0]["note"]["expect_revision"], 2);
+        let mut wrong_scope = wire;
+        wrong_scope["arguments"]["items"][0]["note"]["workspace"] = "other".into();
+        assert!(serde_json::from_value::<Method>(wrong_scope).is_err());
+        let show: Method = serde_json::from_value(serde_json::json!({
+            "method":"show_batch","arguments":{"refs":["note-7#methods","note-7#findings"]}
+        }))?;
+        assert!(!show.is_note_method() && !show.writes_notes());
+        assert_eq!(show.reply_limit(), MAX_DOCUMENT_FRAME);
         Ok(())
     }
 
@@ -2339,8 +3076,8 @@ mod tests {
         Ok(())
     }
 
-    /// The note tools derive their limits, fields and link kinds from the writer's tables,
-    /// state them once, and tell the model how to follow the cursor line.
+    /// Each profile exposes one complete guide derived from the writer's tables.
+    /// Related tools point to it, and paged reads explain how to follow the cursor.
     #[test]
     fn note_tool_descriptions_name_limits_fields_links_and_cursor() -> Result<()> {
         let shape = note_shape();
@@ -2356,14 +3093,20 @@ mod tests {
             "links triggered_by(code|symbol) fixed_by(commit) seen_in(report) see(note|code|file)",
             "decided_in(report|pool|code|file)",
             "see(note|code|file). Target types: code repo@rev:path:A-B · file repo@rev:path",
+            "metrics maps names to {value: number, unit: string, source: memory ref",
+            "An after_costs metric requires an explicit cost_model that includes fees",
         ] {
             assert!(shape.contains(part), "{part}\n{shape}");
         }
         let tools = Memory {
             cwd: PathBuf::new(),
-            categories: Vec::new(),
+            categories: agent_memory_core::notes::CATEGORIES
+                .iter()
+                .map(|category| category.name.to_owned())
+                .collect(),
             profile: Profile::Default,
             structured: false,
+            conversations: None,
             backend: Arc::new(|_| unreachable!()),
         }
         .tools();
@@ -2373,17 +3116,49 @@ mod tests {
                 .find(|tool| tool.name == name)
                 .and_then(|tool| tool.description.as_deref().map(str::to_owned))
         };
+        let guide = description("memory_note_add").context("add")?;
+        assert!(guide.contains(&shape));
+        assert_eq!(guide.matches("Limits:").count(), 1);
+        assert!(guide.len() < 3600, "memory_note_add: {} bytes", guide.len());
         for name in [
-            "memory_note_add",
             "memory_note_update",
+            "memory_note_add_batch",
+            "memory_note_update_batch",
             "memory_note_supersede",
+            "memory_note_review",
         ] {
             let text = description(name).context(name)?;
-            assert!(text.contains(&shape), "{name}: {text}");
-            assert_eq!(text.matches("Limits:").count(), 1, "{name}: {text}");
+            assert!(text.contains("memory_note_add"), "{name}: {text}");
+            assert!(!text.contains("Limits:"), "{name}: {text}");
             assert!(text.len() < 3600, "{name}: {} bytes", text.len());
         }
-        // Agents pay for every word: the whole note tool set stays within a budget.
+        let vacuum = memory_with_conversations(
+            Profile::Vacuum {
+                batch: "b-1".into(),
+            },
+            false,
+            None,
+        )
+        .tools();
+        let vacuum_description = |name: &'static str| {
+            vacuum
+                .iter()
+                .find(|tool| tool.name == name)
+                .and_then(|tool| tool.description.as_deref())
+                .context(name)
+        };
+        let guide = vacuum_description("memory_note_update")?;
+        assert!(guide.contains(&shape));
+        assert_eq!(guide.matches("Limits:").count(), 1);
+        assert!(
+            guide.len() < 3600,
+            "memory_note_update: {} bytes",
+            guide.len()
+        );
+        let supersede = vacuum_description("memory_note_supersede")?;
+        assert!(supersede.contains("memory_note_update"));
+        assert!(!supersede.contains("Limits:"));
+        // Count every description and serialized schema for the default tool set.
         let total: usize = tools
             .iter()
             .map(|tool| {
@@ -2582,6 +3357,7 @@ mod tests {
                 categories: Vec::new(),
                 profile,
                 structured: false,
+                conversations: None,
                 backend: Arc::new(|_| unreachable!()),
             }
             .tools();

@@ -17,7 +17,7 @@ use agent_memory_core::{
 };
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -39,6 +39,72 @@ pub struct RunSource<'a> {
     pub member_repos: &'a [agent_memory_core::source::Repo],
     /// Benchmark and project-specific run IDs that must never be indexed.
     pub excluded: BTreeSet<String>,
+}
+
+/// Checkpoint reconciliation reads only bounded execution metadata from the local database.
+/// It does not invoke Agent Run, load report bodies, or resolve a lineage to a later run.
+pub struct CheckpointRuns {
+    conn: Connection,
+    allowed: BTreeSet<PathBuf>,
+    excluded: BTreeSet<String>,
+}
+
+/// The exact run row and its recorded and normalized workspace path.
+pub struct CheckpointRunState {
+    /// Agent Run's status string.
+    pub status: String,
+    /// Terminal time recorded by Agent Run.
+    pub finished_at: Option<f64>,
+    /// Original workdir in the execution row.
+    pub recorded_workdir: PathBuf,
+    /// Workdir normalized against the filesystem.
+    pub workdir: PathBuf,
+}
+
+impl CheckpointRuns {
+    /// Open the local read-only evidence source with the workspace provenance filter.
+    pub fn open(source: &RunSource<'_>) -> Result<Self> {
+        let conn = Connection::open_with_flags(
+            source.home.join("state.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(250))?;
+        Ok(Self {
+            conn,
+            allowed: report_dirs(source),
+            excluded: source.excluded.clone(),
+        })
+    }
+
+    /// Return state and terminal time only for a visible exact execution.
+    pub fn status(&self, id: &str) -> Result<Option<CheckpointRunState>> {
+        if !valid_id(id) || self.excluded.contains(id) {
+            return Ok(None);
+        }
+        let row: Option<(String, Option<f64>, PathBuf)> = self
+            .conn
+            .prepare_cached("SELECT status,finished_at,workdir FROM agents WHERE id=?")?
+            .query_row([id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    PathBuf::from(row.get::<_, String>(2)?),
+                ))
+            })
+            .optional()?;
+        Ok(row.and_then(|(status, finished_at, dir)| {
+            if !dir.is_absolute() || !in_report_dirs(&dir, &self.allowed) {
+                return None;
+            }
+            let workdir = checkpoint_path(&dir).ok()?;
+            in_report_dirs(&workdir, &self.allowed).then_some(CheckpointRunState {
+                status,
+                finished_at,
+                recorded_workdir: dir,
+                workdir,
+            })
+        }))
+    }
 }
 
 impl SourcePlugin for RunSource<'_> {
@@ -315,6 +381,43 @@ fn report_dirs_checked(config: &RunSource<'_>) -> (BTreeSet<PathBuf>, Vec<String
         }
     }
     (allowed, warnings)
+}
+
+/// Normalize a checkpoint provenance path. Missing historical segments may be retained
+/// only when we can resolve an existing ancestor and verify every intervening component
+/// really is absent. A dangling symlink or an inaccessible component is ambiguous.
+pub fn checkpoint_path(path: &Path) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "invalid checkpoint path",
+        ));
+    }
+    for ancestor in path.ancestors() {
+        match ancestor.canonicalize() {
+            Ok(base) => {
+                let tail = path.strip_prefix(ancestor).map_err(Error::other)?;
+                return Ok(base.join(tail));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                match ancestor.symlink_metadata() {
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(error) => return Err(error),
+                    Ok(_) => return Err(error),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(Error::new(
+        ErrorKind::NotFound,
+        "checkpoint path has no resolvable ancestor",
+    ))
 }
 
 /// A report may outlive its worktree. Normalize the parent of a missing directory before

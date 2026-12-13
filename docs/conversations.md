@@ -529,3 +529,155 @@ Use `browse` with `mode: "semantic"`, a non-empty `query` and `order: "desc"`.
 Sessions are ordered by their best hit among the top 200 authorized results.
 The ordinary keyword search and full-message reader do not call the encoder.
 This provider is independent of the source-code embedding configuration.
+
+## One MCP connection for project memory and transcripts
+
+The normal `agent-memory mcp` profile also lists the five conversation read
+tools described above. Enable them in the host tool allowlist. Listing a tool
+does not authenticate a read. No archive mutation is exposed. The vacuum
+profile keeps its own restricted tool list.
+
+A Codex host that supplies `x-codex-turn-metadata.thread_id` per
+request can use its existing enrolled client. The startup directory must be
+under that client's project root. The current thread is selected implicitly.
+The optional session filter must match. A tool argument, a parent thread ID
+or an inherited environment variable cannot supply the calling thread.
+The archive still verifies the local peer, workspace, capability and grant.
+
+For hosts without this metadata, run
+`agent-memory mcp --conversations-config /absolute/path/to/CLIENT.toml`
+with a private, explicitly provisioned read client dedicated to the host.
+Pass the exact session filter required by that grant. A cross-session read
+needs an independently authorized owner-wide grant. Never share that client
+with worker processes. A named workspace must match the configured client.
+Calls without a usable grant fail independently of code and note reads.
+Standalone `agent-memory conversations mcp --config CLIENT` is unchanged.
+
+## Storage estimates
+
+The read-only request `{"op":"stats"}` requires a dedicated server permission
+and an owner-wide policy grant for `stats`. Worker UIDs are refused. There are
+no arguments, model calls, data moves or automatic grants. This storage report
+counts stored event rows in the authorized partition, even if a source is no
+longer searchable. It returns no session names, paths, message text or tokens.
+
+The server uses one UTC instant for event ages. L0 covers ages below seven
+days, L1 starts at seven days, L2 at thirty days and L3 at ninety days.
+Future timestamps have a separate bucket. Event times describe activity,
+not ingestion dates. Linear annual estimates do not measure disk growth.
+File, free-page and WAL figures describe the entire database and may be
+unavailable. Free bytes within SQLite are not disk space already reclaimed.
+
+## Local archive tiering
+
+New archives stay on schema 1 until an explicit offline upgrade. Schema 2 keeps
+one independently decodable body per event in SQLite. L0 keeps raw JSON. L1,
+L2 and L3 start at 7, 30 and 90 complete days from the event timestamp in UTC.
+Bodies use DEFLATE only when the complete versioned envelope is smaller. Reads
+check original length, SHA-256 and session. The projected age buckets in stats
+are independent of actual placement. By default, no external replication, L4/L5
+promotion, expiration, or removal of original messages is enabled.
+
+Stop the archive, its socket and all direct SQLite clients. All administrative
+writers must take the same exclusive archive.lock lease. Do not edit the database
+directly during maintenance. Retain the current independent forget ledger and a
+tested recovery path. Allow disk headroom for a private copy and SQLite vacuum.
+Run as the configured archive account against one existing, ledger-bound archive.
+
+```sh
+agent-memory conversations archive-pilot --config "$SERVER_CONFIG"
+agent-memory conversations archive-upgrade --config "$SERVER_CONFIG"
+```
+
+The first command reconciles forget obligations, checks every event on a temporary
+copy and reports compacted file sizes and actual layer totals. The second repeats
+verification before atomic publication. Stop if the pilot fails. Never install a
+v1-only reader over v2. After an interrupted publication, repeat archive-upgrade
+with the service stopped to validate the current generation. Reserved staging
+files are recovered under the lease. A restoration must preserve the latest
+independent ledger and reconcile deletion intents before opening for service.
+
+For scheduled movement, set
+`archive_maintenance = true` in the resident's private scheduler capability,
+and grant the resident `archive_maintain` explicitly in the server and policy
+(owner-wide, no streams). The archive checks the resident peer and the window
+deadline. Each tick moves up to 32 eligible events before model admission. The archive uses the local vacuum window even with the model job disabled.
+The first tick fixes the reference time for that window. Repeated calls after
+completion are inert. No model quota or embedding endpoint is needed for movement.
+
+### Opt-in L4 and L5 backups
+
+Cold storage runs after local promotion in the same authorized maintenance
+window. It preserves the readable primary and adds redundancy. It does not
+evict local messages or reduce primary disk usage. With no cold section the
+archive never opens backup directories. Do not configure external destinations
+without approval for the specific workspace and media.
+
+Example **server** settings (illustrative paths only):
+
+```toml
+[cold]
+pin_sessions = []
+
+[[cold.replicas]]
+directory = "/mnt/backup-a/workspace"
+medium = "disk"
+offsite = false
+
+[[cold.replicas]]
+directory = "/mnt/backup-b/workspace"
+medium = "tape"
+offsite = true
+```
+
+Use one or two pre-mounted, disjoint, private 0700 directories owned by the
+archive account. Each backend must support local POSIX locking, rename without
+replacement and durable directory sync. The primary, forget ledger and each
+target must have separate device IDs. The operator must independently verify
+physical fault domains, media types and off-site placement. Different paths,
+device IDs or labels alone cannot prove those properties. The catalog pins
+the target list and directory identities. A changed mount requires offline
+investigation. Never reset a binding to make a pending deletion disappear.
+
+- At 365 complete UTC days L4 needs one verified replica. At 1,095 days
+  or for an exact session in pin_sessions, L5 requires the primary plus two
+  verified replicas on different media with at least one offsite. The service
+  waits 30 days after local receipt and a prior UTC verification day even for
+  pins. Removing a pin stops early enrollment of new events. Previously pinned
+  rows stay eligible. There is no expiry.
+- Each tick processes up to 32 events and retries up to 32 pending removals.
+  Each verification reads, decrypts and compares the event and evidence proof
+  with the checked local original. Damaged or missing copies are repaired from
+  that original. The stats operation reports the latest annual manifest by
+  placement, last verification times and pending deletions. Level 3 in that
+  catalog means insufficient verified backups. Primary storage tiers are unchanged.
+- Opaque object names identify authenticated ChaCha20-Poly1305 envelopes.
+  The independent ledger contains the annual catalog, per-session keys and
+  deletion intents. Keep this live database and its rollback journal durable
+  outside the archive failure domain. A forget transaction removes the key
+  immediately and queues physical removal, including interrupted writes.
+  Continue maintenance until pending_delete reaches zero. Disabling maintenance
+  defers physical cleanup. Never keep rollback copies of old key stores.
+
+Retain the latest forget_receipt from trusted stats and forget responses
+independently of all restored data. It binds the ledger identity and complete
+ordered deletion set to its count. A stale ledger plus its own stale receipt
+cannot establish freshness. If independent custody or freshness is uncertain,
+stop. No replacement ledger can recover missing keys.
+
+At least quarterly, rehearse a restore on isolated storage. Stop the service and
+all other ledger users. Point a private server config at an empty archive
+directory, the **current** independent ledger, original targets and current
+trusted policy. Use the same archive account and workspace.
+
+```sh
+agent-memory conversations archive-recover --config "$RECOVERY_CONFIG" --forget-receipt "$LATEST_RECEIPT"
+```
+
+Recovery reconciles deletions, checks the receipt and verifies the event keys,
+AEAD, content digest and current enrollment before committing eligible events
+and proofs together. Missing verified objects abort the transaction. It skips
+never-backed-up events and currently unauthorized data. This is event recovery,
+not a complete service snapshot. Reconcile newer hot data separately, rebuild
+derived indexes and verify counts and access before switching over. Keep the
+matching binary and format documentation available for disaster recovery.

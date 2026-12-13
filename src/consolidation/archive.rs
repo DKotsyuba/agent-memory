@@ -1,15 +1,73 @@
 //! Scoped event storage and atomic stream checkpoints for sanitized input.
 
-use anyhow::{Result, ensure};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 
-use super::{Event, Scope};
+use super::{Event, Scope, archive_codec, storage};
 
 // Bound the scoped snapshot before applying visibility rules. Include native
 // rows as well as pinned Run and Pool rows, which have a separate policy cap.
 const READ_EVENT_LIMIT: usize = 20_000;
 const READ_BYTE_LIMIT: usize = 32 * 1024 * 1024;
+
+/// Decode a stored body and verify its original SHA-256 and length when present.
+pub(super) fn decode_body(body: &[u8], original: Option<(&[u8], i64)>) -> Result<Vec<u8>> {
+    let decoded = archive_codec::decode_checked(body, original.map(|(_, len)| len))
+        .context("decode stored event body")?;
+    if let Some((hash, bytes)) = original {
+        ensure!(
+            usize::try_from(bytes)? == decoded.len(),
+            "stored event original length mismatch"
+        );
+        let actual: [u8; 32] = Sha256::digest(&decoded).into();
+        ensure!(
+            actual.as_slice() == hash,
+            "stored event original hash mismatch"
+        );
+    }
+    Ok(decoded)
+}
+
+/// First four SELECT columns for reading a body from an event table aliased as `e`.
+pub(super) fn body_columns(tiered: bool) -> &'static str {
+    if tiered {
+        "CASE WHEN length(e.body) BETWEEN 1 AND e.original_len AND e.original_len <= 33554432 THEN e.body END, e.original_hash, e.original_len, e.session"
+    } else {
+        "e.body, NULL, NULL, NULL"
+    }
+}
+
+/// Decode the leading columns from `body_columns`, requiring metadata in v2.
+pub(super) fn read_body(row: &Row<'_>, tiered: bool) -> Result<Vec<u8>> {
+    let body = row
+        .get_ref(0)?
+        .as_blob()
+        .context("invalid stored event body length")?;
+    let original = if tiered {
+        Some((
+            row.get_ref(1)?
+                .as_blob()
+                .context("invalid stored event original hash")?,
+            row.get(2).context("invalid stored event original length")?,
+        ))
+    } else {
+        None
+    };
+    let raw = decode_body(body, original)?;
+    if tiered {
+        #[derive(serde::Deserialize)]
+        struct Binding {
+            session: String,
+        }
+        let binding: Binding = serde_json::from_slice(&raw)?;
+        ensure!(
+            binding.session == row.get_ref(3)?.as_str()?,
+            "archive session mismatch"
+        );
+    }
+    Ok(raw)
+}
 
 /// Creates the archive tables and enables SQLite's secure deletion.
 pub(crate) fn init(db: &Connection) -> Result<()> {
@@ -79,6 +137,7 @@ pub(super) fn ingest_bound(
 }
 
 /// Commit trusted source provenance atomically with admitted events.
+/// An overlapping ID must match the exact decoded event bytes.
 pub(super) fn ingest_proven(
     db: &mut Connection,
     scope: &Scope,
@@ -139,6 +198,7 @@ pub(super) fn ingest_proven(
         return Ok(0);
     }
 
+    let tiered = storage::has_tiers(&tx)?;
     let mut inserted = 0;
     for (event, body) in events.iter().zip(bodies) {
         let changed = tx.execute(
@@ -148,13 +208,17 @@ pub(super) fn ingest_proven(
             params![scope.workspace, scope.principal, event.id, event.at, body],
         )?;
         if changed == 0 {
-            let existing: Vec<u8> = tx.query_row(
-                "SELECT body FROM consolidation_events
+            let mut query = tx.prepare_cached(&format!(
+                "SELECT {} FROM consolidation_events e
                  WHERE workspace = ?1 AND principal = ?2 AND id = ?3",
-                params![scope.workspace, scope.principal, event.id],
-                |row| row.get(0),
-            )?;
-            ensure!(existing == body, "conflicting archive event ID");
+                body_columns(tiered)
+            ))?;
+            let mut rows = query.query(params![scope.workspace, scope.principal, event.id])?;
+            let row = rows.next()?.context("archive event body missing")?;
+            ensure!(
+                read_body(row, tiered)? == body,
+                "conflicting archive event ID"
+            );
         }
         if let Some(proof) = proofs.get(&event.id) {
             let stored=tx.execute("INSERT INTO consolidation_evidence(workspace,principal,id,proof) VALUES(?1,?2,?3,?4)
@@ -189,31 +253,30 @@ pub(super) fn ingest_proven(
 
 /// Reads a scope in timestamp and event ID order, or errors if a limit is exceeded.
 pub(crate) fn read(db: &Connection, scope: &Scope) -> Result<Vec<Event>> {
-    let mut statement = db.prepare(
-        "SELECT CASE WHEN length(body) <= ?3 THEN body END FROM consolidation_events
-         WHERE workspace = ?1 AND principal = ?2 ORDER BY at, id LIMIT ?4",
-    )?;
-    let mut rows = statement.query(params![
-        scope.workspace,
-        scope.principal,
-        i64::try_from(READ_BYTE_LIMIT)?,
-        i64::try_from(READ_EVENT_LIMIT + 1)?
-    ])?;
+    use super::archive_scan::{self, Direction, PageLimits};
+    // Existing consumers require a complete, bounded snapshot. Keep their aggregate
+    // limits independent from the number of keyset pages used to obtain it.
     let mut events = Vec::new();
-    let mut bytes = 0;
-    while let Some(row) = rows.next()? {
-        ensure!(
-            events.len() < READ_EVENT_LIMIT,
-            "archive read exceeds event limit"
-        );
-        let body = row.get_ref(0)?.as_blob_or_null()?;
-        let Some(body) = body else {
-            anyhow::bail!("archive read exceeds byte limit");
-        };
-        bytes += body.len();
-        ensure!(bytes <= READ_BYTE_LIMIT, "archive read exceeds byte limit");
-        events.push(serde_json::from_slice(body)?);
-    }
+    let mut remaining = READ_BYTE_LIMIT;
+    archive_scan::visit(
+        db,
+        scope,
+        Direction::Ascending,
+        PageLimits {
+            events: 256,
+            bytes: READ_BYTE_LIMIT,
+        },
+        |event, size| {
+            ensure!(
+                events.len() < READ_EVENT_LIMIT,
+                "archive read exceeds event limit"
+            );
+            ensure!(size <= remaining, "archive read exceeds byte limit");
+            remaining -= size;
+            events.push(event);
+            Ok(())
+        },
+    )?;
     Ok(events)
 }
 
@@ -230,9 +293,30 @@ pub(crate) fn checkpoint(db: &Connection, scope: &Scope, stream: &str) -> Result
         .unwrap_or(0))
 }
 
+/// Put an already indexed v2 fixture event in compressed form.
+#[cfg(test)]
+pub(super) fn compress_fixture_event(db: &Connection, scope: &Scope, event: &Event) -> Result<()> {
+    let raw = serde_json::to_vec(event)?;
+    let stored = archive_codec::encode(&raw, 1)?;
+    assert!(stored.len() < raw.len());
+    assert_eq!(
+        db.execute(
+            "UPDATE consolidation_events SET body = ?1, tier = 1
+             WHERE workspace = ?2 AND principal = ?3 AND id = ?4",
+            params![stored, scope.workspace, scope.principal, event.id],
+        )?,
+        1
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
+    use super::super::{archive_scan, archive_stats, archive_tiers};
     use super::*;
+    use serde_json::json;
 
     fn scope(workspace: &str, principal: &str) -> Scope {
         Scope {
@@ -271,6 +355,120 @@ mod tests {
         assert!(ingest(&mut db, &scope, "stream", 0, 5, &batch).is_err());
         assert_eq!(checkpoint(&db, &scope, "stream")?, 6);
         assert_eq!(read(&db, &scope)?, vec![batch[1].clone(), batch[0].clone()]);
+        Ok(())
+    }
+
+    /// Mixed v2 rows use their decoded payload for scans, volume and exact proof replays.
+    #[test]
+    fn tiered_archive_reads_and_replays_decoded_events() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        init(&db)?;
+        db.pragma_update(None, "user_version", 1)?;
+        archive_tiers::register(&db)?;
+        let scope = scope("project", "owner");
+        let compressed = event("a", 10, &"Repeated synthetic evidence. ".repeat(512));
+        let proofs = HashMap::from([(compressed.id.clone(), "synthetic-proof".into())]);
+        let original = std::slice::from_ref(&compressed);
+        assert_eq!(
+            ingest_proven(
+                &mut db,
+                &scope,
+                "stream",
+                (0, 1),
+                original,
+                ("", 0),
+                &proofs
+            )?,
+            1
+        );
+        archive_tiers::migrate(&mut db, 20)?;
+        compress_fixture_event(&db, &scope, &compressed)?;
+
+        assert_eq!(
+            ingest_proven(
+                &mut db,
+                &scope,
+                "stream",
+                (0, 1),
+                original,
+                ("", 0),
+                &proofs
+            )?,
+            0
+        );
+        assert_eq!(
+            ingest_proven(
+                &mut db,
+                &scope,
+                "stream",
+                (1, 2),
+                original,
+                ("", 0),
+                &proofs
+            )?,
+            0
+        );
+        let changed_proof = HashMap::from([(compressed.id.clone(), "changed-proof".into())]);
+        let error = ingest_proven(
+            &mut db,
+            &scope,
+            "stream",
+            (2, 3),
+            original,
+            ("", 0),
+            &changed_proof,
+        )
+        .err()
+        .context("an overlapping event cannot replace its proof")?;
+        assert_eq!(error.to_string(), "conflicting projection proof");
+        assert_eq!(checkpoint(&db, &scope, "stream")?, 2);
+
+        let recent = event("b", 20, "Raw synthetic evidence");
+        assert_eq!(
+            ingest(
+                &mut db,
+                &scope,
+                "stream",
+                2,
+                3,
+                std::slice::from_ref(&recent)
+            )?,
+            1
+        );
+        let decoded_len = serde_json::to_vec(&compressed)?.len();
+        let recent_len = serde_json::to_vec(&recent)?.len();
+        assert_eq!(read(&db, &scope)?, [compressed, recent]);
+        assert_eq!(
+            archive_stats::read(&db, &scope, 30)?["scope"]["total"],
+            json!({"events": 2, "body_bytes": decoded_len + recent_len})
+        );
+        let error = archive_scan::visit(
+            &db,
+            &scope,
+            archive_scan::Direction::Ascending,
+            archive_scan::PageLimits {
+                events: 2,
+                bytes: decoded_len - 1,
+            },
+            |_, _| panic!("the first compressed row exceeds the decoded page limit"),
+        )
+        .err()
+        .context("the page cap applies to decoded bytes")?;
+        assert_eq!(error.to_string(), "archive event exceeds page byte limit");
+        Ok(())
+    }
+
+    /// Stored original metadata must agree with the decoded representation.
+    #[test]
+    fn tiered_decode_rejects_mismatched_hash_and_length() -> Result<()> {
+        let raw = serde_json::to_vec(&event("a", 10, &"Synthetic text. ".repeat(512)))?;
+        let stored = archive_codec::encode(&raw, 1)?;
+        assert!(stored.len() < raw.len());
+        let hash: [u8; 32] = Sha256::digest(&raw).into();
+        let bytes = i64::try_from(raw.len())?;
+        assert_eq!(decode_body(&stored, Some((&hash, bytes)))?, raw);
+        assert!(decode_body(&stored, Some((&[0; 32], bytes))).is_err());
+        assert!(decode_body(&stored, Some((&hash, bytes + 1))).is_err());
         Ok(())
     }
 

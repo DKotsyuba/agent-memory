@@ -73,6 +73,15 @@ pub(crate) enum HookCommand {
         /// Host harness; both consume the same `additionalContext` envelope.
         #[arg(long, value_enum, default_value = "claude")]
         host: Host,
+        /// Task or experiment note reference configured for this hook.
+        #[arg(long)]
+        task: Option<String>,
+        /// Member repository to focus.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Repository-relative file or directory to focus.
+        #[arg(long)]
+        path: Option<String>,
     },
     /// Capture native child and compaction lifecycle events. Reads JSON from stdin and exits
     /// successfully without hook output.
@@ -169,6 +178,7 @@ pub(crate) fn cli(
     let args = BriefArgs {
         budget: Some(u64::from(budget)),
         counts: Some(counts),
+        ..BriefArgs::default()
     };
     let Some(page) = fetch(&Select::of(cli), &cwd, &args)? else {
         return Ok(());
@@ -260,11 +270,11 @@ struct Delivery {
 }
 
 /// `agent-memory hook context`: always exits successfully, printing at most one envelope.
-pub(crate) fn hook(cli: &Cli, host: Host) {
+pub(crate) fn hook(cli: &Cli, host: Host, focus: BriefArgs) {
     let select = Select::of(cli);
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = sender.send(deliver(&select, host));
+        let _ = sender.send(deliver(&select, host, &focus));
     });
     let Ok(Some(delivery)) = receiver.recv_timeout(HOOK_DEADLINE) else {
         return;
@@ -287,25 +297,29 @@ pub(crate) fn hook(cli: &Cli, host: Host) {
 }
 
 /// Decide what the hook event needs, on the worker thread.
-fn deliver(select: &Select, host: Host) -> Option<Delivery> {
+fn deliver(select: &Select, host: Host, focus: &BriefArgs) -> Option<Delivery> {
     let (input, evidence) = context_input(hook_bytes(), host, hook_dispatch::on_context);
     let cwd = input_cwd(&input, select)?;
     let session = input_session(host, &input);
+    let checkpoints = crate::checkpoint::hook::context(select, &cwd, &input);
     match input.hook_event_name.as_deref() {
         Some("SessionStart") => {
             // The context was just reset, so the counts line is due again at the next prompt.
             if let Some(path) = &session {
                 let _ = fs::remove_file(path);
             }
-            let page = fetch(select, &cwd, &BriefArgs::default()).ok()??;
+            let page = fetch(select, &cwd, focus).ok().flatten();
             // An overview is made of the counts lines themselves: they were just shown.
-            let shown = overview_shown(&page).unwrap_or_default();
-            (!page.text.is_empty()).then_some(Delivery {
+            let shown = page.as_ref().and_then(overview_shown).unwrap_or_default();
+            let text = [page.map(|page| page.text), checkpoints, evidence]
+                .into_iter()
+                .flatten()
+                .filter(|section| !section.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            (!text.is_empty()).then_some(Delivery {
                 event: "SessionStart",
-                text: evidence.map_or_else(
-                    || page.text.clone(),
-                    |extra| format!("{}\n{extra}", page.text),
-                ),
+                text,
                 record: session.map(|path| (path, shown)),
             })
         }
@@ -313,6 +327,7 @@ fn deliver(select: &Select, host: Host) -> Option<Delivery> {
             let args = BriefArgs {
                 budget: None,
                 counts: Some(true),
+                ..BriefArgs::default()
             };
             let page = fetch(select, &cwd, &args).ok()??;
             if page.text.is_empty() {

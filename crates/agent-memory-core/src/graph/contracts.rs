@@ -41,7 +41,8 @@ impl Definitions for Index<'_> {
                 last: line,
             },
         };
-        let owner = super::enclosing(&input.facts.symbols, site).map(|i| &input.facts.symbols[i]);
+        let owner = super::enclosing(&input.facts.symbols, &input.symbol_ends, site)
+            .map(|i| &input.facts.symbols[i]);
         let context = Resolve {
             catalog: self,
             file,

@@ -1,0 +1,255 @@
+//! Atomic, revision-checked note batches with durable, author-scoped receipts.
+
+use std::{collections::BTreeSet, sync::LazyLock};
+
+use anyhow::Result;
+use rusqlite::{OptionalExtension, Transaction, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::{
+    Author, NoteError,
+    write::{self, Change, Context, Draft},
+};
+use crate::redact::safe_identifier;
+
+/// Maximum writes staged under a workspace's writer lock in one call.
+pub const MAX_ITEMS: usize = 20;
+/// Maximum encoded mutation payload. The resident's frame limit also applies.
+pub const MAX_BYTES: usize = 192 * 1024;
+/// Maximum bytes in an input key or idempotency key.
+pub const MAX_KEY_BYTES: usize = 64;
+
+/// Reserved receipt actor for the verified Markdown plan.
+pub const MARKDOWN_MIGRATION_PLAN_ACTOR: &str = "agent-memory:migration:v1";
+/// Reserved receipt actor for a batch produced by that plan.
+pub const MARKDOWN_MIGRATION_BATCH_ACTOR: &str = "agent-memory:migration-batch:v1";
+
+/// Predicate for metered journal batches in schema v5 and newer. The batch
+/// table must be aliased as `b`. Both reserved receipts must identify the exact
+/// batch and agree on the committed plan fingerprint. Ordinary batch callers
+/// can only create receipts in their authenticated UID namespace.
+pub fn metered_journal_batch_sql() -> &'static str {
+    static SQL: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "NOT EXISTS (
+               SELECT 1 FROM note_write_receipts AS migration_batch
+               JOIN note_write_receipts AS migration_plan
+                 ON migration_plan.actor='{MARKDOWN_MIGRATION_PLAN_ACTOR}'
+                AND migration_plan.request_key=migration_batch.receipt
+                AND migration_plan.fingerprint=migration_batch.fingerprint
+               WHERE migration_batch.actor='{MARKDOWN_MIGRATION_BATCH_ACTOR}'
+                 AND migration_batch.request_key=b.id
+             )"
+        )
+    });
+    SQL.as_str()
+}
+
+/// An input key and its add or update.
+#[derive(Debug, Serialize)]
+pub struct Item {
+    /// Correlates this item with its ordered result.
+    pub key: String,
+    /// Proposed write.
+    pub mutation: Mutation,
+}
+
+/// One operation using the ordinary note writer.
+#[derive(Debug, Serialize)]
+pub enum Mutation {
+    /// Add a note or merge its exact duplicate.
+    Add(Draft),
+    /// Change an existing note at its expected revision.
+    Update(i64, Change),
+}
+
+/// The small receipt returned for each input.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ItemResult {
+    /// Echoed input key.
+    pub key: String,
+    /// Note ID, absent for hypothetical creations in a dry run.
+    pub id: Option<i64>,
+    /// Mutation outcome.
+    pub action: String,
+    /// Resulting revision, absent alongside a hypothetical ID.
+    pub revision: Option<i64>,
+}
+
+/// Ordered result for a committed or previewed batch.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Receipt {
+    /// Journal batch for undo, present only for a committed mutation.
+    pub batch: Option<String>,
+    /// Results in input order.
+    pub items: Vec<ItemResult>,
+    /// True for a preview that was rolled back.
+    pub dry_run: bool,
+    /// True when this call returned the stored result.
+    pub replayed: bool,
+}
+
+/// Stage one batch inside the caller's immediate transaction. The caller must commit
+/// only on success and roll back previews. The ordinary writer sees earlier staged
+/// journal rows when checking quotas, so any quota or validation failure aborts all items.
+pub fn apply(
+    tx: &Transaction<'_>,
+    ctx: &Context<'_>,
+    author: &Author,
+    key: &str,
+    dry_run: bool,
+    items: Vec<Item>,
+) -> Result<Receipt> {
+    if !ctx.limits.enabled {
+        return Err(NoteError::disabled().into());
+    }
+    if ctx.batch.is_some() {
+        return Err(
+            NoteError::forbidden("note batches cannot join an existing journal batch").into(),
+        );
+    }
+    if !(1..=MAX_ITEMS).contains(&items.len()) {
+        return Err(
+            NoteError::invalid("items", format!("provide 1 through {MAX_ITEMS} items")).into(),
+        );
+    }
+    validate_key(ctx, "idempotency_key", key)?;
+    let mut keys = BTreeSet::new();
+    let mut targets = BTreeSet::new();
+    for (index, item) in items.iter().enumerate() {
+        validate_key(ctx, &format!("items[{index}].key"), &item.key)?;
+        if !keys.insert(&item.key) {
+            return Err(NoteError::invalid(
+                "items",
+                format!("item {} repeats an input key", index + 1),
+            )
+            .into());
+        }
+        if let Mutation::Update(id, change) = &item.mutation {
+            if change.expect_revision.is_none_or(|revision| revision <= 0) {
+                return Err(NoteError::invalid(
+                    "expect_revision",
+                    format!(
+                        "item {} (note-{id}) requires a positive expected revision",
+                        index + 1
+                    ),
+                )
+                .into());
+            }
+            if !targets.insert(*id) {
+                return Err(NoteError::invalid(
+                    "items",
+                    format!("item {} repeats note-{id}", index + 1),
+                )
+                .into());
+            }
+        }
+    }
+
+    let mut canonical = serde_json::to_value(&items)?;
+    canonical.sort_all_objects();
+    let payload = serde_json::to_vec(&canonical)?;
+    if payload.len() > MAX_BYTES {
+        return Err(NoteError::too_large(
+            "items",
+            format!("batch exceeds {MAX_BYTES} encoded bytes"),
+        )
+        .into());
+    }
+    // Each workspace owns its receipt table. Only the authenticated UID is stable across
+    // reconnects and changes in author attribution or quota identity.
+    let receipt_key = (!dry_run).then(|| {
+        let fingerprint: [u8; 32] = Sha256::digest(payload).into();
+        (author.uid.to_string(), fingerprint)
+    });
+    if let Some((actor, fingerprint)) = &receipt_key {
+        let saved: Option<(Vec<u8>, String)> = tx
+            .query_row(
+                "SELECT fingerprint,receipt FROM note_write_receipts WHERE actor=? AND request_key=?",
+                params![actor, key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((saved_fingerprint, saved_receipt)) = saved {
+            if saved_fingerprint.as_slice() != fingerprint.as_slice() {
+                return Err(NoteError::conflict(
+                    "this idempotency key has a different committed payload",
+                )
+                .into());
+            }
+            let mut receipt: Receipt = serde_json::from_str(&saved_receipt)?;
+            receipt.replayed = true;
+            return Ok(receipt);
+        }
+    }
+
+    let batch = write::begin_batch(tx, author, "write", ctx.now)?;
+    let ctx = Context {
+        batch: Some(&batch),
+        ..*ctx
+    };
+    let mut results = Vec::with_capacity(items.len());
+    let mut provisional = BTreeSet::new();
+    let mut changed = false;
+    for (index, item) in items.into_iter().enumerate() {
+        let (target, result) = match item.mutation {
+            Mutation::Add(draft) => (None, write::add(tx, &ctx, author, &draft)),
+            Mutation::Update(id, change) => {
+                (Some(id), write::update(tx, &ctx, author, id, &change))
+            }
+        };
+        let outcome = result.map_err(|error| match error.downcast::<NoteError>() {
+            Ok(mut failure) => {
+                let target = target.map_or_else(String::new, |id| format!(" (note-{id})"));
+                failure.reason = format!("item {}{target}: {}", index + 1, failure.reason);
+                failure.into()
+            }
+            Err(error) => error,
+        })?;
+        changed |= !outcome.batch.is_empty();
+        if dry_run && outcome.action == "added" {
+            provisional.insert(outcome.id);
+        }
+        let stable = !provisional.contains(&outcome.id);
+        results.push(ItemResult {
+            key: item.key,
+            id: stable.then_some(outcome.id),
+            action: outcome.action.to_owned(),
+            revision: stable.then_some(outcome.revision),
+        });
+    }
+    if !changed {
+        tx.execute("DELETE FROM note_batches WHERE id=?", [&batch])?;
+    }
+    let receipt = Receipt {
+        batch: (!dry_run && changed).then_some(batch),
+        items: results,
+        dry_run,
+        replayed: false,
+    };
+    if let Some((actor, fingerprint)) = receipt_key {
+        tx.execute(
+            "INSERT INTO note_write_receipts(actor,request_key,fingerprint,receipt) VALUES(?,?,?,?)",
+            params![actor, key, fingerprint.as_slice(), serde_json::to_string(&receipt)?],
+        )?;
+    }
+    Ok(receipt)
+}
+
+/// Keys are opaque and echoed in responses. Keep them compact and safe to display.
+fn validate_key(ctx: &Context<'_>, field: &str, key: &str) -> Result<()> {
+    if !(1..=MAX_KEY_BYTES).contains(&key.len())
+        || !key
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+        || !safe_identifier(ctx.redactor, key)
+    {
+        return Err(NoteError::invalid(
+            field,
+            "use a short identifier with letters, digits, dot, underscore, colon or hyphen",
+        )
+        .into());
+    }
+    Ok(())
+}

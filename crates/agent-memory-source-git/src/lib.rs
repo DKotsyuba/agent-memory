@@ -30,7 +30,7 @@ use agent_memory_core::{
     classify::{Classifier, FileKind},
     language::LanguagePlugin,
     redact::{Redactor, eligible, safe_identifier},
-    reference::{FileRef, valid_base, valid_oid},
+    reference::{FileRef, valid_base, valid_oid, valid_path},
     source::{Change, CommitSource, DEFAULT_BASE, Repo, SnapshotFile, SourceBatch, SourcePlugin},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -173,6 +173,25 @@ impl SourcePlugin for GitSource<'_> {
             snapshot.warnings.extend(batch.warnings);
         }
         Ok(snapshot)
+    }
+
+    fn raw_file(&self, file: &SnapshotFile) -> Result<Option<Vec<u8>>> {
+        let Some(repo) = self.repos.iter().find(|repo| repo.name == file.repo) else {
+            return Ok(None);
+        };
+        // The source is from ls-tree at a full commit ID. The expression names
+        // that exact tree entry, independent of the current checkout or redaction.
+        ensure!(
+            valid_oid(&file.rev, 40) && valid_path(&file.path),
+            "invalid Git source pin"
+        );
+        let object = format!("{}:{}", file.rev, file.path);
+        let bytes = capture(
+            git(&repo.path).args(["cat-file", "blob", &object]),
+            MAX_FILE,
+            "read exact Git source bytes",
+        )?;
+        Ok(Some(bytes))
     }
 }
 

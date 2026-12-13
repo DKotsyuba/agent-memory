@@ -1,6 +1,9 @@
 //! Snapshot contract shared by independently registered sources.
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -49,6 +52,8 @@ pub struct SourceBatch {
     pub chunks: Vec<Chunk>,
     /// Committed files available for language indexing.
     pub files: Vec<SnapshotFile>,
+    /// Canonical file references whose searchable chunks are covered by migrated notes.
+    pub suppressed_files: BTreeSet<String>,
     /// Verified file and hunk observations from committed history.
     pub changes: Vec<Change>,
     /// Immutable commits whose source changes can be collected separately.
@@ -121,6 +126,12 @@ pub trait SourcePlugin: Sync {
 
     /// Read and redact a source's snapshot, or return an error for a required source failure.
     fn collect(&self, redactor: &Redactor) -> Result<SourceBatch>;
+
+    /// Read the original bytes of an immutable file collected by this source.
+    /// A source without exact-byte verification returns `None`.
+    fn raw_file(&self, _file: &SnapshotFile) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
 }
 
 /// Tracked source file at an immutable snapshot, before language indexing.

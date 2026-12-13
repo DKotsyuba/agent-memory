@@ -160,6 +160,10 @@ pub(crate) fn list(page: &ListPage) -> Result<String> {
         page.category.as_deref().unwrap_or("all categories"),
         page.state
     );
+    let selection = page
+        .experiment
+        .as_ref()
+        .map(|filter| filter.text(&page.state));
     let range = if page.items.is_empty() {
         "none".to_owned()
     } else {
@@ -186,12 +190,16 @@ pub(crate) fn list(page: &ListPage) -> Result<String> {
                 updated => &item.updated,
                 state => (page.state == "all" && item.state != "active").then(|| item.state.to_ascii_uppercase()),
                 stale => &item.stale,
+                dependency_warnings => item.dependency_warnings.iter().map(|warning| warning.line()).collect::<Vec<_>>(),
+                metric => item.metric.as_ref().map(|metric| metric.text()),
+                experiment_conflicts => item.experiment_conflicts.iter().map(|comparison| comparison.text()).collect::<Vec<_>>(),
+                comparison => item.comparison.as_ref().map(|comparison| comparison.text()),
             }
         })
         .collect();
     render(
         "note_list",
-        context! { scope => scope, range => range, workspace => &page.workspace, items => items },
+        context! { scope => scope, range => range, workspace => &page.workspace, selection => selection, items => items },
     )
 }
 

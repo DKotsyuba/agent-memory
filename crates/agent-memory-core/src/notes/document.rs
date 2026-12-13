@@ -12,7 +12,10 @@
 //! save and stored as a `mentions` link (code anchors are checked for staleness like note
 //! links); `http(s)://` targets are stored as `source` links with their link text.
 
-use std::{collections::BTreeSet, fmt::Write as _};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+};
 
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -148,6 +151,7 @@ pub fn headings(body: &str) -> Vec<Heading> {
     let mut out: Vec<Heading> = Vec::new();
     let mut fence = None;
     let mut seen = BTreeSet::new();
+    let mut next_suffix = BTreeMap::new();
     let mut offset = 0;
     for (index, line) in body.split_inclusive('\n').enumerate() {
         let start = offset;
@@ -159,12 +163,20 @@ pub fn headings(body: &str) -> Vec<Heading> {
             continue;
         };
         let base = slug(title);
-        let mut unique = base.clone();
-        let mut n = 0;
-        while !seen.insert(unique.clone()) {
-            n += 1;
-            unique = format!("{base}-{n}");
-        }
+        let unique = if seen.insert(base.clone()) {
+            base
+        } else {
+            // Previously attempted suffixes cannot become free. Other bases
+            // can still claim a later suffix before this base reaches it.
+            let next = next_suffix.entry(base.clone()).or_insert(1_usize);
+            loop {
+                let candidate = format!("{base}-{next}");
+                *next += 1;
+                if seen.insert(candidate.clone()) {
+                    break candidate;
+                }
+            }
+        };
         out.push(Heading {
             level,
             title: title.to_owned(),
@@ -177,15 +189,22 @@ pub fn headings(body: &str) -> Vec<Heading> {
             parent: None,
         });
     }
+    let mut open: Vec<usize> = Vec::with_capacity(6);
     for i in 0..out.len() {
-        if let Some(next) = out.get(i + 1) {
-            out[i].own_end = next.start;
-        }
+        let start = out[i].start;
         let level = out[i].level;
-        if let Some(next) = out[i + 1..].iter().find(|h| h.level <= level) {
-            out[i].end = next.start;
+        if i > 0 {
+            out[i - 1].own_end = start;
         }
-        out[i].parent = out[..i].iter().rposition(|h| h.level < level);
+        while let Some(&previous) = open.last() {
+            if out[previous].level < level {
+                break;
+            }
+            out[previous].end = start;
+            open.pop();
+        }
+        out[i].parent = open.last().copied();
+        open.push(i);
     }
     out
 }
@@ -767,6 +786,8 @@ pub(crate) fn show_head(conn: &Connection, snap: &Snapshot, out: &mut String) ->
         snap.workspace
     );
     let _ = writeln!(out, "title: {}", snap.title);
+    super::dependencies::write_warnings(out, conn, snap.into())?;
+    super::dependencies::write_links(out, conn, snap.into())?;
     let _ = writeln!(
         out,
         "by {} · created {} · updated {}",
@@ -853,6 +874,7 @@ pub fn show_section(conn: &Connection, id: i64, slug: &str) -> Result<String> {
         "note-{id}#{slug} · document \"{}\" · {} · rev {}",
         snap.title, snap.state, snap.revision
     );
+    super::dependencies::write_warnings(&mut out, conn, (&snap).into())?;
     let _ = writeln!(out, "path: {}", path(&all, index).join(" › "));
     let mut nearby = Vec::new();
     if let Some(parent) = heading.parent {
@@ -921,6 +943,9 @@ pub struct DocumentItem {
     pub author: String,
     /// Body size in bytes.
     pub bytes: usize,
+    /// Current unresolved dependency warnings.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dependency_warnings: Vec<super::dependencies::Warning>,
     /// Stale reason.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale: Option<String>,
@@ -956,17 +981,18 @@ pub fn list(
 ) -> Result<DocumentPage> {
     let kind = choice(query.kind.as_deref(), "kind", KINDS)?;
     let status = choice(query.status.as_deref(), "status", STATUSES)?;
-    let states: &[&str] = match query.state.as_deref().map(str::trim).unwrap_or("active") {
+    let state = query.state.as_deref().map(str::trim).unwrap_or("active");
+    let states: &[&str] = match state {
         "active" => &["active"],
         "unverified" => &["unverified"],
         "superseded" => &["superseded"],
         "forgotten" => &["forgotten"],
-        "live" => &["active", "unverified"],
+        "live" | "needs_recheck" => &["active", "unverified"],
         "all" => &["active", "unverified", "superseded", "forgotten"],
         _ => {
             return Err(NoteError::invalid(
                 "state",
-                "use active, unverified, superseded, forgotten, live or all",
+                "use active, unverified, superseded, forgotten, live, needs_recheck or all",
             )
             .into());
         }
@@ -987,10 +1013,14 @@ pub fn list(
         .as_deref()
         .map(|l| l.trim().to_ascii_lowercase())
         .filter(|l| !l.is_empty());
-    let filter = "FROM notes n JOIN note_document d ON d.note_id=n.id
+    let mut filter = String::from("FROM notes n JOIN note_document d ON d.note_id=n.id
          WHERE n.category='document' AND (SELECT count(*) FROM json_each(?1) s WHERE s.value=n.state)>0
            AND (?2 IS NULL OR d.doc_kind=?2) AND (?3 IS NULL OR d.status=?3)
-           AND (?4 IS NULL OR EXISTS(SELECT 1 FROM note_labels l WHERE l.note_id=n.id AND l.label=?4))";
+           AND (?4 IS NULL OR EXISTS(SELECT 1 FROM note_labels l WHERE l.note_id=n.id AND l.label=?4))");
+    if state == "needs_recheck" {
+        filter.push_str(" AND ");
+        filter.push_str(&super::dependencies::affected_clause());
+    }
     let states = serde_json::to_string(states)?;
     let total: i64 = conn.query_row(
         &format!("SELECT count(*) {filter}"),
@@ -1010,6 +1040,7 @@ pub fn list(
     for id in ids {
         if let Some(snap) = write::snapshot(conn, id)? {
             items.push(DocumentItem {
+                dependency_warnings: super::dependencies::warnings(conn, id, Some(snap.revision))?,
                 id: format!("note-{id}"),
                 kind: field(&snap, "doc_kind").to_owned(),
                 status: field(&snap, "status").to_owned(),
@@ -1078,6 +1109,9 @@ pub struct Document {
     /// Tracker id.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
+    /// Current unresolved dependency warnings.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dependency_warnings: Vec<super::dependencies::Warning>,
     /// Stale reason.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale: Option<String>,
@@ -1090,6 +1124,9 @@ pub struct Document {
     /// Stored links: `mentions` (with `label` = the written `mem:` target and anchor
     /// `status`), `source` (web URL with `label` = link text) and explicit `about`/`see`.
     pub links: Vec<LinkRow>,
+    /// Explicit research relationships of this revision.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub research_dependencies: Vec<super::dependencies::Link>,
     /// Revisions, newest first.
     pub revisions: Vec<RevisionEntry>,
     /// The replacing note.
@@ -1134,6 +1171,8 @@ pub fn get(conn: &Connection, id: i64) -> Result<Document> {
         .map(|row| row.map(|id| format!("note-{id}")))
         .collect::<rusqlite::Result<_>>()?;
     Ok(Document {
+        dependency_warnings: super::dependencies::warnings(conn, id, Some(snap.revision))?,
+        research_dependencies: super::dependencies::links(conn, (&snap).into())?,
         id: format!("note-{id}"),
         kind: field(&snap, "doc_kind").to_owned(),
         status: field(&snap, "status").to_owned(),
@@ -1161,6 +1200,10 @@ pub fn get(conn: &Connection, id: i64) -> Result<Document> {
 /// One stored revision of a document.
 #[derive(Debug, Clone, Serialize)]
 pub struct DocumentRevision {
+    /// Unresolved dependency warnings.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dependency_warnings: Vec<super::dependencies::Warning>,
+
     /// `note-N`.
     pub id: String,
     /// Revision number.
@@ -1198,6 +1241,7 @@ pub fn revision(conn: &Connection, id: i64, revision: i64) -> Result<DocumentRev
     };
     let stored: Value = serde_json::from_str(&fields).unwrap_or(Value::Null);
     Ok(DocumentRevision {
+        dependency_warnings: super::dependencies::warnings(conn, id, Some(revision))?,
         id: format!("note-{id}"),
         revision,
         at,

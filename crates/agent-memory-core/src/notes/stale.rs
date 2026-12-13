@@ -511,6 +511,13 @@ pub fn check_note(
     let mut after = Vec::with_capacity(note.links.len());
     let mut stale = None;
     for link in &note.links {
+        if note.meta.category == super::experiment::CATEGORY
+            && super::experiment::evidence_link(&link.kind)
+        {
+            // An experiment cites the original evidence rather than following the current file.
+            after.push(link.clone());
+            continue;
+        }
         let (row, mut reason) = check_link(link, revisions, sources)?;
         if note.meta.category == "todo" && row.kind == "touches" && row.status == "stale" {
             reason = Some(MAYBE_DONE);

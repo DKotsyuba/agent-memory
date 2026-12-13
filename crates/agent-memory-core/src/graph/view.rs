@@ -116,10 +116,10 @@ pub fn related(
     limit: usize,
     cosine: impl Fn(i64) -> Option<f64>,
 ) -> Result<Vec<Related>> {
-    related_cached(conn, seeds, query, limit, cosine, None)
+    related_cached(conn, seeds, query, limit, cosine, None, None)
 }
 
-/// Expand using a read snapshot's previously loaded graph neighborhoods.
+/// Expand using cached neighborhoods, with a soft location preference for reachable context.
 pub(crate) fn related_cached(
     conn: &Connection,
     seeds: &[RankedHit],
@@ -127,6 +127,7 @@ pub(crate) fn related_cached(
     limit: usize,
     cosine: impl Fn(i64) -> Option<f64>,
     graph: Option<&Neighborhoods>,
+    scope: Option<&crate::scope::Scope>,
 ) -> Result<Vec<Related>> {
     if limit == 0 {
         return Ok(Vec::new());
@@ -240,6 +241,9 @@ pub(crate) fn related_cached(
             };
             cand.item.score =
                 (0.10 + 0.60 * semantic + 0.30 * lexical + bias) * cand.item.confidence;
+            if let Some(scope) = scope {
+                cand.item.score *= scope.weight(&cand.item.reference);
+            }
         }
         nearby.sort_by(|a, b| {
             b.item

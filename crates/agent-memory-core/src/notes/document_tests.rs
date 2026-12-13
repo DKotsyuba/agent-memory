@@ -173,6 +173,60 @@ fn slugs_and_outline() {
     assert_eq!(found[0].text, "the plan");
 }
 
+/// Explicit suffixes affect later collisions without changing outline boundaries.
+#[test]
+fn repeated_slugs_keep_first_available_suffix_and_outline_boundaries() {
+    let body = "# Repeat\n## Repeat-2\n### Repeat\n## Repeat\n# Repeat-1\n# Repeat\n";
+    let all = headings(body);
+    let slugs: Vec<_> = all.iter().map(|h| h.slug.as_str()).collect();
+    assert_eq!(
+        slugs,
+        [
+            "repeat",
+            "repeat-2",
+            "repeat-1",
+            "repeat-3",
+            "repeat-1-1",
+            "repeat-4"
+        ]
+    );
+    let parents: Vec<_> = all.iter().map(|h| h.parent).collect();
+    assert_eq!(parents, [None, Some(0), Some(1), Some(0), None, None]);
+    let ends: Vec<_> = all.iter().map(|h| h.end).collect();
+    assert_eq!(
+        ends,
+        [
+            all[4].start,
+            all[3].start,
+            all[3].start,
+            all[4].start,
+            all[5].start,
+            body.len()
+        ]
+    );
+    for pair in all.windows(2) {
+        assert_eq!(pair[0].own_end, pair[1].start);
+    }
+}
+
+/// A full-size document can have 16,384 flat headings with one base slug.
+#[test]
+fn full_size_flat_outline() {
+    let body = "# X\n".repeat(16_384);
+    let all = headings(&body);
+    assert_eq!(all.len(), 16_384);
+    assert_eq!(all[0].slug, "x");
+    assert_eq!(
+        all.last().map(|heading| heading.slug.as_str()),
+        Some("x-16383")
+    );
+    for (index, heading) in all.iter().enumerate() {
+        assert_eq!(heading.parent, None);
+        assert_eq!(heading.end, 4 * (index + 1));
+        assert_eq!(heading.own_end, heading.end);
+    }
+}
+
 /// Body limits differ per category, and document fields are required and bounded.
 #[test]
 fn size_limits_and_required_fields() -> Result<()> {
@@ -620,7 +674,7 @@ fn hub_reads() -> Result<()> {
     Ok(())
 }
 
-/// A version 3 store upgrades in place to v4: links keep their rows (without a label), a
+/// A version 3 store upgrades through the document schema migration: links keep their rows (without a label), a
 /// backup copy of the old store is written first, and documents with web links work.
 #[test]
 fn notes_store_v3_upgrades_to_documents() -> Result<()> {
@@ -647,7 +701,7 @@ fn notes_store_v3_upgrades_to_documents() -> Result<()> {
     }
     let mut notes = super::open_writable(&path)?;
     let version: i32 = notes.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     let backup = Connection::open(dir.path().join("notes.sqlite.v3.bak"))?;
     let old_version: i32 = backup.pragma_query_value(None, "user_version", |r| r.get(0))?;
     assert_eq!(old_version, 3, "the backup is the store before the upgrade");
@@ -707,6 +761,6 @@ fn notes_store_v3_upgrades_to_documents() -> Result<()> {
     // A second open neither upgrades nor rewrites the backup.
     let reopened = super::open_readable(&path)?.ok_or_else(|| anyhow::anyhow!("store"))?;
     let version: i32 = reopened.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    assert_eq!(version, 4);
+    assert_eq!(version, 5);
     Ok(())
 }

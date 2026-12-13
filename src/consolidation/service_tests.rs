@@ -51,6 +51,7 @@ fn fixture() -> Result<(tempfile::TempDir, Settings, u32)> {
         ],
         forget_ledger: None,
         notes_writer: None,
+        cold: None,
         embedding: None,
     };
     Ok((dir, cfg, uid))
@@ -422,5 +423,99 @@ fn handle_keeps_reads_checkpoints_and_tombstones_in_scope() -> Result<()> {
         assert_eq!(archive::checkpoint(&db, scope, STREAM)?, 50);
         assert!(!storage::forgotten(&db, scope, SESSION)?);
     }
+    Ok(())
+}
+
+/// Reading or importing messages does not grant aggregate storage diagnostics.
+#[test]
+fn archive_stats_needs_a_separate_grant_and_uses_server_clock() -> Result<()> {
+    let (_dir, mut cfg, uid) = fixture()?;
+    let mut db = open(&cfg)?;
+    let request = envelope(READER, json!({"op":"stats"}));
+    assert!(handle(&cfg, &mut db, uid, &request).is_err());
+    cfg.grants.push(grant(uid, READER, &["stats"]));
+    let before = db.total_changes();
+    let result = handle(&cfg, &mut db, uid, &request)?;
+    assert_eq!(result["dry_run"], true);
+    assert_eq!(result["scope"]["total"]["events"], 0);
+    assert!(result["as_of_ms"].as_i64().is_some_and(|ms| ms > 0));
+    assert_eq!(db.total_changes(), before);
+    assert!(
+        handle(
+            &cfg,
+            &mut db,
+            uid,
+            &envelope(READER, json!({"op":"stats","as_of":0}))
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+/// A private snapshot is verified before activation. A stale tier window cannot replay.
+#[test]
+fn archive_pilot_is_disposable_and_activation_resumes_after_reopen() -> Result<()> {
+    let (_dir, mut cfg, uid) = fixture()?;
+    let ledger = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    cfg.forget_ledger = Some(ledger.path().canonicalize()?);
+    assert!(maintenance::pilot(&cfg, false).is_err());
+    initialize_forget_ledger(&cfg)?;
+    let mut db = open(&cfg)?;
+    let req = projection(0, 100, 17, &"old research ".repeat(120));
+    handle(&cfg, &mut db, uid, &req)?;
+    let expected = archive::read(&db, &cfg.scope)?;
+    drop(db);
+    let leftover = cfg.directory.join(".archive-v2-stage");
+    fs::write(&leftover, b"interrupted private generation")?;
+    fs::write(
+        cfg.directory.join(".archive-v2-stage-journal"),
+        b"temporary journal",
+    )?;
+    let result = maintenance::pilot(&cfg, false)?;
+    assert!(!leftover.exists());
+    assert!(!cfg.directory.join(".archive-v2-stage-journal").exists());
+    assert_eq!(result["events"], 1);
+    assert_eq!(result["verified"], true);
+    let db = open(&cfg)?;
+    assert_eq!(
+        db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+        1
+    );
+    drop(db);
+    let switched = maintenance::pilot(&cfg, true)?;
+    assert_eq!(switched["activated"], true);
+    assert_eq!(maintenance::pilot(&cfg, true)?["already_active"], true);
+    let mut db = open(&cfg)?;
+    assert_eq!(archive::read(&db, &cfg.scope)?, expected);
+    assert_eq!(handle(&cfg, &mut db, uid, &req)?["inserted"], 0);
+    db.execute("UPDATE consolidation_events SET session='other'", [])?;
+    assert!(archive::read(&db, &cfg.scope).is_err());
+    assert!(storage::forget(&mut db, &cfg.scope, SESSION).is_err());
+    assert!(!storage::forgotten(&db, &cfg.scope, SESSION)?);
+    db.execute(
+        "UPDATE consolidation_events SET session=?",
+        [&expected[0].session],
+    )?;
+    let old = super::super::Event {
+        id: "late-arrival".into(),
+        session: "late".into(),
+        origin: "primary".into(),
+        actor: "user".into(),
+        kind: "message".into(),
+        at: 1,
+        text: "archive".repeat(90),
+    };
+    archive::ingest(&mut db, &cfg.scope, "separate", 0, 1, &[old])?;
+    assert_eq!(
+        maintenance::run(&mut db, &cfg.scope, "2026-01-03")?["moved"],
+        1
+    );
+    assert_eq!(
+        maintenance::run(&mut db, &cfg.scope, "2026-01-03")?["moved"],
+        0
+    );
+    assert!(maintenance::run(&mut db, &cfg.scope, "2026-01-02").is_err());
     Ok(())
 }

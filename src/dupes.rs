@@ -24,8 +24,8 @@ use agent_memory_core::{
     store,
 };
 use agent_memory_mcp::{
-    DuplicateCandidatesArgs, DuplicateCheckArgs, DuplicateCheckStartArgs, DuplicateCorpus,
-    DuplicateSummaryArgs, Page, ResidentError,
+    DuplicateCandidatesArgs, DuplicateCheckArgs, DuplicateCheckCorpus, DuplicateCheckStartArgs,
+    DuplicateCorpus, DuplicateSummaryArgs, Page, ResidentError,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -188,6 +188,44 @@ impl Store {
             .optional()?;
         body.map(|body| serde_json::from_str(&body).map_err(Into::into))
             .transpose()
+    }
+
+    /// Reuse the newest successful attempt for this set, retaining older
+    /// individual results when the other set was measured more recently.
+    fn completed_for(&self, corpus: Corpus, latest: Option<&Check>) -> Result<Value> {
+        let Some(latest) = latest else {
+            return Ok(Value::Null);
+        };
+        let summary = |check: &Check| -> Option<Value> {
+            if check.docs_from.is_none() && check.corpus != corpus {
+                return None;
+            }
+            let range = check.range(Some(corpus));
+            if !range.is_empty() && !check.labels[range].iter().any(Option::is_some) {
+                return None;
+            }
+            let mut view = scoped_view(check, Some(corpus));
+            // The card needs actual models, not the full admission error log.
+            view["refusals"] = json!([]);
+            view["error"] = Value::Null;
+            Some(view)
+        };
+        if let Some(view) = summary(latest) {
+            return Ok(view);
+        }
+        let mut query = self.0.prepare(
+            "SELECT body FROM checks WHERE status='done' AND finished_at IS NOT NULL AND id<?1
+            AND (json_extract(body,'$.corpus')=?2 OR json_extract(body,'$.docs_from') IS NOT NULL)
+            ORDER BY id DESC",
+        )?;
+        let mut rows = query.query(params![latest.id, corpus.as_str()])?;
+        while let Some(row) = rows.next()? {
+            let check: Check = serde_json::from_str(row.get_ref(0)?.as_str()?)?;
+            if let Some(view) = summary(&check) {
+                return Ok(view);
+            }
+        }
+        Ok(Value::Null)
     }
 
     fn active_check(&self) -> Result<Option<i64>> {
@@ -650,6 +688,9 @@ struct Agent {
 pub(crate) struct Check {
     id: i64,
     corpus: Corpus,
+    /// First document pair in a combined check. A zero or end split permits one empty set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    docs_from: Option<usize>,
     status: Status,
     started_at: i64,
     finished_at: Option<i64>,
@@ -667,6 +708,36 @@ pub(crate) struct Check {
     /// replaying an already-prepared admission keeps identical `start-batch` bytes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     idle_recover: bool,
+}
+
+impl Check {
+    /// Public scope of the whole attempt, including pre-combination rows.
+    fn scope_name(&self) -> &'static str {
+        if self.docs_from.is_some() {
+            "all"
+        } else {
+            self.corpus.as_str()
+        }
+    }
+
+    /// The persisted boundary keeps batch names and labels stable on restart.
+    fn source(&self, index: usize) -> Corpus {
+        match self.docs_from {
+            Some(split) if index >= split => Corpus::Docs,
+            Some(_) => Corpus::Code,
+            None => self.corpus,
+        }
+    }
+
+    /// Indices contributing to one summary. No candidate pair crosses the boundary.
+    fn range(&self, scope: Option<Corpus>) -> std::ops::Range<usize> {
+        let end = self.pairs.len();
+        match (scope, self.docs_from) {
+            (Some(Corpus::Code), Some(split)) => 0..split.min(end),
+            (Some(Corpus::Docs), Some(split)) => split.min(end)..end,
+            _ => 0..end,
+        }
+    }
 }
 
 /// How Agent Run refused or lost a start.
@@ -691,10 +762,22 @@ pub(crate) enum Poll {
 
 /// The part of Agent Run a check uses; tests pass a fake.
 pub(crate) trait RunClient: Send + Sync {
+    /// Identify the durable Run store before a resumable batch is admitted.
+    fn store_id(&self) -> Result<String> {
+        bail!("Agent Run store identity is unavailable")
+    }
+    /// Check the broker's active classifier list without starting or resuming work.
+    fn active_markdown(&self) -> Result<bool> {
+        bail!("Agent Run active Markdown admissions are unavailable")
+    }
     /// Admit one `start-batch` request; the agent ids in job order.
     fn start_batch(&self, spec: &Value) -> std::result::Result<Vec<String>, StartError>;
     /// The state of one agent.
     fn poll(&self, agent_id: &str) -> Result<Poll>;
+    /// Read the original execution's successful, verified classifier result.
+    fn poll_classification(&self, agent_id: &str) -> Result<Poll> {
+        self.poll(agent_id)
+    }
 }
 
 /// Polling pace of a running check.
@@ -831,7 +914,7 @@ fn task(
 fn display_name(check: &Check, batch: usize) -> String {
     let suffix = format!(
         "memory duplicates {} {}/{}",
-        check.corpus.as_str(),
+        check.source(check.batches[batch].first).as_str(),
         batch + 1,
         check.batches.len()
     );
@@ -867,14 +950,12 @@ fn job(check: &Check, batch: usize, model: &ModelChoice) -> Value {
     job
 }
 
-/// Split the pairs into batches of at most [`BATCH_PAIRS`] pairs and [`BATCH_BYTES`] of
-/// task, and the batches into `start-batch` requests of at most [`ADMISSION_JOBS`] jobs and
-/// [`ADMISSION_BYTES`].
+/// Keep the tasks and label ordinals local to one corpus.
 fn plan(
     workspace: &str,
     corpus: Corpus,
     texts: Vec<(Pair, String, String)>,
-) -> (Vec<Pair>, Vec<Batch>, Vec<Admission>) {
+) -> (Vec<Pair>, Vec<Batch>) {
     let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
     let (mut start, mut bytes) = (0, 0);
     for (index, (_, left, right)) in texts.iter().enumerate() {
@@ -898,6 +979,14 @@ fn plan(
             task: task(workspace, corpus, (index, count), &texts[range.clone()]),
         })
         .collect();
+    (
+        texts.into_iter().map(|(pair, _, _)| pair).collect(),
+        batches,
+    )
+}
+
+/// Pack tasks from both sets into the same bounded Run request when possible.
+fn admission_plan(batches: &[Batch]) -> Vec<Admission> {
     let mut admissions: Vec<Admission> = Vec::new();
     let mut size = 0;
     for (index, batch) in batches.iter().enumerate() {
@@ -919,11 +1008,7 @@ fn plan(
             }
         }
     }
-    (
-        texts.into_iter().map(|(pair, _, _)| pair).collect(),
-        batches,
-        admissions,
-    )
+    admissions
 }
 
 /// A refusal page: `data.error` names the reason.
@@ -946,7 +1031,11 @@ fn prepare(
 ) -> Result<std::result::Result<Check, Page>> {
     let limit = args.limit.unwrap_or(DEFAULT_PAIRS);
     ensure!((1..=MAX_CHECK_PAIRS).contains(&limit), ResidentError::Limit);
-    let corpus = corpus(args.corpus);
+    let selected = args.corpus.unwrap_or_default();
+    let corpus = match selected {
+        DuplicateCheckCorpus::Code | DuplicateCheckCorpus::All => Corpus::Code,
+        DuplicateCheckCorpus::Docs => Corpus::Docs,
+    };
     let chain = match agents::chain_for(ctx.agents.as_ref(), JOB) {
         Ok(chain) => chain,
         Err(error) => return Ok(Err(refusal("disabled", error.to_string(), None))),
@@ -968,28 +1057,63 @@ fn prepare(
         )));
     }
     let conn = store::readable(&ctx.db)?;
-    let found = candidates(&conn, &store, corpus)?;
-    let mut texts = Vec::new();
-    for pair in found.pairs.into_iter().take(usize::try_from(limit)?) {
-        let (Ok(left), Ok(right)) = (
-            semantic::text(&conn, &pair.a.reference),
-            semantic::text(&conn, &pair.b.reference),
-        ) else {
+    // Both sets must come from the same index snapshot.
+    let snapshot = conn.unchecked_transaction()?;
+    let mut pairs = Vec::new();
+    let mut batches = Vec::new();
+    let mut docs_from = None;
+    let combined = selected == DuplicateCheckCorpus::All;
+    for current in [Some(corpus), combined.then_some(Corpus::Docs)]
+        .into_iter()
+        .flatten()
+    {
+        if combined && current == Corpus::Docs {
+            docs_from = Some(pairs.len());
+        }
+        let found = candidates(&snapshot, &store, current)?;
+        let mut texts = Vec::new();
+        for pair in found.pairs.into_iter().take(usize::try_from(limit)?) {
+            let (Ok(left), Ok(right)) = (
+                semantic::text(&snapshot, &pair.a.reference),
+                semantic::text(&snapshot, &pair.b.reference),
+            ) else {
+                continue;
+            };
+            texts.push((pair, excerpt(&left), excerpt(&right)));
+        }
+        ensure!(
+            found.found == 0 || !texts.is_empty(),
+            "candidate text unavailable"
+        );
+        if texts.is_empty() {
             continue;
-        };
-        texts.push((pair, excerpt(&left), excerpt(&right)));
+        }
+        let (items, mut groups) = plan(&ctx.workspace, current, texts);
+        for b in &mut groups {
+            b.first += pairs.len();
+            b.end += pairs.len();
+        }
+        pairs.extend(items);
+        batches.extend(groups);
     }
-    if texts.is_empty() {
+    snapshot.commit()?;
+    if pairs.is_empty() {
+        let name = if combined {
+            "code or document"
+        } else {
+            corpus.as_str()
+        };
         return Ok(Err(refusal(
             "no_candidates",
-            format!("no {} candidates in the index", corpus.as_str()),
+            format!("no {name} candidates in the index"),
             None,
         )));
     }
-    let (pairs, batches, admissions) = plan(&ctx.workspace, corpus, texts);
+    let admissions = admission_plan(&batches);
     let check = Check {
         id: 0,
         corpus,
+        docs_from,
         status: Status::Starting,
         started_at: now(),
         finished_at: None,
@@ -1035,7 +1159,7 @@ pub(crate) async fn start(ctx: CheckContext, args: DuplicateCheckStartArgs) -> R
             "Semantic check {id} started for workspace {}: {} {} pairs in {} batches; read duplicate_check for its progress.\n",
             check.workspace,
             check.pairs.len(),
-            check.corpus.as_str(),
+            check.scope_name(),
             check.batches.len()
         ),
         cursor: None,
@@ -1172,12 +1296,20 @@ fn admit(
         while !check.admissions[group].admitted {
             let trying = check.admissions[group].trying;
             let Some(model) = check.chain.get(trying).cloned() else {
-                check.status = Status::Failed;
-                check.error = Some(format!(
-                    "every model of the chain was refused: {}",
-                    check.admissions[group].refusals.join("; ")
+                check.error = Some(bounded(
+                    &format!(
+                        "every model of the chain was refused: {}",
+                        check.admissions[group].refusals.join("; ")
+                    ),
+                    400,
                 ));
-                check.finished_at = Some(now());
+                if check.agents.is_empty() {
+                    check.status = Status::Failed;
+                    check.finished_at = Some(now());
+                } else {
+                    // Preserve already admitted jobs, including across restart.
+                    check.status = Status::Running;
+                }
                 return store.save(check);
             };
             let refusal = match &current {
@@ -1245,6 +1377,8 @@ fn admit(
                     if check.agents.is_empty() {
                         check.status = Status::Failed;
                         check.finished_at = Some(now());
+                    } else {
+                        check.status = Status::Running;
                     }
                     return store.save(check);
                 }
@@ -1351,10 +1485,10 @@ pub(crate) fn parse_labels(text: &str, pairs: usize) -> Result<Vec<(usize, Label
 }
 
 /// Counts per label and the precision `(same_logic_rewrite + near_copy) / labelled`.
-fn tally(check: &Check) -> (BTreeMap<&'static str, usize>, Option<f64>) {
+fn tally(labels: &[Option<Label>]) -> (BTreeMap<&'static str, usize>, Option<f64>) {
     let mut counts: BTreeMap<&'static str, usize> =
         LABELS.iter().map(|label| (*label, 0)).collect();
-    for label in check.labels.iter().flatten() {
+    for label in labels.iter().flatten() {
         if let Some(count) = LABELS
             .iter()
             .find(|known| **known == label.label)
@@ -1373,20 +1507,28 @@ fn tally(check: &Check) -> (BTreeMap<&'static str, usize>, Option<f64>) {
 
 /// The check as the Hub reads it, without tasks and results.
 fn check_view(check: &Check) -> Value {
-    let (counts, precision) = tally(check);
-    json!({
+    scoped_view(check, None)
+}
+
+/// Build aggregate or per-corpus statistics without cloning the underlying task texts.
+fn scoped_view(check: &Check, scope: Option<Corpus>) -> Value {
+    let range = check.range(scope);
+    let labels = &check.labels[range.clone()];
+    let (counts, precision) = tally(labels);
+    let covers = |batch: &Batch| range.contains(&batch.first);
+    let mut view = json!({
         "id": check.id,
-        "corpus": check.corpus.as_str(),
+        "corpus": scope.map_or_else(||check.scope_name(),Corpus::as_str),
         "status": check.status.as_str(),
         "started_at": check.started_at,
         "finished_at": check.finished_at,
         "models": check.chain.iter().map(ToString::to_string).collect::<Vec<_>>(),
-        "pairs": check.pairs.len(),
-        "batches": check.batches.len(),
-        "labelled": check.labels.iter().flatten().count(),
+        "pairs": range.len(),
+        "batches": check.batches.iter().filter(|batch|covers(batch)).count(),
+        "labelled": labels.iter().flatten().count(),
         "counts": counts,
         "precision": precision,
-        "agents": check.agents.iter().map(|agent| json!({
+        "agents": check.agents.iter().filter(|agent|covers(&check.batches[agent.batch])).map(|agent| json!({
             "agent_id": agent.agent_id,
             "batch": agent.batch + 1,
             "pairs": check.batches[agent.batch].end - check.batches[agent.batch].first,
@@ -1394,9 +1536,32 @@ fn check_view(check: &Check) -> Value {
             "status": agent.status,
             "error": agent.error,
         })).collect::<Vec<_>>(),
-        "refusals": check.admissions.iter().flat_map(|admission| admission.refusals.clone()).collect::<Vec<_>>(),
+        "refusals": check.admissions.iter().filter(|a|a.batches.iter().any(|i|covers(&check.batches[*i]))).flat_map(|admission| admission.refusals.clone()).collect::<Vec<_>>(),
         "error": check.error,
-    })
+    });
+    // Four views can travel on a single page. Count escaped JSON bytes, not
+    // characters: error text can be mostly six-byte JSON control escapes.
+    const SUMMARY_BYTES: usize = 8_000;
+    if view.to_string().len() > SUMMARY_BYTES {
+        view["refusals"] = json!([]);
+        if check.error.is_some() {
+            view["error"] = json!("Check diagnostics truncated");
+        }
+        if let Some(agents) = view["agents"].as_array_mut() {
+            for agent in agents {
+                if !agent["error"].is_null() {
+                    agent["error"] = json!("Agent failed");
+                }
+            }
+        }
+        while view.to_string().len() > SUMMARY_BYTES {
+            if view["agents"].as_array_mut().and_then(Vec::pop).is_none() {
+                view["models"] = json!([]);
+                break;
+            }
+        }
+    }
+    view
 }
 
 /// Whether a new check would be admitted now: Run support, the workspace's opt-in and
@@ -1448,6 +1613,8 @@ fn check_page(
         ensure!(LABELS.contains(&label.as_str()), ResidentError::Query);
     }
     let store = Store::open(db)?;
+    // Keep availability, the latest attempt and per-corpus results on one read snapshot.
+    let _snapshot = store.0.unchecked_transaction()?;
     let can_start = match starter {
         Some(ctx) => startable(ctx, &store)?,
         None => false,
@@ -1463,6 +1630,8 @@ fn check_page(
                 "more": false,
                 "can_start": can_start,
                 "last_completed": null,
+                "supports_combined":true,
+                "completed_by_corpus":{"code":null,"docs":null},
             })),
         });
     };
@@ -1495,6 +1664,7 @@ fn check_page(
                 ),
                 json!({
                     "rank": index + 1,
+                    "corpus":check.source(index).as_str(),
                     "similarity": pair.similarity,
                     "cross_repo": pair.cross_repo,
                     "a": side(&pair.a),
@@ -1528,7 +1698,7 @@ fn check_page(
         format!(
             "Semantic check {} of workspace {workspace} ({}): {}, started {}{}; {} of {} pairs labelled; {counts}{}\n{}",
             check.id,
-            check.corpus.as_str(),
+            check.scope_name(),
             check.status.as_str(),
             when(check.started_at),
             check
@@ -1553,7 +1723,7 @@ fn check_page(
                 format!(
                     "Last completed check {} ({}), finished {}: {} of {} pairs labelled.\n",
                     completed.id,
-                    completed.corpus.as_str(),
+                    completed.scope_name(),
                     completed.finished_at.map(when).unwrap_or_default(),
                     completed.labels.iter().flatten().count(),
                     completed.pairs.len()
@@ -1563,9 +1733,14 @@ fn check_page(
     } else {
         String::new()
     };
+    let history = json!({
+        "code":store.completed_for(Corpus::Code,completed.as_ref())?,
+        "docs":store.completed_for(Corpus::Docs,completed.as_ref())?
+    });
     let completed = completed.as_ref().map(check_view);
-    // Both views travel in `data` beside the results: keep them inside the page budget.
-    let reserved = view.to_string().len()
+    // All summary views travel in `data` beside the results: keep them inside the page budget.
+    let reserved = history.to_string().len()
+        + view.to_string().len()
         + completed
             .as_ref()
             .map_or(4, |completed| completed.to_string().len());
@@ -1582,6 +1757,8 @@ fn check_page(
             "more": next.is_some(),
             "can_start": can_start,
             "last_completed": completed,
+            "supports_combined":true,
+            "completed_by_corpus":history,
         })),
     })
 }
@@ -1665,6 +1842,29 @@ fn answer_file(
 /// Agent Run through the shared CLI client (the workspace's `[run]` binary, home and
 /// broker socket): `start-batch --spec -` and `answer`.
 impl RunClient for RunCli {
+    fn store_id(&self) -> Result<String> {
+        let mut command = self.command("capabilities");
+        command.arg("--include-store-id");
+        let output = agents::run(&mut command, None, CALL_TIMEOUT)?
+            .context("agent-run capabilities timed out")?;
+        ensure!(output.status.success(), "agent-run capabilities failed");
+        let capabilities: Value = serde_json::from_slice(&output.stdout)?;
+        capabilities["store_id"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= 128)
+            .map(str::to_owned)
+            .context("agent-run capabilities did not identify its store")
+    }
+
+    fn active_markdown(&self) -> Result<bool> {
+        let mut command = self.command("agents");
+        command.args(["--active", "--limit", "200"]);
+        let output = agents::run(&mut command, None, CALL_TIMEOUT)?
+            .context("agent-run active listing timed out")?;
+        ensure!(output.status.success(), "agent-run active listing failed");
+        active_markdown_reply(&output.stdout)
+    }
+
     fn start_batch(&self, spec: &Value) -> std::result::Result<Vec<String>, StartError> {
         let mut command = self.command("start-batch");
         command.arg("--spec").arg("-");
@@ -1701,12 +1901,62 @@ impl RunClient for RunCli {
     }
 
     fn poll(&self, agent_id: &str) -> Result<Poll> {
+        self.poll_answer(agent_id, false)
+    }
+
+    fn poll_classification(&self, agent_id: &str) -> Result<Poll> {
+        self.poll_answer(agent_id, true)
+    }
+}
+
+/// A legacy request has no workdir or receipt in Memory. Treat any active
+/// classifier in the same Run store as unresolved and require a complete page.
+fn active_markdown_reply(bytes: &[u8]) -> Result<bool> {
+    #[derive(Deserialize)]
+    struct Active {
+        name: Option<String>,
+        task_summary: String,
+    }
+    #[derive(Deserialize)]
+    struct Page {
+        items: Vec<Active>,
+        total: usize,
+        offset: usize,
+        complete: bool,
+        next_offset: Option<usize>,
+    }
+
+    let page: Page = serde_json::from_slice(bytes).context("invalid Agent Run active listing")?;
+    ensure!(
+        page.complete
+            && page.offset == 0
+            && page.next_offset.is_none()
+            && page.items.len() == page.total,
+        "Agent Run active listing is incomplete"
+    );
+    Ok(page.items.iter().any(|row| {
+        row.name
+            .as_deref()
+            .is_some_and(|name| name.starts_with("memory markdown migration "))
+            || row
+                .task_summary
+                .starts_with("Markdown migration classification, rubric ")
+    }))
+}
+
+impl RunCli {
+    /// Restrict classifier reads to the execution admitted by start-batch. An
+    /// answer read by the stable agent ID alone would follow unrelated resumes.
+    fn poll_answer(&self, agent_id: &str, exact: bool) -> Result<Poll> {
         ensure!(
             agent_memory_core::archive::valid_id(agent_id),
             "invalid agent id"
         );
         let mut command = self.command("answer");
         command.arg(agent_id);
+        if exact {
+            command.arg("--run-id").arg(agent_id);
+        }
         let output =
             agents::run(&mut command, None, CALL_TIMEOUT)?.context("agent-run answer timed out")?;
         ensure!(
@@ -1714,35 +1964,69 @@ impl RunClient for RunCli {
             "agent-run answer failed: {}",
             bounded(&String::from_utf8_lossy(&output.stderr), 300)
         );
-        let answer: Value = serde_json::from_slice(&output.stdout)?;
-        let status = answer["status"].as_str().unwrap_or("");
-        if matches!(status, "created" | "starting" | "running" | "cancelling") {
-            return Ok(Poll::Pending);
-        }
-        if answer["available"] != true {
-            return Ok(Poll::Failed(if status == "succeeded" {
-                "finished without an answer".into()
-            } else {
-                format!("agent {status}")
-            }));
-        }
-        let text = if answer["inline_complete"] == true {
-            answer["content"]
-                .as_str()
-                .context("missing inline answer")?
-                .to_owned()
-        } else {
-            answer_file(
-                &self.home,
-                agent_id,
-                answer["relative_path"]
-                    .as_str()
-                    .context("missing answer path")?,
-                answer["sha256"].as_str(),
-            )?
-        };
-        Ok(Poll::Answer(text))
+        let answer = serde_json::from_slice(&output.stdout)?;
+        answer_poll(&self.home, agent_id, exact, &answer)
     }
+}
+
+fn answer_poll(home: &Path, agent_id: &str, exact: bool, answer: &Value) -> Result<Poll> {
+    let status = answer["status"].as_str().unwrap_or("");
+    if exact {
+        ensure!(
+            answer["agent_id"].as_str() == Some(agent_id),
+            "Run answer identity mismatch"
+        );
+        let run = &answer["run_id"];
+        ensure!(
+            run.is_null() || run.as_str() == Some(agent_id),
+            "Run answer execution mismatch"
+        );
+    }
+    if matches!(status, "created" | "starting" | "running" | "cancelling") {
+        return Ok(Poll::Pending);
+    }
+    if exact && status != "succeeded" {
+        ensure!(
+            matches!(status, "failed" | "timed_out" | "cancelled" | "lost"),
+            "unknown Run answer status"
+        );
+        return Ok(Poll::Failed(format!("agent {status}")));
+    }
+    if answer["available"] != true {
+        return Ok(Poll::Failed(if status == "succeeded" {
+            "finished without an answer".into()
+        } else {
+            format!("agent {status}")
+        }));
+    }
+    let text = if answer["inline_complete"] == true {
+        answer["content"]
+            .as_str()
+            .context("missing inline answer")?
+            .to_owned()
+    } else {
+        answer_file(
+            home,
+            agent_id,
+            answer["relative_path"]
+                .as_str()
+                .context("missing answer path")?,
+            answer["sha256"].as_str(),
+        )?
+    };
+    if exact {
+        let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+        let verified = answer["kind"] == "agent_answer"
+            && answer["proof_version"] == 2
+            && answer["sha256"].as_str() == Some(digest.as_str())
+            && answer["size_bytes"].as_u64() == Some(text.len() as u64);
+        if !verified {
+            return Ok(Poll::Failed(
+                "Run did not verify the classifier answer".into(),
+            ));
+        }
+    }
+    Ok(Poll::Answer(text))
 }
 
 #[cfg(test)]
@@ -1751,6 +2035,51 @@ mod tests {
     use agent_memory_core::{chunk, classify::FileKind, reference::Lines};
     use agent_memory_mcp::{MAX_FRAME, ResultPage};
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn legacy_reconciliation_requires_a_complete_broker_listing() -> Result<()> {
+        let mut page = json!({
+            "items": [{"name": "review notes", "task_summary": "An unrelated session"}],
+            "total": 1, "offset": 0, "complete": true, "next_offset": null,
+        });
+        let read = |page: &Value| active_markdown_reply(page.to_string().as_bytes());
+        assert!(!read(&page)?);
+        page["items"][0]["name"] = json!("memory markdown migration 1");
+        assert!(read(&page)?);
+        page["items"][0]["name"] = Value::Null;
+        page["items"][0]["task_summary"] = json!("Markdown migration classification, rubric v1.");
+        assert!(read(&page)?);
+        page["complete"] = json!(false);
+        assert!(read(&page).is_err());
+        page["complete"] = json!(true);
+        page["total"] = json!(2);
+        assert!(read(&page).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn classifier_reads_only_the_verified_successful_execution() -> Result<()> {
+        let content = "classification";
+        let mut answer = json!({
+            "agent_id": "ag-fixture", "status": "succeeded", "available": true,
+            "kind": "agent_answer", "proof_version": 2, "inline_complete": true,
+            "size_bytes": content.len(), "content": content,
+            "sha256": format!("{:x}", Sha256::digest(content.as_bytes())),
+        });
+        let read = |answer: &Value| answer_poll(Path::new("/fixture"), "ag-fixture", true, answer);
+        assert_eq!(read(&answer)?, Poll::Answer(content.into()));
+        answer["run_id"] = json!("ag-another-run");
+        assert!(read(&answer).is_err());
+        answer["run_id"] = Value::Null;
+        answer["status"] = json!("failed");
+        assert!(matches!(read(&answer)?, Poll::Failed(_)));
+        answer["status"] = json!("succeeded");
+        answer["content"] = json!("stale classification");
+        assert!(matches!(read(&answer)?, Poll::Failed(_)));
+        answer["agent_id"] = json!("ag-another-agent");
+        assert!(read(&answer).is_err());
+        Ok(())
+    }
 
     /// A function of `lines` lines whose body differs by `seed`.
     fn function(name: &str, seed: usize) -> String {
@@ -2330,6 +2659,131 @@ mod tests {
             .lock()
             .map_err(|_| anyhow::anyhow!("lock"))?
             .clone())
+    }
+
+    /// A later refusal cannot discard the already accepted agents' labels.
+    #[test]
+    fn partial_admission_preserves_work_and_bounds_failure_metadata() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = index(temp.path(), 6)?;
+        let fake = Arc::new(FakeRun::default());
+        let ctx = context(&db, Some(ENABLED), Arc::clone(&fake))?;
+        let Ok(mut check) = prepare(&ctx, &DuplicateCheckStartArgs::default())? else {
+            bail!("refused")
+        };
+        let store = Store::open(&db)?;
+        check.admissions.push(Admission {
+            trying: check.chain.len(),
+            refusals: vec!["quota".into()],
+            ..Admission::default()
+        });
+        store.save(&check)?;
+        run(&ctx, check.id)?;
+        let mut done = store.check(check.id)?;
+        assert_eq!(done.status, Status::Done);
+        assert!(done.labels.iter().all(Option::is_some));
+        assert_eq!(specs(&fake)?.len(), 1);
+        let mut failure = done.agents[0].clone();
+        failure.error = Some("\u{1}".repeat(300));
+        done.agents.extend(vec![failure; 30]);
+        store.save(&done)?;
+        let result = read_as(&ctx, true)?;
+        assert_eq!(result["check"]["labelled"], done.labels.len());
+        Ok(())
+    }
+
+    /// One durable check must recover the correct rubrics, labels and two independent histories.
+    #[test]
+    fn combined_scan_restarts_and_keeps_each_success() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = index(temp.path(), 6)?;
+        let conn = store::writable(&db)?;
+        for name in ["intro", "guide"] {
+            conn.execute("INSERT INTO chunks(ref,source,file_kind,role,repo,rev,path,first_line,last_line,title,body)
+                VALUES(?1,'doc','doc','doc','alpha','HEAD',?2,1,20,?2,?3)",
+                params![format!("alpha@HEAD:{name}.md:1-20"),format!("{name}.md"),format!("{name} ").repeat(150)])?;
+            conn.execute(
+                "INSERT INTO embeddings(chunk_id,model_id,dimensions,vector) VALUES(?1,'m',16,?2)",
+                params![conn.last_insert_rowid(), vector(&[1.0; 16])],
+            )?;
+        }
+        drop(conn);
+        let fake = Arc::new(FakeRun::default());
+        let ctx = context(&db, Some(ENABLED), Arc::clone(&fake))?;
+        let initial = read_as(&ctx, true)?;
+        assert_eq!(initial["supports_combined"], true);
+        let start = |corpus| -> Result<Check> {
+            prepare(
+                &ctx,
+                &DuplicateCheckStartArgs {
+                    corpus: Some(corpus),
+                    limit: Some(2),
+                },
+            )?
+            .map_err(|page| anyhow::anyhow!("{}", page.text))
+        };
+        let code = start(DuplicateCheckCorpus::Code)?;
+        assert!(serde_json::to_value(&code)?.get("docs_from").is_none());
+        run_logged(&ctx, code.id);
+        let docs = start(DuplicateCheckCorpus::Docs)?;
+        run_logged(&ctx, docs.id);
+        let old = read_as(&ctx, true)?["completed_by_corpus"].clone();
+        assert_eq!(old["code"]["id"], code.id);
+        assert_eq!(old["docs"]["id"], docs.id);
+        let both = start(DuplicateCheckCorpus::All)?;
+        assert!(prepare(&ctx, &DuplicateCheckStartArgs::default())?.is_err());
+        let stored = Store::open(&db)?.check(both.id)?;
+        assert_eq!(stored.docs_from, Some(2));
+        assert_eq!(stored.batches.len(), 2);
+        assert_eq!(stored.admissions.len(), 1);
+        assert!(stored.batches[0].task.contains("two functions"));
+        assert!(stored.batches[1].task.contains("two documentation chunks"));
+        assert_eq!(read_as(&ctx, true)?["completed_by_corpus"], old);
+        run_logged(&ctx, both.id);
+        let data = read_as(&ctx, true)?;
+        assert_eq!(data["check"]["corpus"], "all");
+        assert_eq!(data["check"]["labelled"], 3);
+        assert_eq!(data["results"][2]["corpus"], "docs");
+        let done = &data["completed_by_corpus"];
+        for (name, n) in [("code", 2), ("docs", 1)] {
+            assert_eq!(done[name]["corpus"], name);
+            assert_eq!(done[name]["labelled"], n);
+            assert_eq!(done[name]["agents"].as_array().context("agents")?.len(), 1);
+        }
+        let again = start(DuplicateCheckCorpus::Code)?;
+        run_logged(&ctx, again.id);
+        let reversed = read_as(&ctx, true)?;
+        assert_eq!(reversed["completed_by_corpus"]["docs"], done["docs"]);
+        assert_eq!(reversed["completed_by_corpus"]["code"]["id"], again.id);
+        Ok(())
+    }
+
+    /// Missing document candidates must not block code, or receive code labels.
+    #[test]
+    fn combined_scan_empty_documents() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = index(temp.path(), 4)?;
+        let ctx = context(&db, Some(ENABLED), Arc::new(FakeRun::default()))?;
+        let Ok(check) = prepare(
+            &ctx,
+            &DuplicateCheckStartArgs {
+                corpus: Some(DuplicateCheckCorpus::All),
+                limit: None,
+            },
+        )?
+        else {
+            bail!("refused")
+        };
+        run_logged(&ctx, check.id);
+        let data = read_as(&ctx, true)?;
+        assert_eq!(data["check"]["corpus"], "all");
+        assert_eq!(data["completed_by_corpus"]["docs"]["pairs"], 0);
+        assert_eq!(data["completed_by_corpus"]["docs"]["agents"], json!([]));
+        assert_eq!(
+            data["completed_by_corpus"]["code"]["labelled"],
+            data["check"]["labelled"]
+        );
+        Ok(())
     }
 
     fn read_as(ctx: &CheckContext, authorized: bool) -> Result<Value> {

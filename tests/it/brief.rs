@@ -490,18 +490,38 @@ fn the_resident_serves_the_brief_over_the_socket_and_mcp() -> Result<()> {
     assert_eq!(text, counts);
     let (text, _) = mcp.call("memory_brief", json!({"budget":420,"cwd":project.root}))?;
     assert!(text.len() <= 420 && text.contains("Conventions:"), "{text}");
+    let (focused, _) = mcp.call("memory_brief", json!({"task":"note-4","budget":1200}))?;
+    assert!(
+        focused.contains("selected note") && focused.contains("Wire the brief"),
+        "{focused}"
+    );
+    assert!(!focused.contains("Fix the stalled outbox"), "{focused}");
+    let (fallback, _) = mcp.call("memory_brief", json!({"task":"note-9999"}))?;
+    assert_eq!(fallback, local);
     drop(server);
     Ok(())
 }
 
 /// Run `hook context` the way a host does and return stdout; asserts a quiet success.
 pub(super) fn hook(project: &Project, host: &str, input: &str, state: &Path) -> Result<String> {
+    hook_with_flags(project, host, input, state, &[])
+}
+
+/// Run the context hook with focus supplied in trusted hook configuration.
+fn hook_with_flags(
+    project: &Project,
+    host: &str,
+    input: &str,
+    state: &Path,
+    flags: &[&str],
+) -> Result<String> {
     let mut child = memory_bin()
         .current_dir(&project.base)
         .env("XDG_STATE_HOME", state)
         .arg("--service-config")
         .arg(&project.service)
         .args(["hook", "context", "--host", host])
+        .args(flags)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -574,6 +594,19 @@ fn hooks_deliver_the_brief_at_session_start_and_changed_counts_at_prompts() -> R
                 "{host} {source}"
             );
         }
+        let focused = hook_with_flags(
+            &project,
+            host,
+            &input("SessionStart", Some("compact"), "s-focused"),
+            &state,
+            &["--task", "note-4"],
+        )?;
+        let focused = envelope(&focused, "SessionStart")?;
+        assert!(
+            focused.contains("selected note") && focused.contains("Wire the brief"),
+            "{focused}"
+        );
+        assert!(!focused.contains("Fix the stalled outbox"), "{focused}");
         // First prompt shows the counts; the same counts stay quiet.
         let first = hook(
             &project,

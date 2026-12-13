@@ -5,10 +5,13 @@
 //! only holds a projection (chunk, node and link edges per live note). Every mutation is
 //! journaled with full before/after snapshots in the same transaction, so it can be undone.
 
+pub mod batch;
 pub mod brief;
 pub mod curate;
 mod db;
+pub mod dependencies;
 pub mod document;
+pub mod experiment;
 pub mod project;
 pub mod read;
 pub mod stale;
@@ -17,6 +20,8 @@ pub mod write;
 
 #[cfg(test)]
 mod brief_tests;
+#[cfg(test)]
+mod dependencies_tests;
 #[cfg(test)]
 mod document_tests;
 #[cfg(test)]
@@ -37,6 +42,8 @@ pub use db::{open_readable, open_writable, path_for};
 pub enum FieldKind {
     /// Free text, redacted before storage and bounded by the field size limit.
     Text,
+    /// A JSON object with category-specific validation.
+    Object,
     /// One of a fixed set of lowercase values.
     Choice(&'static [&'static str]),
     /// The id of another note of the given category, written `note-N` or `N`.
@@ -143,6 +150,21 @@ const fn choice(
         searchable: false,
         required: false,
         max_chars: None,
+    }
+}
+
+const fn required_text(name: &'static str) -> FieldSpec {
+    FieldSpec {
+        required: true,
+        ..text(name, true)
+    }
+}
+
+const fn required_object(name: &'static str) -> FieldSpec {
+    FieldSpec {
+        kind: FieldKind::Object,
+        required: true,
+        ..text(name, false)
     }
 }
 
@@ -327,6 +349,35 @@ pub const CATEGORIES: &[Category] = &[
         links: &[("about", ABOUT), ("see", SEE)],
         rationale: 1.30,
     },
+    Category {
+        name: experiment::CATEGORY,
+        fields: &[
+            required_text("subject"),
+            required_text("hypothesis"),
+            required_text("code_version"),
+            required_text("dataset_id"),
+            required_text("dataset_version"),
+            required_text("period_start"),
+            required_text("period_end"),
+            required_text("methodology"),
+            required_object("parameters"),
+            required_object("metrics"),
+            required_text("limitations"),
+            required_text("verdict"),
+            text("market_regime", true),
+            text("cost_model", true),
+        ],
+        links: &[
+            ("run", &[Report, Pool, Note]),
+            ("report", &[Report, Code, File, Note]),
+            ("source", &[Code, File, Commit, Report, Pool, Note]),
+            ("known_issue", NOTE),
+            ("fixes", NOTE),
+            ("rerun_of", NOTE),
+            ("see", SEE),
+        ],
+        rationale: 1.0,
+    },
 ];
 
 /// Look up a category by name.
@@ -398,6 +449,7 @@ fn field_help(field: &FieldSpec) -> String {
 fn field_values(field: &FieldSpec) -> String {
     match field.kind {
         FieldKind::Text => field.name.to_owned(),
+        FieldKind::Object => format!("{}=object", field.name),
         FieldKind::Choice(values) => match field.default {
             Some(default) => format!(
                 "{name}={values} (default {default})",

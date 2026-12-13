@@ -12,6 +12,7 @@ use std::{
 
 use super::{chains::locate, view::words};
 use crate::reference::{FileRef, Labels, Lines};
+use crate::scope::Scope;
 
 /// Leading modifiers and keywords of a declaration line across the indexed languages.
 static DECLARATION: LazyLock<Regex> = LazyLock::new(|| {
@@ -260,6 +261,18 @@ pub fn evidence_pack_with(
     query: &str,
     options: PackOptions<'_>,
 ) -> Result<EvidencePage> {
+    evidence_pack_scoped(conn, sources, query, options, None)
+}
+
+/// Prefer relevant windows within the scope while preserving coverage and continuation
+/// over all of the supplied sources.
+pub fn evidence_pack_scoped(
+    conn: &Connection,
+    sources: &[EvidenceSource],
+    query: &str,
+    options: PackOptions<'_>,
+    scope: Option<&Scope>,
+) -> Result<EvidencePage> {
     let PackOptions {
         budget,
         explicit,
@@ -269,6 +282,10 @@ pub fn evidence_pack_with(
     let explicit = explicit.min(sources.len());
     let terms = words(query);
     let mut signature = Sha256::new();
+    if let Some(scope) = scope {
+        scope.update_digest(&mut signature);
+        signature.update([0]);
+    }
     signature.update(b"agent-memory/pack/v6\0");
     signature.update(budget.to_le_bytes());
     signature.update(explicit.to_le_bytes());
@@ -299,12 +316,22 @@ pub fn evidence_pack_with(
     ensure!(budget >= 128, "evidence budget must be at least 128 bytes");
     let labels = Labels::from_snapshot(conn)?;
     let mut windows = Vec::new();
-    for index in 0..sources.len() {
-        windows.extend(source_windows(conn, &labels, sources, index, &terms)?.windows);
+    let mut scoped_match = false;
+    for (index, source) in sources.iter().enumerate() {
+        let mut candidates = source_windows(conn, &labels, sources, index, &terms)?.windows;
+        if let Some(scope) = scope {
+            let weight = scope.weight(&source.reference);
+            scoped_match |= weight > 1.0 && candidates.iter().any(|window| window.score > 0.0);
+            for window in &mut candidates {
+                window.score *= weight;
+            }
+        }
+        windows.extend(candidates);
     }
     windows.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
+        (scoped_match && b.substantive)
+            .cmp(&(scoped_match && a.substantive))
+            .then_with(|| b.score.total_cmp(&a.score))
             .then(a.source.cmp(&b.source))
             .then(a.lines.cmp(&b.lines))
     });
@@ -382,7 +409,15 @@ pub fn evidence_pack_with(
         })
         .collect();
     if explicit > 0 {
-        prepared = first_page_order(prepared, sources, &keys, explicit, limit, excerpts);
+        prepared = first_page_order(
+            prepared,
+            sources,
+            &keys,
+            explicit,
+            limit,
+            excerpts,
+            scoped_match,
+        );
     }
     ensure!(
         offset < prepared.len() || (offset == prepared.len() && start == 0),
@@ -882,7 +917,8 @@ fn clip_line(line: &str, terms: &BTreeSet<String>, width: usize) -> String {
     out
 }
 
-/// Keep complete short windows and leave any oversized remainders for continuation.
+/// Reserve slots for explicit refs, prioritizing substantive evidence when a scoped
+/// reference has a query match. Leave oversized remainders for continuation.
 fn first_page_order(
     mut available: Vec<(Window, String)>,
     sources: &[EvidenceSource],
@@ -890,12 +926,33 @@ fn first_page_order(
     explicit: usize,
     limit: usize,
     excerpts: Option<&std::collections::BTreeSet<String>>,
+    scoped_match: bool,
 ) -> Vec<(Window, String)> {
     let count = explicit.min(5);
     let slice = limit / count;
     let mut first: Vec<(Window, String)> = Vec::new();
     let mut rest = Vec::new();
-    for facet in 0..count {
+    let mut order: Vec<_> = (0..explicit).collect();
+    if scoped_match {
+        let scores: Vec<_> = order
+            .iter()
+            .map(|&index| {
+                available
+                    .iter()
+                    .find(|(window, _)| covers(sources, keys, window, index))
+                    .map_or((false, 0.0), |(window, _)| {
+                        (window.substantive, window.score)
+                    })
+            })
+            .collect();
+        order.sort_by(|&a, &b| {
+            scores[b]
+                .0
+                .cmp(&scores[a].0)
+                .then_with(|| scores[b].1.total_cmp(&scores[a].1))
+        });
+    }
+    for facet in order.into_iter().take(count) {
         if first
             .iter()
             .any(|(window, _)| covers(sources, keys, window, facet))
@@ -1108,6 +1165,7 @@ fn guard_ranges(conn: &Connection, reference: &str) -> Result<Vec<Lines>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context;
 
     #[test]
     fn first_pack_page_covers_explicit_refs_before_a_large_window() -> Result<()> {
@@ -1164,6 +1222,110 @@ mod tests {
                 .text
                 .contains("Coverage 1/1 requested refs on this page.")
         );
+        Ok(())
+    }
+
+    /// Scoped packs preserve explicit coverage and bind continuation to the preference.
+    #[test]
+    fn scoped_pack_prioritizes_windows_and_binds_cursor() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let conn = crate::store::writable(&dir.path().join("scoped.sqlite"))?;
+        let body = "const ZEPHYR_QUOTA: u64 = 7;";
+        let sources = [
+            EvidenceSource {
+                reference: "client@abcdef123456:src/quota.rs".into(),
+                body: body.into(),
+                range: None,
+            },
+            EvidenceSource {
+                reference: "server@abcdef123456:src/quota.rs".into(),
+                body: body.into(),
+                range: None,
+            },
+        ];
+        let query = "zephyr quota";
+        let scope = Scope::compile(Some("server"), None)?;
+        let explicit = PackOptions {
+            budget: 2048,
+            explicit: 2,
+            ..PackOptions::default()
+        };
+        let page = evidence_pack_scoped(&conn, &sources, query, explicit, Some(&scope))?;
+        assert!(page.text.starts_with("⟨server@"), "{}", page.text);
+        assert!(page.text.contains("⟨client@"), "{}", page.text);
+        assert!(page.text.contains("Coverage 2/2"), "{}", page.text);
+        let budget = PackOptions {
+            budget: 178,
+            ..explicit
+        };
+        let first = evidence_pack_scoped(&conn, &sources, query, budget, Some(&scope))?;
+        let cursor = first.next.as_deref().context("missing continuation")?;
+        let next = PackOptions {
+            cursor: Some(cursor),
+            ..budget
+        };
+        let replay = evidence_pack_scoped(&conn, &sources, query, next, Some(&scope))?;
+        assert_ne!(first.text, replay.text);
+        let changed = Scope::compile(Some("client"), None)?;
+        for scope in [None, Some(&changed)] {
+            let error = evidence_pack_scoped(&conn, &sources, query, next, scope).err();
+            assert!(error.is_some_and(|err| err.is::<PackCursorError>()));
+        }
+        Ok(())
+    }
+
+    /// A boosted comment stays behind a substantive declaration even in a one-window page.
+    #[test]
+    fn scoped_pack_puts_substantive_evidence_first() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let conn = crate::store::writable(&dir.path().join("quality.sqlite"))?;
+        let sources = [
+            EvidenceSource {
+                reference: "server@abcdef123456:src/quota.rs".into(),
+                body: "// zephyr quota".into(),
+                range: None,
+            },
+            EvidenceSource {
+                reference: "client@abcdef123456:src/quota.rs".into(),
+                body: "fn zephyr_quota() {}".into(),
+                range: None,
+            },
+        ];
+        let query = "zephyr quota";
+        let scope = Scope::compile(Some("server"), None)?;
+        let options = PackOptions {
+            budget: 178,
+            explicit: 2,
+            ..PackOptions::default()
+        };
+        let first = evidence_pack_scoped(&conn, &sources, query, options, Some(&scope))?;
+        assert!(
+            first.text.contains("fn zephyr_quota() {}"),
+            "{}",
+            first.text
+        );
+        assert!(!first.text.contains("// zephyr quota"), "{}", first.text);
+        let cursor = first
+            .next
+            .as_deref()
+            .context("missing commentary continuation")?;
+        let next = PackOptions {
+            cursor: Some(cursor),
+            ..options
+        };
+        let continuation = evidence_pack_scoped(&conn, &sources, query, next, Some(&scope))?;
+        assert!(
+            continuation.text.contains("// zephyr quota"),
+            "{}",
+            continuation.text
+        );
+        let roomy = PackOptions {
+            budget: 2048,
+            ..options
+        };
+        let page = evidence_pack_scoped(&conn, &sources, query, roomy, Some(&scope))?;
+        assert!(page.text.starts_with("⟨client@"), "{}", page.text);
+        assert!(page.text.contains("// zephyr quota"), "{}", page.text);
         Ok(())
     }
 

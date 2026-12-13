@@ -42,6 +42,9 @@ use crate::{
 };
 
 mod fetch;
+#[cfg(feature = "source-git")]
+pub(super) mod migrate;
+mod show_batch;
 mod vacuum;
 
 const READERS: usize = 2;
@@ -60,7 +63,7 @@ pub(super) fn run(mut cli: Cli) -> Result<()> {
         .build()?
         .block_on(async {
             let settings = config::resident_settings(cli.service_config.as_deref())?;
-            let socket = match &cli.command {
+            let socket_override = match &cli.command {
                 Operation::Serve { socket, .. }
                 | Operation::Mcp { socket, .. }
                 | Operation::Refresh { socket }
@@ -70,18 +73,22 @@ pub(super) fn run(mut cli: Cli) -> Result<()> {
                 }
                 | Operation::Init { socket, .. }
                 | Operation::Status { socket, .. }
-                | Operation::Unregister { socket, .. } => socket
-                    .clone()
-                    .or(settings.socket.clone())
-                    .unwrap_or_else(default_socket),
+                | Operation::Unregister { socket, .. } => socket.clone(),
+                #[cfg(feature = "source-git")]
+                Operation::Migrate(_) => None,
                 _ => unreachable!(),
             };
+            let socket = socket_override
+                .or(settings.socket.clone())
+                .unwrap_or_else(default_socket);
             ensure!(
                 socket.is_absolute()
                     && !socket.components().any(|part| part == Component::ParentDir),
                 "resident socket must be an absolute path without parent traversal"
             );
             match &cli.command {
+                #[cfg(feature = "source-git")]
+                Operation::Migrate(args) => migrate::run(&cli, &settings, &socket, args).await,
                 Operation::Init {
                     embeddings,
                     local,
@@ -546,6 +553,7 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
                         })
                         .collect()
                 }),
+                scope: None,
             }),
             None,
             false,
@@ -590,6 +598,7 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
                 reference: reference.clone(),
                 depth: Some(*depth),
                 query: Some(query.clone()),
+                scope: None,
             }),
             None,
             false,
@@ -605,6 +614,7 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
                 query: query.clone(),
                 budget: Some(u64::from(*budget)),
                 seen: None,
+                scope: None,
             }),
             cursor.clone(),
             false,
@@ -723,6 +733,42 @@ pub(super) fn brief(
                 ),
                 Err(other) => Err(explain(other, cwd, &socket)),
             }
+        })
+}
+
+/// Send a bounded lifecycle hint. Neither a session capability nor a claimed execution is
+/// forwarded from the host event. The resident derives the execution from the socket peer.
+pub(super) fn checkpoint_lifecycle(
+    select: &crate::brief::Select,
+    cwd: &Path,
+    event: agent_memory_mcp::CheckpointEvent,
+    budget: Duration,
+) -> Option<String> {
+    let settings = config::resident_settings(select.service_config.as_deref()).ok()?;
+    let socket = settings.socket.clone().unwrap_or_else(default_socket);
+    if !socket.is_absolute() || socket.components().any(|part| part == Component::ParentDir) {
+        return None;
+    }
+    let request = Request {
+        version: VERSION,
+        selection: Selection {
+            workspace: select.workspace.clone(),
+            cwd: Some(cwd.to_owned()),
+        },
+        client: Some(PACKAGE_VERSION.into()),
+        cursor: None,
+        method: Method::CheckpointLifecycle(event),
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()?
+        .block_on(async {
+            let page = tokio::time::timeout(budget, call(&settings, &socket, &request))
+                .await
+                .ok()?
+                .ok()?;
+            Some(page.text)
         })
 }
 
@@ -1104,6 +1150,17 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
         },
         _ => Profile::Default,
     };
+    let conversations = match &cli.command {
+        Operation::Mcp {
+            conversations_config,
+            ..
+        } if profile == Profile::Default => crate::consolidation::service::conversation_handler(
+            conversations_config.as_deref(),
+            &cwd,
+            cli.workspace.as_deref(),
+        )?,
+        _ => None,
+    };
     let configured = cli.root.is_some()
         || !settings.workspaces.is_empty()
         || !settings.register_roots.is_empty();
@@ -1143,7 +1200,10 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
                         if let Some(mismatch) = error.downcast_ref::<Mismatch>().cloned() {
                             // Another socket protocol: reads may still use the local index,
                             // saying why; writes are refused with the mismatch.
-                            if local && !request.method.writes_notes() {
+                            if local
+                                && !request.method.writes_notes()
+                                && !request.method.is_checkpoint_method()
+                            {
                                 let page =
                                     fallback(&cli, &settings, configured, &capacity, request)
                                         .await?;
@@ -1188,7 +1248,10 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
                     }
                     Err(ExchangeError::Absent) if !local => Err(ResidentError::Unavailable.into()),
                     // Note writes need the resident's projection lane and the owner's state.
-                    Err(ExchangeError::Absent) if request.method.writes_notes() => {
+                    Err(ExchangeError::Absent)
+                        if request.method.writes_notes()
+                            || request.method.is_checkpoint_method() =>
+                    {
                         remember(None);
                         Err(anyhow::Error::from(ResidentError::NotesUnavailable)
                             .context(Notice(unreachable_notice(&socket))))
@@ -1217,7 +1280,15 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
         .iter()
         .map(|category| category.name.to_owned())
         .collect();
-    agent_memory_mcp::serve_with_profile(backend, cwd, categories, profile, structured).await
+    agent_memory_mcp::serve_with_conversations(
+        backend,
+        cwd,
+        categories,
+        profile,
+        structured,
+        conversations,
+    )
+    .await
 }
 
 /// Why a reply comes from the in-process read-only fallback: no resident listens.
@@ -1459,6 +1530,100 @@ struct Resident {
     stopped: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
+#[cfg(feature = "source-git")]
+/// Dispatch one explicitly selected admin request. Scans and commits own
+/// the per-workspace lock until the worker has published a terminal state.
+async fn markdown_migration(
+    resident: Arc<Resident>,
+    args: agent_memory_mcp::MarkdownMigrationArgs,
+    uid: u32,
+    owner: u32,
+) -> Result<Page> {
+    use crate::migration::{self, Plan};
+    tokio::task::spawn_blocking(move || {
+        let target = &resident.target;
+        let current = reloaded(&target.workspace)?;
+        let ws = &current;
+        let check = workspace_check_context(ws);
+        let enabled = check.run.is_some()
+            && crate::agents::migration_chain(ws.agents.as_ref()).is_ok()
+            && config::notes_limits(ws, target.service_config.as_deref())?.enabled;
+        let active = || !resident.retired.load(Ordering::Acquire);
+        ensure!(active(), "retired workspace");
+        if args.action == "status" {
+            ensure!(args.plan.is_none(), "unexpected migration token");
+            return Plan::load(ws)?.page(ws, enabled, args.offset.unwrap_or_default());
+        }
+        if args.action == "reconcile_interrupted" {
+            ensure!(
+                args.plan.is_none() && args.offset.is_none(),
+                "unexpected reconciliation arguments"
+            );
+            let _guard = migration::acquire(ws)?;
+            let mut plan = Plan::load(ws)?;
+            plan.reconcile_legacy(ws, &check, uid, || {
+                let latest = reloaded(ws)?;
+                ensure!(
+                    active()
+                        && latest.run.binary == ws.run.binary
+                        && latest.run.home == ws.run.home
+                        && latest.run.broker_socket == ws.run.broker_socket,
+                    "workspace registration or Agent Run route changed"
+                );
+                Ok(())
+            })?;
+            return plan.page(ws, enabled, 0);
+        }
+        ensure!(
+            enabled && args.offset.is_none(),
+            "migration not enabled or invalid action"
+        );
+        let guard = migration::acquire(ws)?;
+        let mut plan = Plan::load(ws)?;
+        plan.begin(ws, &args)?;
+        let reply = plan.page(ws, enabled, 0)?;
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let target = &resident.target;
+            let ws = &current;
+            let job = migration::Job {
+                ws,
+                check: &check,
+                writer: &resident.notes,
+                uid,
+                owner,
+                retired: &resident.retired,
+            };
+            if let Err(error) = plan.execute(job, || {
+                let latest = reloaded(ws)?;
+                ensure!(
+                    latest.agents == ws.agents
+                        && serde_json::to_vec(&latest.repos)? == serde_json::to_vec(&ws.repos)?,
+                    "migration policy changed"
+                );
+                let (_, redactor) = target.context(true)?;
+                Ok((
+                    redactor,
+                    config::notes_limits(ws, target.service_config.as_deref())?,
+                ))
+            }) {
+                let _ = plan.failed(ws, &error);
+                eprintln!(
+                    "Markdown migration {} failed for {} ({} causes)",
+                    args.action,
+                    ws.name,
+                    error.chain().count()
+                );
+            } else if args.action == "apply" {
+                let _ = resident.project.try_send(());
+                let _ = resident.refresh.try_send(());
+            }
+        });
+        Ok(reply)
+    })
+    .await?
+}
+
 impl Resident {
     async fn dispatch(&self, request: Request) -> Result<Page> {
         if matches!(request.method, Method::Refresh) {
@@ -1500,10 +1665,11 @@ impl Resident {
         })
         .await??;
         if writes
-            && page
-                .data
-                .as_ref()
-                .is_some_and(|data| data.get("error").is_none())
+            && page.data.as_ref().is_some_and(|data| {
+                data.get("error").is_none()
+                    && data.get("dry_run").and_then(serde_json::Value::as_bool) != Some(true)
+                    && data.get("replayed").and_then(serde_json::Value::as_bool) != Some(true)
+            })
         {
             let _ = self.project.try_send(());
         }
@@ -1604,7 +1770,7 @@ impl Served {
     /// The brief of a directory above the served workspaces: counts lines for the workspaces
     /// under it. `None` when a workspace was named, a workspace contains the directory, or none
     /// lies below it.
-    async fn overview(&self, selection: &Selection) -> Result<Option<Page>> {
+    async fn overview(&self, selection: &Selection, budget: Option<u64>) -> Result<Option<Page>> {
         let Some(cwd) = selection
             .cwd
             .as_ref()
@@ -1643,7 +1809,7 @@ impl Served {
                     config::notes_limits(&target.workspace, target.service_config.as_deref())?;
                 enabled.push((&target.workspace, limits.enabled));
             }
-            crate::notes::overview_method(&enabled)
+            crate::notes::overview_method(&enabled, budget)
         })
         .await??;
         Ok(Some(page))
@@ -1847,7 +2013,11 @@ fn spawn_resident(
 /// What the semantic check of a workspace needs: its index, root, `[agents]` section and
 /// Agent Run client.
 fn check_context(target: &Target) -> crate::dupes::CheckContext {
-    let workspace = &target.workspace;
+    workspace_check_context(&target.workspace)
+}
+
+/// Construct the client and admission policy from the same workspace snapshot.
+fn workspace_check_context(workspace: &config::Workspace) -> crate::dupes::CheckContext {
     #[cfg(feature = "source-run")]
     let run: Option<Arc<dyn crate::dupes::RunClient>> = Some(Arc::new(crate::agents::RunCli {
         binary: workspace.run.binary.clone(),
@@ -2104,7 +2274,8 @@ async fn refresh_worker(
         // one short index transaction.
         let current = Arc::clone(&target);
         match tokio::task::spawn_blocking(move || project_notes(&current)).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(true)) => build_pass(&target, false, &status).await,
+            Ok(Ok(false)) => {}
             Ok(Err(error)) => eprintln!(
                 "workspace {} note projection failed: {error:#}",
                 target.workspace.name
@@ -2118,11 +2289,18 @@ async fn refresh_worker(
 }
 
 /// Project dirty notes into a built index. Before the first build the build projects them.
-fn project_notes(target: &Target) -> Result<()> {
+fn project_notes(target: &Target) -> Result<bool> {
     use agent_memory_core::notes;
     let path = notes::path_for(&target.workspace.db);
     if !path.exists() || !has_build(target) {
-        return Ok(());
+        return Ok(false);
+    }
+    if let Ok(index) = store::readable(&target.workspace.db) {
+        let enabled =
+            config::notes_limits(&target.workspace, target.service_config.as_deref())?.enabled;
+        if build::coverage_needs_refresh(&index, &target.workspace, enabled)? {
+            return Ok(true);
+        }
     }
     let notes_conn = notes::open_writable(&path)?;
     let dirty: bool = notes_conn.query_row(
@@ -2131,13 +2309,13 @@ fn project_notes(target: &Target) -> Result<()> {
         |row| row.get(0),
     )?;
     if !dirty {
-        return Ok(());
+        return Ok(false);
     }
     let (embedding, redactor) = target.context(false)?;
     let client = registry::embedder(&embedding.provider, &redactor, target.bm25);
     let mut index = store::writable(&target.workspace.db)?;
     notes::project::fast_path(&mut index, &notes_conn, client.as_deref())?;
-    Ok(())
+    Ok(false)
 }
 
 /// One source check or forced build, recording its outcome in `status`.
@@ -2219,6 +2397,16 @@ fn refresh(target: &Target, forced: bool, progress: &build::Progress) -> Result<
     // a worktree from `worktrees = [...]` takes effect without restarting the service.
     let workspace = reloaded(&target.workspace)?;
     let sources = registry::sources(&workspace)?;
+    // Bad note settings must not stop indexing; writes report them.
+    let limits = config::notes_limits(&workspace, target.service_config.as_deref()).unwrap_or_else(
+        |error| {
+            eprintln!(
+                "workspace {} uses default note settings: {error:#}",
+                workspace.name
+            );
+            agent_memory_core::notes::Limits::default()
+        },
+    );
     if let Ok(conn) = store::readable(&target.workspace.db) {
         if !target.bm25
             && client.is_none()
@@ -2233,6 +2421,7 @@ fn refresh(target: &Target, forced: bool, progress: &build::Progress) -> Result<
                 &embedding.provider,
                 client.is_some(),
                 &sources,
+                limits.enabled,
             )?
         {
             return Ok(None);
@@ -2249,15 +2438,7 @@ fn refresh(target: &Target, forced: bool, progress: &build::Progress) -> Result<
         build::Options {
             preserve_vectors: true,
             progress: Some(progress),
-            // Bad note settings must not stop indexing; writes report them.
-            notes: &config::notes_limits(&workspace, target.service_config.as_deref())
-                .unwrap_or_else(|error| {
-                    eprintln!(
-                        "workspace {} uses default note settings: {error:#}",
-                        workspace.name
-                    );
-                    agent_memory_core::notes::Limits::default()
-                }),
+            notes: &limits,
         },
     )?;
     Ok(Some(format!(
@@ -2283,6 +2464,10 @@ async fn listen(
     seconds: u64,
 ) -> Result<()> {
     let uid = rustix::process::geteuid().as_raw();
+    ensure!(
+        settings.checkpoint_owner_uid != Some(uid),
+        "service.checkpoint_owner_uid must differ from the resident UID"
+    );
     ensure!(
         settings.socket_uid.is_none_or(|expected| expected == uid),
         "service.socket_uid must match the resident's effective UID"
@@ -2358,6 +2543,7 @@ async fn listen(
         owner: uid,
         allowed_uids: settings.allowed_uids.clone(),
         check_uid: settings.duplicate_check_uid,
+        checkpoint_owner: settings.checkpoint_owner_uid,
     });
     let mut connections = JoinSet::new();
     let mut workers = Workers::new();
@@ -2452,6 +2638,11 @@ async fn listen(
         }
     };
     drop(listener);
+    // Blocking migration jobs stop at the next checkpoint. They retain Run
+    // admissions instead of holding the runtime open until classifiers finish.
+    for entry in served.snapshot() {
+        entry.retired.store(true, Ordering::Release);
+    }
     consolidation_writer.shutdown().await;
     connections.shutdown().await;
     drop(registrar);
@@ -2529,9 +2720,39 @@ struct Ingress {
     allowed_uids: BTreeSet<u32>,
     /// `service.duplicate_check_uid`: the one delegated UID that may start a semantic check.
     check_uid: Option<u32>,
+    checkpoint_owner: Option<u32>,
+}
+
+#[test]
+fn shared_checkpoint_owner_does_not_inherit_service_or_hub_access() {
+    let mut access = Ingress {
+        owner: 1003,
+        allowed_uids: BTreeSet::from([1001, 1003, 1000]),
+        check_uid: Some(1000),
+        checkpoint_owner: None,
+    };
+    assert!(!access.owns_checkpoints(1003));
+    access.checkpoint_owner = Some(1001);
+    assert!(access.owns_checkpoints(1001));
+    assert!(!access.owns_checkpoints(1003));
+    assert!(!access.owns_checkpoints(1000));
+    access.allowed_uids.remove(&1001);
+    assert!(!access.owns_checkpoints(1001));
+    access.checkpoint_owner = None;
+    access.allowed_uids.clear();
+    assert!(access.owns_checkpoints(1003));
 }
 
 impl Ingress {
+    /// Shared deployments must not treat a worker running under the service UID
+    /// as the orchestrator when the caller omits its execution selector.
+    fn owns_checkpoints(&self, uid: u32) -> bool {
+        match self.checkpoint_owner {
+            Some(owner) => uid == owner && uid != self.owner && self.allowed_uids.contains(&uid),
+            None => self.allowed_uids.is_empty() && uid == self.owner,
+        }
+    }
+
     fn allows(&self, uid: u32) -> bool {
         uid == self.owner || self.allowed_uids.contains(&uid)
     }
@@ -2788,8 +3009,11 @@ impl Registrar {
                     eprintln!("delete unregistered index: {error:#}");
                 }
             });
-            let notes = root.join(config::DIR).join("notes.sqlite");
-            if include_notes || !notes.exists() {
+            let state = root.join(config::DIR);
+            let retains_handoff = std::iter::once("notes.sqlite")
+                .chain(crate::checkpoint::STORE_FILES.iter().copied())
+                .any(|file| state.join(file).exists());
+            if include_notes || !retains_handoff {
                 text.push_str(&format!(
                     "Deleting {}/{} once its workers stop.\n",
                     root.display(),
@@ -2797,8 +3021,8 @@ impl Registrar {
                 ));
             } else {
                 text.push_str(&format!(
-                    "Deleting {}/{} once its workers stop, except the agent notes in \
-                     notes.sqlite; use `--include-notes` to delete them too.\n",
+                    "Deleting {}/{} once its workers stop. Agent notes and task checkpoints \
+                     are kept unless `--include-notes` is used.\n",
                     root.display(),
                     config::DIR
                 ));
@@ -2819,8 +3043,8 @@ impl Registrar {
     }
 }
 
-/// Delete a workspace state directory. Agent notes (`notes.sqlite` and its WAL files) are
-/// kept unless `include_notes`; the directory itself goes once nothing is left.
+/// Delete rebuildable workspace state. Preserve agent notes and checkpoints unless
+/// `include_notes` is set.
 fn remove_state(dir: &Path, include_notes: bool) -> Result<()> {
     const NOTES: [&str; 3] = ["notes.sqlite", "notes.sqlite-wal", "notes.sqlite-shm"];
     if include_notes {
@@ -2830,7 +3054,11 @@ fn remove_state(dir: &Path, include_notes: bool) -> Result<()> {
     let mut kept = false;
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if NOTES.iter().any(|name| entry.file_name() == *name) {
+        if NOTES
+            .iter()
+            .chain(crate::checkpoint::STORE_FILES)
+            .any(|name| entry.file_name() == *name)
+        {
             kept = true;
             continue;
         }
@@ -2951,16 +3179,61 @@ async fn handle(
         return reply(&mut stream, None, Some("unauthorized"), MAX_FRAME).await;
     }
     // Note limits are administrative settings. Refuse other readers before selection.
-    if matches!(request.method, Method::WorkspaceSettings(_)) && !access.is_owner_or_delegate(uid) {
+    if matches!(
+        request.method,
+        Method::WorkspaceSettings(_) | Method::MarkdownMigration(_)
+    ) && !access.is_owner_or_delegate(uid)
+    {
+        return reply(&mut stream, None, Some("unauthorized"), MAX_FRAME).await;
+    }
+    if uid != access.owner
+        && matches!(&request.method, Method::MarkdownMigration(args) if args.action == "reconcile_interrupted")
+    {
         return reply(&mut stream, None, Some("unauthorized"), MAX_FRAME).await;
     }
     let outdated = outdated_mcp(&request);
     let limit = request.method.reply_limit();
     let result = async {
         ensure!(request.version == VERSION, "unsupported resident protocol");
+        if request.method.is_checkpoint_method() {
+            ensure!(
+                request.cursor.is_none(),
+                "checkpoints do not accept a continuation"
+            );
+            static CHECKPOINT_LANES: Semaphore = Semaphore::const_new(4);
+            let permit = CHECKPOINT_LANES
+                .try_acquire()
+                .context(ResidentError::Busy)?;
+            let entries = served.snapshot();
+            let selected = select(&entries, &request.selection, |entry| &entry.target)?;
+            let caller = crate::checkpoint::Caller::new(peer, access.owns_checkpoints(peer.uid));
+            return tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                let target = &entries[selected].target;
+                let workspaces: Vec<_> = entries
+                    .iter()
+                    .map(|entry| &entry.target.workspace)
+                    .collect();
+                let limits = config::notes_limits_defaults(
+                    &target.workspace,
+                    target.service_config.as_deref(),
+                )?
+                .0;
+                ensure!(limits.enabled, ResidentError::Unauthorized);
+                let (_, redactor) = target.context(false)?;
+                crate::checkpoint::method(
+                    &target.workspace,
+                    &workspaces,
+                    &redactor,
+                    request.method,
+                    &caller,
+                )
+            })
+            .await?;
+        }
         if request.method.is_note_method() {
-            if let Method::Brief(_) = &request.method
-                && let Some(page) = served.overview(&request.selection).await?
+            if let Method::Brief(args) = &request.method
+                && let Some(page) = served.overview(&request.selection, args.budget).await?
             {
                 return Ok(page);
             }
@@ -2977,9 +3250,25 @@ async fn handle(
                     .await
             }
             Method::Unregister(args) => {
+                // A full purge removes assigned checkpoints along with notes.
+                // Keep the existing registration checks in addition to this boundary.
+                if args.include_notes && access.checkpoint_owner.is_some() {
+                    ensure!(access.owns_checkpoints(peer.uid), ResidentError::RootDenied);
+                }
                 registrar
                     .context(ResidentError::RegistrationDisabled)?
                     .unregister(peer, args, served)
+                    .await
+            }
+            #[cfg(feature = "source-git")]
+            Method::MarkdownMigration(args) => {
+                ensure!(
+                    request.selection.workspace.is_some()
+                        && request.selection.cwd.is_none()
+                        && request.cursor.is_none(),
+                    "explicit migration workspace required"
+                );
+                markdown_migration(served.select(&request.selection)?, args, uid, access.owner)
                     .await
             }
             Method::DuplicateCheckStart(_) => {
@@ -3038,6 +3327,8 @@ fn outdated_mcp(request: &Request) -> Option<String> {
     let mcp_write = match &request.method {
         Method::NoteAdd(args) => args.author.is_some(),
         Method::NoteUpdate(args) => args.author.is_some(),
+        Method::NoteAddBatch(args) => args.author.is_some(),
+        Method::NoteUpdateBatch(args) => args.author.is_some(),
         Method::NoteSupersede(args) => args.note.author.is_some(),
         Method::NoteForget(args) => args.author.is_some(),
         Method::NoteReview(args) => args.author.is_some(),
@@ -3181,10 +3472,12 @@ fn page_key(request: &Request) -> Result<Option<[u8; 32]>> {
             | Method::Unregister(_)
             | Method::DuplicateSummary(_)
             | Method::DuplicateCandidates(_)
+            | Method::MarkdownMigration(_)
             | Method::DuplicateCheckStart(_)
             | Method::DuplicateCheck(_)
             | Method::WorkspaceList
             | Method::WorkspaceSettings(_)
+            | Method::ShowBatch(_)
     ) {
         return Ok(None);
     }
@@ -3264,7 +3557,7 @@ fn note_method(
     )
 }
 
-/// Produce bounded pages from the same renderers as the one-shot CLI.
+/// Produce bounded evidence pages, validating any requested ranking scope against the workspace.
 fn render<'a>(
     target: &Target,
     conn: &'a rusqlite::Connection,
@@ -3275,6 +3568,15 @@ fn render<'a>(
     (status, scheduler): (&str, Option<&vacuum::Snapshot>),
 ) -> Result<Page> {
     let workspace = &target.workspace;
+    let scope = match &request.method {
+        Method::Search(args) => args.scope.as_ref(),
+        Method::Pack(args) => args.scope.as_ref(),
+        Method::Trace(args) => args.scope.as_ref(),
+        _ => None,
+    }
+    .map(|args| compile_scope(workspace, args))
+    .transpose()?;
+    let scope = scope.as_ref();
     let mut text = Vec::new();
     match request.method {
         Method::Search(args) => {
@@ -3340,6 +3642,9 @@ fn render<'a>(
                         item.title,
                         item.id
                     )?;
+                    for warning in item.dependency_warnings {
+                        writeln!(text, "  {}", warning.line())?;
+                    }
                 }
             }
             if search.is_none() {
@@ -3362,13 +3667,15 @@ fn render<'a>(
                 None => agent_memory_core::notes::read::Fresh::default(),
             };
             search.set_fresh_notes(fresh);
-            let result = crate::run_faceted_query(
+            let mut result = crate::run_faceted_query(
                 search,
                 &args.query,
                 &facets,
                 k as usize,
                 args.graph.unwrap_or(true),
+                scope,
             )?;
+            result.annotate_dependencies(backend.notes)?;
             if search.degraded() {
                 writeln!(
                     text,
@@ -3410,11 +3717,17 @@ fn render<'a>(
                 .iter()
                 .map(|seed| seed.hit.reference.clone())
                 .collect();
-            let listed: BTreeSet<String> = shown
+            let mut listed: BTreeSet<String> = shown
                 .iter()
                 .filter(|reference| agent_memory_core::notes::parse_ref(reference).is_some())
                 .cloned()
                 .collect();
+            if let Some(notes) = backend.notes {
+                listed.extend(agent_memory_core::notes::dependencies::affected_refs(
+                    notes,
+                    &workspace.name,
+                )?);
+            }
             if let Some(footer) =
                 agent_memory_core::notes::project::attached(conn, &shown, &listed)?
             {
@@ -3423,6 +3736,16 @@ fn render<'a>(
                 }
                 writeln!(text, "{}", footer.trim_end())?;
             }
+        }
+        Method::ShowBatch(args) => {
+            return show_batch::render(
+                workspace,
+                conn,
+                redactor,
+                backend,
+                args,
+                request.cursor.as_deref(),
+            );
         }
         Method::Show(args) => {
             validate_reference(&args.reference)?;
@@ -3474,8 +3797,11 @@ fn render<'a>(
                 conn,
                 redactor,
                 &args.reference,
-                args.query.as_deref().unwrap_or(""),
-                depth,
+                crate::TraceOptions {
+                    query: args.query.as_deref().unwrap_or(""),
+                    depth,
+                    scope,
+                },
             )
             .context(ResidentError::Reference)?;
         }
@@ -3512,7 +3838,7 @@ fn render<'a>(
             let sources =
                 crate::evidence_sources_cached(workspace, conn, redactor, &refs, backend.blobs)
                     .context(ResidentError::References)?;
-            let page = graph::evidence_pack_with(
+            let page = graph::evidence_pack_scoped(
                 conn,
                 &sources,
                 &query,
@@ -3522,6 +3848,7 @@ fn render<'a>(
                     cursor: request.cursor.as_deref(),
                     seen: &seen,
                 },
+                scope,
             )
             .map_err(|error| {
                 if error.is::<graph::PackCursorError>() {
@@ -3610,6 +3937,9 @@ fn render<'a>(
                 &workspace.name,
             );
         }
+        Method::MarkdownMigration(_) => {
+            bail!("Markdown migration requires a supported admin socket")
+        }
         Method::DuplicateCheckStart(_) => bail!("duplicate_check_start is not a read method"),
         Method::NoteList(args) => {
             return crate::notes::list_method(args, request.cursor.as_deref(), workspace);
@@ -3630,6 +3960,8 @@ fn render<'a>(
         }
         Method::NoteAdd(_)
         | Method::NoteUpdate(_)
+        | Method::NoteAddBatch(_)
+        | Method::NoteUpdateBatch(_)
         | Method::NoteSupersede(_)
         | Method::NoteForget(_)
         | Method::NoteMerge(_)
@@ -3638,6 +3970,9 @@ fn render<'a>(
         | Method::NoteUndo(_)
         | Method::NoteVacuum(_)
         | Method::ReviewDigest(_) => bail!(ResidentError::NotesUnavailable),
+        Method::CheckpointGet(_) | Method::CheckpointSave(_) | Method::CheckpointLifecycle(_) => {
+            bail!(ResidentError::NotesUnavailable)
+        }
         Method::Refresh => bail!("read-only backend cannot refresh"),
         Method::Register(_) | Method::Unregister(_) => {
             bail!("read-only backend cannot change registrations")
@@ -3646,7 +3981,27 @@ fn render<'a>(
         Method::WorkspaceList => bail!("workspace_list is not a workspace read"),
         Method::WorkspaceSettings(_) => bail!(ResidentError::SettingsUnavailable),
     }
-    paginate(String::from_utf8(text)?, request.cursor.as_deref())
+    let text = String::from_utf8(text)?;
+    if scope.is_none() {
+        return paginate(text, request.cursor.as_deref());
+    }
+    let (start, digest) = offset(&text, request.cursor.as_deref(), scope)?;
+    Ok(cut(&text, start, digest, &text[start..]).0)
+}
+
+/// Compile the location hint and reject unknown repository names before ranking.
+fn compile_scope(
+    workspace: &config::Workspace,
+    args: &agent_memory_mcp::ScopeArgs,
+) -> Result<agent_memory_core::scope::Scope> {
+    let repo = args.repo.as_deref();
+    let scope = agent_memory_core::scope::Scope::compile(repo, args.path.as_deref())
+        .context(ResidentError::Scope)?;
+    ensure!(
+        repo.is_none_or(|name| workspace.repos.iter().any(|member| member.name == name)),
+        ResidentError::Scope
+    );
+    Ok(scope)
 }
 
 fn validate_reference(reference: &str) -> Result<()> {
@@ -3686,13 +4041,23 @@ fn validate_query(query: &str, required: bool) -> Result<()> {
 
 /// Bind continuation to the exact rendered content and only cut at UTF-8 boundaries.
 pub(super) fn paginate(text: String, cursor: Option<&str>) -> Result<Page> {
-    let (start, digest) = offset(&text, cursor)?;
+    let (start, digest) = offset(&text, cursor, None)?;
     Ok(cut(&text, start, digest, &text[start..]).0)
 }
 
-/// The byte offset of `cursor` in `text` and the digest of the whole text.
-fn offset(text: &str, cursor: Option<&str>) -> Result<(usize, String)> {
-    let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
+/// Resolve the cursor's UTF-8 byte position and bind it to the full text and scope.
+fn offset(
+    text: &str,
+    cursor: Option<&str>,
+    scope: Option<&agent_memory_core::scope::Scope>,
+) -> Result<(usize, String)> {
+    let mut digest = Sha256::new();
+    if let Some(scope) = scope {
+        scope.update_digest(&mut digest);
+        digest.update([0]);
+    }
+    digest.update(text.as_bytes());
+    let digest = format!("{:x}", digest.finalize());
     let start = if let Some(cursor) = cursor {
         let (offset, id) = cursor.split_once(':').context(ResidentError::Cursor)?;
         ensure!(digest == id, ResidentError::Cursor);
@@ -3733,7 +4098,7 @@ pub(super) fn paginate_between(
     cursor: Option<&str>,
     ends: &[usize],
 ) -> Result<(Page, usize)> {
-    let (start, digest) = offset(text, cursor)?;
+    let (start, digest) = offset(text, cursor, None)?;
     let tail = &text[start..];
     if tail.len() > PAGE_BYTES
         && let Some(end) = ends
@@ -3770,6 +4135,8 @@ mod tests {
                 "config.toml",
                 "notes.sqlite",
                 "notes.sqlite-wal",
+                "checkpoints.sqlite",
+                "checkpoints.sqlite-journal",
             ] {
                 fs::write(dir.join(name), name)?;
             }
@@ -3782,7 +4149,15 @@ mod tests {
             .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
             .collect::<Result<_, _>>()?;
         left.sort();
-        assert_eq!(left, ["notes.sqlite", "notes.sqlite-wal"]);
+        assert_eq!(
+            left,
+            [
+                "checkpoints.sqlite",
+                "checkpoints.sqlite-journal",
+                "notes.sqlite",
+                "notes.sqlite-wal"
+            ]
+        );
         super::remove_state(&dir, true)?;
         assert!(!dir.exists());
         fs::create_dir_all(&dir)?;
@@ -3846,6 +4221,23 @@ mod tests {
         Ok(())
     }
 
+    /// A cursor requires the original scope even if changing it would return identical text.
+    #[test]
+    fn scoped_cursor_binds_unchanged_response_text() -> Result<()> {
+        use agent_memory_core::scope::Scope;
+        let text = "é".repeat(PAGE_BYTES);
+        let first = Scope::compile(None, Some("src"))?;
+        let changed = Scope::compile(None, Some("docs"))?;
+        let (start, digest) = offset(&text, None, Some(&first))?;
+        let page = cut(&text, start, digest, &text);
+        let cursor = page.0.cursor.as_deref().context("missing continuation")?;
+        let (start, _) = offset(&text, Some(cursor), Some(&first))?;
+        assert_eq!(start, page.0.text.len());
+        assert!(offset(&text, Some(cursor), Some(&changed)).is_err());
+        assert!(offset(&text, Some(cursor), None).is_err());
+        Ok(())
+    }
+
     /// Authenticate real peer credentials before reading requests and reserve refresh for the owner.
     #[tokio::test]
     async fn shared_peer_uid_admission() -> Result<()> {
@@ -3854,6 +4246,7 @@ mod tests {
         let mut policy = Ingress {
             owner: other,
             allowed_uids: BTreeSet::from([other]),
+            checkpoint_owner: None,
             check_uid: None,
         };
         let (mut client, server) = UnixStream::pair()?;
@@ -3889,6 +4282,7 @@ mod tests {
         let owner_only = Ingress {
             owner: uid,
             allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
             check_uid: None,
         };
         assert!(owner_only.allows(uid));
@@ -3931,6 +4325,7 @@ mod tests {
         let reader = Ingress {
             owner: other,
             allowed_uids: BTreeSet::from([other, uid]),
+            checkpoint_owner: None,
             check_uid: None,
         };
         assert!(!reader.may_start_check(uid));
@@ -3944,6 +4339,7 @@ mod tests {
         );
         // Delegating another UID does not admit this reader.
         let elsewhere = Ingress {
+            checkpoint_owner: None,
             check_uid: Some(other.wrapping_add(7)),
             ..reader
         };
@@ -3955,6 +4351,7 @@ mod tests {
         let delegate = Ingress {
             owner: other,
             allowed_uids: BTreeSet::from([other, uid]),
+            checkpoint_owner: None,
             check_uid: Some(uid),
         };
         assert!(delegate.may_start_check(uid));
@@ -3966,6 +4363,7 @@ mod tests {
         let revoked = Ingress {
             owner: other,
             allowed_uids: BTreeSet::from([other]),
+            checkpoint_owner: None,
             check_uid: Some(uid),
         };
         assert!(!revoked.may_start_check(uid));
@@ -3977,6 +4375,7 @@ mod tests {
         let owner = Ingress {
             owner: uid,
             allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
             check_uid: None,
         };
         assert!(owner.may_start_check(uid));
@@ -4082,6 +4481,7 @@ mod tests {
                 owner,
                 allowed_uids,
                 check_uid,
+                checkpoint_owner: None,
             };
             assert_eq!(policy.may_list_workspaces(uid), admitted);
             let response = raw_exchange(&policy, &served, WORKSPACE_LIST).await?;
@@ -4107,6 +4507,7 @@ mod tests {
         let owner = Ingress {
             owner: uid,
             allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
             check_uid: None,
         };
         let temp = tempfile::tempdir()?;
@@ -4176,6 +4577,32 @@ mod tests {
         Ok(())
     }
 
+    /// Reconciling an interrupted marker is reserved to the kernel-verified service owner.
+    #[cfg(feature = "source-git")]
+    #[tokio::test]
+    async fn legacy_migration_reconciliation_requires_service_owner() -> Result<()> {
+        let uid = rustix::process::geteuid().as_raw();
+        let other = if uid == 42 { 43 } else { 42 };
+        let request = r#"{"version":1,"method":"markdown_migration","selection":{"workspace":"alpha"},"arguments":{"action":"reconcile_interrupted"}}"#;
+        let served = Served::default();
+        let delegate = Ingress {
+            owner: other,
+            allowed_uids: BTreeSet::from([uid]),
+            check_uid: Some(uid),
+            checkpoint_owner: Some(uid),
+        };
+        let denied = raw_exchange(&delegate, &served, request).await?;
+        assert_eq!(denied.error.as_deref(), Some("unauthorized"));
+        let owner = Ingress {
+            owner: uid,
+            ..delegate
+        };
+        let allowed = raw_exchange(&owner, &served, request).await?;
+        assert!(allowed.error.is_some());
+        assert_ne!(allowed.error.as_deref(), Some("unauthorized"));
+        Ok(())
+    }
+
     /// Settings are scoped to one exact served name and require an explicit service
     /// config, even when the caller belongs to the service owner.
     #[tokio::test]
@@ -4203,6 +4630,7 @@ mod tests {
                 owner,
                 allowed_uids,
                 check_uid,
+                checkpoint_owner: None,
             };
             let response = raw_exchange(&policy, &served, named).await?;
             assert_eq!(response.error.as_deref(), Some(code));
@@ -4212,6 +4640,7 @@ mod tests {
         let policy = Ingress {
             owner: uid,
             allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
             check_uid: None,
         };
         for (selection, cursor, code) in [
@@ -4263,6 +4692,7 @@ mod tests {
         let policy = Ingress {
             owner: if uid == 42 { 43 } else { 42 },
             allowed_uids: BTreeSet::from([uid]),
+            checkpoint_owner: None,
             check_uid: Some(uid),
         };
         let temp = tempfile::tempdir()?;
