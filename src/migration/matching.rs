@@ -38,6 +38,8 @@ pub(super) fn resolve(
             let (source, section) = sections[proposal.key.as_str()];
             Input {
                 repo: &source.repo,
+                document_path: (proposal.category == "document" && section.line > 1)
+                    .then_some(source.path.as_str()),
                 source: Text::new(&section.heading, &section.body),
                 proposed: Text::new(&proposal.title, &proposal.body),
                 ambiguous_task: ambiguous_task(proposal, section),
@@ -70,10 +72,9 @@ pub(super) fn resolve(
     }));
     Ok(proposals
         .into_iter()
-        .zip(&inputs)
         .enumerate()
-        .map(|(index, (proposal, input))| {
-            let matched = classify(&proposal, input, index, &pending, &notes, &note_index);
+        .map(|(index, proposal)| {
+            let matched = classify(&proposal, &inputs, index, &pending, &notes, &note_index);
             Entry { proposal, matched }
         })
         .collect())
@@ -115,6 +116,7 @@ fn sections<'a>(
 
 struct Input<'a> {
     repo: &'a str,
+    document_path: Option<&'a str>,
     source: Text,
     proposed: Text,
     ambiguous_task: bool,
@@ -558,12 +560,13 @@ fn compatible(note: &Note, proposal: &Proposal) -> bool {
 /// Check whole-note matches and titled subsections before selecting any conflict.
 fn classify(
     proposal: &Proposal,
-    input: &Input<'_>,
+    inputs: &[Input<'_>],
     index: usize,
     pending: &Index<'_>,
     notes: &[Note],
     note_index: &Index<'_>,
 ) -> Match {
+    let input = &inputs[index];
     if proposal.review || input.ambiguous_task {
         return review(
             if proposal.review {
@@ -606,7 +609,24 @@ fn classify(
     }
 
     let pin = exact.map(|owner| notes[owner].pin);
-    if pending.overlaps(input).any(|row| row.owner != index) {
+    if pending.overlaps(input).any(|row| {
+        if row.owner == index {
+            return false;
+        }
+        let other = &inputs[row.owner];
+        // Repeated template headings in different documents do not identify
+        // the same content. Keep body matches and shared model-specific titles.
+        if let (Some(a), Some(b)) = (input.document_path, other.document_path)
+            && a != b
+            && input.source.same_title(&other.source)
+        {
+            return input.source.overlaps(row.text, false)
+                || input
+                    .proposed
+                    .overlaps(row.text, !input.source.same_title(&input.proposed));
+        }
+        true
+    }) {
         return review("another pending section contains overlapping material", pin);
     }
     if let Some(pin) = pin {
@@ -770,6 +790,7 @@ mod tests {
         };
         let long = text(40);
         let short = Input {
+            document_path: None,
             repo: "example",
             source: text(6),
             proposed: text(6),
@@ -944,6 +965,7 @@ mod tests {
             .iter()
             .zip(&proposals)
             .map(|(source, proposal)| Input {
+                document_path: None,
                 repo: &source.repo,
                 source: Text::new(&source.sections[0].heading, &source.sections[0].body),
                 proposed: Text::new(&proposal.title, &proposal.body),
@@ -1028,6 +1050,48 @@ mod tests {
         assert_eq!(
             (matched.action.as_str(), matched.note, matched.revision),
             ("review", None, None)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_document_heading_requires_content_overlap_across_files() -> Result<()> {
+        let conn = db()?;
+        let (mut first, mut a) = input(
+            1,
+            "Results",
+            "## Results\n\nThe cache saved twelve seconds.",
+        );
+        let (mut second, mut b) = input(2, "Results", "## Results\n\nFive compiler errors remain.");
+        for source in [&mut first, &mut second] {
+            source.sections[0].line = 4;
+        }
+        for proposal in [&mut a, &mut b] {
+            proposal.category = "document".into();
+            proposal.status = Some("research".into());
+        }
+        let run = |source: &Source, proposal: &Proposal| {
+            resolve(
+                &conn,
+                &[first.clone(), source.clone()],
+                vec![a.clone(), proposal.clone()],
+                true,
+            )
+        };
+        assert!(run(&second, &b)?.iter().all(|e| e.matched.action == "add"));
+        second.sections[0].line = 1;
+        assert!(
+            run(&second, &b)?
+                .iter()
+                .all(|e| e.matched.action == "review")
+        );
+        second.sections[0].line = 4;
+        second.sections[0].body.clone_from(&a.body);
+        b.body.clone_from(&a.body);
+        assert!(
+            run(&second, &b)?
+                .iter()
+                .all(|e| e.matched.action == "review")
         );
         Ok(())
     }

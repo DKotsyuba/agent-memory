@@ -13,6 +13,9 @@ use super::{Cli, PACKAGE_VERSION, VERSION, call, config::ResidentSettings};
 /// A scan by default, status, explicit application, or owner reconciliation.
 #[derive(ClapArgs)]
 pub(crate) struct Args {
+    /// Inspect local Markdown and estimate model jobs without starting a scan or changing the plan.
+    #[arg(long, conflicts_with_all = ["status", "offset", "apply", "reconcile_interrupted"])]
+    check: bool,
     /// Show progress and a page of the latest plan.
     #[arg(long, conflicts_with = "apply")]
     status: bool,
@@ -53,6 +56,30 @@ pub(super) async fn run(
     socket: &Path,
     args: &Args,
 ) -> Result<()> {
+    if args.check {
+        let ws = crate::config::discover(
+            cli.root.as_deref(),
+            cli.index_dir.as_deref(),
+            cli.workspace.as_deref(),
+        )?;
+        let report = crate::migration::inspect(&ws)?;
+        let mut out = std::io::stdout().lock();
+        if cli.json {
+            writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+        } else {
+            writeln!(
+                out,
+                "Local inventory for {}: {} files ({} skipped), {} sections, {} model jobs. Models: {}. No jobs started.",
+                ws.name,
+                report["files"],
+                report["skipped_files"],
+                report["sections"],
+                report["classification_total"],
+                report["models"]
+            )?;
+        }
+        return Ok(());
+    }
     let page = fetch(cli, args, async |request| {
         call(settings, socket, request)
             .await
@@ -325,6 +352,13 @@ mod tests {
         match &cli.command {
             Operation::Migrate(args) => Ok(args),
             _ => bail!("expected a migrate command"),
+        }
+    }
+
+    #[test]
+    fn local_check_cannot_launch_or_apply() {
+        for other in ["--apply=abc", "--status", "--reconcile-interrupted"] {
+            assert!(Cli::try_parse_from(["agent-memory", "migrate", "--check", other]).is_err());
         }
     }
 

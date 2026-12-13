@@ -25,6 +25,22 @@ use std::{
     path::PathBuf,
 };
 
+/// Inspect the current local checkout without changing the saved plan or admitting jobs.
+pub(crate) fn inspect(ws: &Workspace) -> Result<Value> {
+    let sources = inventory::scan(ws)?;
+    let (sections, batches) =
+        classify::prepare(&sources, &std::sync::atomic::AtomicBool::new(false))?;
+    let models = crate::agents::migration_chain(ws.agents.as_ref())?;
+    Ok(json!({
+        "workspace": ws.name,
+        "files": sources.len(),
+        "sections": sections.len(),
+        "skipped_files": sources.iter().filter(|s| s.sections.is_empty()).count(),
+        "classification_total": batches.len(),
+        "models": models.iter().map(|m| m.key()).collect::<Vec<_>>(),
+    }))
+}
+
 /// One pinned version of a tracked source, or a protected omission.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Source {

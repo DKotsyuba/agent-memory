@@ -88,7 +88,7 @@ pub(super) fn classify(
 }
 
 /// Preallocate review proposals and pack whole sections into bounded classifier tasks.
-fn prepare<'a>(
+pub(super) fn prepare<'a>(
     sources: &'a [Source],
     stop: &AtomicBool,
 ) -> Result<(Vec<Proposal>, Vec<Batch<'a>>)> {

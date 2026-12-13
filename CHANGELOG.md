@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.50
+
+- Inspect local Markdown inventory and estimate classification jobs with `migrate --check` without submitting content or replacing an existing plan.
+- Distinguish repeated subsection headings in separate documents while retaining review for overlapping text and conflicting knowledge.
+
 ## 0.8.49
 
 - Keep conversation archive access fenced until SQLite finishes checkpointing a committed deletion.

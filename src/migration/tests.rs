@@ -177,6 +177,10 @@ fn reviewed_snapshot_round_trip() -> Result<()> {
     let ws = config::discover(Some(&root), None, Some("md-lab"))?;
     let sources = inventory::scan(&ws)?;
     assert_eq!(sources.len(), 2);
+    let report = inspect(&ws)?;
+    assert_eq!(report["files"], 2);
+    assert_eq!(report["classification_total"], 1);
+    assert!(!location(&ws)?.exists());
     let labels: Vec<_> = sources.iter().flat_map(|src| src.sections.iter().map(move |_| src)).enumerate().map(|(index, src)| json!({
         "id":index + 1,"category":"document","status":"spec","title":src.path,"reason":"Structured description","review":false
     })).collect();
