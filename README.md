@@ -19,27 +19,26 @@ future sessions.
 ### Install on Linux x86_64
 
 Install the [v0.8.50 release](https://github.com/DKotsyuba/agent-memory/releases/tag/v0.8.50)
-into your own `~/.local/bin` using `curl`, `tar`, `sha256sum`, and the usual Linux command-line tools.
+CLI into `~/.local/bin/agent-memory` without `sudo` or shell-profile edits:
 
 ```sh
-(
-  set -eu
-  work=$(mktemp -d)
-  trap 'rm -rf -- "$work"' EXIT
-  cd "$work"
-  archive=agent-memory-0.8.50-linux-x86_64.tar.gz
-  member=agent-memory-0.8.50-linux-x86_64/release/agent-memory-x86_64-unknown-linux-gnu
-  curl -fsSL "https://github.com/DKotsyuba/agent-memory/releases/download/v0.8.50/$archive" -o "$archive"
-  printf '%s  %s\n' 8393538d98b28d157fd6b6fdb6788d813e8c43967c550bf05228685de9981b48 "$archive" | sha256sum -c -
-  tar -xzf "$archive" -- "$member"
-  install -D -m 0755 "$member" "$HOME/.local/bin/agent-memory"
-)
+curl -fsSL https://raw.githubusercontent.com/DKotsyuba/agent-memory/main/install.sh | bash
+```
+
+The installer verifies the release archive's pinned SHA-256 before extraction,
+refuses to overwrite an existing different binary or symlink, and installs only
+the CLI.
+
+Then check the installed binary:
+
+```sh
 export PATH="$HOME/.local/bin:$PATH"
 agent-memory --version
 ```
 
 Expect `agent-memory 0.8.50`. See [installation details](docs/resident.md#platforms-and-installation)
-for PATH setup across sessions, source builds, and macOS limits.
+for manual download and SHA-256 verification, PATH setup across sessions,
+source builds, and macOS limits.
 
 ### Index and search a project
 
