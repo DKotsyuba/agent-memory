@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.53
+
+- Share the packed search vectors across readers of the same workspace index to reduce memory use. A refresh keeps older searches on their original snapshot.
+
 ## 0.8.52
 
 - Use `agent-memory mode migration` to suspend hourly and daily note write limits in one registered workspace. Check the mode with `agent-memory mode status` and restore the saved limits with `agent-memory mode default`. The mode persists across restarts. Bulk writes do not consume the restored allowance.
