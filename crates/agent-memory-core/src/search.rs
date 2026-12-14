@@ -269,23 +269,20 @@ impl VectorKey {
     }
 }
 
-/// One decoded vector matrix shared by the search sessions of an index.
-///
-/// Concurrent readers of one index otherwise each hold a private copy of the same matrix.
-/// The slot keeps only a weak reference, so a matrix lives as long as a session uses it.
+/// Share one matrix per live index snapshot. A late reader of an older snapshot
+/// cannot evict a newer one. Only the search sessions keep their matrices alive.
 #[derive(Default)]
-pub struct SharedVectors(Mutex<Option<(VectorKey, Weak<Vectors>)>>);
+pub struct SharedVectors(Mutex<Vec<(VectorKey, Weak<Vectors>)>>);
 
 impl SharedVectors {
-    /// Reuse the live matrix of the snapshot's identity or load and publish it. Loading
-    /// holds the slot, so sessions that open together after a change wait for one copy.
+    /// Serialize loads so readers opening the same generation decode it only once.
     fn get_or_load(&self, conn: &Connection, fingerprint: &Fingerprint) -> Result<Arc<Vectors>> {
         let Some(key) = VectorKey::read(conn, fingerprint)? else {
             return Vectors::load(conn, fingerprint).map(Arc::new);
         };
-        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((held, vectors)) = slot.as_ref()
-            && *held == key
+        let mut live = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        live.retain(|(_, vectors)| vectors.strong_count() > 0);
+        if let Some((_, vectors)) = live.iter().find(|(held, _)| *held == key)
             && let Some(vectors) = vectors.upgrade()
         {
             return Ok(vectors);
@@ -293,7 +290,7 @@ impl SharedVectors {
         let vectors = Arc::new(Vectors::load(conn, fingerprint)?);
         // Outside a read transaction a commit can land during the scan; keep that copy private.
         if VectorKey::read(conn, fingerprint)?.is_some_and(|after| after == key) {
-            *slot = Some((key, Arc::downgrade(&vectors)));
+            live.push((key, Arc::downgrade(&vectors)));
         }
         Ok(vectors)
     }
@@ -2683,15 +2680,16 @@ mod tests {
         assert!(!Arc::ptr_eq(&a.vectors, &b.vectors));
         assert_eq!(b.query("semantic", 1)?[0].hit.reference, "a#1");
         assert_eq!(a.query("semantic", 1)?[0].hit.reference, "b#1");
-        drop((a, pinned));
+        // An older reader arriving late must not displace the newer generation.
+        drop(a);
+        let late = open(&first)?;
+        assert!(!Arc::ptr_eq(&late.vectors, &b.vectors));
+        drop((late, pinned));
         let c = open(&first)?;
         assert!(Arc::ptr_eq(&b.vectors, &c.vectors));
         drop((b, c));
         let slot = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
-        assert!(
-            slot.as_ref()
-                .is_some_and(|(_, vectors)| vectors.upgrade().is_none())
-        );
+        assert!(slot.iter().all(|(_, vectors)| vectors.upgrade().is_none()));
         Ok(())
     }
 }
