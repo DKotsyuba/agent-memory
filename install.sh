@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-URL="https://github.com/DKotsyuba/agent-memory/releases/download/v0.8.51/agent-memory-0.8.51-linux-x86_64.tar.gz"
-SHA256="053e3f3bd09ab4768826ddd6081f60222fb9f80abeb0b922f16795f115e1e5e5"
-MEMBER="agent-memory-0.8.51-linux-x86_64/release/agent-memory-x86_64-unknown-linux-gnu"
+URL="https://github.com/DKotsyuba/agent-memory/releases/download/v0.8.52/agent-memory-0.8.52-linux-x86_64.tar.gz"
+SHA256="fbf3aca316bc3ef42244c28355b434919184d3033936109a522dd19e05537171"
+MEMBER="agent-memory-0.8.52-linux-x86_64/release/agent-memory-x86_64-unknown-linux-gnu"
 stage=""
 
 die() { printf 'agent-memory install: %s\n' "$*" >&2; exit 1; }
@@ -37,12 +37,12 @@ main() {
 
   if ! ln -T -- "${stage}/agent-memory" "$target" 2>/dev/null; then
     if [[ ! -L "$target" && -f "$target" && -x "$target" ]] && cmp -s -- "${stage}/agent-memory" "$target"; then
-      printf 'agent-memory 0.8.51 already installed at %s\n' "$target"
+      printf 'agent-memory 0.8.52 already installed at %s\n' "$target"
       return 0
     fi
     die "refusing to overwrite existing ${target}"
   fi
-  printf 'Installed agent-memory 0.8.51 to %s\n' "$target"
+  printf 'Installed agent-memory 0.8.52 to %s\n' "$target"
 }
 
 main "$@"
