@@ -1,6 +1,9 @@
 //! Hybrid FTS5 and in-memory cosine search with a bounded query embedding cache.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    sync::{Arc, Mutex, PoisonError, Weak},
+};
 
 use anyhow::{Result, ensure};
 use rayon::prelude::*;
@@ -143,6 +146,21 @@ impl Vectors {
             ..Self::default()
         };
         let schema: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        // Final-size buffers skip the doubling copies that leave freed heap behind each load.
+        let count: i64 = conn.query_row(
+            "SELECT count(*) FROM embeddings WHERE model_id=?",
+            [&model_id],
+            |row| row.get(0),
+        )?;
+        let count = usize::try_from(count)?;
+        let cells = count.saturating_mul(index.dimensions);
+        let _ = index.ids.try_reserve_exact(count);
+        if schema < 6 {
+            let _ = index.exact.try_reserve_exact(cells);
+        } else {
+            let _ = index.scales.try_reserve_exact(count);
+            let _ = index.matrix.try_reserve_exact(cells);
+        }
         while let Some(row) = rows.next()? {
             let id = row.get(0)?;
             let blob = row.get_ref(1)?.as_blob()?;
@@ -224,6 +242,60 @@ impl Vectors {
     }
 }
 
+/// Identity of the vector rows a snapshot holds for one model.
+///
+/// Every writer of `embeddings` marks a new `generation` in the same transaction and a
+/// migration changes the schema version, so snapshots with equal keys hold equal rows.
+#[derive(PartialEq, Eq)]
+struct VectorKey {
+    generation: String,
+    schema: i64,
+    model_id: String,
+    dimensions: usize,
+}
+
+impl VectorKey {
+    /// Read the key from the snapshot of `conn`; `None` before any published generation.
+    fn read(conn: &Connection, fingerprint: &Fingerprint) -> Result<Option<Self>> {
+        let Some(generation) = store::meta(conn, "generation")? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            generation,
+            schema: conn.pragma_query_value(None, "user_version", |row| row.get(0))?,
+            model_id: fingerprint.model_id()?,
+            dimensions: fingerprint.provider.dimensions,
+        }))
+    }
+}
+
+/// Share one matrix per live index snapshot. A late reader of an older snapshot
+/// cannot evict a newer one. Only the search sessions keep their matrices alive.
+#[derive(Default)]
+pub struct SharedVectors(Mutex<Vec<(VectorKey, Weak<Vectors>)>>);
+
+impl SharedVectors {
+    /// Serialize loads so readers opening the same generation decode it only once.
+    fn get_or_load(&self, conn: &Connection, fingerprint: &Fingerprint) -> Result<Arc<Vectors>> {
+        let Some(key) = VectorKey::read(conn, fingerprint)? else {
+            return Vectors::load(conn, fingerprint).map(Arc::new);
+        };
+        let mut live = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        live.retain(|(_, vectors)| vectors.strong_count() > 0);
+        if let Some((_, vectors)) = live.iter().find(|(held, _)| *held == key)
+            && let Some(vectors) = vectors.upgrade()
+        {
+            return Ok(vectors);
+        }
+        let vectors = Arc::new(Vectors::load(conn, fingerprint)?);
+        // Outside a read transaction a commit can land during the scan; keep that copy private.
+        if VectorKey::read(conn, fingerprint)?.is_some_and(|after| after == key) {
+            live.push((key, Arc::downgrade(&vectors)));
+        }
+        Ok(vectors)
+    }
+}
+
 type SeedDetails = (
     String,
     Option<String>,
@@ -236,7 +308,7 @@ type SeedDetails = (
 pub struct Search<'a> {
     conn: &'a Connection,
     embedder: Option<&'a dyn Embedder>,
-    vectors: Vectors,
+    vectors: Arc<Vectors>,
     cache: VecDeque<(String, QueryVector)>,
     persistent: Option<&'a QueryCache>,
     degraded: bool,
@@ -266,19 +338,31 @@ impl<'a> Search<'a> {
         redactor: &'a Redactor,
         persistent: Option<&'a QueryCache>,
     ) -> Result<Self> {
+        Self::with_shared(conn, embedder, redactor, persistent, None)
+    }
+
+    /// Also reuse the decoded vector matrix that another session of the same index
+    /// snapshot identity holds. Each session still verifies the provider itself.
+    pub fn with_shared(
+        conn: &'a Connection,
+        embedder: Option<&'a dyn Embedder>,
+        redactor: &'a Redactor,
+        persistent: Option<&'a QueryCache>,
+        shared: Option<&SharedVectors>,
+    ) -> Result<Self> {
         let mut verification_failed = false;
         let vectors = match embedder
-            .map(|client| verified_vectors(conn, client))
+            .map(|client| verified_vectors(conn, client, shared))
             .transpose()
         {
             Ok(Some(vectors)) => vectors,
-            Ok(None) => Vectors::default(),
+            Ok(None) => Arc::default(),
             Err(error) => {
                 eprintln!(
                     "vector search disabled for this workspace: {error:#}; run agent-memory build with the intended provider to rebuild"
                 );
                 verification_failed = true;
-                Vectors::default()
+                Arc::default()
             }
         };
         Ok(Self {
@@ -1010,8 +1094,13 @@ fn encode(client: &dyn Embedder, text: &str, dimensions: usize) -> Result<Vec<f3
     Ok(vector)
 }
 
-/// Validate the stored identity before sending a fixed probe, then verify drift and load its tagged rows.
-fn verified_vectors(conn: &Connection, client: &dyn Embedder) -> Result<Vectors> {
+/// Validate the stored identity before sending a fixed probe, then verify drift and load its
+/// tagged rows, reusing a matrix in `shared` when one matches this snapshot.
+fn verified_vectors(
+    conn: &Connection,
+    client: &dyn Embedder,
+    shared: Option<&SharedVectors>,
+) -> Result<Arc<Vectors>> {
     let identity = store::meta(conn, "embedding_provider")?
         .ok_or_else(|| anyhow::anyhow!("index has no embedding provider metadata"))?;
     let identity: crate::embedding::Provider = serde_json::from_str(&identity)?;
@@ -1020,7 +1109,7 @@ fn verified_vectors(conn: &Connection, client: &dyn Embedder) -> Result<Vectors>
         "provider, model, or dimensions differ from the index"
     );
     let Some(stored) = store::meta(conn, "embedding_fingerprint")? else {
-        return Ok(Vectors::default());
+        return Ok(Arc::default());
     };
     let stored: Fingerprint = serde_json::from_str(&stored)?;
     ensure!(
@@ -1030,7 +1119,10 @@ fn verified_vectors(conn: &Connection, client: &dyn Embedder) -> Result<Vectors>
     // Disk scan and model verification are independent. Never return the matrix if the probe fails.
     std::thread::scope(|scope| {
         let probe = scope.spawn(|| Fingerprint::sample(client));
-        let vectors = Vectors::load(conn, &stored);
+        let vectors = match shared {
+            Some(shared) => shared.get_or_load(conn, &stored),
+            None => Vectors::load(conn, &stored).map(Arc::new),
+        };
         let (observed, _) = probe
             .join()
             .map_err(|_| anyhow::anyhow!("embedding probe panicked"))??;
@@ -2106,7 +2198,7 @@ mod tests {
         let redactor = Redactor::with_key(None)?;
         let mut search = Search::new(&conn, None, &redactor)?;
         search.embedder = Some(&client);
-        search.vectors = Vectors {
+        search.vectors = Arc::new(Vectors {
             ids,
             exact: std::iter::repeat_n([1.0, 0.0], 64)
                 .chain([[0.0, 1.0]; 2])
@@ -2114,7 +2206,7 @@ mod tests {
                 .collect(),
             dimensions: 2,
             ..Vectors::default()
-        };
+        });
         let query = "ZEPHYR_QUOTA";
         search
             .cache
@@ -2511,6 +2603,93 @@ mod tests {
         assert!(fallback.query("semantic", 1)?.is_empty());
         assert_eq!(fallback.query("different", 1)?[0].hit.reference, "b#1");
         assert_eq!(drifted.calls.load(Ordering::Relaxed), 6);
+        Ok(())
+    }
+
+    /// Publish two reports whose vector nearest the probe belongs to `near`.
+    fn publish(
+        conn: &mut Connection,
+        probe: &Fingerprint,
+        near: &str,
+        generation: bool,
+    ) -> Result<()> {
+        let tx = store::rebuild(conn)?;
+        store::set_meta(
+            &tx,
+            "embedding_provider",
+            &serde_json::to_string(&probe.provider)?,
+        )?;
+        store::set_meta(&tx, "embedding_fingerprint", &serde_json::to_string(probe)?)?;
+        let mut rows = chunks(Origin::Report { id: "a" }, None, "A", "other");
+        rows.extend(chunks(Origin::Report { id: "b" }, None, "B", "different"));
+        let (far, close) = (vec![0.0, 10.0], vec![0.5, 0.0]);
+        let vectors = if near == "a" {
+            [close, far]
+        } else {
+            [far, close]
+        };
+        store::insert(&tx, &rows, Some((&probe.model_id()?, &vectors)))?;
+        if generation {
+            store::mark_generation(&tx)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Readers of one snapshot identity share one matrix; a new generation loads its own
+    /// rows while a pinned session keeps its results, and the slot frees unused matrices.
+    #[test]
+    fn sessions_share_vectors_per_generation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("shared.sqlite");
+        let mut writer = store::writable(&path)?;
+        let client = Fixed {
+            calls: AtomicUsize::new(0),
+            provider: crate::embedding::Provider {
+                base_url: "https://test.invalid/v1".into(),
+                host: "test.invalid".into(),
+                model: "test".into(),
+                dimensions: 2,
+            },
+            drift: false,
+        };
+        let probe = Fingerprint {
+            provider: client.provider.clone(),
+            vector: vec![3.0, 0.0],
+        };
+        let redactor = Redactor::with_key(None)?;
+        let shared = SharedVectors::default();
+        let (first, second) = (store::readable(&path)?, store::readable(&path)?);
+        let open = |conn| Search::with_shared(conn, Some(&client), &redactor, None, Some(&shared));
+        // Without a published generation the identity is unknown: each session loads its own.
+        publish(&mut writer, &probe, "b", false)?;
+        {
+            let (a, b) = (open(&first)?, open(&second)?);
+            assert!(!Arc::ptr_eq(&a.vectors, &b.vectors));
+        }
+        publish(&mut writer, &probe, "b", true)?;
+        let pinned = first.unchecked_transaction()?;
+        let mut a = open(&first)?;
+        let mut b = open(&second)?;
+        assert!(Arc::ptr_eq(&a.vectors, &b.vectors));
+        assert_eq!(a.query("semantic", 1)?[0].hit.reference, "b#1");
+        assert_eq!(b.query("semantic", 1)?[0].hit.reference, "b#1");
+        drop(b);
+        publish(&mut writer, &probe, "a", true)?;
+        let mut b = open(&second)?;
+        assert!(!Arc::ptr_eq(&a.vectors, &b.vectors));
+        assert_eq!(b.query("semantic", 1)?[0].hit.reference, "a#1");
+        assert_eq!(a.query("semantic", 1)?[0].hit.reference, "b#1");
+        // An older reader arriving late must not displace the newer generation.
+        drop(a);
+        let late = open(&first)?;
+        assert!(!Arc::ptr_eq(&late.vectors, &b.vectors));
+        drop((late, pinned));
+        let c = open(&first)?;
+        assert!(Arc::ptr_eq(&b.vectors, &c.vectors));
+        drop((b, c));
+        let slot = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(slot.iter().all(|(_, vectors)| vectors.upgrade().is_none()));
         Ok(())
     }
 }
