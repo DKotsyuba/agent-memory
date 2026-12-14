@@ -18,7 +18,7 @@ future sessions.
 
 ### Install on Linux x86_64
 
-Install the [v0.8.52 release](https://github.com/DKotsyuba/agent-memory/releases/tag/v0.8.52)
+Install the [v0.8.53 release](https://github.com/DKotsyuba/agent-memory/releases/tag/v0.8.53)
 CLI into `~/.local/bin/agent-memory` without `sudo` or shell-profile edits:
 
 ```sh
@@ -36,7 +36,7 @@ export PATH="$HOME/.local/bin:$PATH"
 agent-memory --version
 ```
 
-Expect `agent-memory 0.8.52`. See [installation details](docs/resident.md#platforms-and-installation)
+Expect `agent-memory 0.8.53`. See [installation details](docs/resident.md#platforms-and-installation)
 for manual download and SHA-256 verification, PATH setup across sessions,
 source builds, and macOS limits.
 
