@@ -262,18 +262,6 @@ impl AgentsConfig {
     }
 }
 
-/// Only an explicit administrator migration request gets this default.
-/// Preserve a declared job (including disabled) and all workspace model restrictions.
-pub(crate) fn migration_chain(agents: Option<&AgentsConfig>) -> Result<Vec<ModelChoice>> {
-    let mut policy = agents.cloned().unwrap_or_default();
-    let job = "markdown_migration";
-    policy.jobs.entry(job.into()).or_insert(JobConfig {
-        enabled: true,
-        models: None,
-    });
-    policy.chain_for(job)
-}
-
 /// Whether a workspace runs the job: it needs an `[agents]` section and the job's opt-in.
 pub(crate) fn enabled(agents: Option<&AgentsConfig>, job: &str) -> bool {
     agents.is_some_and(|agents| agents.enabled(job))
@@ -1201,6 +1189,22 @@ pub(crate) mod tests {
         let record = start_job(&log, &run, None, &launch("vacuum", "d"), 1)?;
         assert_eq!(record.state, JobState::Refused);
         assert!(run.starts.borrow().is_empty());
+        Ok(())
+    }
+
+    /// A config written for the retired Markdown migration still loads. Its job
+    /// section is inert: no scheduled job reads it and nothing starts on its behalf.
+    #[test]
+    fn retired_markdown_migration_job_config_still_loads() -> Result<()> {
+        let retired = config(
+            "models = [\"glm/glm-5.4\"]\n[jobs.markdown_migration]\nenabled = true\nmodels = [\"glm/glm-5.4:low\"]",
+        );
+        retired.validate()?;
+        for job in ["vacuum", "semantic_check"] {
+            assert!(!enabled(Some(&retired), job));
+        }
+        let disabled = config("[jobs.markdown_migration]\nenabled = false");
+        disabled.validate()?;
         Ok(())
     }
 

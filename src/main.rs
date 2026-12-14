@@ -12,9 +12,9 @@ mod eval;
 mod follow;
 mod history_cache;
 mod human;
+mod legacy_coverage;
 mod limit_settings;
 mod limit_usage;
-pub(crate) mod migration;
 mod notes;
 mod nudge;
 mod presentation;
@@ -62,8 +62,8 @@ struct Cli {
     /// Service-level TOML defaults. Overrides AGENT_MEMORY_CONFIG.
     #[arg(long, global = true)]
     service_config: Option<PathBuf>,
-    /// Print machine-readable JSON instead of text, for `build`, `status`, `graph-stats`,
-    /// `eval` and `migrate`. The JSON is the stable interface for scripts and the text may change.
+    /// Print machine-readable JSON instead of text, for `build`, `status`, `graph-stats`
+    /// and `eval`. The JSON is the stable interface for scripts and the text may change.
     #[arg(long, global = true)]
     json: bool,
     #[command(subcommand)]
@@ -249,31 +249,6 @@ enum NotesProfile {
 /// Local workspace actions.
 #[derive(Subcommand)]
 enum Operation {
-    /// Scan tracked Markdown and apply an explicitly reviewed notes migration.
-    ///
-    /// Run from a workspace registered by `agent-memory init`, or select it with `--workspace`.
-    /// With no action flags, start a background scan. Eligible Markdown is sent to the configured
-    /// models and consumes quota. The scan requires Agent Run access and enabled notes.
-    ///
-    /// Use `--status` to read the plan and `--status --offset N` to continue at the reported
-    /// offset. After reviewing all pages, use `--apply TOKEN` to submit that exact plan. Applying
-    /// writes eligible notes and preserves Markdown files. If the evidence changes, scan again.
-    /// With `--json`, `next` is the next offset and `plan` is the token.
-    #[cfg(feature = "source-git")]
-    Migrate(resident::migrate::Args),
-    /// Preview or commit removal of verified, fully covered Markdown in one repository.
-    #[cfg(feature = "source-git")]
-    MarkdownCleanup {
-        /// Name of the repository within the selected workspace.
-        #[arg(long)]
-        repo: String,
-        /// Exact approved and committed preview token.
-        #[arg(long)]
-        plan: String,
-        /// Create the dedicated local cleanup commit. Without this, only preview.
-        #[arg(long)]
-        apply: bool,
-    },
     /// Run a scoped conversation archive, hook or read-only client.
     Conversations {
         #[command(subcommand)]
@@ -618,8 +593,6 @@ fn main() -> ExitCode {
             mcp_fixture: Some(path),
             structured,
         } => consolidation::serve(path, *structured),
-        #[cfg(feature = "source-git")]
-        Operation::Migrate(_) => resident::run(cli),
         Operation::Serve { .. }
         | Operation::Mcp { .. }
         | Operation::Refresh { .. }
@@ -938,15 +911,6 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 cli.json,
             )?;
         }
-        #[cfg(feature = "source-git")]
-        Operation::MarkdownCleanup { repo, plan, apply } => {
-            let limits = config::notes_limits(&workspace, cli.service_config.as_deref())?;
-            writeln!(
-                out,
-                "{}",
-                migration::cleanup_plan(&workspace, &repo, &plan, apply, &redactor, &limits)?
-            )?;
-        }
         Operation::ImportPrototype { database } => {
             let count = registry::import_prototype(&workspace, &database, &redactor)?;
             writeln!(out, "Imported {count} prototype reports")?;
@@ -1015,8 +979,6 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 },
             )?;
         }
-        #[cfg(feature = "source-git")]
-        Operation::Migrate(_) => unreachable!(),
         Operation::Conversations { .. }
         | Operation::ConsolidationReplay { .. }
         | Operation::Init { .. }

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Retire the automatic Markdown migration: `agent-memory migrate`, `agent-memory markdown-cleanup`, the resident `markdown_migration` method, classifier jobs and the nightly Markdown/note overlap hint. Record Markdown knowledge with ordinary note writes, and use `agent-memory mode migration|default|status` to suspend the note write rate for one workspace explicitly. Existing notes, receipts and recorded search coverage are kept, and a leftover `[agents.jobs.markdown_migration]` config section still loads without effect.
+
 ## 0.8.51
 
 - Use project memory for discovery and history. Skip redundant lookups when the current context already answers a question.

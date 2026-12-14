@@ -342,9 +342,9 @@ models = ["claude/claude-sonnet-5-5:high", "glm/glm-5.4:low"]  # optional per-jo
 enabled = false
 ```
 
-- Scheduled jobs and semantic checks still require explicit opt-in. Markdown migration is
-  available to authorized administrators by default, only on an explicit scan request.
-  Set `enabled = false` under `[agents.jobs.markdown_migration]` to disable it.
+- Scheduled jobs and semantic checks still require explicit opt-in. A leftover
+  `[agents.jobs.markdown_migration]` section from an older release still loads and has
+  no effect (see [moving Markdown into notes](migration.md#move-markdown-knowledge-into-notes)).
 - **Chain**, `provider/model[:effort]`: the job's `models`, else `[agents].models`, else
   the job's built-in chain (`vacuum`: `claude/claude-sonnet-5-5:high`, then
   `glm/glm-5.4:low`, because the vacuum rewrites notes), else the built-in default

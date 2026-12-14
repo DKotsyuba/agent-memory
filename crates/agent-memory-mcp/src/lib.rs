@@ -820,24 +820,10 @@ pub struct UnregisterArgs {
     pub include_notes: bool,
 }
 
-/// Explicit owner operation for a single workspace. Never advertised as an MCP tool.
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct MarkdownMigrationArgs {
-    /// One of status, scan, apply, reconcile_interrupted.
-    pub action: String,
-    /// Exact approved preview token, required only for apply.
-    pub plan: Option<String>,
-    /// Read-only preview pagination.
-    pub offset: Option<usize>,
-}
-
 /// The closed resident method set. MCP only exposes the read variants.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "method", content = "arguments", rename_all = "snake_case")]
 pub enum Method {
-    /// Read or explicitly advance a Markdown migration.
-    MarkdownMigration(MarkdownMigrationArgs),
     /// Hybrid retrieval with optional expansion.
     Search(SearchArgs),
     /// Committed or archived evidence.
@@ -3430,5 +3416,22 @@ mod tests {
             assert_eq!(ResidentError::from_code(code).code(), code);
         }
         Ok(())
+    }
+
+    /// The retired Markdown migration method is no longer part of the closed method set.
+    #[test]
+    fn retired_markdown_migration_method_is_rejected() {
+        for action in ["status", "scan", "apply", "reconcile_interrupted"] {
+            let request = serde_json::json!({
+                "version": VERSION,
+                "method": "markdown_migration",
+                "selection": {"workspace": "alpha"},
+                "arguments": {"action": action},
+            });
+            assert!(
+                serde_json::from_value::<Request>(request).is_err(),
+                "{action}"
+            );
+        }
     }
 }

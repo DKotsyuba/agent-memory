@@ -143,8 +143,6 @@ pub(crate) trait Batches {
     /// Apply the archive-reserved drafts as unverified notes through the resident writer
     /// and acknowledge them; `None` keeps the cycle preview-only.
     fn promote(&self, workspace: &str, completion: &Completion) -> Result<Option<Promoted>>;
-    /// Check indexed Markdown against notes after successful consolidation.
-    fn markdown_warnings(&self) -> Result<Option<String>>;
 }
 
 /// One workspace's configuration as the scheduler reads it on a tick.
@@ -449,16 +447,10 @@ fn finish_consolidation(
         let promoted = batches
             .promote(workspace, &completion)
             .map_err(|_| "cannot apply unverified promotions; archived review remains available")?;
-        let mut summary = consolidation_summary(&note_summary, promoted.as_ref());
-        match batches.markdown_warnings() {
-            Ok(Some(warnings)) => {
-                summary.push_str("; ");
-                summary.push_str(&warnings);
-            }
-            Ok(None) => {}
-            Err(_) => summary.push_str("; Markdown/note duplicate check unavailable"),
-        }
-        Ok((JobState::Finished, summary))
+        Ok((
+            JobState::Finished,
+            consolidation_summary(&note_summary, promoted.as_ref()),
+        ))
     })();
     match result {
         Ok((state, summary)) => {
@@ -673,7 +665,6 @@ fn status(
 /// The notes store of a served workspace, through its single writer.
 struct Store<'a> {
     target: &'a Target,
-    workspace: &'a crate::config::Workspace,
     writer: &'a crate::notes::Writer,
 }
 
@@ -807,22 +798,6 @@ impl Batches for Store<'_> {
     fn promote(&self, workspace: &str, completion: &Completion) -> Result<Option<Promoted>> {
         daily::promote(workspace, completion, self)
     }
-
-    fn markdown_warnings(&self) -> Result<Option<String>> {
-        let (_, redactor) = self.target.context(false)?;
-        let repos: Vec<_> = self
-            .workspace
-            .repos
-            .iter()
-            .map(|repo| repo.name.as_str())
-            .collect();
-        crate::migration::nightly::report(
-            &self.workspace.db,
-            &self.workspace.name,
-            &repos,
-            &redactor,
-        )
-    }
 }
 
 /// Local archive maintenance is authorized by its own server-side capability.
@@ -902,11 +877,7 @@ fn tick_target(target: &Target, writer: &crate::notes::Writer) -> Result<Status>
         },
         &log,
         &run,
-        &Store {
-            target,
-            workspace: &workspace,
-            writer,
-        },
+        &Store { target, writer },
         (now, agents::now_ms()),
         &|local| {
             use chrono::TimeZone as _;
@@ -970,8 +941,6 @@ mod tests {
         transcripts: bool,
         empty_archive: bool,
         preview_only: bool,
-        markdown_checks: RefCell<usize>,
-        markdown_report: Option<String>,
         calls: RefCell<Vec<&'static str>>,
         reviews: RefCell<Vec<(String, String, String, String)>>,
         saved: RefCell<BTreeSet<String>>,
@@ -1105,11 +1074,6 @@ mod tests {
             }
             Ok(Some(promoted))
         }
-
-        fn markdown_warnings(&self) -> Result<Option<String>> {
-            *self.markdown_checks.borrow_mut() += 1;
-            Ok(self.markdown_report.clone())
-        }
     }
 
     struct Fixture {
@@ -1210,7 +1174,6 @@ mod tests {
         fx.tick(&run, &batches, "2026-12-11 03:10")?;
         let pending = fx.log.load(JOB)?.context("missing retry record")?;
         assert_eq!(pending.state, JobState::Started);
-        assert_eq!(*batches.markdown_checks.borrow(), 0);
         assert_eq!(
             pending.consolidation_retry_since,
             Some(utc_ms("2026-12-11 03:10")?)
@@ -1240,7 +1203,6 @@ mod tests {
             BTreeSet::from(["first".into(), "second".into()])
         );
         assert_eq!(run.starts.borrow().len(), 1);
-        assert_eq!(*batches.markdown_checks.borrow(), 1);
         Ok(())
     }
 
@@ -1458,7 +1420,6 @@ mod tests {
         let batches = FakeBatches {
             transcripts: true,
             preview_only: true,
-            markdown_report: Some("review Markdown/note duplicates: docs.md ↔ note-1@2".into()),
             ..FakeBatches::default()
         };
         fx.tick(&run, &batches, "2026-12-11 03:00")?;
@@ -1474,9 +1435,6 @@ mod tests {
                 .unwrap_or_default()
                 .contains("consolidation review archived, assisted promotion off")
         );
-        let lines = fx.tick(&run, &batches, "2026-12-11 03:11")?;
-        assert!(lines.iter().any(|line| line.contains("docs.md ↔ note-1@2")));
-        assert_eq!(*batches.markdown_checks.borrow(), 1);
         assert!(batches.saved.borrow().is_empty());
         Ok(())
     }
