@@ -4,7 +4,8 @@
 //! Membership rows pin immutable archive IDs in request order and also record
 //! coverage. A scope can have one unfinished cycle, which is replayed even after
 //! the day changes. Unselected IDs remain eligible regardless of source time.
-//! Completed previews are pending review only. The ledger does not update notes.
+//! Completed previews are pending review only and keep their exact proposals
+//! for the private audit. The ledger does not update notes.
 //! The caller owns authorization, archive snapshot freshness, and deletion
 //! serialization. Purge the scope's ledger when removing its archive evidence.
 
@@ -16,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Event, Scope, briefing, proposals};
+use super::{Event, Scope, briefing, promotion, proposals};
 
 fn init(db: &Connection) -> Result<()> {
     db.pragma_update(None, "secure_delete", "ON")?;
@@ -31,6 +32,7 @@ fn init(db: &Connection) -> Result<()> {
              preview TEXT,
              citations TEXT,
              proposal_digest BLOB,
+             audit TEXT,
              UNIQUE (workspace, principal, id),
              UNIQUE (workspace, principal, day)
          );
@@ -304,19 +306,26 @@ pub(crate) fn prepare(
 
 /// Add the receipt fingerprint to an existing ledger under the completion write lock.
 ///
-/// Legacy previews cannot establish the exact proposals and retain a NULL fingerprint.
+/// Legacy previews cannot establish their proposals: they keep a NULL
+/// fingerprint and audit record.
 fn migrate_completion(tx: &Transaction<'_>) -> Result<()> {
-    let has_digest: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('consolidation_cycles')
-         WHERE name = 'proposal_digest')",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has_digest {
-        tx.execute(
-            "ALTER TABLE consolidation_cycles ADD COLUMN proposal_digest BLOB",
-            [],
+    for column in ["proposal_digest BLOB", "audit TEXT"] {
+        let name = column
+            .split_once(' ')
+            .context("missing column definition")?
+            .0;
+        let has: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('consolidation_cycles')
+             WHERE name = ?1)",
+            [name],
+            |row| row.get(0),
         )?;
+        if !has {
+            tx.execute(
+                &format!("ALTER TABLE consolidation_cycles ADD COLUMN {column}"),
+                [],
+            )?;
+        }
     }
     Ok(())
 }
@@ -379,8 +388,10 @@ pub(crate) fn complete(
         Some(serde_json::to_string(&citations)?)
     };
     let digest = proposal_digest(proposals)?;
+    let audit = serde_json::to_string(&promotion::audit(id, proposals)?)?;
     tx.execute(
-        "UPDATE consolidation_cycles SET preview = ?4, citations = ?5, proposal_digest = ?6
+        "UPDATE consolidation_cycles SET preview = ?4, citations = ?5, proposal_digest = ?6,
+             audit = ?7
          WHERE workspace = ?1 AND principal = ?2 AND id = ?3",
         params![
             scope.workspace,
@@ -388,11 +399,40 @@ pub(crate) fn complete(
             id,
             preview,
             citations,
-            digest.as_slice()
+            digest.as_slice(),
+            audit
         ],
     )?;
     tx.commit()?;
     Ok(preview)
+}
+
+/// Read the compact audit labels stored with a completion.
+///
+/// A legacy preview has no record and yields `None`; nothing is inferred from
+/// its preview text. Inspection writes nothing, not even a schema migration.
+pub(super) fn stored_audit(db: &Connection, scope: &Scope, id: &str) -> Result<Option<Value>> {
+    let has: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('consolidation_cycles')
+         WHERE name = 'audit')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has {
+        return Ok(None);
+    }
+    let stored: Option<Option<String>> = db
+        .query_row(
+            "SELECT audit FROM consolidation_cycles
+             WHERE workspace = ?1 AND principal = ?2 AND id = ?3",
+            params![scope.workspace, scope.principal, id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    stored
+        .flatten()
+        .map(|text| serde_json::from_str(&text).context("invalid stored consolidation audit"))
+        .transpose()
 }
 
 /// Fingerprint the submitted JSON, including array order and duplicate proposals.

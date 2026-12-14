@@ -17,14 +17,15 @@
 //! Supersession requires a strictly later source timestamp.
 //! `completion`, `fact`, `todo`, `gotcha`, and `howto` are review candidates.
 //! All output is preview text. Completion claims always require manual review.
+//! [`targets`] lists a validated batch's groups for labels kept off that text.
 
 use std::{
     collections::{BTreeMap, HashMap},
     fmt::Write,
 };
 
-use anyhow::{Result, ensure};
-use serde::Deserialize;
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::Event;
@@ -34,9 +35,9 @@ const MAX_EVIDENCE: usize = 4;
 const MAX_KEY: usize = 512;
 const MAX_QUOTE: usize = 2048;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Kind {
+pub(super) enum Kind {
     Backlog,
     Open,
     Decision,
@@ -51,6 +52,14 @@ enum Kind {
 }
 
 impl Kind {
+    /// The proposal kind as the validated JSON spells it.
+    fn name(self) -> Result<String> {
+        Ok(serde_json::to_value(self)?
+            .as_str()
+            .context("invalid proposal kind")?
+            .to_owned())
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Backlog => "task/backlog",
@@ -247,6 +256,23 @@ pub(crate) fn validate(events: &[Event], proposals: &Value) -> Result<String> {
         output.push('\n');
     }
     Ok(output)
+}
+
+/// List the distinct `(kind, target)` groups of a validated batch in preview
+/// order. Labels are read from this record, never parsed from preview text.
+pub(crate) fn targets(proposals: &Value) -> Result<Vec<(String, String)>> {
+    let mut groups = BTreeMap::new();
+    for row in proposals
+        .as_array()
+        .context("missing validated proposals")?
+    {
+        let proposal = Proposal::deserialize(row).context("invalid validated proposal")?;
+        groups.insert((proposal.kind, proposal.target), ());
+    }
+    groups
+        .into_keys()
+        .map(|(kind, target)| Ok((kind.name()?, target)))
+        .collect()
 }
 
 #[cfg(test)]

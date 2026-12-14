@@ -288,7 +288,9 @@ One launch then runs as follows.
   summary must be one JSON object with the same `cycle` and at most 64
   proposals, within 4 KiB. Each proposal is `kind`, `target` and 1–4
   evidence ordinals; a review quote is an exact visible line of at most 256
-  bytes. The archive validates it against the frozen events and records the
+  bytes. A target is a self-contained draft title of at most 120 characters
+  stating only what its cited excerpts show; the model is told to omit a
+  candidate rather than drop a condition or scope. The archive validates it against the frozen events and records the
   preview and a private review receipt.
 - **Drafts.** Only `fact`, `todo`, `gotcha` and `howto` become notes, each as
   an unverified draft with external ID `consolidation:` plus a claim digest.
@@ -348,7 +350,7 @@ JSON
 | `browse` | `args` with optional `session`, `query`, `offset` and `limit` (1–50). Returns matching session summaries, a transcript page and `next`. For newest-first results use `order: "desc"` and continue with the last event ID as `before` and an explicit session, omitting offset. |
 | `checkpoint` | `stream`. Returns committed `offset` and `boundary`. An untouched stream returns zero and an empty boundary. |
 | `ingest`, `projection` | `stream`, integer `expected` and `next` positions, lowercase SHA-256 `boundary`, `events`, optional `skipped`. Native events carry `id`, `session`, `origin`, `actor`, `kind`, `at` and `text`. The native hook handles [generation proofs](../src/consolidation/policy.rs) for rewritten files. |
-| `pending`, `review` | `pending` lists reviewable previews and recorded decisions. `review` uses cycle `id`, `action` (`accept`, `reject`, `undo`) and a nonempty `reason`. |
+| `pending`, `review` | `pending` lists reviewable previews and recorded decisions, each with its proposal `audit` (see below). `review` uses cycle `id`, `action` (`accept`, `reject`, `undo`) and a nonempty `reason`. |
 | `forget`, `clear_vectors` | `forget` takes `session`. `clear_vectors` purges vectors for the scope. |
 | `semantic` | `query`. Requires configured embeddings and returns up to 20 ranked event IDs. |
 | `prepare` | `day` as `YYYY-MM-DD`, optional cycle `id`. Freezes or returns one scheduler cycle, or JSON `null`. Resident peer only. |
@@ -390,6 +392,31 @@ Use `owner-recover --config "$owner_client" --proposal "$proposal_id"` if an
 apply or undo exchange failed after dispatch. The CLI includes the proposal ID
 on communication failures. Recovery reads the notes receipt and reports whether
 it was committed. It leaves absent mutations available for explicit retry.
+
+### Audit a night's proposals
+
+The owner-only read path is the `pending` request (an `owner_wide: true`
+policy grant; the same grant serves `review`). It needs no Run, so it works
+after a launch has expired. Each listed cycle carries an `audit` array, one
+entry per proposal group in preview order. `n` is the group's position in the
+preview, whose bullets carry the targets.
+
+- `disposition` is `manual_only` (owner intent, task status, conflicts,
+  supersessions and completion claims), `ineligible` (a draft kind whose
+  title exceeds the note title limit; `reason` says so), or `draft_eligible`.
+- `draft_eligible` is not proof of writing. `outcome` comes from the archive's
+  own application receipts for that scope and cycle: `added` with the note
+  IDs and revisions, `skipped` (the claim was already recorded, nothing
+  written), `undone`, `undo_pending`, or `unconfirmed` (reserved without an
+  acknowledgement, or no receipt recorded). Treat `unconfirmed` as unknown,
+  not as "never applied". Groups sharing one claim share a key and outcome.
+- Receipts of owner-approved operations are not attributed to a proposal.
+
+Labels are recorded when the cycle completes and are read back unchanged; the
+record holds only the kind, label and an opaque key, with no target or quote.
+Listing writes nothing. Previews completed before the record existed carry no
+`audit`, and nothing is inferred from their text. Purging or forgetting the
+cycle removes its record and receipts with it.
 
 Provision separate `review`, `owner_apply`, `owner_undo` and `owner_recover`
 owner-wide capabilities for a non-worker UID. Match each operation in the

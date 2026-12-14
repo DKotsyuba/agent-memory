@@ -3,13 +3,22 @@
 //! The caller authenticates the human reviewer and derives the scope from a
 //! verified binding. Review state lives beside its source cycle and is purged
 //! with it. An accepted preview is a handoff for the owner.
+//!
+//! Each item also carries an `audit`: one label per preview group, recorded at
+//! completion (`manual_only`, `ineligible`, or `draft_eligible`, which is not
+//! proof of writing), plus the outcome its scoped archive receipts
+//! substantiate, or `unconfirmed` when none is recorded. The stored labels
+//! hold no target or evidence; previews that predate them get none, and
+//! inspection never writes.
+
+use std::collections::BTreeMap;
 
 use agent_memory_core::redact::Redactor;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::{Scope, cycle};
+use super::{Scope, application, cycle};
 
 const PENDING: &str = "pending_review";
 
@@ -46,9 +55,10 @@ fn items(db: &Connection, scope: &Scope) -> Result<Vec<Value>> {
     for item in &mut items {
         let id = item["id"]
             .as_str()
-            .context("missing consolidation cycle ID")?;
+            .context("missing consolidation cycle ID")?
+            .to_owned();
         let review: Option<(String, String)> = statement
-            .query_row(params![scope.workspace, scope.principal, id], |row| {
+            .query_row(params![scope.workspace, scope.principal, &id], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })
             .optional()?;
@@ -56,8 +66,30 @@ fn items(db: &Connection, scope: &Scope) -> Result<Vec<Value>> {
             item["status"] = Value::String(status);
             item["reason"] = Value::String(reason);
         }
+        // Labels are read as stored at completion, never from preview text.
+        if let Some(stored) = cycle::stored_audit(db, scope, &id)? {
+            item["audit"] = audit(db, scope, &id, &stored)?;
+        }
     }
     Ok(items)
+}
+
+/// Join the labels stored at completion with this scope's current receipts.
+///
+/// Groups sharing a draft key share its outcome. A missing receipt is
+/// `unconfirmed`: it is not proof that nothing was written.
+fn audit(db: &Connection, scope: &Scope, id: &str, stored: &Value) -> Result<Value> {
+    let receipts: BTreeMap<_, _> = application::outcomes(db, scope, id)?.into_iter().collect();
+    let mut rows = stored.as_array().context("invalid stored audit")?.clone();
+    for row in &mut rows {
+        if let Some(key) = row["key"].as_str() {
+            row["outcome"] = receipts
+                .get(key)
+                .cloned()
+                .unwrap_or_else(|| json!({"state": "unconfirmed"}));
+        }
+    }
+    Ok(Value::Array(rows))
 }
 
 /// Record an authenticated owner's accept, reject, or undo for one reviewable cycle.
@@ -109,10 +141,17 @@ pub(crate) fn list(db: &Connection, scope: &Scope) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use agent_memory_core::notes::{Author, Limits, open_writable, write::Context as WriteContext};
+    use serde_json::{Map, json};
+
+    use super::super::promotion;
 
     use super::*;
     use crate::consolidation::Event;
+    use application::{
+        Preparation, apply_promotion, outcome, prepare_undo, promote, record_promotion,
+        record_result, undo_notes,
+    };
 
     fn scope(workspace: &str, principal: &str) -> Scope {
         Scope {
@@ -170,7 +209,287 @@ mod tests {
             assert_eq!(decide(&mut db, &scope, &id, action, "repeat")?, item);
             assert_eq!(list(&db, &scope)?, json!([item]));
         }
-        assert_eq!(cycle::pending(&db, &scope)?, pending);
+        // Decisions change neither the native preview nor its stored labels.
+        assert_eq!(cycle::pending(&db, &scope)?[0]["preview"], preview);
+        assert!(cycle::pending(&db, &scope)?[0].get("audit").is_none());
+        assert_eq!(list(&db, &scope)?[0]["audit"], pending[0]["audit"]);
+        Ok(())
+    }
+
+    /// A scoped open notes writer, as the resident's promotion path uses.
+    struct Notes {
+        dir: tempfile::TempDir,
+        redactor: Redactor,
+        limits: Limits,
+        author: Author,
+    }
+
+    impl Notes {
+        fn open() -> Result<(Self, Connection)> {
+            let dir = tempfile::tempdir()?;
+            let notes = Self {
+                redactor: Redactor::with_key(None)?,
+                limits: Limits::default(),
+                author: Author::cli(123),
+                dir,
+            };
+            let db = open_writable(&notes.dir.path().join("notes.sqlite"))?;
+            Ok((notes, db))
+        }
+
+        fn context(&self) -> WriteContext<'_> {
+            WriteContext {
+                redactor: &self.redactor,
+                index: None,
+                limits: &self.limits,
+                now: 1_796_000_000_000,
+                workspace: "project",
+                batch: None,
+            }
+        }
+
+        /// Reserve, write and acknowledge the single draft of a completed cycle.
+        fn promote(
+            &self,
+            notes: &mut Connection,
+            archive: &mut Connection,
+            scope: &Scope,
+            id: &str,
+            visible: &[Event],
+            proposals: &Value,
+        ) -> Result<Value> {
+            let expected = promotion::candidates(visible, proposals)?;
+            let reserved = promote(archive, scope, id, visible, proposals)?;
+            let [state] = reserved.as_slice() else {
+                bail!("expected one synthetic draft")
+            };
+            let request = match state {
+                Preparation::Dispatch(request) => request,
+                Preparation::Recorded(_) => bail!("expected a dispatched draft"),
+            };
+            let result = apply_promotion(
+                notes,
+                scope,
+                &self.context(),
+                &self.author,
+                request,
+                id,
+                &expected,
+            )?;
+            Ok(outcome(&record_promotion(archive, scope, &result)?))
+        }
+    }
+
+    /// Labels are deterministic, and only real receipts report an outcome.
+    #[test]
+    fn audit_labels_proposals_and_reports_recorded_outcomes() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let scope = scope("project", "owner");
+        let event = Event {
+            id: "fixture-event".into(),
+            session: "fixture-session".into(),
+            origin: "primary".into(),
+            actor: "owner".into(),
+            kind: "message".into(),
+            at: 20,
+            text: "Fixture evidence".into(),
+        };
+        let citation = json!({"id": event.id, "quote": event.text});
+        let long = "a".repeat(Limits::default().title_max_chars + 1);
+        let proposals = json!([
+            {"kind": "fact", "target": "Fixture report", "evidence": [citation]},
+            {"kind": "completion", "target": "Fixture report", "evidence": [citation]},
+            {"kind": "backlog", "target": "evidence", "evidence": [citation]},
+            {"kind": "fact", "target": long, "evidence": [citation]},
+        ]);
+        let id = cycle::prepare(
+            &mut db,
+            &scope,
+            std::slice::from_ref(&event),
+            "2026-12-11",
+            4096,
+        )?["id"]
+            .as_str()
+            .context("missing fixture cycle ID")?
+            .to_owned();
+        cycle::complete(
+            &mut db,
+            &scope,
+            &id,
+            std::slice::from_ref(&event),
+            &proposals,
+        )?;
+        let read_audit = |db: &Connection, scope: &Scope, index: usize| -> Result<Value> {
+            let Value::Array(audit) = &list(db, scope)?[index]["audit"] else {
+                bail!("missing stored audit")
+            };
+            Ok(Value::Array(audit.clone()))
+        };
+        let manual =
+            |n: usize, kind: &str| json!({"n": n, "kind": kind, "disposition": "manual_only"});
+        let ineligible = json!({"n": 4, "kind": "fact", "disposition": "ineligible",
+                                "reason": "title exceeds the note title limit"});
+        // A missing receipt is unconfirmed, never proof that nothing was written.
+        let claim = application::promotion_proposal(
+            &id,
+            &promotion::candidates(std::slice::from_ref(&event), &proposals)?[0].external_id,
+        )?;
+        let unconfirmed = json!({"state": "unconfirmed"});
+        let mut first = read_audit(&db, &scope, 0)?;
+        assert_eq!(
+            first,
+            json!([
+                manual(1, "backlog"),
+                manual(2, "completion"),
+                {"n": 3, "kind": "fact", "disposition": "draft_eligible",
+                 "key": claim, "outcome": unconfirmed},
+                ineligible
+            ])
+        );
+        // The stored record holds labels and an opaque key only.
+        let stored: String = db.query_row(
+            "SELECT audit FROM consolidation_cycles WHERE id = ?1",
+            [&id],
+            |row| row.get(0),
+        )?;
+        for private in [
+            "Fixture",
+            long.as_str(),
+            event.id.as_str(),
+            event.text.as_str(),
+        ] {
+            assert!(!stored.contains(private));
+        }
+
+        let (notes, mut notes_db) = Notes::open()?;
+        let visible = std::slice::from_ref(&event);
+        let added = notes.promote(&mut notes_db, &mut db, &scope, &id, visible, &proposals)?;
+        assert_eq!(added["state"], "added");
+        let note = added["notes"][0].clone();
+        assert_eq!(note.as_object().map(Map::len), Some(2));
+        first[2]["outcome"] = added.clone();
+        assert_eq!(read_audit(&db, &scope, 0)?, first);
+
+        let later = Event {
+            id: "later-event".into(),
+            at: 30,
+            ..event.clone()
+        };
+        // Two preview groups of one claim share a key and its outcome.
+        let repeated = json!([
+            {"kind": "fact", "target": "Fixture report",
+             "evidence": [{"id": later.id, "quote": later.text}]},
+            {"kind": "fact", "target": "fixture  report",
+             "evidence": [{"id": later.id, "quote": "evidence"}]}
+        ]);
+        let next = cycle::prepare(
+            &mut db,
+            &scope,
+            &[event.clone(), later.clone()],
+            "2026-12-12",
+            4096,
+        )?;
+        let next_id = next["id"].as_str().context("missing next cycle ID")?;
+        cycle::complete(
+            &mut db,
+            &scope,
+            next_id,
+            &[event.clone(), later.clone()],
+            &repeated,
+        )?;
+        let reserved = promote(
+            &mut db,
+            &scope,
+            next_id,
+            std::slice::from_ref(&later),
+            &repeated,
+        )?;
+        assert!(matches!(reserved.as_slice(), [Preparation::Dispatch(_)]));
+        // Keys are opaque and cycle-bound, and shared by both groups.
+        let next_claim = read_audit(&db, &scope, 1)?[0]["key"].clone();
+        assert_ne!(next_claim, claim);
+        let shared = |outcome: &Value| {
+            json!([
+                {"n": 1, "kind": "fact", "disposition": "draft_eligible",
+                 "key": next_claim, "outcome": outcome},
+                {"n": 2, "kind": "fact", "disposition": "draft_eligible",
+                 "key": next_claim, "outcome": outcome}
+            ])
+        };
+        assert_eq!(read_audit(&db, &scope, 1)?, shared(&unconfirmed));
+
+        // The first cycle's live application already records this claim.
+        let skipped = notes.promote(
+            &mut notes_db,
+            &mut db,
+            &scope,
+            next_id,
+            std::slice::from_ref(&later),
+            &repeated,
+        )?;
+        assert_eq!(skipped, json!({"state": "skipped"}));
+        assert_eq!(read_audit(&db, &scope, 1)?, shared(&skipped));
+
+        let undo = match prepare_undo(&mut db, &scope, &claim)? {
+            Preparation::Dispatch(request) => request,
+            Preparation::Recorded(_) => bail!("expected a dispatched undo"),
+        };
+        let pending = json!({"state": "undo_pending", "notes": [note]});
+        assert_eq!(read_audit(&db, &scope, 0)?[2]["outcome"], pending);
+        let undone = undo_notes(
+            &mut notes_db,
+            &scope,
+            &notes.context(),
+            &notes.author,
+            &undo,
+        )?;
+        assert_eq!(
+            outcome(&record_result(&mut db, &scope, &undone)?),
+            json!({"state": "undone"})
+        );
+        assert_eq!(read_audit(&db, &scope, 1)?, shared(&skipped));
+
+        // Inspection reads only, and nothing crosses a scope or survives a purge.
+        let changes = db.total_changes();
+        let listed = list(&db, &scope)?;
+        assert_eq!(db.total_changes(), changes);
+        assert_eq!(listed[0]["audit"][0], manual(1, "backlog"));
+        assert_eq!(listed[0]["audit"][2]["outcome"], json!({"state": "undone"}));
+        let other = Scope {
+            principal: "other".into(),
+            ..scope.clone()
+        };
+        assert_eq!(list(&db, &other)?, json!([]));
+        cycle::purge(&db, &scope)?;
+        assert_eq!(list(&db, &scope)?, json!([]));
+        let rows: i64 = db.query_row(
+            "SELECT count(*) FROM consolidation_applications
+             WHERE workspace = ?1 AND principal = ?2",
+            params![scope.workspace, scope.principal],
+            |row| row.get(0),
+        )?;
+        assert_eq!(rows, 0);
+        Ok(())
+    }
+
+    /// A preview stored without its audit record gets no inferred audit.
+    #[test]
+    fn legacy_previews_get_no_fabricated_audit() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let scope = scope("project", "owner");
+        let (id, _) = create_preview(&mut db, &scope)?;
+        db.execute("UPDATE consolidation_cycles SET audit = NULL", [])?;
+        assert_eq!(cycle::stored_audit(&db, &scope, &id)?, None);
+        assert!(list(&db, &scope)?[0].get("audit").is_none());
+
+        // A ledger from before the record existed has no column to read.
+        db.execute("ALTER TABLE consolidation_cycles DROP COLUMN audit", [])?;
+        assert_eq!(cycle::stored_audit(&db, &scope, &id)?, None);
+        assert!(list(&db, &scope)?[0].get("audit").is_none());
+        assert_eq!(
+            decide(&mut db, &scope, &id, "accept", "legacy")?["status"],
+            "accepted"
+        );
         Ok(())
     }
 

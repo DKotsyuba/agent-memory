@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.8.54
 
+- Keep private daily cleanup records with distinct archive, briefing and budget failure stages. A failed audit write cannot replay a scheduled launch.
+- Show proposal eligibility, reasons and confirmed draft outcomes alongside evidence in the owner-only consolidation review. Older previews remain available without inferred results. Ask for self-contained, cited draft titles within the note limit.
 - `memory_note_list` and the `note_list` socket method accept `sort: "priority"` (p0, p1, p2, p3, then notes without a priority; newest change, then id, within a level), applied before pagination. It is the default for `category: task` without an explicit `sort`; other categories and the explicit `updated`, `created` and `stale` orders are unchanged. `agent-memory notes list --sort priority` does the same.
 
 ## 0.8.53
