@@ -62,7 +62,7 @@ struct Cli {
     /// Service-level TOML defaults. Overrides AGENT_MEMORY_CONFIG.
     #[arg(long, global = true)]
     service_config: Option<PathBuf>,
-    /// Print machine-readable JSON instead of text, for `build`, `status`, `graph-stats`
+    /// Print machine-readable JSON instead of text, for `build`, `status`, `mode`, `graph-stats`
     /// and `eval`. The JSON is the stable interface for scripts and the text may change.
     #[arg(long, global = true)]
     json: bool,

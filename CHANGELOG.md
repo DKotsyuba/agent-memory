@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.8.52
 
-- Retire the automatic Markdown migration: `agent-memory migrate`, `agent-memory markdown-cleanup`, the resident `markdown_migration` method, classifier jobs and the nightly Markdown/note overlap hint. Record Markdown knowledge with ordinary note writes, and use `agent-memory mode migration|default|status` to suspend the note write rate for one workspace explicitly. Existing notes, receipts and recorded search coverage are kept, and a leftover `[agents.jobs.markdown_migration]` config section still loads without effect.
+- Use `agent-memory mode migration` to suspend hourly and daily note write limits in one registered workspace. Check the mode with `agent-memory mode status` and restore the saved limits with `agent-memory mode default`. The mode persists across restarts. Bulk writes do not consume the restored allowance.
+- Remove automatic Markdown imports, including `migrate`, `markdown-cleanup`, the resident `markdown_migration` method, classification jobs and nightly overlap hints. Previously imported notes and search coverage remain available. Existing importer configuration is ignored.
 
 ## 0.8.51
 

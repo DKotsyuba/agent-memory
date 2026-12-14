@@ -29,7 +29,10 @@ agent-memory --workspace NAME mode status      # show the current mode
 agent-memory --workspace NAME mode default     # restore the configured limits
 ```
 
-The mode covers only the selected workspace and starts no jobs.
+The mode covers only the selected workspace and starts no jobs. It stays
+active until you switch it off. Return to default mode before downgrading
+to an older release that cannot read the new settings. See [note write
+limits](notes.md#bulk-writes-migration-mode) for the full scope.
 
 ## Retired automatic Markdown migration
 
