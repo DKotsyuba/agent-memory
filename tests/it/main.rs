@@ -1450,10 +1450,62 @@ fn init_registers_projects_with_the_resident() -> Result<()> {
             .env("AGENT_MEMORY_CONFIG", &service),
     )?);
     assert!(cli.contains("platform@origin/master:README.md"), "{cli}");
+    let config = app.join(".agent-memory/config.toml");
+    let before = fs::read(&config)?;
+    // A repeated plain init is a no-op: it neither rewrites the caller's custom
+    // config nor changes the recorded lexical choice.
     let again = text(execute(
         memory(&platform).args(["init", "--socket"]).arg(&socket),
     )?);
     assert!(again.contains("Already registered"), "{again}");
+    assert_eq!(
+        fs::read(&config)?,
+        before,
+        "repeated init rewrote the config"
+    );
+    // A plain init preserves the explicit embedding choice and custom note limits.
+    let custom = format!("{}\n[notes]\nmax_live = 4321\n", String::from_utf8(before)?);
+    fs::write(&config, &custom)?;
+    let opted = text(execute(
+        memory(&app)
+            .args(["init", "--embeddings", "on", "--socket"])
+            .arg(&socket),
+    )?);
+    assert!(opted.contains("Updated workspace app"), "{opted}");
+    assert!(
+        fs::read_to_string(&config)?.contains("embeddings = true"),
+        "{}",
+        fs::read_to_string(&config)?
+    );
+    assert!(
+        fs::read_to_string(&config)?.contains("max_live = 4321"),
+        "the custom notes table was dropped"
+    );
+    let kept = text(execute(
+        memory(&platform).args(["init", "--socket"]).arg(&socket),
+    )?);
+    assert!(kept.contains("Already registered"), "{kept}");
+    assert!(
+        fs::read_to_string(&config)?.contains("embeddings = true"),
+        "a plain init changed the recorded choice"
+    );
+    // An explicit opt-out wins again and is kept across another plain init.
+    let off = text(execute(
+        memory(&app)
+            .args(["init", "--embeddings", "off", "--socket"])
+            .arg(&socket),
+    )?);
+    assert!(off.contains("Updated workspace app"), "{off}");
+    let plain = text(execute(
+        memory(&platform).args(["init", "--socket"]).arg(&socket),
+    )?);
+    assert!(plain.contains("Already registered"), "{plain}");
+    let final_config = fs::read_to_string(&config)?;
+    assert!(
+        final_config.contains("embeddings = false"),
+        "{final_config}"
+    );
+    assert!(final_config.contains("max_live = 4321"), "{final_config}");
     let nested = memory(&platform)
         .args(["init", "--root"])
         .arg(&platform)
@@ -1597,6 +1649,31 @@ fn init_registers_projects_with_the_resident() -> Result<()> {
     );
     let state: Value = serde_json::from_slice(&fs::read(base.join("state/registrations.json"))?)?;
     assert_eq!(state["workspaces"][0]["root"], json!(app));
+
+    // Hub discovery: a plain `init` under a register root is what makes the workspace
+    // listable. The service UID may enumerate; another admitted reader may not.
+    let list = || ask(json!({"version":1,"selection":{},"method":"workspace_list"}));
+    let names = list()?["result"]["data"]["workspaces"].clone();
+    assert_eq!(names, json!(["app", "lazy"]));
+    // A private `--local` init inside the register root never reaches the registry.
+    let isolated = projects.join("isolated");
+    fs::create_dir_all(&isolated)?;
+    fs::write(isolated.join("README.md"), "# Isolated\n")?;
+    let private = text(execute(
+        memory(&isolated)
+            .args(["init", "--local", "--socket"])
+            .arg(&socket),
+    )?);
+    assert!(private.contains("Workspace config:"), "{private}");
+    assert!(!private.contains("Registered"), "{private}");
+    assert_eq!(list()?["result"]["data"]["workspaces"], names);
+    assert_eq!(
+        status(&isolated)?["error"],
+        "invalid_cwd",
+        "a local workspace is not served"
+    );
+    let after: Value = serde_json::from_slice(&fs::read(base.join("state/registrations.json"))?)?;
+    assert_eq!(after, state, "local init changed the registration store");
 
     let removed = text(execute(
         memory(&docs)
