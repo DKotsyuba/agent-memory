@@ -240,7 +240,22 @@ fn promote_with(
     );
     for application in applications {
         match application {
-            Preparation::Recorded(_) => promoted.recorded += 1,
+            // The archive already holds this draft's notes receipt from an earlier attempt
+            // of the same completion. Count what that receipt wrote, not the fact that it
+            // was recorded: a written note is an add, an empty application or a receipt
+            // without an outcome is not.
+            Preparation::Recorded(receipt) => {
+                let added = receipt.undo_batch.is_none()
+                    && receipt
+                        .applied
+                        .as_ref()
+                        .is_some_and(|applied| !applied.skipped());
+                if added {
+                    promoted.added += 1
+                } else {
+                    promoted.recorded += 1
+                }
+            }
             Preparation::Dispatch(apply) => {
                 let result = notes.apply(scope, &apply, completion)?;
                 acknowledge(&mut request, scope, &result)?;
@@ -662,11 +677,13 @@ mod tests {
         archive.lose_acknowledgements.set(false);
         assert_eq!(reconcile_with(&scope, &notes, route)?, 1);
 
+        // The receipt recorded during the lost acknowledgement holds the note this
+        // completion wrote, so the settled pass counts it as an add, not as a skip.
         let settled = promote_with(&scope, &completion, &notes, route)?;
         assert_eq!(
             settled,
             Promoted {
-                recorded: 1,
+                added: 1,
                 ..Promoted::default()
             }
         );

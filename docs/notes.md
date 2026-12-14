@@ -343,10 +343,11 @@ record itself.
 - **Safe labels only**: `stage` is the fixed code of the scheduler step that settled the
   day: `reconciliation`, `preparation`, `budget`, `archive_request`, `briefing`,
   `model_chain`, `vacuum_apply`, `evidence_recheck`, `interrupted`, `admission`,
-  `completion`, `close`. In the kept file, Run's refusal messages and the result of a
-  refused or failed step are replaced by that code; a `skipped` or `finished` launch keeps
-  Memory's own summary in `result`, including the final summary of a finished vacuum. The
-  launch record keeps its full text until the next day replaces it.
+  `completion`, `close`. The kept file holds no free text: `result` is always left out,
+  because a result can carry note evidence, experiment conflict lines or an older closing
+  error even for a finished vacuum, and Run's refusal messages are dropped. For what a
+  day did, read the launch record while it is still the latest day, or join through the
+  batch, Run and cycle identifiers; the launch record's own result is never changed.
 - **Days before step codes**: a record written by an older resident has no `stage`. Its
   refusal `consolidation preparation or subscription budget refused` covered four steps
   and is kept as `preparation_or_budget`; which step refused can no longer be told.

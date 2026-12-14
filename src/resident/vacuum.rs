@@ -473,6 +473,9 @@ fn finish_consolidation(
     match result {
         Ok((state, summary)) => {
             rec.state = state;
+            // The kept history carries no result text, so the fixed stage is the only
+            // explanation it gets of a missing sealed answer.
+            rec.stage = (state == JobState::Failed).then(|| "completion".into());
             rec.result = Some(summary);
             rec.consolidation_retry_since = None;
         }
@@ -988,6 +991,8 @@ mod tests {
     }
 
     const CYCLE: &str = "0123456789abcdef0123456789abcdef";
+    /// Stands in for note evidence or a path that a result may carry.
+    const SENTINEL: &str = "SENTINEL note-9 SECRET-EVIDENCE /secret/path";
     const APPENDIX: &str = "\nsynthetic transcript appendix";
 
     impl Batches for FakeBatches {
@@ -1038,11 +1043,10 @@ mod tests {
             Ok(Plan {
                 due,
                 reason: if due {
-                    "12 work items"
+                    "12 work items".into()
                 } else {
-                    "3 work items, fewer than min_work 10"
-                }
-                .into(),
+                    format!("3 work items, fewer than min_work 10; {SENTINEL}")
+                },
                 batch_id: batch,
                 workspace: "atlas".into(),
                 workdir: "/w".into(),
@@ -1067,7 +1071,10 @@ mod tests {
 
         fn close(&self, batch: &str, reason: &str, _: Option<&str>) -> Result<String> {
             self.closed.borrow_mut().push((batch.into(), reason.into()));
-            Ok(format!("vacuum: 2 merge; closed: {reason}"))
+            // Like a real close, the summary carries lines built from note text.
+            Ok(format!(
+                "vacuum: 2 merge; closed: {reason}\nExperiment conflicts for review\n{SENTINEL}"
+            ))
         }
 
         fn complete(
@@ -1205,8 +1212,17 @@ mod tests {
         fx.tick(&run, &batches, "2026-12-11 03:05")?;
         let settled = fx.log.load(JOB)?.context("missing record")?;
         let (first, bytes) = kept_bytes(&fx, "2026-12-11")?;
-        assert_eq!(first, settled);
+        let mut expected = settled.clone();
+        expected.result = None;
+        assert_eq!(first, expected);
         assert_eq!(first.state, JobState::Finished);
+        assert_eq!(first.result, None);
+        let settled_text = settled.result.as_deref().unwrap_or_default();
+        assert!(
+            settled_text.contains(SENTINEL),
+            "the launch result is intact"
+        );
+        assert!(!String::from_utf8_lossy(&bytes).contains("SENTINEL"));
         assert_eq!(first.agent_id.as_deref(), Some(agent.as_str()));
         assert_eq!(first.context.as_deref(), Some("b-1"));
         assert!(bytes.starts_with(b"{\n"));
@@ -1251,7 +1267,7 @@ mod tests {
         let (kept, _) = kept_bytes(&fx, "2026-12-10")?;
         assert_eq!(kept.state, JobState::Refused);
         assert_eq!(kept.stage.as_deref(), Some("preparation_or_budget"));
-        assert_eq!(kept.result.as_deref(), Some("preparation_or_budget"));
+        assert_eq!(kept.result, None);
         assert_eq!(
             fx.log.load(JOB)?.context("missing record")?.key,
             "2026-12-11"
@@ -1283,7 +1299,7 @@ mod tests {
             let (kept, bytes) = kept_bytes(&fx, "2026-12-11")?;
             assert_eq!(kept.state, JobState::Refused);
             assert_eq!(kept.stage.as_deref(), Some(code));
-            assert_eq!(kept.result.as_deref(), Some(code));
+            assert_eq!(kept.result, None);
             assert!(!String::from_utf8_lossy(&bytes).contains(secret));
         }
 
@@ -1310,10 +1326,7 @@ mod tests {
         )?;
         let (kept, _) = kept_bytes(&fx, "2026-12-11")?;
         assert_eq!(kept.state, JobState::Skipped);
-        assert_eq!(
-            kept.result.as_deref(),
-            Some("no uncovered consolidation evidence")
-        );
+        assert_eq!(kept.result, None);
 
         // A failed transcript-bearing start: cycle and request ID stay for the joins,
         // Run's message and the refusal detail do not.
@@ -1360,6 +1373,34 @@ mod tests {
         let (kept, _) = kept_bytes(&fx, "2026-12-12")?;
         assert_eq!(kept.state, JobState::Failed);
         assert_eq!(kept.stage.as_deref(), Some("interrupted"));
+        Ok(())
+    }
+
+    /// A skip keeps its state and nothing of the store's reason; a later day leaves it
+    /// as it is.
+    #[test]
+    fn skipped_day_is_kept_without_the_store_reason() -> Result<()> {
+        let fx = Fixture::enabled()?;
+        let run = FakeRun::default();
+        let batches = FakeBatches::default();
+        fx.tick(&run, &batches, "2026-12-11 03:00")?;
+        let current = fx.log.load(JOB)?.context("missing skip")?;
+        assert_eq!(current.state, JobState::Skipped);
+        assert!(
+            current
+                .result
+                .as_deref()
+                .is_some_and(|text| text.contains(SENTINEL))
+        );
+        let (kept, bytes) = kept_bytes(&fx, "2026-12-11")?;
+        assert_eq!(kept.state, JobState::Skipped);
+        assert_eq!(kept.result, None);
+        assert!(!String::from_utf8_lossy(&bytes).contains("SENTINEL"));
+        assert!(run.starts.borrow().is_empty());
+
+        fx.tick(&run, &due(), "2026-12-12 03:00")?;
+        assert_eq!(fx.log.history(JOB, "2026-12-11")?, Some(kept));
+        assert_eq!(run.starts.borrow().len(), 1);
         Ok(())
     }
 
@@ -1416,11 +1457,10 @@ mod tests {
         let finished = fx.log.load(JOB)?.context("missing finished record")?;
         assert_eq!(finished.state, JobState::Finished);
         assert_eq!(finished.consolidation_retry_since, None);
-        assert_eq!(
-            finished.result.as_deref(),
-            Some(
-                "vacuum: 2 merge; closed: finished; consolidation: 1 unverified added, 1 already recorded"
-            )
+        let text = finished.result.as_deref().unwrap_or_default();
+        assert!(
+            text.ends_with("; consolidation: 1 unverified added, 1 already recorded"),
+            "{text}"
         );
         let reviews = batches.reviews.borrow();
         assert_eq!(
@@ -1586,6 +1626,11 @@ mod tests {
             fx.log.load(JOB)?.context("missing finish record")?.state,
             JobState::Failed
         );
+        // Without its result text the kept day still names the step that failed.
+        let (kept, _) = kept_bytes(&fx, "2026-12-11")?;
+        assert_eq!(kept.state, JobState::Failed);
+        assert_eq!(kept.stage.as_deref(), Some("completion"));
+        assert_eq!(kept.result, None);
         assert_eq!(batches.closed.borrow().len(), 1);
         assert!(batches.reviews.borrow().is_empty());
         assert!(batches.saved.borrow().is_empty());

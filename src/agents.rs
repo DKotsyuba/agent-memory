@@ -851,26 +851,17 @@ impl JobRecord {
         calendar_day(&self.key).is_some() && self.settled()
     }
 
-    /// The copy kept as this day's history: the same schema without text a failed step
-    /// copied from an error. Run's refusal messages and the result of a step that failed
-    /// are replaced by the fixed `stage` code; a summary of a launch that did not fail
-    /// stays.
+    /// The copy kept as this day's history: the same schema without free text. The result
+    /// is left out for every state: even a finished or skipped launch can carry note
+    /// evidence, an experiment conflict line or an older closing error. The step that
+    /// settled the day stays as the fixed `stage` code, and Run's messages are dropped.
     pub(crate) fn history(&self) -> Option<Self> {
         self.settled_day().then(|| {
             let mut copy = self.clone();
-            match &self.stage {
-                Some(stage) => copy.result = Some(stage.clone()),
-                // Records of residents before step codes name one refusal for two steps.
-                None if self.result.as_deref() == Some(LEGACY_PREPARATION) => {
-                    copy.stage = Some("preparation_or_budget".into());
-                    copy.result = Some("preparation_or_budget".into());
-                }
-                // A launch Run refused or that failed names no step; its result holds
-                // Run's message.
-                None if matches!(self.state, JobState::Failed | JobState::Refused) => {
-                    copy.result = None
-                }
-                None => {}
+            copy.result = None;
+            // Records of residents before step codes name one refusal for two steps.
+            if copy.stage.is_none() && self.result.as_deref() == Some(LEGACY_PREPARATION) {
+                copy.stage = Some("preparation_or_budget".into());
             }
             for attempt in &mut copy.attempts {
                 attempt.detail = None;
@@ -1449,7 +1440,8 @@ pub(crate) mod tests {
             .history("vacuum", "2026-12-11")?
             .context("missing history")?;
         assert_eq!(kept, record.history().context("missing history")?);
-        assert_eq!(kept.result.as_deref(), Some("apply"));
+        assert_eq!(kept.stage.as_deref(), Some("apply"));
+        assert_eq!(kept.result, None);
         assert_eq!(kept.attempts[0].detail, None);
         assert_eq!(kept.consolidation_cycle.as_deref(), Some("c-1"));
         assert_eq!(kept.context.as_deref(), Some("b-1"));
@@ -1469,6 +1461,76 @@ pub(crate) mod tests {
                 .is_err(),
             "a record without a calendar day has no history file"
         );
+        Ok(())
+    }
+
+    /// A kept day never carries free text: the launch result is dropped for a finished
+    /// vacuum, a skip and the errors older residents wrote, while the launch record keeps
+    /// its own result.
+    #[test]
+    fn history_drops_result_text_for_every_state() -> Result<()> {
+        const SENTINEL: &str = "SENTINEL note-9: SECRET-EVIDENCE /secret/path";
+        let dir = tempfile::tempdir()?;
+        let log = JobLog::new(dir.path());
+        for (index, (state, result)) in [
+            (
+                JobState::Finished,
+                format!("b-1: 2 merge\nExperiment conflicts for review\n{SENTINEL}"),
+            ),
+            (
+                JobState::Finished,
+                format!("agent finished; closing b-1 failed: {SENTINEL}"),
+            ),
+            (JobState::Skipped, format!("not due: {SENTINEL}")),
+            (JobState::Refused, format!("job vacuum refused: {SENTINEL}")),
+            (
+                JobState::Failed,
+                format!("start failed or uncertain: {SENTINEL}"),
+            ),
+            // The one older refusal text that is recognised keeps only its ambiguous code.
+            (JobState::Refused, LEGACY_PREPARATION.into()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut record = JobRecord::new("vacuum", "2026-12-11", Some("b-1".into()), 1);
+            record.state = state;
+            record.result = Some(result);
+            record.attempts.push(Attempt {
+                model: "a/one".into(),
+                outcome: "refused".into(),
+                detail: Some(SENTINEL.into()),
+            });
+            let path = dir.path().join("job-vacuum-2026-12-11.json");
+            std::fs::remove_file(&path).ok();
+
+            log.save(&record)?;
+
+            assert!(
+                record
+                    .result
+                    .as_deref()
+                    .is_some_and(|text| text.contains("SENTINEL") || text == LEGACY_PREPARATION)
+            );
+            let bytes = std::fs::read(&path)?;
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("SENTINEL"), "case {index}: {text}");
+            assert!(
+                !text.contains("LEGACY") && !text.contains("subscription"),
+                "case {index}"
+            );
+            let kept = log
+                .history("vacuum", "2026-12-11")?
+                .context("missing history")?;
+            assert_eq!(kept.state, state);
+            assert_eq!(kept.result, None);
+            assert_eq!(kept.attempts[0].detail, None);
+            assert_eq!(kept.context.as_deref(), Some("b-1"));
+            assert_eq!(
+                kept.stage.as_deref(),
+                (index == 5).then_some("preparation_or_budget")
+            );
+        }
         Ok(())
     }
 
