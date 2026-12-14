@@ -477,6 +477,23 @@ enum Operation {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
+    /// Switch the note write mode of one workspace before and after a bulk write, or show it.
+    ///
+    /// `migration` suspends the hourly add, hourly change and daily add quotas for ordinary
+    /// note writes, including MCP writes and batches, until `default` restores them. Writes
+    /// made meanwhile are never charged to those quotas. Storage, size and validation limits,
+    /// attribution and permissions stay unchanged. The mode persists across restarts and has
+    /// no timeout. Uses the workspace containing the working directory unless `--workspace`
+    /// names one. Requires the service owner or its Hub delegate. Starts no import.
+    /// `--json` prints the settings page.
+    Mode {
+        /// migration, default or status.
+        #[arg(value_enum)]
+        action: resident::mode::Action,
+        /// Override the configured socket path.
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
     /// Evaluate search and evidence quality on verified gold references.
     Eval {
         /// JSON development dataset.
@@ -596,6 +613,7 @@ fn main() -> ExitCode {
         Operation::Serve { .. }
         | Operation::Mcp { .. }
         | Operation::Refresh { .. }
+        | Operation::Mode { .. }
         | Operation::Init { .. }
         | Operation::Unregister { .. }
         | Operation::Status { follow: true, .. }
@@ -992,7 +1010,8 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
         | Operation::Hook { .. }
         | Operation::Serve { .. }
         | Operation::Mcp { .. }
-        | Operation::Refresh { .. } => {
+        | Operation::Refresh { .. }
+        | Operation::Mode { .. } => {
             unreachable!()
         }
     }

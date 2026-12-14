@@ -1,4 +1,5 @@
-//! Runtime note quota overrides stored in private resident state.
+//! Runtime note quota overrides and the manual migration mode, stored in private
+//! resident state.
 
 use std::{
     fmt,
@@ -12,7 +13,7 @@ use std::{
     time::UNIX_EPOCH,
 };
 
-use agent_memory_core::notes::{Limits as NoteLimits, now_ms};
+use agent_memory_core::notes::Limits as NoteLimits;
 use anyhow::{Context, Result, ensure};
 use fs2::FileExt;
 use rustix::{
@@ -27,9 +28,8 @@ use crate::config::{self, Workspace};
 
 const DIRECTORY: &str = "note-limit-settings";
 const STORE_VERSION: u32 = 1;
-const HOUR_MS: i64 = 3_600_000;
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Limits {
     adds_per_hour: u32,
@@ -76,48 +76,66 @@ impl Limits {
         ]
     }
 
-    /// Apply migration floors to the current base, retaining higher values.
-    fn migration(self) -> Self {
+    /// Report the rate quotas suspended by the migration mode as 0. The page's explicit
+    /// `migration_mode` flag marks them, since a configured limit can also be 0. Storage
+    /// limits keep their base values.
+    fn suspended(self) -> Self {
         Self {
-            adds_per_hour: self.adds_per_hour.max(2500),
-            mutations_per_hour: self.mutations_per_hour.max(5000),
-            adds_per_day: self.adds_per_day.max(3000),
-            max_live: self.max_live.max(10_000),
-            max_unverified: self.max_unverified.max(3000),
+            adds_per_hour: 0,
+            mutations_per_hour: 0,
+            adds_per_day: 0,
+            ..self
         }
     }
+}
+
+/// The manual write mode of a workspace. It has no timeout.
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum WriteMode {
+    /// Every quota applies.
+    Default,
+    /// Ordinary writes skip the hourly and daily rate quotas and are not charged to them.
+    Migration,
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Get {},
-    Save { revision: String, limits: Limits },
-    Migrate { revision: String, hours: u32 },
-    End { revision: String },
-    Reset { revision: String },
+    Save {
+        revision: String,
+        limits: Limits,
+    },
+    Reset {
+        revision: String,
+    },
+    /// An absolute switch, so the observed revision is optional.
+    Mode {
+        mode: WriteMode,
+        #[serde(default)]
+        revision: Option<String>,
+    },
 }
 
 impl Request {
-    /// Validate action-specific values and return the expected revision for a mutation.
-    fn expected(&self) -> Result<Option<&str>> {
+    /// Validate action-specific values.
+    fn validate(&self) -> Result<()> {
+        if let Self::Save { limits, .. } = self {
+            ensure!(
+                limits.valid(),
+                SettingsError::Invalid("each limit must be between 1 and 100000")
+            );
+        }
+        Ok(())
+    }
+
+    /// The revision a mutation must match, when it names one.
+    fn revision(&self) -> Option<&str> {
         match self {
-            Self::Get {} => Ok(None),
-            Self::Save { revision, limits } => {
-                ensure!(
-                    limits.valid(),
-                    SettingsError::Invalid("each limit must be between 1 and 100000")
-                );
-                Ok(Some(revision))
-            }
-            Self::Migrate { revision, hours } => {
-                ensure!(
-                    matches!(hours, 1 | 4 | 12 | 24 | 48 | 72),
-                    SettingsError::Invalid("migration hours must be 1, 4, 12, 24, 48 or 72")
-                );
-                Ok(Some(revision))
-            }
-            Self::End { revision } | Self::Reset { revision } => Ok(Some(revision)),
+            Self::Get {} => None,
+            Self::Save { revision, .. } | Self::Reset { revision } => Some(revision),
+            Self::Mode { revision, .. } => revision.as_deref(),
         }
     }
 }
@@ -154,7 +172,12 @@ struct Stored {
     version: u32,
     generation: u64,
     custom: Option<Limits>,
+    /// Expiry of a retired timed migration preset. Older files still load, the value is
+    /// never applied, and the next settings write clears it.
     expires_at_ms: Option<i64>,
+    /// Manual migration mode. Omitted in the default mode, keeping the earlier layout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    migration_mode: bool,
 }
 
 impl Default for Stored {
@@ -164,57 +187,57 @@ impl Default for Stored {
             generation: 0,
             custom: None,
             expires_at_ms: None,
+            migration_mode: false,
         }
     }
 }
 
 impl Stored {
-    /// Project the stored base and the migration's effect at one instant.
-    fn limits(&self, defaults: Limits, now: i64) -> (Limits, Limits, Option<i64>) {
+    /// Project the stored base and the reported effective limits. The mode never
+    /// changes the base, and rate quotas it suspends are reported as 0.
+    fn limits(&self, defaults: Limits) -> (Limits, Limits) {
         let base = self.custom.unwrap_or(defaults);
-        let expiry = self.expires_at_ms.filter(|expiry| *expiry > now);
-        let effective = if expiry.is_some() {
-            base.migration()
+        let effective = if self.migration_mode {
+            base.suspended()
         } else {
             base
         };
-        (base, effective, expiry)
+        (base, effective)
     }
 
-    /// Bind revisions to the workspace, configured defaults, write generation, and
-    /// active migration. Expiring a migration also invalidates an older page.
-    fn revision(&self, scope: &str, defaults: Limits, now: i64) -> String {
+    /// Bind revisions to the workspace, configured defaults, and write generation.
+    fn revision(&self, scope: &str, defaults: Limits) -> String {
         let mut digest = Sha256::new();
         digest.update(scope);
         digest.update(self.generation.to_be_bytes());
         for value in defaults.values() {
             digest.update(value.to_be_bytes());
         }
-        let expiry = self.expires_at_ms.filter(|expiry| *expiry > now);
-        digest.update(expiry.unwrap_or_default().to_be_bytes());
         format!("{:x}", digest.finalize())
     }
 
-    /// Apply a validated mutation and advance the revision, including on reset.
-    fn update(&mut self, request: Request, now: i64) -> Result<()> {
-        self.expires_at_ms = self.expires_at_ms.filter(|expiry| *expiry > now);
+    /// Apply a validated mutation and advance the revision, including on reset. Switching
+    /// to the current mode changes nothing and returns `false`. Every write also clears a
+    /// retired timed preset.
+    fn update(&mut self, request: Request) -> Result<bool> {
+        let legacy = self.expires_at_ms.take().is_some();
         match request {
             Request::Get {} => anyhow::bail!("expected a workspace note settings mutation"),
             Request::Save { limits, .. } => self.custom = Some(limits),
-            Request::Migrate { hours, .. } => {
-                self.expires_at_ms = Some(now + i64::from(hours) * HOUR_MS);
-            }
-            Request::End { .. } => self.expires_at_ms = None,
-            Request::Reset { .. } => {
-                self.custom = None;
-                self.expires_at_ms = None;
+            Request::Reset { .. } => self.custom = None,
+            Request::Mode { mode, .. } => {
+                let migration = mode == WriteMode::Migration;
+                if self.migration_mode == migration && !legacy {
+                    return Ok(false);
+                }
+                self.migration_mode = migration;
             }
         }
         self.generation = self
             .generation
             .checked_add(1)
             .context("workspace note settings generation exhausted")?;
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -376,18 +399,20 @@ fn save(dir: &File, scope: &str, stored: &Stored) -> Result<()> {
     result
 }
 
-/// Apply the stored effective quotas to the full runtime limits without writing state.
+/// Apply the stored base quotas and the explicit mode flag to the full runtime limits
+/// without writing state. The runtime keeps the configured numbers in either mode.
 pub(crate) fn apply(workspace: &Workspace, state: &Path, limits: &mut NoteLimits) -> Result<()> {
     if let Some(dir) = store_dir(state, false)? {
         let stored = load(&dir, &scope(workspace)?)?;
-        let (_, effective, _) = stored.limits(Limits::from(&*limits), now_ms());
-        effective.apply(limits);
+        let (base, _) = stored.limits(Limits::from(&*limits));
+        base.apply(limits);
+        limits.migration_mode = stored.migration_mode;
     }
     Ok(())
 }
 
-/// Read a settings page or perform a revision-checked mutation for a workspace that
-/// the resident has already selected and authorized.
+/// Read a settings page or perform a mutation for a workspace that the resident has
+/// already selected and authorized. A named revision must match the current one.
 pub(crate) fn handle(
     workspace: &Workspace,
     service_config: Option<&Path>,
@@ -397,18 +422,18 @@ pub(crate) fn handle(
         service_config.context("workspace note settings require an explicit service config")?;
     let request: Request = serde_json::from_value(args.clone())
         .map_err(|_| SettingsError::Invalid("invalid workspace note settings arguments"))?;
-    let expected = request.expected()?;
+    request.validate()?;
     let (defaults, state) = config::notes_limits_defaults(workspace, Some(service_config))?;
     let state = state.context("missing resident state directory")?;
     let defaults = Limits::from(&defaults);
     let scope = scope(workspace)?;
-    let Some(revision) = expected else {
+    if matches!(request, Request::Get {}) {
         let stored = match store_dir(&state, false)? {
             Some(dir) => load(&dir, &scope)?,
             None => Stored::default(),
         };
-        return page(workspace, &scope, &stored, defaults, now_ms());
-    };
+        return page(workspace, &scope, &stored, defaults);
+    }
     let dir = store_dir(&state, true)?.context("missing workspace note settings directory")?;
     // The lock file is never replaced. Independently opened descriptors serialize
     // both concurrent threads and separate resident processes.
@@ -419,37 +444,39 @@ pub(crate) fn handle(
     )?;
     FileExt::lock_exclusive(&lock)?;
     let mut stored = load(&dir, &scope)?;
-    let now = now_ms();
-    ensure!(
-        revision == stored.revision(&scope, defaults, now),
-        SettingsError::Conflict
-    );
-    stored.update(request, now)?;
-    let page = page(workspace, &scope, &stored, defaults, now)?;
-    save(&dir, &scope, &stored)?;
+    if let Some(revision) = request.revision() {
+        ensure!(
+            revision == stored.revision(&scope, defaults),
+            SettingsError::Conflict
+        );
+    }
+    let changed = stored.update(request)?;
+    let page = page(workspace, &scope, &stored, defaults)?;
+    if changed {
+        save(&dir, &scope, &stored)?;
+    }
     Ok(page)
 }
 
 /// Build the complete page before committing so that an unavailable usage snapshot
-/// cannot turn a successful settings write into a reported failure.
-fn page(
-    workspace: &Workspace,
-    scope: &str,
-    stored: &Stored,
-    defaults: Limits,
-    now: i64,
-) -> Result<Value> {
+/// cannot turn a successful settings write into a reported failure. `migration_mode`
+/// appears only while the mode is active, and then alone marks the zero rate values.
+fn page(workspace: &Workspace, scope: &str, stored: &Stored, defaults: Limits) -> Result<Value> {
     let usage = crate::limit_usage::read(workspace)?;
-    let (base, effective, expires_at_ms) = stored.limits(defaults, now);
-    Ok(json!({
+    let (base, effective) = stored.limits(defaults);
+    let mut page = json!({
         "workspace": workspace.name,
-        "revision": stored.revision(scope, defaults, now),
+        "revision": stored.revision(scope, defaults),
         "defaults": defaults,
         "base": base,
         "effective": effective,
-        "expires_at_ms": expires_at_ms,
+        "expires_at_ms": null,
         "usage": usage,
-    }))
+    });
+    if stored.migration_mode {
+        page["migration_mode"] = Value::Bool(true);
+    }
+    Ok(page)
 }
 
 #[cfg(test)]
@@ -501,7 +528,8 @@ mod tests {
         })
     }
 
-    /// Exercise every action, persisted runtime quotas, isolation, and TOML preservation.
+    /// Exercise every action, persisted runtime quotas and mode, isolation, re-entry, and
+    /// TOML preservation. Each call reloads the private snapshot, as after a restart.
     #[test]
     fn settings_round_trip() -> Result<()> {
         let temp = tempfile::tempdir()?;
@@ -533,35 +561,49 @@ mod tests {
         assert_eq!(config::notes_limits(&reloaded, None)?.max_live, 123);
         assert_eq!(call(&second, get.clone())?["base"]["max_live"], 123);
 
-        let migrated = call(
-            &first,
-            json!({
-                "action": "migrate", "revision": saved["revision"], "hours": 4
-            }),
-        )?;
-        assert_eq!(migrated["base"], custom(30));
-        assert_eq!(
-            migrated["effective"],
-            json!({
-                "adds_per_hour": 2500, "mutations_per_hour": 5000, "adds_per_day": 3000,
-                "max_live": 12000, "max_unverified": 3000
-            })
-        );
-        assert!(migrated["expires_at_ms"].is_number());
-        assert_eq!(
-            config::notes_limits(&first, Some(&service_path))?.adds_per_hour,
-            2500
-        );
+        let migrating = call(&first, json!({"action": "mode", "mode": "migration"}))?;
+        assert_eq!(migrating["base"], custom(30));
+        assert_eq!(migrating["effective"], suspended(custom(30)));
+        assert_eq!(migrating["migration_mode"], true);
+        assert!(migrating["expires_at_ms"].is_null());
+        assert_ne!(migrating["revision"], saved["revision"]);
+        let runtime = config::notes_limits(&first, Some(&service_path))?;
+        assert!(runtime.migration_mode);
+        assert_eq!((runtime.adds_per_hour, runtime.adds_per_day), (30, 250));
+        assert!(!config::notes_limits(&second, Some(&service_path))?.migration_mode);
+        assert!(call(&second, get.clone())?.get("migration_mode").is_none());
 
-        let ended = call(
+        // Re-entry is a no-op, and base edits keep the mode.
+        let again = call(&first, json!({"action": "mode", "mode": "migration"}))?;
+        assert_eq!(again, migrating);
+        let edited = call(
             &first,
-            json!({"action": "end", "revision": migrated["revision"]}),
+            json!({"action": "save", "revision": again["revision"], "limits": custom(31)}),
         )?;
-        assert_eq!(ended["effective"], custom(30));
-        assert!(ended["expires_at_ms"].is_null());
+        assert_eq!(edited["base"], custom(31));
+        assert_eq!(edited["effective"], suspended(custom(31)));
+        assert_eq!(edited["migration_mode"], true);
+
+        let restored = call(
+            &first,
+            json!({"action": "mode", "mode": "default", "revision": edited["revision"]}),
+        )?;
+        assert_eq!(restored["effective"], custom(31));
+        assert!(restored.get("migration_mode").is_none());
+        let runtime = config::notes_limits(&first, Some(&service_path))?;
+        assert!(!runtime.migration_mode);
+        assert_eq!(runtime.adds_per_hour, 31);
+        let error = call(
+            &first,
+            json!({"action": "mode", "mode": "migration", "revision": edited["revision"]}),
+        )
+        .err()
+        .context("stale mode revision succeeded")?;
+        assert_eq!(error_code(&error), "settings_conflict");
+
         let reset = call(
             &first,
-            json!({"action": "reset", "revision": ended["revision"]}),
+            json!({"action": "reset", "revision": restored["revision"]}),
         )?;
         assert_eq!(reset["effective"], initial["defaults"]);
         assert_ne!(&reset["revision"], initial_revision);
@@ -575,10 +617,14 @@ mod tests {
         assert_eq!(error_code(&error), "settings_conflict");
         for invalid in [
             json!({"action": "end"}),
+            json!({"action": "end", "revision": reset["revision"]}),
+            json!({"action": "migrate", "revision": reset["revision"], "hours": 4}),
+            json!({"action": "mode"}),
+            json!({"action": "mode", "mode": "bulk"}),
+            json!({"action": "mode", "mode": "migration", "hours": 4}),
             json!({"action": "get", "state_dir": "/tmp/injected"}),
             json!({"action": "save", "revision": reset["revision"], "limits": custom(0)}),
             json!({"action": "save", "revision": reset["revision"], "limits": custom(100_001)}),
-            json!({"action": "migrate", "revision": reset["revision"], "hours": 2}),
         ] {
             let error = call(&first, invalid)
                 .err()
@@ -594,29 +640,105 @@ mod tests {
         Ok(())
     }
 
-    /// Expiry immediately restores the base and changes the visible revision.
+    /// The rate values a migration-mode page reports for `limits`.
+    fn suspended(mut limits: Value) -> Value {
+        for key in ["adds_per_hour", "mutations_per_hour", "adds_per_day"] {
+            limits[key] = json!(0);
+        }
+        limits
+    }
+
+    /// The private snapshot file of `workspace`, parsed as JSON.
+    fn stored_file(state: &Path, workspace: &Workspace) -> Result<Value> {
+        let path = state
+            .join(DIRECTORY)
+            .join(format!("{}.json", scope(workspace)?));
+        Ok(serde_json::from_slice(&fs::read(path)?)?)
+    }
+
+    /// Without a custom base the mode keeps the layered defaults, including a configured
+    /// 0 that denies writes. Only the explicit flag marks the reported zero rates, and a
+    /// default-mode file keeps the earlier layout.
     #[test]
-    fn migration_expiry() -> Result<()> {
-        let defaults = Limits::from(&NoteLimits::default());
-        let mut stored = Stored::default();
-        stored.update(
-            Request::Migrate {
-                revision: String::new(),
-                hours: 1,
-            },
-            100,
-        )?;
-        let expiry = 100 + HOUR_MS;
-        let (_, active, active_expiry) = stored.limits(defaults, expiry - 1);
-        assert_eq!(active.adds_per_hour, 2500);
-        assert_eq!(active_expiry, Some(expiry));
-        let (_, expired, expired_at) = stored.limits(defaults, expiry);
-        assert_eq!(expired.adds_per_hour, defaults.adds_per_hour);
-        assert_eq!(expired_at, None);
-        assert_ne!(
-            stored.revision("workspace", defaults, expiry - 1),
-            stored.revision("workspace", defaults, expiry)
+    fn mode_keeps_defaults_and_marks_zero_rates_explicitly() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (service_path, state_path) = service(temp.path())?;
+        let service_toml = fs::read_to_string(&service_path)?;
+        fs::write(&service_path, format!("{service_toml}adds_per_day = 0\n"))?;
+        let (workspace, _) = workspace(&temp.path().join("project"))?;
+        let call = |args| handle(&workspace, Some(&service_path), &args);
+        let initial = call(json!({"action": "get"}))?;
+        assert_eq!(initial["effective"]["adds_per_day"], 0);
+        assert_eq!(initial["effective"]["mutations_per_hour"], 55);
+        assert!(initial.get("migration_mode").is_none());
+        let runtime = config::notes_limits(&workspace, Some(&service_path))?;
+        assert_eq!((runtime.adds_per_day, runtime.migration_mode), (0, false));
+
+        let migrating = call(json!({"action": "mode", "mode": "migration"}))?;
+        assert_eq!(migrating["base"], initial["defaults"]);
+        assert_eq!(migrating["defaults"], initial["defaults"]);
+        assert_eq!(
+            migrating["effective"],
+            suspended(initial["defaults"].clone())
         );
+        assert_eq!(migrating["migration_mode"], true);
+        let file = stored_file(&state_path, &workspace)?;
+        assert_eq!(
+            (&file["migration_mode"], &file["custom"]),
+            (&json!(true), &Value::Null)
+        );
+
+        let restored = call(json!({"action": "mode", "mode": "default"}))?;
+        assert_eq!(restored["effective"], initial["defaults"]);
+        let file = stored_file(&state_path, &workspace)?;
+        let keys: std::collections::BTreeSet<_> = file
+            .as_object()
+            .context("settings object")?
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            ["custom", "expires_at_ms", "generation", "version"].into()
+        );
+        Ok(())
+    }
+
+    /// A stored timed preset from an earlier release loads, applies no floors, and is
+    /// cleared by the next settings write, even a switch to the current mode.
+    #[test]
+    fn legacy_timed_state_is_reconciled() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (service_path, state_path) = service(temp.path())?;
+        let (workspace, _) = workspace(&temp.path().join("project"))?;
+        let scope = scope(&workspace)?;
+        let dir = store_dir(&state_path, true)?.context("settings directory")?;
+        let custom_base: Limits = serde_json::from_value(custom(30))?;
+        save(
+            &dir,
+            &scope,
+            &Stored {
+                generation: 3,
+                custom: Some(custom_base),
+                expires_at_ms: Some(i64::MAX / 2),
+                ..Stored::default()
+            },
+        )?;
+        let call = |args| handle(&workspace, Some(&service_path), &args);
+        let page = call(json!({"action": "get"}))?;
+        assert_eq!(page["effective"], custom(30));
+        assert!(page["expires_at_ms"].is_null());
+        assert!(page.get("migration_mode").is_none());
+        let runtime = config::notes_limits(&workspace, Some(&service_path))?;
+        assert_eq!((runtime.adds_per_hour, runtime.max_live), (30, 12_000));
+        assert!(!runtime.migration_mode);
+
+        let cleared = call(json!({"action": "mode", "mode": "default"}))?;
+        assert_ne!(cleared["revision"], page["revision"]);
+        let file = stored_file(&state_path, &workspace)?;
+        assert!(file["expires_at_ms"].is_null());
+        assert_eq!(file["generation"], 4);
+        assert_eq!(cleared["base"], custom(30));
         Ok(())
     }
 

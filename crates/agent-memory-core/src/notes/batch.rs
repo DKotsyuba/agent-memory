@@ -3,12 +3,12 @@
 use std::{collections::BTreeSet, sync::LazyLock};
 
 use anyhow::Result;
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    Author, NoteError,
+    Author, Limits, NoteError,
     write::{self, Change, Context, Draft},
 };
 use crate::redact::safe_identifier;
@@ -24,11 +24,14 @@ pub const MAX_KEY_BYTES: usize = 64;
 pub const MARKDOWN_MIGRATION_PLAN_ACTOR: &str = "agent-memory:migration:v1";
 /// Reserved receipt actor for a batch produced by that plan.
 pub const MARKDOWN_MIGRATION_BATCH_ACTOR: &str = "agent-memory:migration-batch:v1";
+/// Reserved receipt actor for a batch written in the workspace's manual migration mode.
+pub const MIGRATION_MODE_BATCH_ACTOR: &str = "agent-memory:migration-mode-batch:v1";
 
 /// Predicate for metered journal batches in schema v5 and newer. The batch
-/// table must be aliased as `b`. Both reserved receipts must identify the exact
-/// batch and agree on the committed plan fingerprint. Ordinary batch callers
-/// can only create receipts in their authenticated UID namespace.
+/// table must be aliased as `b`. For a Markdown migration batch, both reserved
+/// receipts must identify the exact batch and agree on the committed plan
+/// fingerprint. A migration-mode batch carries its own reserved receipt. Ordinary
+/// batch callers can only create receipts in their authenticated UID namespace.
 pub fn metered_journal_batch_sql() -> &'static str {
     static SQL: LazyLock<String> = LazyLock::new(|| {
         format!(
@@ -40,10 +43,31 @@ pub fn metered_journal_batch_sql() -> &'static str {
                 AND migration_plan.fingerprint=migration_batch.fingerprint
                WHERE migration_batch.actor='{MARKDOWN_MIGRATION_BATCH_ACTOR}'
                  AND migration_batch.request_key=b.id
+             ) AND NOT EXISTS (
+               SELECT 1 FROM note_write_receipts AS unmetered
+               WHERE unmetered.actor='{MIGRATION_MODE_BATCH_ACTOR}'
+                 AND unmetered.request_key=b.id
              )"
         )
     });
     SQL.as_str()
+}
+
+/// Whether a write by `author` is an unmetered migration-mode write. Exempt authors are
+/// never metered, so their batches need no mark.
+pub fn unmetered(limits: &Limits, author: &Author) -> bool {
+    limits.migration_mode && !author.exempt
+}
+
+/// Record that `batch` was written in migration mode. Its journal rows then stay out of
+/// the rate quota windows after the workspace returns to the default mode.
+pub fn mark_unmetered(tx: &Connection, batch: &str) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO note_write_receipts(actor,request_key,fingerprint,receipt)
+         VALUES(?,?,x'','migration_mode')",
+        params![MIGRATION_MODE_BATCH_ACTOR, batch],
+    )?;
+    Ok(())
 }
 
 /// An input key and its add or update.
@@ -221,6 +245,8 @@ pub fn apply(
     }
     if !changed {
         tx.execute("DELETE FROM note_batches WHERE id=?", [&batch])?;
+    } else if unmetered(ctx.limits, author) {
+        mark_unmetered(tx, &batch)?;
     }
     let receipt = Receipt {
         batch: (!dry_run && changed).then_some(batch),

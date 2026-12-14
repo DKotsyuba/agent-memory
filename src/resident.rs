@@ -42,6 +42,7 @@ use crate::{
 };
 
 mod fetch;
+pub(super) mod mode;
 mod show_batch;
 mod vacuum;
 
@@ -71,6 +72,7 @@ pub(super) fn run(mut cli: Cli) -> Result<()> {
                 }
                 | Operation::Init { socket, .. }
                 | Operation::Status { socket, .. }
+                | Operation::Mode { socket, .. }
                 | Operation::Unregister { socket, .. } => socket.clone(),
                 _ => unreachable!(),
             };
@@ -93,6 +95,7 @@ pub(super) fn run(mut cli: Cli) -> Result<()> {
                     init(&cli, &settings, &socket, embeddings, *local, !*no_follow).await
                 }
                 Operation::Status { .. } => follow_status(&cli, &settings, &socket).await,
+                Operation::Mode { action, .. } => mode::run(&cli, &settings, &socket, *action).await,
                 Operation::Unregister {
                     delete_index,
                     include_notes,

@@ -25,6 +25,8 @@ mod dependencies_tests;
 #[cfg(test)]
 mod document_tests;
 #[cfg(test)]
+mod mode_tests;
+#[cfg(test)]
 mod stale_tests;
 #[cfg(test)]
 mod tests;
@@ -578,6 +580,11 @@ pub struct Limits {
     pub max_note_seeds: usize,
     /// The `[notes.vacuum]` table.
     pub vacuum: VacuumSettings,
+    /// Manual migration mode of the workspace, set only from the resident's workspace
+    /// settings and never read from `[notes]`. Writes by non-exempt authors skip the hourly
+    /// and daily rate quotas and are recorded as unmetered; every other limit still applies.
+    #[serde(skip)]
+    pub migration_mode: bool,
 }
 
 /// `[notes.vacuum]`: when a vacuum batch is due and what it may do.
@@ -659,6 +666,7 @@ impl Default for Limits {
             journal_retention_days: 180,
             max_note_seeds: 2,
             vacuum: VacuumSettings::default(),
+            migration_mode: false,
         }
     }
 }
