@@ -9,7 +9,7 @@ Run `uname -m` to check for `x86_64`.
 #### One-command user-local install
 
 The repository provides [`install.sh`](../install.sh) to install the
-[`v0.8.52` release](https://github.com/DKotsyuba/agent-memory/releases/tag/v0.8.52)
+[`v0.8.53` release](https://github.com/DKotsyuba/agent-memory/releases/tag/v0.8.53)
 CLI into `~/.local/bin/agent-memory`:
 
 ```sh
@@ -19,8 +19,8 @@ curl -fsSL https://raw.githubusercontent.com/DKotsyuba/agent-memory/main/install
 You can also download `install.sh` first, inspect it, and run `bash install.sh`.
 The script:
 
-- downloads [`agent-memory-0.8.52-linux-x86_64.tar.gz`](https://github.com/DKotsyuba/agent-memory/releases/download/v0.8.52/agent-memory-0.8.52-linux-x86_64.tar.gz) over HTTPS (`TLSv1.2+`) into a private temporary directory (`0700`) under `~/.local/bin`;
-- verifies the pinned SHA-256 (`fbf3aca316bc3ef42244c28355b434919184d3033936109a522dd19e05537171`) before extracting only `agent-memory-0.8.52-linux-x86_64/release/agent-memory-x86_64-unknown-linux-gnu`;
+- downloads [`agent-memory-0.8.53-linux-x86_64.tar.gz`](https://github.com/DKotsyuba/agent-memory/releases/download/v0.8.53/agent-memory-0.8.53-linux-x86_64.tar.gz) over HTTPS (`TLSv1.2+`) into a private temporary directory (`0700`) under `~/.local/bin`;
+- verifies the pinned SHA-256 (`df06b33a0ea71c457fb1156b15e36a7ca69dcd6836d39895ff0b34f116e89825`) before extracting only `agent-memory-0.8.53-linux-x86_64/release/agent-memory-x86_64-unknown-linux-gnu`;
 - installs only the CLI binary at `~/.local/bin/agent-memory` without `sudo`, without modifying shell profile files, credentials, or running services;
 - refuses to overwrite symlinks or a different existing file at `~/.local/bin/agent-memory`, while allowing an identical executable retry to succeed;
 - removes its temporary staging directory on exit.
@@ -36,10 +36,10 @@ To download, verify, and install the same release manually without running
   work=$(umask 077 && mktemp -d)
   trap 'rm -rf -- "$work"' EXIT
   cd "$work"
-  archive=agent-memory-0.8.52-linux-x86_64.tar.gz
-  member=agent-memory-0.8.52-linux-x86_64/release/agent-memory-x86_64-unknown-linux-gnu
-  curl --disable -fsSL --proto '=https' --tlsv1.2 "https://github.com/DKotsyuba/agent-memory/releases/download/v0.8.52/$archive" -o "$archive"
-  printf '%s  %s\n' fbf3aca316bc3ef42244c28355b434919184d3033936109a522dd19e05537171 "$archive" | sha256sum -c -
+  archive=agent-memory-0.8.53-linux-x86_64.tar.gz
+  member=agent-memory-0.8.53-linux-x86_64/release/agent-memory-x86_64-unknown-linux-gnu
+  curl --disable -fsSL --proto '=https' --tlsv1.2 "https://github.com/DKotsyuba/agent-memory/releases/download/v0.8.53/$archive" -o "$archive"
+  printf '%s  %s\n' df06b33a0ea71c457fb1156b15e36a7ca69dcd6836d39895ff0b34f116e89825 "$archive" | sha256sum -c -
   tar -xzf "$archive" --no-same-owner -- "$member"
   install -D -m 0755 "$member" "$HOME/.local/bin/agent-memory"
 )
@@ -51,7 +51,7 @@ The `export PATH="$HOME/.local/bin:$PATH"` line applies only to the current
 shell. To use `agent-memory` in future shells, add that line to your shell's
 startup file, such as `~/.bashrc` for interactive Bash. An MCP client can
 also use the absolute path to the executable. Verify the installed version
-with `"$HOME/.local/bin/agent-memory" --version` (expect `agent-memory 0.8.52`).
+with `"$HOME/.local/bin/agent-memory" --version` (expect `agent-memory 0.8.53`).
 
 ### Build from source
 
