@@ -301,6 +301,7 @@ mod tests {
                 ReadInputs {
                     client: None,
                     cache: None,
+                    vectors: None,
                     blobs: &mut SourceCache::default(),
                     notes: Some(&reader),
                 },

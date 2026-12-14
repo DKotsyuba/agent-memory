@@ -16,7 +16,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use agent_memory_core::{graph, query_cache::QueryCache, redact::Redactor, search::Search, store};
+use agent_memory_core::{
+    graph,
+    query_cache::QueryCache,
+    redact::Redactor,
+    search::{Search, SharedVectors},
+    store,
+};
 use agent_memory_mcp::{
     ExchangeError, MAX_FRAME, MAX_TEXT, Method, Mismatch, NoteVacuumArgs, Notice, PACKAGE_VERSION,
     Page, Profile, RegisterArgs, Request, ResidentError, Response, ReviewDigestArgs, Selection,
@@ -1356,6 +1362,7 @@ async fn fallback(
             ReadInputs {
                 client: client.as_deref(),
                 cache: None,
+                vectors: None,
                 blobs: &mut crate::SourceCache::default(),
                 notes: notes.as_ref(),
             },
@@ -1860,14 +1867,17 @@ fn spawn_resident(
     }
     let retired = Arc::new(AtomicBool::new(false));
     let pages = Arc::new(ResponseCache::default());
+    // The readers hold one copy of the workspace's vector matrix instead of one each.
+    let vectors = Arc::new(SharedVectors::default());
     let readers = std::array::from_fn(|_| {
         let (send, mut recv) = mpsc::channel(8);
         let current = Arc::clone(&target);
         let state = Arc::clone(&state);
         let pages = Arc::clone(&pages);
+        let vectors = Arc::clone(&vectors);
         let retired = Arc::clone(&retired);
         workers.spawn_blocking(move || {
-            read_worker(&current, &mut recv, &state, &pages);
+            read_worker(&current, &mut recv, &state, &pages, &vectors);
             retired.load(Ordering::Relaxed)
         });
         send
@@ -1989,6 +1999,7 @@ fn read_worker(
     jobs: &mut mpsc::Receiver<Job>,
     refresh: &WorkspaceState,
     pages: &ResponseCache,
+    vectors: &SharedVectors,
 ) {
     while let Some((request, reply)) = jobs.blocking_recv() {
         let ready = (|| -> Result<_> {
@@ -2096,6 +2107,7 @@ fn read_worker(
                         ReadInputs {
                             client: client.as_deref(),
                             cache: cache.as_ref(),
+                            vectors: Some(vectors),
                             blobs: &mut blobs,
                             notes: notes.as_ref(),
                         },
@@ -3376,6 +3388,8 @@ fn page_key(request: &Request) -> Result<Option<[u8; 32]>> {
 struct ReadInputs<'a, 'b> {
     client: Option<&'a dyn agent_memory_core::embedding::Embedder>,
     cache: Option<&'a QueryCache>,
+    /// The workspace's decoded vector matrix, shared by its readers.
+    vectors: Option<&'a SharedVectors>,
     blobs: &'b mut crate::SourceCache,
     /// The private notes store, absent until the first note.
     notes: Option<&'b rusqlite::Connection>,
@@ -3545,8 +3559,13 @@ fn render<'a>(
                 }
             }
             if search.is_none() {
-                let mut session =
-                    Search::with_query_cache(conn, backend.client, redactor, backend.cache)?;
+                let mut session = Search::with_shared(
+                    conn,
+                    backend.client,
+                    redactor,
+                    backend.cache,
+                    backend.vectors,
+                )?;
                 if let Ok(limits) =
                     config::notes_limits(workspace, target.service_config.as_deref())
                 {
