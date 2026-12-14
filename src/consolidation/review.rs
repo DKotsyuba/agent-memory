@@ -148,7 +148,7 @@ pub(crate) fn list(db: &Connection, scope: &Scope) -> Result<Value> {
     filtered(db, scope, None)
 }
 
-/// List as [`list`] does, limited to one exact cycle `id` when the request
+/// List reviewable cycles, limited to one exact cycle `id` when the request
 /// carries one. Only an omitted `id` lists everything: `null`, a number or an
 /// object is refused rather than read as "all".
 pub(crate) fn filtered(db: &Connection, scope: &Scope, id: Option<&Value>) -> Result<Value> {
