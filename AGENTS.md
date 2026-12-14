@@ -28,7 +28,7 @@ Memory takes authorized projections from these services.
 | Git, Run and Pool readers | [source-git](crates/agent-memory-source-git/), [source-run](crates/agent-memory-source-run/), [source-pool](crates/agent-memory-source-pool/) |
 | Language and protocol extraction | `crates/agent-memory-lang-*` and `crates/agent-memory-proto-*` |
 | Embedding integration | [agent-memory-embed-openai](crates/agent-memory-embed-openai/) |
-| Notes, worker checkpoints and Markdown migration | [src/notes.rs](src/notes.rs), [src/checkpoint/](src/checkpoint/), [src/migration/](src/migration/) |
+| Notes, worker checkpoints and legacy Markdown search coverage | [src/notes.rs](src/notes.rs), [src/checkpoint/](src/checkpoint/), [src/legacy_coverage.rs](src/legacy_coverage.rs) |
 | Conversation archive, consolidation and recovery | [src/consolidation/](src/consolidation/), [archive runbook](docs/conversations.md) |
 | Packaging and operator configuration | [xtask/](xtask/), [packaging/](packaging/), [resident guide](docs/resident.md) |
 

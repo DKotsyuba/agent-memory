@@ -265,7 +265,7 @@ pub(crate) struct Workspace {
     pub fetch_seconds: Option<u64>,
     /// Workspace `[notes]` overrides, layered over the service table by [`notes_limits`].
     notes: Option<toml::Table>,
-    /// `[agents]`: model chains and opt-ins of resident-started jobs; manual migration has its own default.
+    /// `[agents]`: model chains and opt-ins of resident-started jobs.
     pub agents: Option<crate::agents::AgentsConfig>,
 }
 

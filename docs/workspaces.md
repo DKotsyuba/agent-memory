@@ -43,7 +43,7 @@ agent-memory status
 
 Every command prints text for people by default: aligned key/value blocks and small tables with sizes in KB/MB/GB, durations, local times, thousands separators and money as `$0.34`. `status` shows the workspace, its state (ready, building with the live progress line, or failed), the last build time and age, contents, index size, the embedding model with approximate cost, members with their bases and snapshot revisions, and the last refresh result. `build`, `graph-stats` and `eval` print summaries and tables too.
 
-`--json` (a global flag, for example `agent-memory --json status`) prints the machine-readable JSON for `build`, `status`, `graph-stats`, `eval` and `migrate`. Scripts should pass it; the text may change between versions. `search --stdin` keeps printing one JSON object per line. MCP tool responses are unchanged.
+`--json` (a global flag, for example `agent-memory --json status`) prints the machine-readable JSON for `build`, `status`, `graph-stats` and `eval`. Scripts should pass it; the text may change between versions. `search --stdin` keeps printing one JSON object per line. MCP tool responses are unchanged.
 
 `search`, `show`, `trace` and `pack` read the index in process. When `.agent-memory` belongs to another user (the memory service), they ask the running resident over its socket instead, like the MCP tools, and print its evidence pages (a continuation prints `Next cursor`; `pack --cursor` resumes it). `search --stdin`, `build`, `eval` and `graph-stats` need the index itself and report that.
 

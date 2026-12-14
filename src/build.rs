@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     config::Workspace,
-    migration::coverage::Coverage,
+    legacy_coverage::Coverage,
     progress::{self, Phase},
 };
 use agent_memory_core::{
@@ -1229,8 +1229,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migration_coverage_suppresses_only_exact_git_bytes_and_restores_files() -> Result<()> {
-        use crate::migration::{Entry, Match, Proposal, Section, Source, coverage};
+    fn legacy_coverage_suppresses_only_exact_git_bytes_and_restores_files() -> Result<()> {
+        use crate::legacy_coverage::record_legacy;
         use agent_memory_core::{classify::FileKind, notes::write, source::SnapshotFile};
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1332,37 +1332,6 @@ mod tests {
             },
         )?;
         tx.commit()?;
-        let key = "a".repeat(64);
-        let source = Source {
-            repo: "repo".into(),
-            path: "plan.md".into(),
-            head: BASE.into(),
-            digest: format!("{:x}", Sha256::digest(BODY.as_bytes())),
-            protected: Vec::new(),
-            sections: vec![Section {
-                key: key.clone(),
-                heading: "Decision".into(),
-                body: BODY.into(),
-                line: 1,
-            }],
-        };
-        let entry = Entry {
-            proposal: Proposal {
-                key,
-                category: "fact".into(),
-                title: "Selected build profile".into(),
-                body: BODY.into(),
-                status: None,
-                reason: String::new(),
-                review: false,
-            },
-            matched: Match {
-                action: "added".into(),
-                note: Some(added.id),
-                revision: Some(added.revision),
-                reason: String::new(),
-            },
-        };
         let provider = Provider {
             base_url: "https://example.invalid".into(),
             host: "example.invalid".into(),
@@ -1386,7 +1355,14 @@ mod tests {
             )
         };
         rebuild()?;
-        coverage::record(&conn, &[source], &[entry])?;
+        // Older releases wrote this ledger after a verified Markdown migration.
+        record_legacy(
+            &conn,
+            "repo",
+            "plan.md",
+            &format!("{:x}", Sha256::digest(BODY.as_bytes())),
+            &[(added.id, added.revision)],
+        )?;
         let index = store::readable(&workspace.db)?;
         let stale = || needs_refresh(&index, &workspace, &provider, false, &sources, true);
         let searchable = |repo, rev, path| -> Result<bool> {

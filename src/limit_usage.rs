@@ -211,6 +211,32 @@ mod tests {
         Ok(())
     }
 
+    /// A batch marked by the workspace's migration mode stays out of the rate windows but
+    /// keeps its notes in the live count.
+    #[test]
+    fn migration_mode_batches_are_not_metered() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("notes.sqlite");
+        let conn = notes::open_writable(&path)?;
+        let now = 2 * DAY_MS;
+        for batch in ["b-default", "b-mode"] {
+            conn.execute(
+                "INSERT INTO note_batches(id,actor_kind,actor_id,kind,started_at) VALUES(?,'run','run:a','write',?)",
+                params![batch, now],
+            )?;
+            conn.execute(
+                "INSERT INTO note_journal(batch_id,at,op,note_id) VALUES(?,?,'add',1)",
+                params![batch, now],
+            )?;
+        }
+        notes::batch::mark_unmetered(&conn, "b-mode")?;
+        let usage = read_path(&path, now)?;
+        assert_eq!(usage["adds_per_hour"], 1);
+        assert_eq!(usage["mutations_per_hour"], 1);
+        assert_eq!(usage["adds_per_day"], 1);
+        Ok(())
+    }
+
     /// Count independent author peaks, exclude exempt events, and keep the cutoff inclusive.
     #[test]
     fn quota_counts_follow_the_journal_and_live_states() -> Result<()> {

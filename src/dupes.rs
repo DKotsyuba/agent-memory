@@ -762,22 +762,10 @@ pub(crate) enum Poll {
 
 /// The part of Agent Run a check uses; tests pass a fake.
 pub(crate) trait RunClient: Send + Sync {
-    /// Identify the durable Run store before a resumable batch is admitted.
-    fn store_id(&self) -> Result<String> {
-        bail!("Agent Run store identity is unavailable")
-    }
-    /// Check the broker's active classifier list without starting or resuming work.
-    fn active_markdown(&self) -> Result<bool> {
-        bail!("Agent Run active Markdown admissions are unavailable")
-    }
     /// Admit one `start-batch` request; the agent ids in job order.
     fn start_batch(&self, spec: &Value) -> std::result::Result<Vec<String>, StartError>;
     /// The state of one agent.
     fn poll(&self, agent_id: &str) -> Result<Poll>;
-    /// Read the original execution's successful, verified classifier result.
-    fn poll_classification(&self, agent_id: &str) -> Result<Poll> {
-        self.poll(agent_id)
-    }
 }
 
 /// Polling pace of a running check.
@@ -1842,29 +1830,6 @@ fn answer_file(
 /// Agent Run through the shared CLI client (the workspace's `[run]` binary, home and
 /// broker socket): `start-batch --spec -` and `answer`.
 impl RunClient for RunCli {
-    fn store_id(&self) -> Result<String> {
-        let mut command = self.command("capabilities");
-        command.arg("--include-store-id");
-        let output = agents::run(&mut command, None, CALL_TIMEOUT)?
-            .context("agent-run capabilities timed out")?;
-        ensure!(output.status.success(), "agent-run capabilities failed");
-        let capabilities: Value = serde_json::from_slice(&output.stdout)?;
-        capabilities["store_id"]
-            .as_str()
-            .filter(|id| !id.is_empty() && id.len() <= 128)
-            .map(str::to_owned)
-            .context("agent-run capabilities did not identify its store")
-    }
-
-    fn active_markdown(&self) -> Result<bool> {
-        let mut command = self.command("agents");
-        command.args(["--active", "--limit", "200"]);
-        let output = agents::run(&mut command, None, CALL_TIMEOUT)?
-            .context("agent-run active listing timed out")?;
-        ensure!(output.status.success(), "agent-run active listing failed");
-        active_markdown_reply(&output.stdout)
-    }
-
     fn start_batch(&self, spec: &Value) -> std::result::Result<Vec<String>, StartError> {
         let mut command = self.command("start-batch");
         command.arg("--spec").arg("-");
@@ -1901,62 +1866,12 @@ impl RunClient for RunCli {
     }
 
     fn poll(&self, agent_id: &str) -> Result<Poll> {
-        self.poll_answer(agent_id, false)
-    }
-
-    fn poll_classification(&self, agent_id: &str) -> Result<Poll> {
-        self.poll_answer(agent_id, true)
-    }
-}
-
-/// A legacy request has no workdir or receipt in Memory. Treat any active
-/// classifier in the same Run store as unresolved and require a complete page.
-fn active_markdown_reply(bytes: &[u8]) -> Result<bool> {
-    #[derive(Deserialize)]
-    struct Active {
-        name: Option<String>,
-        task_summary: String,
-    }
-    #[derive(Deserialize)]
-    struct Page {
-        items: Vec<Active>,
-        total: usize,
-        offset: usize,
-        complete: bool,
-        next_offset: Option<usize>,
-    }
-
-    let page: Page = serde_json::from_slice(bytes).context("invalid Agent Run active listing")?;
-    ensure!(
-        page.complete
-            && page.offset == 0
-            && page.next_offset.is_none()
-            && page.items.len() == page.total,
-        "Agent Run active listing is incomplete"
-    );
-    Ok(page.items.iter().any(|row| {
-        row.name
-            .as_deref()
-            .is_some_and(|name| name.starts_with("memory markdown migration "))
-            || row
-                .task_summary
-                .starts_with("Markdown migration classification, rubric ")
-    }))
-}
-
-impl RunCli {
-    /// Restrict classifier reads to the execution admitted by start-batch. An
-    /// answer read by the stable agent ID alone would follow unrelated resumes.
-    fn poll_answer(&self, agent_id: &str, exact: bool) -> Result<Poll> {
         ensure!(
             agent_memory_core::archive::valid_id(agent_id),
             "invalid agent id"
         );
         let mut command = self.command("answer");
         command.arg(agent_id);
-        if exact {
-            command.arg("--run-id").arg(agent_id);
-        }
         let output =
             agents::run(&mut command, None, CALL_TIMEOUT)?.context("agent-run answer timed out")?;
         ensure!(
@@ -1965,32 +1880,15 @@ impl RunCli {
             bounded(&String::from_utf8_lossy(&output.stderr), 300)
         );
         let answer = serde_json::from_slice(&output.stdout)?;
-        answer_poll(&self.home, agent_id, exact, &answer)
+        answer_poll(&self.home, agent_id, &answer)
     }
 }
 
-fn answer_poll(home: &Path, agent_id: &str, exact: bool, answer: &Value) -> Result<Poll> {
+/// Map one `agent-run answer` reply to the agent's poll state.
+fn answer_poll(home: &Path, agent_id: &str, answer: &Value) -> Result<Poll> {
     let status = answer["status"].as_str().unwrap_or("");
-    if exact {
-        ensure!(
-            answer["agent_id"].as_str() == Some(agent_id),
-            "Run answer identity mismatch"
-        );
-        let run = &answer["run_id"];
-        ensure!(
-            run.is_null() || run.as_str() == Some(agent_id),
-            "Run answer execution mismatch"
-        );
-    }
     if matches!(status, "created" | "starting" | "running" | "cancelling") {
         return Ok(Poll::Pending);
-    }
-    if exact && status != "succeeded" {
-        ensure!(
-            matches!(status, "failed" | "timed_out" | "cancelled" | "lost"),
-            "unknown Run answer status"
-        );
-        return Ok(Poll::Failed(format!("agent {status}")));
     }
     if answer["available"] != true {
         return Ok(Poll::Failed(if status == "succeeded" {
@@ -2014,18 +1912,6 @@ fn answer_poll(home: &Path, agent_id: &str, exact: bool, answer: &Value) -> Resu
             answer["sha256"].as_str(),
         )?
     };
-    if exact {
-        let digest = format!("{:x}", Sha256::digest(text.as_bytes()));
-        let verified = answer["kind"] == "agent_answer"
-            && answer["proof_version"] == 2
-            && answer["sha256"].as_str() == Some(digest.as_str())
-            && answer["size_bytes"].as_u64() == Some(text.len() as u64);
-        if !verified {
-            return Ok(Poll::Failed(
-                "Run did not verify the classifier answer".into(),
-            ));
-        }
-    }
     Ok(Poll::Answer(text))
 }
 
@@ -2035,51 +1921,6 @@ mod tests {
     use agent_memory_core::{chunk, classify::FileKind, reference::Lines};
     use agent_memory_mcp::{MAX_FRAME, ResultPage};
     use std::sync::atomic::AtomicUsize;
-
-    #[test]
-    fn legacy_reconciliation_requires_a_complete_broker_listing() -> Result<()> {
-        let mut page = json!({
-            "items": [{"name": "review notes", "task_summary": "An unrelated session"}],
-            "total": 1, "offset": 0, "complete": true, "next_offset": null,
-        });
-        let read = |page: &Value| active_markdown_reply(page.to_string().as_bytes());
-        assert!(!read(&page)?);
-        page["items"][0]["name"] = json!("memory markdown migration 1");
-        assert!(read(&page)?);
-        page["items"][0]["name"] = Value::Null;
-        page["items"][0]["task_summary"] = json!("Markdown migration classification, rubric v1.");
-        assert!(read(&page)?);
-        page["complete"] = json!(false);
-        assert!(read(&page).is_err());
-        page["complete"] = json!(true);
-        page["total"] = json!(2);
-        assert!(read(&page).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn classifier_reads_only_the_verified_successful_execution() -> Result<()> {
-        let content = "classification";
-        let mut answer = json!({
-            "agent_id": "ag-fixture", "status": "succeeded", "available": true,
-            "kind": "agent_answer", "proof_version": 2, "inline_complete": true,
-            "size_bytes": content.len(), "content": content,
-            "sha256": format!("{:x}", Sha256::digest(content.as_bytes())),
-        });
-        let read = |answer: &Value| answer_poll(Path::new("/fixture"), "ag-fixture", true, answer);
-        assert_eq!(read(&answer)?, Poll::Answer(content.into()));
-        answer["run_id"] = json!("ag-another-run");
-        assert!(read(&answer).is_err());
-        answer["run_id"] = Value::Null;
-        answer["status"] = json!("failed");
-        assert!(matches!(read(&answer)?, Poll::Failed(_)));
-        answer["status"] = json!("succeeded");
-        answer["content"] = json!("stale classification");
-        assert!(matches!(read(&answer)?, Poll::Failed(_)));
-        answer["agent_id"] = json!("ag-another-agent");
-        assert!(read(&answer).is_err());
-        Ok(())
-    }
 
     /// A function of `lines` lines whose body differs by `seed`.
     fn function(name: &str, seed: usize) -> String {

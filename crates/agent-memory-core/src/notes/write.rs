@@ -1010,10 +1010,17 @@ fn next_seq(tx: &Connection) -> Result<i64> {
 }
 
 /// The batch a mutation journals into: the context's open batch, or a new `write` batch.
+/// A new batch written in migration mode is marked unmetered.
 pub(crate) fn batch_for(tx: &Connection, ctx: &Context<'_>, author: &Author) -> Result<String> {
     match ctx.batch {
         Some(batch) => Ok(batch.to_owned()),
-        None => begin_batch(tx, author, "write", ctx.now),
+        None => {
+            let batch = begin_batch(tx, author, "write", ctx.now)?;
+            if super::batch::unmetered(ctx.limits, author) {
+                super::batch::mark_unmetered(tx, &batch)?;
+            }
+            Ok(batch)
+        }
     }
 }
 
@@ -1507,6 +1514,7 @@ pub fn daily_add_count(conn: &Connection, now: i64) -> Result<u32> {
 
 /// Enforce hourly and workspace quotas. Confirmed migration batches count toward
 /// live storage and use separate rate accounting; exempt authors return `None`.
+/// Migration mode suspends only the rate quotas and returns `None`.
 pub(crate) fn check_quota(
     tx: &Connection,
     ctx: &Context<'_>,
@@ -1522,8 +1530,21 @@ pub(crate) fn check_quota(
             limits.max_live
         ));
     }
+    let full = || {
+        NoteError::quota(format!(
+            "the workspace holds {} live notes; forget outdated notes first",
+            limits.max_live
+        ))
+    };
     if author.exempt {
         return Ok(None);
+    }
+    if limits.migration_mode {
+        return if adding && live >= limits.max_live {
+            Err(full().into())
+        } else {
+            Ok(None)
+        };
     }
     let hourly = hourly_usage(tx, author, ctx.now)?;
     let reset = |oldest: Option<i64>| {
@@ -1558,11 +1579,7 @@ pub(crate) fn check_quota(
         .into());
     }
     if live >= limits.max_live {
-        return Err(NoteError::quota(format!(
-            "the workspace holds {} live notes; forget outdated notes first",
-            limits.max_live
-        ))
-        .into());
+        return Err(full().into());
     }
     Ok(Some(Quota {
         used: hourly.adds + 1,

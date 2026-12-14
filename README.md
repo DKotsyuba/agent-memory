@@ -76,5 +76,5 @@ provides workspace review workflows for resident-backed projects.
 - [Documentation map](docs/index.md)
 - [Workspace setup and indexing](docs/workspaces.md)
 - [Resident setup and MCP](docs/resident.md)
-- [Index upgrades and Markdown migration](docs/migration.md)
+- [Index upgrades and moving Markdown into notes](docs/migration.md)
 - [Agent contributor guide](AGENTS.md)

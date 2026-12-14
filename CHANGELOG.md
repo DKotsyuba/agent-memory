@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.52
+
+- Use `agent-memory mode migration` to suspend hourly and daily note write limits in one registered workspace. Check the mode with `agent-memory mode status` and restore the saved limits with `agent-memory mode default`. The mode persists across restarts. Bulk writes do not consume the restored allowance.
+- Remove automatic Markdown imports, including `migrate`, `markdown-cleanup`, the resident `markdown_migration` method, classification jobs and nightly overlap hints. Previously imported notes and search coverage remain available. Existing importer configuration is ignored.
+
 ## 0.8.51
 
 - Use project memory for discovery and history. Skip redundant lookups when the current context already answers a question.

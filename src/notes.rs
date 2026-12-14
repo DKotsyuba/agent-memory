@@ -623,6 +623,10 @@ fn mutate(
                 .into());
             }
             let report = write::undo(tx, author, &target, ctx.now)?;
+            // An undo is not rate-limited, but its rows count toward the hourly window.
+            if batch::unmetered(ctx.limits, author) {
+                batch::mark_unmetered(tx, &report.batch)?;
+            }
             return Ok(Page {
                 text: crate::reply::undo(&report, false)?,
                 cursor: None,

@@ -42,8 +42,7 @@ use crate::{
 };
 
 mod fetch;
-#[cfg(feature = "source-git")]
-pub(super) mod migrate;
+pub(super) mod mode;
 mod show_batch;
 mod vacuum;
 
@@ -73,9 +72,8 @@ pub(super) fn run(mut cli: Cli) -> Result<()> {
                 }
                 | Operation::Init { socket, .. }
                 | Operation::Status { socket, .. }
+                | Operation::Mode { socket, .. }
                 | Operation::Unregister { socket, .. } => socket.clone(),
-                #[cfg(feature = "source-git")]
-                Operation::Migrate(_) => None,
                 _ => unreachable!(),
             };
             let socket = socket_override
@@ -87,8 +85,6 @@ pub(super) fn run(mut cli: Cli) -> Result<()> {
                 "resident socket must be an absolute path without parent traversal"
             );
             match &cli.command {
-                #[cfg(feature = "source-git")]
-                Operation::Migrate(args) => migrate::run(&cli, &settings, &socket, args).await,
                 Operation::Init {
                     embeddings,
                     local,
@@ -99,6 +95,7 @@ pub(super) fn run(mut cli: Cli) -> Result<()> {
                     init(&cli, &settings, &socket, embeddings, *local, !*no_follow).await
                 }
                 Operation::Status { .. } => follow_status(&cli, &settings, &socket).await,
+                Operation::Mode { action, .. } => mode::run(&cli, &settings, &socket, *action).await,
                 Operation::Unregister {
                     delete_index,
                     include_notes,
@@ -1530,100 +1527,6 @@ struct Resident {
     stopped: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
-#[cfg(feature = "source-git")]
-/// Dispatch one explicitly selected admin request. Scans and commits own
-/// the per-workspace lock until the worker has published a terminal state.
-async fn markdown_migration(
-    resident: Arc<Resident>,
-    args: agent_memory_mcp::MarkdownMigrationArgs,
-    uid: u32,
-    owner: u32,
-) -> Result<Page> {
-    use crate::migration::{self, Plan};
-    tokio::task::spawn_blocking(move || {
-        let target = &resident.target;
-        let current = reloaded(&target.workspace)?;
-        let ws = &current;
-        let check = workspace_check_context(ws);
-        let enabled = check.run.is_some()
-            && crate::agents::migration_chain(ws.agents.as_ref()).is_ok()
-            && config::notes_limits(ws, target.service_config.as_deref())?.enabled;
-        let active = || !resident.retired.load(Ordering::Acquire);
-        ensure!(active(), "retired workspace");
-        if args.action == "status" {
-            ensure!(args.plan.is_none(), "unexpected migration token");
-            return Plan::load(ws)?.page(ws, enabled, args.offset.unwrap_or_default());
-        }
-        if args.action == "reconcile_interrupted" {
-            ensure!(
-                args.plan.is_none() && args.offset.is_none(),
-                "unexpected reconciliation arguments"
-            );
-            let _guard = migration::acquire(ws)?;
-            let mut plan = Plan::load(ws)?;
-            plan.reconcile_legacy(ws, &check, uid, || {
-                let latest = reloaded(ws)?;
-                ensure!(
-                    active()
-                        && latest.run.binary == ws.run.binary
-                        && latest.run.home == ws.run.home
-                        && latest.run.broker_socket == ws.run.broker_socket,
-                    "workspace registration or Agent Run route changed"
-                );
-                Ok(())
-            })?;
-            return plan.page(ws, enabled, 0);
-        }
-        ensure!(
-            enabled && args.offset.is_none(),
-            "migration not enabled or invalid action"
-        );
-        let guard = migration::acquire(ws)?;
-        let mut plan = Plan::load(ws)?;
-        plan.begin(ws, &args)?;
-        let reply = plan.page(ws, enabled, 0)?;
-        tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            let target = &resident.target;
-            let ws = &current;
-            let job = migration::Job {
-                ws,
-                check: &check,
-                writer: &resident.notes,
-                uid,
-                owner,
-                retired: &resident.retired,
-            };
-            if let Err(error) = plan.execute(job, || {
-                let latest = reloaded(ws)?;
-                ensure!(
-                    latest.agents == ws.agents
-                        && serde_json::to_vec(&latest.repos)? == serde_json::to_vec(&ws.repos)?,
-                    "migration policy changed"
-                );
-                let (_, redactor) = target.context(true)?;
-                Ok((
-                    redactor,
-                    config::notes_limits(ws, target.service_config.as_deref())?,
-                ))
-            }) {
-                let _ = plan.failed(ws, &error);
-                eprintln!(
-                    "Markdown migration {} failed for {} ({} causes)",
-                    args.action,
-                    ws.name,
-                    error.chain().count()
-                );
-            } else if args.action == "apply" {
-                let _ = resident.project.try_send(());
-                let _ = resident.refresh.try_send(());
-            }
-        });
-        Ok(reply)
-    })
-    .await?
-}
-
 impl Resident {
     async fn dispatch(&self, request: Request) -> Result<Page> {
         if matches!(request.method, Method::Refresh) {
@@ -2645,8 +2548,7 @@ async fn listen(
         }
     };
     drop(listener);
-    // Blocking migration jobs stop at the next checkpoint. They retain Run
-    // admissions instead of holding the runtime open until classifiers finish.
+    // Tell workspace workers to stop at their next check before the runtime shuts down.
     for entry in served.snapshot() {
         entry.retired.store(true, Ordering::Release);
     }
@@ -3186,16 +3088,7 @@ async fn handle(
         return reply(&mut stream, None, Some("unauthorized"), MAX_FRAME).await;
     }
     // Note limits are administrative settings. Refuse other readers before selection.
-    if matches!(
-        request.method,
-        Method::WorkspaceSettings(_) | Method::MarkdownMigration(_)
-    ) && !access.is_owner_or_delegate(uid)
-    {
-        return reply(&mut stream, None, Some("unauthorized"), MAX_FRAME).await;
-    }
-    if uid != access.owner
-        && matches!(&request.method, Method::MarkdownMigration(args) if args.action == "reconcile_interrupted")
-    {
+    if matches!(request.method, Method::WorkspaceSettings(_)) && !access.is_owner_or_delegate(uid) {
         return reply(&mut stream, None, Some("unauthorized"), MAX_FRAME).await;
     }
     let outdated = outdated_mcp(&request);
@@ -3265,17 +3158,6 @@ async fn handle(
                 registrar
                     .context(ResidentError::RegistrationDisabled)?
                     .unregister(peer, args, served)
-                    .await
-            }
-            #[cfg(feature = "source-git")]
-            Method::MarkdownMigration(args) => {
-                ensure!(
-                    request.selection.workspace.is_some()
-                        && request.selection.cwd.is_none()
-                        && request.cursor.is_none(),
-                    "explicit migration workspace required"
-                );
-                markdown_migration(served.select(&request.selection)?, args, uid, access.owner)
                     .await
             }
             Method::DuplicateCheckStart(_) => {
@@ -3479,7 +3361,6 @@ fn page_key(request: &Request) -> Result<Option<[u8; 32]>> {
             | Method::Unregister(_)
             | Method::DuplicateSummary(_)
             | Method::DuplicateCandidates(_)
-            | Method::MarkdownMigration(_)
             | Method::DuplicateCheckStart(_)
             | Method::DuplicateCheck(_)
             | Method::WorkspaceList
@@ -3954,9 +3835,6 @@ fn render<'a>(
                 request.cursor.as_deref(),
                 &workspace.name,
             );
-        }
-        Method::MarkdownMigration(_) => {
-            bail!("Markdown migration requires a supported admin socket")
         }
         Method::DuplicateCheckStart(_) => bail!("duplicate_check_start is not a read method"),
         Method::NoteList(args) => {
@@ -4592,32 +4470,6 @@ mod tests {
         )
         .await?;
         assert_eq!(continued.error.as_deref(), Some("invalid_cursor"));
-        Ok(())
-    }
-
-    /// Reconciling an interrupted marker is reserved to the kernel-verified service owner.
-    #[cfg(feature = "source-git")]
-    #[tokio::test]
-    async fn legacy_migration_reconciliation_requires_service_owner() -> Result<()> {
-        let uid = rustix::process::geteuid().as_raw();
-        let other = if uid == 42 { 43 } else { 42 };
-        let request = r#"{"version":1,"method":"markdown_migration","selection":{"workspace":"alpha"},"arguments":{"action":"reconcile_interrupted"}}"#;
-        let served = Served::default();
-        let delegate = Ingress {
-            owner: other,
-            allowed_uids: BTreeSet::from([uid]),
-            check_uid: Some(uid),
-            checkpoint_owner: Some(uid),
-        };
-        let denied = raw_exchange(&delegate, &served, request).await?;
-        assert_eq!(denied.error.as_deref(), Some("unauthorized"));
-        let owner = Ingress {
-            owner: uid,
-            ..delegate
-        };
-        let allowed = raw_exchange(&owner, &served, request).await?;
-        assert!(allowed.error.is_some());
-        assert_ne!(allowed.error.as_deref(), Some("unauthorized"));
         Ok(())
     }
 

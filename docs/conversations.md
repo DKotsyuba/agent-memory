@@ -457,11 +457,15 @@ Existing baseline projects require explicit `--adopt NAME`. A separate
 for one active workspace. Neither operation grants access to an external model.
 
 The Memory Settings tab reads five rolling and total note limits via
-`workspace_settings`. A saved base survives restarts. Migration presets
-raise each effective value to at least the displayed floor for 1–72 hours.
-Ending a preset restores the saved base. Reset clears both overrides and
-returns to layered service and project TOML defaults. Settings changes
-require the previously observed revision. Reload after a conflict.
+`workspace_settings`. A saved base survives restarts. Reset clears the saved
+base and returns to layered service and project TOML defaults. Settings
+changes require the previously observed revision. Reload after a conflict.
+While [migration mode](notes.md#bulk-writes-migration-mode) is on, the
+snapshot adds `"migration_mode": true` and reports the three rate limits as 0
+in `effective`. Only the flag marks the mode, since a configured limit can
+also be 0. The `mode` action (`migration` or `default`, with an optional
+revision) switches it. Timed migration presets are retired. A stored preset is
+ignored and cleared by the next settings write.
 
 ## Lifecycle and recovery
 

@@ -92,6 +92,33 @@ The joined body keeps the 4000-byte limit, notes being atomic.
 # howto_reverify_days = 90  # older howto verifications are flagged
 ```
 
+### Bulk writes: migration mode
+
+A bulk import by an agent would hit the hourly and daily quotas. The service owner (or
+the Hub delegate) switches one workspace into migration mode before the import and back
+afterwards:
+
+```sh
+agent-memory mode migration   # suspend the rate quotas of this workspace
+agent-memory mode status      # mode, quotas and metered usage
+agent-memory mode default     # enforce every quota again
+```
+
+The command selects the registered workspace containing the working directory, or the one
+named with `--workspace`. It uses the resident's administrative settings method, so the
+resident must run with an explicit service config. `--json` prints the settings snapshot.
+The command starts no import or scan.
+
+In migration mode, ordinary note writes by non-exempt authors skip `adds_per_hour`,
+`mutations_per_hour` and `adds_per_day`. This covers MCP tools, note batches and undo.
+Each such write marks its journal batch as unmetered in the same transaction. After
+`mode default`, the quotas count the earlier writes again but never the marked ones. The
+mode persists across restarts and has no timeout. It changes neither the saved or
+configured base limits nor other workspaces. Storage (`max_live`), size and validation
+limits, the `enabled` switch, attribution and permissions still apply. Running the current
+mode again changes nothing. A review that joins a session's shared review batch stays
+metered.
+
 ### Documents
 
 A `document` is a note with a Markdown body of up to 64 KB (`document_body_max_bytes`).
@@ -342,9 +369,9 @@ models = ["claude/claude-sonnet-5-5:high", "glm/glm-5.4:low"]  # optional per-jo
 enabled = false
 ```
 
-- Scheduled jobs and semantic checks still require explicit opt-in. Markdown migration is
-  available to authorized administrators by default, only on an explicit scan request.
-  Set `enabled = false` under `[agents.jobs.markdown_migration]` to disable it.
+- Scheduled jobs and semantic checks still require explicit opt-in. A leftover
+  `[agents.jobs.markdown_migration]` section from an older release still loads and has
+  no effect (see [moving Markdown into notes](migration.md#move-markdown-knowledge-into-notes)).
 - **Chain**, `provider/model[:effort]`: the job's `models`, else `[agents].models`, else
   the job's built-in chain (`vacuum`: `claude/claude-sonnet-5-5:high`, then
   `glm/glm-5.4:low`, because the vacuum rewrites notes), else the built-in default
