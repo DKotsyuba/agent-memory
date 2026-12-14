@@ -66,6 +66,15 @@ with an empty `external_id` clears it.
 
 `backlog` is a recorded idea or owner wish that is not decided yet; `open` is decided and waiting in the queue. File wishes as `backlog`, move them to `open` when the work is accepted. Backlog tasks are not listed in the brief and do not count as open work.
 
+`memory_note_list` orders a page before it is split into pages. `sort` is `updated`
+(the default: newest change first), `created`, `stale` or `priority` (p0, p1, p2, p3,
+then tasks without a priority; newest change first, then the highest id, within a
+level). For `category: task` without a `sort`, the default is `priority`, so an older
+p0 comes before a newer p2; pass `"sort":"updated"` for the newest change first. Every
+other category is unchanged. `agent-memory notes list` takes the same values with
+`--sort`. The order applies to the whole result: follow the cursor with the same
+arguments.
+
 
 Notes are private to the memory service: they live in `.agent-memory/notes.sqlite`
 and are never exported to Git. Every write goes through the resident, which
@@ -218,7 +227,8 @@ Every mutation is journaled. The service owner can review and revert changes on 
 store directly:
 
 ```sh
-agent-memory notes list --category task --status open
+agent-memory notes list --category task --status open              # by priority
+agent-memory notes list --category gotcha --sort stale
 agent-memory notes journal --note note-12
 agent-memory notes undo b-1a2b3c4d5e6f7a8b   # a whole batch; j-42 reverts one entry
 ```

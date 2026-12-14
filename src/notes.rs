@@ -1338,6 +1338,7 @@ pub(crate) fn cli(
             status,
             label,
             query,
+            sort,
             limit,
             cursor,
         } => {
@@ -1347,6 +1348,7 @@ pub(crate) fn cli(
                 status: status.clone(),
                 label: label.clone(),
                 query: query.clone(),
+                sort: sort.clone(),
                 limit: Some(*limit),
                 ..ListQuery::default()
             };

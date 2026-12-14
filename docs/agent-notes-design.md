@@ -322,7 +322,7 @@ Phase 1 adds five tools, all visible to every client:
 | `memory_note_add` | `category`, `title`, `body` | `labels[]`, `links[]`, `fields{}`, `state` (`active` default, or `unverified` when the author is unsure), `repo`, `model` | creates `note-N` |
 | `memory_note_update` | `id` | `title`, `body`, `labels[]` (replace), `add_labels[]`, `links[]` (replace), `add_links[]`, `remove_links[]`, `fields{}`, `category`, `state` (`active`/`unverified`), `reason`, `expect_revision` | new revision of the same claim |
 | `memory_note_supersede` | `id`, `title`, `body` | same as add + `reason` | new note, old becomes `superseded` → new; for a *changed* claim (decisions must use this) |
-| `memory_note_list` | — | `category`, `state` (`active` default; `unverified`, `stale`, `superseded`, `forgotten`, `all`), `label`, `author`, `repo`, `ref` (notes anchored inside a file or span), `query` (FTS within notes), `since`, `sort` (`updated`/`created`/`stale`), `limit` ≤ 20, `cursor` | list page |
+| `memory_note_list` | — | `category`, `state` (`active` default; `unverified`, `stale`, `superseded`, `forgotten`, `all`), `label`, `author`, `repo`, `ref` (notes anchored inside a file or span), `query` (FTS within notes), `since`, `sort` (`updated`/`created`/`stale`/`priority`, applied before pagination; `priority` is the default for `category=task`), `limit` ≤ 20, `cursor` | list page |
 | `memory_note_forget` | `id`, `reason` | — | soft delete: `state='forgotten'`, removed from projection, kept in journal; undoable |
 
 `memory_show note-N` shows a single note: body, fields, links with live status, revision list and

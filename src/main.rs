@@ -84,7 +84,7 @@ enum Embeddings {
 /// Agent-notes maintenance on the local private store.
 #[derive(Subcommand)]
 pub(crate) enum NotesCommand {
-    /// List notes, newest change first.
+    /// List notes, newest change first (tasks: by priority unless `--sort` says otherwise).
     List {
         /// One category (fact, decision, convention, gotcha, howto, todo, task).
         #[arg(long)]
@@ -101,6 +101,10 @@ pub(crate) enum NotesCommand {
         /// Full-text query within notes.
         #[arg(long)]
         query: Option<String>,
+        /// Order of the page: updated, created, stale or priority (p0 to p3, then unset). The
+        /// default is updated, or priority for `--category task`.
+        #[arg(long, value_parser = ["updated", "created", "stale", "priority"])]
+        sort: Option<String>,
         /// Page size, 1 through 20.
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..=20))]
         limit: u32,

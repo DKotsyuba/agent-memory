@@ -559,7 +559,8 @@ pub struct NoteListArgs {
     /// Changed on or after `YYYY-MM-DD`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
-    /// `updated`, `created` or `stale`.
+    /// `updated` (default), `created`, `stale` or `priority` (p0–p3 then unset, newest first;
+    /// the default for `category: task`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<String>,
     /// Structured experiment selection and local comparison.
@@ -2099,7 +2100,7 @@ impl Memory {
                     "label":{"type":"string"}, "author":{"type":"string"}, "repo":{"type":"string"},
                     "ref":{"type":"string"}, "query":{"type":"string"}, "since":{"type":"string","description":"YYYY-MM-DD"},
                     "external_id":{"type":"string","description":"Exact tracker id, case-insensitive."},
-                    "sort":{"type":"string","enum":["updated","created","stale"]},
+                    "sort":{"type":"string","enum":["updated","created","stale","priority"],"description":"Default updated; for category task, priority (p0, p1, p2, p3, then unset; newest change first within a level)."},
                     "experiment": {
                         "type":"object", "additionalProperties":false,
                         "properties":{

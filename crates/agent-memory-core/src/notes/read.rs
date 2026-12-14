@@ -59,7 +59,8 @@ pub struct ListQuery {
     /// Changed on or after `YYYY-MM-DD`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
-    /// `updated` (default), `created` or `stale`.
+    /// `updated` (default), `created`, `stale` or `priority` (p0–p3, then unset; the default
+    /// for the task category).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<String>,
     /// Structured experiment selection and local comparison.
@@ -69,6 +70,11 @@ pub struct ListQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
 }
+
+/// Order of the priority sort: p0, p1, p2, p3, then no priority; newest change, then id.
+const PRIORITY_ORDER: &str = "coalesce((SELECT CASE t.priority WHEN 'p0' THEN 0 WHEN 'p1' THEN 1 \
+     WHEN 'p2' THEN 2 WHEN 'p3' THEN 3 END FROM note_task t WHERE t.note_id=n.id),4), \
+     n.updated_at DESC, n.id DESC";
 
 /// One listed note.
 #[derive(Debug, Clone, Serialize)]
@@ -351,11 +357,28 @@ pub fn list(
             bind(expression.into())
         ));
     }
-    let order = match query.sort.as_deref().unwrap_or("updated") {
+    // Tasks without an explicit sort go by priority; every other list keeps newest change first.
+    let sort = query
+        .sort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if category_name == Some("task") {
+            "priority"
+        } else {
+            "updated"
+        });
+    let order = match sort {
         "updated" => "n.updated_at DESC, n.id DESC",
         "created" => "n.created_at DESC, n.id DESC",
         "stale" => "n.stale_since IS NULL, n.stale_since, n.id",
-        _ => return Err(NoteError::invalid("sort", "use updated, created or stale").into()),
+        // p0, p1, p2, p3, then notes without a priority; newest change, then id, break ties.
+        "priority" => PRIORITY_ORDER,
+        _ => {
+            return Err(
+                NoteError::invalid("sort", "use updated, created, stale or priority").into(),
+            );
+        }
     };
     let limit = query.limit.unwrap_or(10);
     if !(1..=20).contains(&limit) {
