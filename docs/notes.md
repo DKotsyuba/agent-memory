@@ -310,7 +310,8 @@ A window day is used once whatever happens (started, refused, not due, failed), 
 start happens while the previous agent is still active, even on a later day. The whole
 state is the durable record `.agent-memory/job-vacuum.json` (day, batch, agent id, model,
 every attempt and the result), written before Run is asked and after each attempt, so a
-restarted resident neither repeats a day nor retries a start it never saw answered.
+restarted resident neither repeats a day nor retries a start it never saw answered. Each
+day is also kept for audit in [Vacuum history](#vacuum-history).
 `agent-memory status` shows it:
 
 ```text
@@ -318,6 +319,39 @@ Vacuum daily 03:00-05:00, models claude/claude-sonnet-5-5:high → glm/glm-5.4:l
   last run 2026-12-11 running RUN_ID on glm/glm-5.4:low; refused: claude/claude-sonnet-5-5:high (quota_exhausted)
   next due 2026-12-12 03:00 (after the running agent finishes)
 ```
+
+##### Vacuum history
+
+The launch record only ever holds the latest day. Each day is also kept for audit as its
+own private file, `.agent-memory/job-vacuum-<day>.json` (same owner-only permissions and
+atomic write as the launch record, same fields). It is written by the save that settles the
+day (`refused`, `failed`, `skipped` or `finished`), so it survives the Run execution
+expiring, and a launch record left by an older resident is kept when the next day first
+takes over. Before that, and for a day still `starting` or `running`, read the launch
+record itself.
+
+- **Look up a day**: read `job-vacuum-YYYY-MM-DD.json`. Only a strict calendar day names a
+  file; nothing else from the record reaches a path. A day without a file usually had no
+  recorded attempt (the job was off, the resident was down, or a running agent or an
+  uncertain consolidation admission held the window), but it can also mean the audit file
+  could not be written; the file's absence proves nothing by itself. The first settled
+  result of a day is the one kept.
+- **Joins**: `context` is the notes journal batch (`b-…`, the id `agent-memory notes undo`
+  takes); `agent_id` and `consolidation_request_id` identify the Run execution and its
+  request; `consolidation_cycle` names the archived consolidation cycle whose private
+  preview it belongs to.
+- **Safe labels only**: `stage` is the fixed code of the scheduler step that settled the
+  day: `reconciliation`, `preparation`, `budget`, `archive_request`, `briefing`,
+  `model_chain`, `vacuum_apply`, `evidence_recheck`, `interrupted`, `admission`,
+  `completion`, `close`. In the kept file, Run's refusal messages and the result of a
+  refused or failed step are replaced by that code; a `skipped` or `finished` launch keeps
+  Memory's own summary in `result`, including the final summary of a finished vacuum. The
+  launch record keeps its full text until the next day replaces it.
+- **Days before step codes**: a record written by an older resident has no `stage`. Its
+  refusal `consolidation preparation or subscription budget refused` covered four steps
+  and is kept as `preparation_or_budget`; which step refused can no longer be told.
+- **Audit only**: nothing reads these files. They never start, retry, reschedule or hold a
+  launch, and a failure to write one is logged and never fails the launch.
 
 The first page of the resident's `status` reply also carries the scheduler as structured
 data, `result.data.vacuum` (absent from older residents, from in-process reads, and until

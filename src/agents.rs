@@ -754,6 +754,10 @@ pub(crate) struct JobRecord {
     #[serde(default)]
     pub consolidation_interrupted: bool,
     pub state: JobState,
+    /// The scheduler step that settled the launch, as one of its own fixed labels; never
+    /// error text. Kept with the day's history so an audit needs no raw error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_id: Option<String>,
     /// The model Run admitted.
@@ -783,6 +787,7 @@ impl JobRecord {
             consolidation_task_sha256: None,
             consolidation_interrupted: false,
             state: JobState::Starting,
+            stage: None,
             agent_id: None,
             model: None,
             attempts: Vec::new(),
@@ -790,6 +795,12 @@ impl JobRecord {
             started_at: now,
             updated_at: now,
         }
+    }
+
+    /// Whether no later tick changes the launch again (`refused`, `failed`, `skipped` or
+    /// `finished`).
+    pub(crate) fn settled(&self) -> bool {
+        !matches!(self.state, JobState::Starting | JobState::Started)
     }
 
     /// Whether a transcript-bearing start may have been admitted without a local receipt.
@@ -833,9 +844,54 @@ impl JobRecord {
         }
         text
     }
+
+    /// Whether the key is a strict calendar day and no later tick changes the launch
+    /// again (`refused`, `failed`, `skipped` or `finished`).
+    pub(crate) fn settled_day(&self) -> bool {
+        calendar_day(&self.key).is_some() && self.settled()
+    }
+
+    /// The copy kept as this day's history: the same schema without text a failed step
+    /// copied from an error. Run's refusal messages and the result of a step that failed
+    /// are replaced by the fixed `stage` code; a summary of a launch that did not fail
+    /// stays.
+    pub(crate) fn history(&self) -> Option<Self> {
+        self.settled_day().then(|| {
+            let mut copy = self.clone();
+            match &self.stage {
+                Some(stage) => copy.result = Some(stage.clone()),
+                // Records of residents before step codes name one refusal for two steps.
+                None if self.result.as_deref() == Some(LEGACY_PREPARATION) => {
+                    copy.stage = Some("preparation_or_budget".into());
+                    copy.result = Some("preparation_or_budget".into());
+                }
+                // A launch Run refused or that failed names no step; its result holds
+                // Run's message.
+                None if matches!(self.state, JobState::Failed | JobState::Refused) => {
+                    copy.result = None
+                }
+                None => {}
+            }
+            for attempt in &mut copy.attempts {
+                attempt.detail = None;
+            }
+            copy
+        })
+    }
 }
 
-/// Durable job records, one private JSON file per job in the workspace state directory.
+/// A strictly written calendar day `YYYY-MM-DD`, the only text that reaches a history path.
+pub(crate) fn calendar_day(text: &str) -> Option<chrono::NaiveDate> {
+    let day = chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d").ok()?;
+    (text.len() == 10 && day.to_string() == text).then_some(day)
+}
+
+/// The result older residents wrote for a refused preparation, archive request, briefing or
+/// budget check alike: one text for four steps, so it stays ambiguous.
+const LEGACY_PREPARATION: &str = "consolidation preparation or subscription budget refused";
+
+/// Durable job records: one private JSON file per job in the workspace state directory,
+/// plus one kept history file per settled calendar day of a job.
 pub(crate) struct JobLog {
     dir: PathBuf,
 }
@@ -845,6 +901,12 @@ impl JobLog {
         Self {
             dir: dir.to_owned(),
         }
+    }
+
+    #[cfg(test)]
+    /// The state directory, for tests that inspect the files.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
     }
 
     fn path(&self, job: &str) -> PathBuf {
@@ -891,19 +953,81 @@ impl JobLog {
         }
     }
 
-    /// Replace the job's record atomically and durably.
+    /// Replace the job's record atomically and durably. A record of a strict calendar day
+    /// that settled also gets its day's history ([`Self::archive`]); that copy is audit
+    /// only, so a failure to write it never fails the launch.
     pub(crate) fn save(&self, record: &JobRecord) -> Result<()> {
-        ensure!(job_name(&record.job), "invalid job name");
+        self.write(&self.path(&record.job), record)?;
+        if record
+            .history()
+            .is_some_and(|history| self.archive(&history).is_err())
+        {
+            eprintln!(
+                "job {}: could not write the history of {}",
+                record.job, record.key
+            );
+        }
+        Ok(())
+    }
+
+    /// Write one private JSON file atomically and durably over `path`.
+    fn write(&self, path: &Path, value: &impl Serialize) -> Result<()> {
+        ensure!(
+            path.parent() == Some(self.dir.as_path()),
+            "job file outside the state directory"
+        );
         let mut file = tempfile::NamedTempFile::new_in(&self.dir).context("write job record")?;
-        file.write_all(&serde_json::to_vec_pretty(record)?)?;
+        file.write_all(&serde_json::to_vec_pretty(value)?)?;
         file.as_file().sync_all()?;
-        file.persist(self.path(&record.job))
+        file.persist(path)
             .map_err(|error| error.error)
             .context("write job record")?;
         if let Ok(dir) = std::fs::File::open(&self.dir) {
             let _ = dir.sync_all();
         }
         Ok(())
+    }
+
+    /// `job-<job>-<day>.json` for a valid job and a strict `YYYY-MM-DD` day.
+    fn history_path(&self, job: &str, day: &str) -> Option<PathBuf> {
+        job_name(job)
+            .then(|| calendar_day(day))
+            .flatten()
+            .map(|_| self.dir.join(format!("job-{job}-{day}.json")))
+    }
+
+    /// Keep a settled day's history as its own private file, the record in the same
+    /// schema. The first history of a day is kept: a later, different record for the same
+    /// day is not written over it. Returns whether `history` is what the file holds.
+    pub(crate) fn archive(&self, history: &JobRecord) -> Result<bool> {
+        let path = self
+            .history_path(&history.job, &history.key)
+            .context("invalid history job or day")?;
+        if let Some(existing) = self.read(&path)? {
+            return Ok(existing == *history);
+        }
+        self.write(&path, history)?;
+        Ok(true)
+    }
+
+    fn read(&self, path: &Path) -> Result<Option<JobRecord>> {
+        match std::fs::read(path) {
+            Ok(bytes) => Ok(Some(
+                serde_json::from_slice(&bytes).context("invalid job record")?,
+            )),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).context("read job record"),
+        }
+    }
+
+    #[cfg(test)]
+    /// The kept history of one strict `YYYY-MM-DD` day; `None` when the day has none
+    /// (not attempted, off, not reached yet, or an invalid day).
+    pub(crate) fn history(&self, job: &str, day: &str) -> Result<Option<JobRecord>> {
+        match self.history_path(job, day) {
+            Some(path) => self.read(&path),
+            None => Ok(None),
+        }
     }
 }
 
@@ -1251,6 +1375,100 @@ pub(crate) mod tests {
         let reason = refusal(refused.chain_for("vacuum"))?;
         assert!(reason.contains("job vacuum refused"), "{reason}");
         assert!(reason.contains("local/*"), "{reason}");
+        Ok(())
+    }
+
+    /// Losing the audit destination must not lose the durable scheduling decision.
+    #[test]
+    fn history_io_failure_keeps_the_authoritative_record() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let log = JobLog::new(dir.path());
+        std::fs::create_dir(dir.path().join("job-vacuum-2026-12-11.json"))?;
+        let mut record = JobRecord::new("vacuum", "2026-12-11", None, 1);
+        record.state = JobState::Skipped;
+        log.save(&record)?;
+        assert_eq!(log.load("vacuum")?, Some(record));
+        Ok(())
+    }
+
+    /// Only a strict calendar day that settled gets a history; the day cannot steer the
+    /// path, and the first kept result of a day is not replaced.
+    #[test]
+    fn history_is_per_strict_day_and_keeps_the_first_result() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let log = JobLog::new(dir.path());
+        for day in [
+            "2026-1-1",
+            "20260101",
+            "2026-13-01",
+            "2026-02-30",
+            "../escape",
+            "d",
+        ] {
+            let mut record = JobRecord::new("vacuum", day, None, 1);
+            record.state = JobState::Refused;
+            log.save(&record)?;
+            assert!(record.history().is_none(), "{day}");
+            assert!(log.history("vacuum", day)?.is_none(), "{day}");
+        }
+        for job in ["../escape", "Vacuum", "a/b"] {
+            assert!(log.history(job, "2026-12-11")?.is_none(), "{job}");
+        }
+        assert_eq!(calendar_day("2024-02-29").map(|_| ()), Some(()));
+        assert_eq!(
+            std::fs::read_dir(dir.path())?.count(),
+            1,
+            "only launch records"
+        );
+
+        let mut record = JobRecord::new("vacuum", "2026-12-11", Some("b-1".into()), 1);
+        record.consolidation_cycle = Some("c-1".into());
+        log.save(&record)?;
+        assert!(
+            log.history("vacuum", "2026-12-11")?.is_none(),
+            "not settled"
+        );
+
+        record.state = JobState::Started;
+        record.stage = Some("apply".into());
+        record.result = Some("raw /secret/path: denied".into());
+        log.save(&record)?;
+        assert!(
+            log.history("vacuum", "2026-12-11")?.is_none(),
+            "still running"
+        );
+
+        record.state = JobState::Refused;
+        record.attempts.push(Attempt {
+            model: "a/one".into(),
+            outcome: "refused".into(),
+            detail: Some("private Run message".into()),
+        });
+        log.save(&record)?;
+        let kept = log
+            .history("vacuum", "2026-12-11")?
+            .context("missing history")?;
+        assert_eq!(kept, record.history().context("missing history")?);
+        assert_eq!(kept.result.as_deref(), Some("apply"));
+        assert_eq!(kept.attempts[0].detail, None);
+        assert_eq!(kept.consolidation_cycle.as_deref(), Some("c-1"));
+        assert_eq!(kept.context.as_deref(), Some("b-1"));
+        let bytes = std::fs::read(dir.path().join("job-vacuum-2026-12-11.json"))?;
+        assert!(!String::from_utf8_lossy(&bytes).contains("private Run message"));
+
+        // A later, different record for the same day leaves the kept one alone.
+        record.stage = Some("other".into());
+        assert!(!log.archive(&record.history().context("missing history")?)?);
+        assert_eq!(log.history("vacuum", "2026-12-11")?, Some(kept));
+        assert!(
+            !log.archive(&record)?,
+            "the kept copy carries no Run message"
+        );
+        assert!(
+            log.archive(&JobRecord::new("vacuum", "d", None, 0))
+                .is_err(),
+            "a record without a calendar day has no history file"
+        );
         Ok(())
     }
 
