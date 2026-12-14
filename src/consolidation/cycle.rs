@@ -388,7 +388,7 @@ pub(crate) fn complete(
         Some(serde_json::to_string(&citations)?)
     };
     let digest = proposal_digest(proposals)?;
-    let audit = serde_json::to_string(&promotion::audit(id, proposals)?)?;
+    let audit = serde_json::to_string(&promotion::audit(id, &batch, proposals)?)?;
     tx.execute(
         "UPDATE consolidation_cycles SET preview = ?4, citations = ?5, proposal_digest = ?6,
              audit = ?7
@@ -442,14 +442,38 @@ fn proposal_digest(proposals: &Value) -> Result<[u8; 32]> {
     Ok(Sha256::digest(serde_json::to_vec(&canonical)?).into())
 }
 
+/// Whether a table exists in this archive's schema.
+pub(super) fn has_table(db: &Connection, table: &str) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?1 AND type = 'table')",
+        [table],
+        |row| row.get(0),
+    )?)
+}
+
+/// Whether a value is a cycle ID as this ledger issues it.
+pub(super) fn valid_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Return private batches with pending proposals, in creation order.
-pub(crate) fn pending(db: &Connection, scope: &Scope) -> Result<Value> {
-    init(db)?;
+///
+/// A read never creates schema: an archive without the ledger is empty. An
+/// exact cycle `id` filters in SQL before any preview text is read.
+pub(crate) fn pending(db: &Connection, scope: &Scope, id: Option<&str>) -> Result<Value> {
+    if !has_table(db, "consolidation_cycles")? {
+        return Ok(Value::Array(Vec::new()));
+    }
     let mut statement = db.prepare(
         "SELECT id, day, preview, citations FROM consolidation_cycles
-         WHERE workspace = ?1 AND principal = ?2 AND citations IS NOT NULL ORDER BY sequence",
+         WHERE workspace = ?1 AND principal = ?2 AND citations IS NOT NULL
+           AND (?3 IS NULL OR id = ?3)
+         ORDER BY sequence",
     )?;
-    let mut rows = statement.query(params![scope.workspace, scope.principal])?;
+    let mut rows = statement.query(params![scope.workspace, scope.principal, id])?;
     let mut pending = Vec::new();
     while let Some(row) = rows.next()? {
         let evidence: Vec<String> = serde_json::from_str(&row.get::<_, String>(3)?)?;
@@ -545,7 +569,7 @@ mod tests {
         assert!(prepare(&mut db, &scope, &events[..1], tomorrow, 4096).is_err());
         assert!(prepare(&mut db, &scope, &events, day, 1).is_err());
         assert!(complete(&mut db, &scope, id, &events, &candidate(&late)).is_err());
-        assert_eq!(pending(&db, &scope)?, json!([]));
+        assert_eq!(pending(&db, &scope, None)?, json!([]));
 
         let proposals = candidate(&first);
         let preview = complete(&mut db, &scope, id, &events, &proposals)?;
@@ -563,7 +587,7 @@ mod tests {
         assert_eq!(proposals::validate(&events, &changed)?, preview);
         assert!(complete(&mut db, &scope, id, &events, &changed).is_err());
         assert_eq!(
-            pending(&db, &scope)?,
+            pending(&db, &scope, None)?,
             json!([{
                 "id": id, "day": day, "status": "pending_review",
                 "preview": preview, "evidence": ["first"]
@@ -587,7 +611,7 @@ mod tests {
         let id = request_id(&original)?;
         let proposals = candidate(&events[0]);
         let preview = complete(&mut db, &scope, id, &events, &proposals)?;
-        let pending_before = pending(&db, &scope)?;
+        let pending_before = pending(&db, &scope, None)?;
         db.execute(
             "ALTER TABLE consolidation_cycles DROP COLUMN proposal_digest",
             [],
@@ -605,7 +629,7 @@ mod tests {
             next_preview
         );
         assert!(complete(&mut db, &scope, id, &events, &proposals).is_err());
-        assert_eq!(pending(&db, &scope)?, pending_before);
+        assert_eq!(pending(&db, &scope, None)?, pending_before);
         assert_eq!(pending_before[0]["preview"], preview);
         Ok(())
     }
@@ -613,7 +637,8 @@ mod tests {
     #[test]
     fn briefing_limit_defers_uncovered_events_to_the_next_cycle() -> Result<()> {
         const BUDGET: usize = 24 * 1024;
-        let mut db = Connection::open_in_memory()?;
+        let file = tempfile::NamedTempFile::new()?;
+        let mut db = Connection::open(file.path())?;
         let scope = scope("project", "owner");
         // Briefing replaces the private session token with a longer placeholder,
         // so the briefing can overflow even when the serialized request fits.
@@ -629,7 +654,27 @@ mod tests {
         assert!(briefing::build(&full).is_err());
 
         let first = prepare(&mut db, &scope, &events, "2026-12-11", BUDGET)?;
-        briefing::build(&first)?;
+        let prompt = briefing::build(&first)?;
+        // At most one briefing excerpt was trimmed to fit, so nothing else
+        // is blocked by the fixed task text.
+        let slack = BUDGET - prompt.len();
+        let sized = |count| {
+            briefing::build(&json!({"id": "0".repeat(32), "events": &events[..count]}))
+                .map(|prompt| prompt.len())
+        };
+        let excerpt = sized(2)? - sized(1)?;
+        assert!(
+            slack < excerpt,
+            "{slack} bytes of slack for {excerpt}-byte excerpts"
+        );
+        // The frozen near-limit batch replays unchanged across a restart.
+        drop(db);
+        let mut db = Connection::open(file.path())?;
+        assert_eq!(
+            prepare(&mut db, &scope, &events, "2026-12-12", BUDGET)?,
+            first
+        );
+        briefing::build(&exact(&db, &scope, &events, request_id(&first)?)?)?;
         let picked = first["events"]
             .as_array()
             .context("missing cycle events")?
@@ -742,7 +787,7 @@ mod tests {
             assert!(serde_json::to_vec(&request)?.len() <= budget);
             complete(&mut db, &scope, request_id(&request)?, &events, &json!([]))?;
         }
-        assert_eq!(pending(&db, &scope)?, json!([]));
+        assert_eq!(pending(&db, &scope, None)?, json!([]));
         assert!(prepare(&mut db, &scope, &events, "2026-12-15", budget)?.is_null());
         Ok(())
     }
@@ -781,7 +826,7 @@ mod tests {
         let new_events = std::slice::from_ref(&new_event);
         let open = prepare(&mut db, &scopes[0], new_events, next_day, 4096)?;
         purge(&db, &scopes[0])?;
-        assert_eq!(pending(&db, &scopes[0])?, json!([]));
+        assert_eq!(pending(&db, &scopes[0], None)?, json!([]));
         assert!(exact(&db, &scopes[0], events, id).is_err());
         assert!(exact(&db, &scopes[0], new_events, request_id(&open)?).is_err());
         assert!(complete(&mut db, &scopes[0], id, events, &candidate(&event)).is_err());
@@ -797,7 +842,7 @@ mod tests {
         );
         assert!(prepare(&mut db, &scopes[0], &[], next_day, 4096)?.is_null());
         for other in &scopes[1..] {
-            assert_eq!(pending(&db, other)?.as_array().map(Vec::len), Some(1));
+            assert_eq!(pending(&db, other, None)?.as_array().map(Vec::len), Some(1));
             assert!(prepare(&mut db, other, events, next_day, 4096)?.is_null());
         }
         Ok(())

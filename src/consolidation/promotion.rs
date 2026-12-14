@@ -66,8 +66,8 @@ pub(crate) fn disposition(kind: &str, target: &str) -> Result<Disposition> {
 /// Compact audit labels, one per preview group in preview order: the kind, the
 /// disposition under the rules at completion, and for a draft the opaque key
 /// its archive receipts are stored under. No target or evidence is copied.
-pub(crate) fn audit(cycle: &str, proposals: &Value) -> Result<Vec<Value>> {
-    proposals::targets(proposals)?
+pub(crate) fn audit(cycle: &str, events: &[Event], proposals: &Value) -> Result<Vec<Value>> {
+    proposals::groups(events, proposals)?
         .into_iter()
         .enumerate()
         .map(|(index, (kind, target))| {

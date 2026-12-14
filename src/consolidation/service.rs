@@ -1064,7 +1064,7 @@ fn dispatch_peer(
                 endpoint.call(scope, uid, lease, request)
             })
         }
-        "pending" => review::list(db, scope),
+        "pending" => review::filtered(db, scope, input.get("id")),
         "review" => review::decide(
             db,
             scope,
@@ -1497,7 +1497,7 @@ mod scheduler_tests {
             grants: vec![Grant {
                 uid,
                 token_sha256: format!("{:x}", Sha256::digest(token)),
-                permissions: vec!["prepare".into(), "complete".into()],
+                permissions: vec!["prepare".into(), "complete".into(), "pending".into()],
             }],
             forget_ledger: None,
             notes_writer: None,
@@ -1542,7 +1542,10 @@ mod scheduler_tests {
         );
         let exact = envelope(json!({"op":"prepare","day":day,"id":id}));
         assert_eq!(handle(&cfg, &mut db, uid, &exact)?, batch);
-        let complete = envelope(json!({"op":"complete","id":id,"proposals":[]}));
+        let complete = envelope(json!({"op":"complete","id":id,"proposals":[{
+            "kind": "fact", "target": "Synthetic observation",
+            "evidence": [{"id": "synthetic-event", "quote": "A synthetic observation."}]
+        }]}));
         assert!(
             handle(&cfg, &mut db, uid, &complete)?
                 .get("review")
@@ -1550,6 +1553,40 @@ mod scheduler_tests {
         );
         assert!(handle(&cfg, &mut db, uid, &prepare)?.is_null());
         assert_eq!(handle(&cfg, &mut db, uid, &exact)?, batch);
+
+        // `pending` selects one cycle by an exact string ID. Only an omitted
+        // ID lists every cycle; a present ID of another type is refused.
+        let pending = handle(&cfg, &mut db, uid, &envelope(json!({"op":"pending"})))?;
+        assert_eq!(pending.as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            handle(
+                &cfg,
+                &mut db,
+                uid,
+                &envelope(json!({"op":"pending","id":id}))
+            )?,
+            pending
+        );
+        assert_eq!(
+            handle(
+                &cfg,
+                &mut db,
+                uid,
+                &envelope(json!({"op":"pending","id":"0".repeat(32)})),
+            )?,
+            json!([])
+        );
+        for wrong in [json!(null), json!(7), json!({"id": id}), json!("")] {
+            assert!(
+                handle(
+                    &cfg,
+                    &mut db,
+                    uid,
+                    &envelope(json!({"op":"pending","id":wrong}))
+                )
+                .is_err()
+            );
+        }
         Ok(())
     }
 

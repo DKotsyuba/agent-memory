@@ -22,7 +22,7 @@ use super::{Scope, application, cycle};
 
 const PENDING: &str = "pending_review";
 
-fn init(db: &Connection) -> Result<()> {
+fn init_ledger(db: &Connection) -> Result<()> {
     // The trigger also covers connections that have foreign keys disabled.
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS consolidation_reviews (
@@ -43,25 +43,36 @@ fn init(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn items(db: &Connection, scope: &Scope) -> Result<Vec<Value>> {
-    let Value::Array(mut items) = cycle::pending(db, scope)? else {
+/// Collect pending previews with their decisions and audit. A write (`init`)
+/// only happens on the decision path; listing leaves the schema untouched.
+fn items(db: &Connection, scope: &Scope, id: Option<&str>, init: bool) -> Result<Vec<Value>> {
+    let Value::Array(mut items) = cycle::pending(db, scope, id)? else {
         bail!("invalid consolidation review queue");
     };
-    init(db)?;
-    let mut statement = db.prepare(
-        "SELECT status, reason FROM consolidation_reviews
-         WHERE workspace = ?1 AND principal = ?2 AND cycle_id = ?3",
-    )?;
+    if init {
+        init_ledger(db)?;
+    }
+    let mut decisions = (!items.is_empty() && cycle::has_table(db, "consolidation_reviews")?)
+        .then(|| {
+            db.prepare(
+                "SELECT status, reason FROM consolidation_reviews
+                 WHERE workspace = ?1 AND principal = ?2 AND cycle_id = ?3",
+            )
+        })
+        .transpose()?;
     for item in &mut items {
         let id = item["id"]
             .as_str()
             .context("missing consolidation cycle ID")?
             .to_owned();
-        let review: Option<(String, String)> = statement
-            .query_row(params![scope.workspace, scope.principal, &id], |row| {
-                Ok((row.get(0)?, row.get(1)?))
-            })
-            .optional()?;
+        let review = match &mut decisions {
+            Some(statement) => statement
+                .query_row(params![scope.workspace, scope.principal, &id], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })
+                .optional()?,
+            None => None,
+        };
         if let Some((status, reason)) = review {
             item["status"] = Value::String(status);
             item["reason"] = Value::String(reason);
@@ -111,7 +122,7 @@ pub(crate) fn decide(
         _ => bail!("unknown consolidation review action"),
     };
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let mut item = items(&tx, scope)?
+    let mut item = items(&tx, scope, Some(id), true)?
         .into_iter()
         .find(|item| item["id"] == id)
         .context("unknown scoped consolidation review")?;
@@ -132,9 +143,22 @@ pub(crate) fn decide(
 }
 
 /// List a verified scope's reviewable cycles in creation order, with current decisions.
+#[cfg(test)]
 pub(crate) fn list(db: &Connection, scope: &Scope) -> Result<Value> {
+    filtered(db, scope, None)
+}
+
+/// List as [`list`] does, limited to one exact cycle `id` when the request
+/// carries one. Only an omitted `id` lists everything: `null`, a number or an
+/// object is refused rather than read as "all".
+pub(crate) fn filtered(db: &Connection, scope: &Scope, id: Option<&Value>) -> Result<Value> {
+    let id = match id {
+        None => None,
+        Some(Value::String(id)) if cycle::valid_id(id) => Some(id.as_str()),
+        Some(_) => bail!("invalid consolidation cycle ID"),
+    };
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)?;
-    let items = items(&tx, scope)?;
+    let items = items(&tx, scope, id, false)?;
     tx.commit()?;
     Ok(Value::Array(items))
 }
@@ -210,8 +234,8 @@ mod tests {
             assert_eq!(list(&db, &scope)?, json!([item]));
         }
         // Decisions change neither the native preview nor its stored labels.
-        assert_eq!(cycle::pending(&db, &scope)?[0]["preview"], preview);
-        assert!(cycle::pending(&db, &scope)?[0].get("audit").is_none());
+        assert_eq!(cycle::pending(&db, &scope, None)?[0]["preview"], preview);
+        assert!(cycle::pending(&db, &scope, None)?[0].get("audit").is_none());
         assert_eq!(list(&db, &scope)?[0]["audit"], pending[0]["audit"]);
         Ok(())
     }
@@ -490,6 +514,129 @@ mod tests {
             decide(&mut db, &scope, &id, "accept", "legacy")?["status"],
             "accepted"
         );
+        Ok(())
+    }
+
+    /// Audit entries follow the preview's bullets: a repeated target with new
+    /// citations is its own bullet and shares the claim's key and outcome.
+    #[test]
+    fn audit_follows_preview_bullets_for_repeated_targets() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let scope = scope("project", "owner");
+        let events = ["fixture-a", "fixture-b"].map(|id| Event {
+            id: id.into(),
+            session: "fixture-session".into(),
+            origin: "primary".into(),
+            actor: "owner".into(),
+            kind: "message".into(),
+            at: 20,
+            text: "Fixture evidence".into(),
+        });
+        let cite = |event: &Event| json!({"id": event.id, "quote": event.text});
+        let proposals = json!([
+            {"kind": "todo", "target": "Fixture report", "evidence": [cite(&events[0])]},
+            {"kind": "fact", "target": "Fixture report", "evidence": [cite(&events[1])]},
+            {"kind": "fact", "target": "Fixture report", "evidence": [cite(&events[0])]},
+        ]);
+        let id = cycle::prepare(&mut db, &scope, &events, "2026-12-11", 4096)?["id"]
+            .as_str()
+            .context("missing fixture cycle ID")?
+            .to_owned();
+        let preview = cycle::complete(&mut db, &scope, &id, &events, &proposals)?;
+        assert_eq!(preview.matches("· Fixture report").count(), 3);
+        let audit = list(&db, &scope)?[0]["audit"].clone();
+        let (kinds, keys): (Vec<_>, Vec<_>) = audit
+            .as_array()
+            .context("missing audit")?
+            .iter()
+            .map(|row| (row["kind"].clone(), row["key"].clone()))
+            .unzip();
+        assert_eq!(json!(kinds), json!(["fact", "fact", "todo"]));
+        assert_eq!(keys[0], keys[1]);
+        assert_ne!(keys[0], keys[2]);
+        // The stored record holds labels and an opaque key, never evidence.
+        let stored: String = db.query_row(
+            "SELECT audit FROM consolidation_cycles WHERE id = ?1",
+            [&id],
+            |row| row.get(0),
+        )?;
+        for private in ["Fixture", "fixture-a", "fixture-b"] {
+            assert!(!stored.contains(private));
+        }
+
+        let (notes, mut notes_db) = Notes::open()?;
+        let expected = promotion::candidates(&events, &proposals)?;
+        assert_eq!(expected.len(), 2);
+        let reserved = promote(&mut db, &scope, &id, &events, &proposals)?;
+        assert_eq!(reserved.len(), 2);
+        for state in reserved {
+            let Preparation::Dispatch(request) = state else {
+                bail!("expected a dispatched draft")
+            };
+            let result = apply_promotion(
+                &mut notes_db,
+                &scope,
+                &notes.context(),
+                &notes.author,
+                &request,
+                &id,
+                &expected,
+            )?;
+            record_promotion(&mut db, &scope, &result)?;
+        }
+        let audit = list(&db, &scope)?[0]["audit"].clone();
+        assert_eq!(audit[0]["outcome"], audit[1]["outcome"]);
+        assert_eq!(audit[0]["outcome"]["state"], "added");
+        assert_eq!(audit[0]["outcome"]["notes"][0]["id"], 1);
+        assert_eq!(audit[2]["outcome"]["notes"][0]["id"], 2);
+        Ok(())
+    }
+
+    /// Listing never creates schema, works on a read-only connection and can
+    /// select one exact cycle.
+    #[test]
+    fn pending_reads_are_schema_free_and_filterable() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        let scope = scope("project", "owner");
+        let schema = |db: &Connection| -> Result<i64> {
+            Ok(db.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?)
+        };
+        let before = schema(&db)?;
+        assert_eq!(list(&db, &scope)?, json!([]));
+        assert_eq!(schema(&db)?, before);
+        assert_eq!(
+            filtered(&db, &scope, Some(&json!("a".repeat(32))))?,
+            json!([])
+        );
+
+        let (first, _) = create_preview(&mut db, &scope)?;
+        let all = list(&db, &scope)?;
+        assert_eq!(all.as_array().map(Vec::len), Some(1));
+        let before = schema(&db)?;
+        db.pragma_update(None, "query_only", "ON")?;
+        assert_eq!(filtered(&db, &scope, Some(&json!(first)))?, all);
+        assert_eq!(filtered(&db, &scope, None)?, all);
+        assert_eq!(
+            filtered(&db, &scope, Some(&json!("0".repeat(32))))?,
+            json!([])
+        );
+        // A present `id` of the wrong shape never widens to every cycle.
+        for invalid in [
+            json!("short"),
+            json!(format!("{}z", "a".repeat(31))),
+            json!(null),
+            json!(7),
+            json!({"id": first}),
+            json!(""),
+        ] {
+            assert!(filtered(&db, &scope, Some(&invalid)).is_err());
+        }
+        assert!(decide(&mut db, &scope, &first, "accept", "read-only").is_err());
+        db.pragma_update(None, "query_only", "OFF")?;
+        assert_eq!(schema(&db)?, before);
+        let changes = db.total_changes();
+        assert_eq!(list(&db, &scope)?, all);
+        assert_eq!(db.total_changes(), changes);
         Ok(())
     }
 

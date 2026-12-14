@@ -17,7 +17,7 @@
 //! Supersession requires a strictly later source timestamp.
 //! `completion`, `fact`, `todo`, `gotcha`, and `howto` are review candidates.
 //! All output is preview text. Completion claims always require manual review.
-//! [`targets`] lists a validated batch's groups for labels kept off that text.
+//! [`groups`] lists a validated batch's preview bullets for labels kept off that text.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -161,6 +161,35 @@ fn inline(value: &str, output: &mut String) -> Result<()> {
 
 /// Reject invalid batches atomically and render distinct candidates in stable order.
 pub(crate) fn validate(events: &[Event], proposals: &Value) -> Result<String> {
+    let (sources, checked) = checked(events, proposals)?;
+    let mut output = String::from("### Daily preview\n");
+    if checked.is_empty() {
+        output.push_str("\nNo proposals.\n");
+    }
+    for ((kind, target, ids), quotes) in checked {
+        write!(output, "\n- **{}** · ", kind.label())?;
+        inline(&target, &mut output)?;
+        for (id, quote) in ids.into_iter().zip(quotes) {
+            let event = sources[id].ok_or_else(|| anyhow::anyhow!("missing validated source"))?;
+            output.push_str("\n  - ");
+            inline(id, &mut output)?;
+            write!(output, " [{} ms UTC] “", event.at)?;
+            inline(&quote, &mut output)?;
+            output.push('”');
+        }
+        output.push('\n');
+    }
+    Ok(output)
+}
+
+/// Validate a batch and return its unambiguous sources and the ordered groups
+/// the preview renders: one per kind, target and cited event set.
+type Checked<'a> = (
+    HashMap<&'a str, Option<&'a Event>>,
+    BTreeMap<(Kind, String, Vec<&'a str>), Vec<String>>,
+);
+
+fn checked<'a>(events: &'a [Event], proposals: &Value) -> Result<Checked<'a>> {
     let rows = proposals
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("expected a daily proposal array"))?;
@@ -237,41 +266,16 @@ pub(crate) fn validate(events: &[Event], proposals: &Value) -> Result<String> {
             *candidate = quotes;
         }
     }
-
-    let mut output = String::from("### Daily preview\n");
-    if checked.is_empty() {
-        output.push_str("\nNo proposals.\n");
-    }
-    for ((kind, target, ids), quotes) in checked {
-        write!(output, "\n- **{}** · ", kind.label())?;
-        inline(&target, &mut output)?;
-        for (id, quote) in ids.into_iter().zip(quotes) {
-            let event = sources[id].ok_or_else(|| anyhow::anyhow!("missing validated source"))?;
-            output.push_str("\n  - ");
-            inline(id, &mut output)?;
-            write!(output, " [{} ms UTC] “", event.at)?;
-            inline(&quote, &mut output)?;
-            output.push('”');
-        }
-        output.push('\n');
-    }
-    Ok(output)
+    Ok((sources, checked))
 }
 
-/// List the distinct `(kind, target)` groups of a validated batch in preview
-/// order. Labels are read from this record, never parsed from preview text.
-pub(crate) fn targets(proposals: &Value) -> Result<Vec<(String, String)>> {
-    let mut groups = BTreeMap::new();
-    for row in proposals
-        .as_array()
-        .context("missing validated proposals")?
-    {
-        let proposal = Proposal::deserialize(row).context("invalid validated proposal")?;
-        groups.insert((proposal.kind, proposal.target), ());
-    }
-    groups
+/// List one `(kind, target)` per preview bullet, taken from the very groups
+/// the preview renders. Labels are read from this record, never from its text.
+pub(crate) fn groups(events: &[Event], proposals: &Value) -> Result<Vec<(String, String)>> {
+    checked(events, proposals)?
+        .1
         .into_keys()
-        .map(|(kind, target)| Ok((kind.name()?, target)))
+        .map(|(kind, target, _)| Ok((kind.name()?, target)))
         .collect()
 }
 

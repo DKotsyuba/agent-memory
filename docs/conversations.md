@@ -350,7 +350,7 @@ JSON
 | `browse` | `args` with optional `session`, `query`, `offset` and `limit` (1–50). Returns matching session summaries, a transcript page and `next`. For newest-first results use `order: "desc"` and continue with the last event ID as `before` and an explicit session, omitting offset. |
 | `checkpoint` | `stream`. Returns committed `offset` and `boundary`. An untouched stream returns zero and an empty boundary. |
 | `ingest`, `projection` | `stream`, integer `expected` and `next` positions, lowercase SHA-256 `boundary`, `events`, optional `skipped`. Native events carry `id`, `session`, `origin`, `actor`, `kind`, `at` and `text`. The native hook handles [generation proofs](../src/consolidation/policy.rs) for rewritten files. |
-| `pending`, `review` | `pending` lists reviewable previews and recorded decisions, each with its proposal `audit` (see below). `review` uses cycle `id`, `action` (`accept`, `reject`, `undo`) and a nonempty `reason`. |
+| `pending`, `review` | `pending` lists reviewable previews and recorded decisions, each with its proposal `audit` (see below), optionally limited to one exact cycle `id`. `review` uses cycle `id`, `action` (`accept`, `reject`, `undo`) and a nonempty `reason`. |
 | `forget`, `clear_vectors` | `forget` takes `session`. `clear_vectors` purges vectors for the scope. |
 | `semantic` | `query`. Requires configured embeddings and returns up to 20 ranked event IDs. |
 | `prepare` | `day` as `YYYY-MM-DD`, optional cycle `id`. Freezes or returns one scheduler cycle, or JSON `null`. Resident peer only. |
@@ -395,11 +395,11 @@ it was committed. It leaves absent mutations available for explicit retry.
 
 ### Audit a night's proposals
 
-The owner-only read path is the `pending` request (an `owner_wide: true`
-policy grant; the same grant serves `review`). It needs no Run, so it works
-after a launch has expired. Each listed cycle carries an `audit` array, one
-entry per proposal group in preview order. `n` is the group's position in the
-preview, whose bullets carry the targets.
+The read path is the `pending` request. It needs no Run, so it works after a
+launch has expired. Each listed cycle carries an `audit` array, one entry per
+preview bullet in preview order. `n` is the bullet's position; the bullets
+carry the targets, so join an audit entry to its target by `n`, never by
+reading the label out of the preview text.
 
 - `disposition` is `manual_only` (owner intent, task status, conflicts,
   supersessions and completion claims), `ineligible` (a draft kind whose
@@ -409,14 +409,31 @@ preview, whose bullets carry the targets.
   IDs and revisions, `skipped` (the claim was already recorded, nothing
   written), `undone`, `undo_pending`, or `unconfirmed` (reserved without an
   acknowledgement, or no receipt recorded). Treat `unconfirmed` as unknown,
-  not as "never applied". Groups sharing one claim share a key and outcome.
+  not as "never applied".
+- Bullets that state one claim, including a repeated target with different
+  citations, share an opaque `key` and therefore an outcome.
 - Receipts of owner-approved operations are not attributed to a proposal.
 
 Labels are recorded when the cycle completes and are read back unchanged; the
 record holds only the kind, label and an opaque key, with no target or quote.
-Listing writes nothing. Previews completed before the record existed carry no
-`audit`, and nothing is inferred from their text. Purging or forgetting the
-cycle removes its record and receipts with it.
+Listing writes nothing and creates no tables: an archive without the ledger
+lists empty. Previews completed before the record existed carry no `audit`,
+and nothing is inferred from their text. Purging or forgetting the cycle
+removes its record and receipts with it.
+
+`pending` accepts an optional cycle `id`, the exact 32-character ID that
+`prepare`, `complete` and `review` use. With it, the reply holds that cycle
+only or is empty; the filter is applied before any preview text is read, so
+page a long history one night at a time instead of listing all of it. Omit
+`id` to list every cycle as before. A present `id` of any other type (`null`,
+a number, an object) or shape is refused; it never widens to every cycle.
+
+`pending` and `review` are separate grants. Both need `owner_wide: true`, but
+a capability may hold either without the other: grant `review` only to the
+identity that records decisions, and `pending` to each reader that audits
+them. The `pending` grant alone reads previews, evidence citations and
+audit outcomes; it is not reserved for the owner by the service, so issue it
+only where that private archive content may be read.
 
 Provision separate `review`, `owner_apply`, `owner_undo` and `owner_recover`
 owner-wide capabilities for a non-worker UID. Match each operation in the
