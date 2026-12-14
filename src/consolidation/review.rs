@@ -14,11 +14,11 @@
 use std::collections::BTreeMap;
 
 use agent_memory_core::redact::Redactor;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Value, json};
 
-use super::{Scope, application, cycle};
+use super::{Event, Scope, application, cycle};
 
 const PENDING: &str = "pending_review";
 
@@ -145,20 +145,47 @@ pub(crate) fn decide(
 /// List a verified scope's reviewable cycles in creation order, with current decisions.
 #[cfg(test)]
 pub(crate) fn list(db: &Connection, scope: &Scope) -> Result<Value> {
-    filtered(db, scope, None)
+    Ok(Value::Array(items(db, scope, None, false)?))
 }
 
-/// List reviewable cycles, limited to one exact cycle `id` when the request
-/// carries one. Only an omitted `id` lists everything: `null`, a number or an
-/// object is refused rather than read as "all".
-pub(crate) fn filtered(db: &Connection, scope: &Scope, id: Option<&Value>) -> Result<Value> {
+/// List reviewable cycles after checking their frozen evidence. A supplied
+/// selector must identify an exact cycle by ID or by calendar day.
+pub(crate) fn filtered(
+    db: &Connection,
+    scope: &Scope,
+    events: &[Event],
+    id: Option<&Value>,
+    day: Option<&Value>,
+) -> Result<Value> {
+    ensure!(
+        id.is_none() || day.is_none(),
+        "choose one consolidation cycle selector"
+    );
     let id = match id {
         None => None,
         Some(Value::String(id)) if cycle::valid_id(id) => Some(id.as_str()),
         Some(_) => bail!("invalid consolidation cycle ID"),
     };
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Deferred)?;
+    let day_id;
+    let id = if let Some(day) = day {
+        let day = day.as_str().context("invalid consolidation cycle day")?;
+        ensure!(
+            day.len() == 10
+                && chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+                    .is_ok_and(|date| date.format("%Y-%m-%d").to_string() == day),
+            "invalid consolidation cycle day"
+        );
+        day_id = cycle::id_for_day(&tx, scope, day)?;
+        let Some(id) = day_id.as_deref() else {
+            return Ok(Value::Array(Vec::new()));
+        };
+        Some(id)
+    } else {
+        id
+    };
     let items = items(&tx, scope, id, false)?;
+    cycle::validate_pending(&tx, scope, events, &items)?;
     tx.commit()?;
     Ok(Value::Array(items))
 }
@@ -184,8 +211,9 @@ mod tests {
         }
     }
 
-    fn create_preview(db: &mut Connection, scope: &Scope) -> Result<(String, String)> {
-        let event = Event {
+    /// One synthetic native event used by the preview and visibility checks.
+    fn fixture_event() -> Event {
+        Event {
             id: "fixture-event".into(),
             session: "fixture-session".into(),
             origin: "primary".into(),
@@ -193,7 +221,11 @@ mod tests {
             kind: "message".into(),
             at: 20,
             text: "Fixture evidence".into(),
-        };
+        }
+    }
+
+    fn create_preview(db: &mut Connection, scope: &Scope) -> Result<(String, String)> {
+        let event = fixture_event();
         let request = cycle::prepare(db, scope, std::slice::from_ref(&event), "2026-12-11", 4096)?;
         let id = request["id"].as_str().context("missing fixture cycle ID")?;
         let proposals = json!([{
@@ -598,6 +630,7 @@ mod tests {
     fn pending_reads_are_schema_free_and_filterable() -> Result<()> {
         let mut db = Connection::open_in_memory()?;
         let scope = scope("project", "owner");
+        let events = [fixture_event()];
         let schema = |db: &Connection| -> Result<i64> {
             Ok(db.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?)
         };
@@ -605,7 +638,7 @@ mod tests {
         assert_eq!(list(&db, &scope)?, json!([]));
         assert_eq!(schema(&db)?, before);
         assert_eq!(
-            filtered(&db, &scope, Some(&json!("a".repeat(32))))?,
+            filtered(&db, &scope, &events, Some(&json!("a".repeat(32))), None)?,
             json!([])
         );
 
@@ -614,12 +647,30 @@ mod tests {
         assert_eq!(all.as_array().map(Vec::len), Some(1));
         let before = schema(&db)?;
         db.pragma_update(None, "query_only", "ON")?;
-        assert_eq!(filtered(&db, &scope, Some(&json!(first)))?, all);
-        assert_eq!(filtered(&db, &scope, None)?, all);
         assert_eq!(
-            filtered(&db, &scope, Some(&json!("0".repeat(32))))?,
+            filtered(&db, &scope, &events, Some(&json!(first)), None)?,
+            all
+        );
+        assert_eq!(filtered(&db, &scope, &events, None, None)?, all);
+        assert_eq!(
+            filtered(&db, &scope, &events, Some(&json!("0".repeat(32))), None)?,
             json!([])
         );
+        let day = json!("2026-12-11");
+        assert_eq!(filtered(&db, &scope, &events, None, Some(&day))?, all);
+        assert_eq!(
+            filtered(&db, &scope, &events, None, Some(&json!("2026-12-12")))?,
+            json!([])
+        );
+        assert!(filtered(&db, &scope, &events, Some(&json!(first)), Some(&day)).is_err());
+        for invalid in [
+            json!(null),
+            json!("2026-2-01"),
+            json!("2026-02-29"),
+            json!(20261211),
+        ] {
+            assert!(filtered(&db, &scope, &events, None, Some(&invalid)).is_err());
+        }
         // A present `id` of the wrong shape never widens to every cycle.
         for invalid in [
             json!("short"),
@@ -629,7 +680,7 @@ mod tests {
             json!({"id": first}),
             json!(""),
         ] {
-            assert!(filtered(&db, &scope, Some(&invalid)).is_err());
+            assert!(filtered(&db, &scope, &events, Some(&invalid), None).is_err());
         }
         assert!(decide(&mut db, &scope, &first, "accept", "read-only").is_err());
         db.pragma_update(None, "query_only", "OFF")?;
@@ -648,10 +699,37 @@ mod tests {
         let (id, _) = create_preview(&mut db, &owner)?;
         let accepted = decide(&mut db, &owner, &id, "accept", "verified")?;
         for other in [scope("project", "other"), scope("other", "owner")] {
-            assert_eq!(list(&db, &other)?, json!([]));
+            let events = [fixture_event()];
+            for (id, day) in [
+                (None, None),
+                (Some(json!(id)), None),
+                (None, Some(json!("2026-12-11"))),
+            ] {
+                assert_eq!(
+                    filtered(&db, &other, &events, id.as_ref(), day.as_ref())?,
+                    json!([])
+                );
+            }
             assert!(decide(&mut db, &other, &id, "reject", "wrong scope").is_err());
         }
         assert_eq!(list(&db, &owner)?, json!([accepted]));
+        Ok(())
+    }
+
+    #[test]
+    fn pending_refuses_invalid_frozen_membership_and_citations() -> Result<()> {
+        for corruption in [
+            "UPDATE consolidation_cycle_members SET ordinal = 1",
+            "DELETE FROM consolidation_cycle_members",
+            "UPDATE consolidation_cycles SET citations = '[\"outside\"]'",
+        ] {
+            let mut db = Connection::open_in_memory()?;
+            let scope = scope("project", "owner");
+            let (id, _) = create_preview(&mut db, &scope)?;
+            let events = [fixture_event()];
+            db.execute(corruption, [])?;
+            assert!(filtered(&db, &scope, &events, Some(&json!(id)), None).is_err());
+        }
         Ok(())
     }
 

@@ -459,6 +459,51 @@ pub(super) fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Resolve a calendar day within one archive scope without opening any other preview.
+pub(super) fn id_for_day(db: &Connection, scope: &Scope, day: &str) -> Result<Option<String>> {
+    if !has_table(db, "consolidation_cycles")? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT id FROM consolidation_cycles WHERE workspace = ?1 AND principal = ?2 AND day = ?3",
+            params![scope.workspace, scope.principal, day],
+            |row| row.get(0),
+        )
+        .optional()?)
+}
+
+/// Every frozen member must still be visible, including those the preview never cites.
+pub(super) fn validate_pending(
+    db: &Connection,
+    scope: &Scope,
+    events: &[Event],
+    items: &[Value],
+) -> Result<()> {
+    if items.is_empty() {
+        return Ok(());
+    }
+    let indexed = index_events(events)?;
+    for item in items {
+        let id = item["id"]
+            .as_str()
+            .context("missing consolidation cycle ID")?;
+        let batch = frozen(db, scope, id, &indexed)?;
+        let members: BTreeSet<_> = batch.iter().map(|event| event.id.as_str()).collect();
+        let evidence = item["evidence"]
+            .as_array()
+            .context("missing preview citations")?;
+        ensure!(
+            !evidence.is_empty()
+                && evidence
+                    .iter()
+                    .all(|citation| { citation.as_str().is_some_and(|id| members.contains(id)) }),
+            "invalid frozen cycle citations"
+        );
+    }
+    Ok(())
+}
+
 /// Return private batches with pending proposals, in creation order.
 ///
 /// A read never creates schema: an archive without the ledger is empty. An
@@ -467,12 +512,17 @@ pub(crate) fn pending(db: &Connection, scope: &Scope, id: Option<&str>) -> Resul
     if !has_table(db, "consolidation_cycles")? {
         return Ok(Value::Array(Vec::new()));
     }
-    let mut statement = db.prepare(
+    let selector = if id.is_some() {
+        "id = ?3"
+    } else {
+        "?3 IS NULL"
+    };
+    let mut statement = db.prepare(&format!(
         "SELECT id, day, preview, citations FROM consolidation_cycles
          WHERE workspace = ?1 AND principal = ?2 AND citations IS NOT NULL
-           AND (?3 IS NULL OR id = ?3)
-         ORDER BY sequence",
-    )?;
+           AND {selector}
+         ORDER BY sequence"
+    ))?;
     let mut rows = statement.query(params![scope.workspace, scope.principal, id])?;
     let mut pending = Vec::new();
     while let Some(row) = rows.next()? {

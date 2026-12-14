@@ -880,7 +880,8 @@ fn dispatch_peer(
         let count = events.len();
         let visible = visible(scope, db, events, policy_bytes, false)?;
         ensure!(
-            visible.len() == count || matches!(op, "browse" | "assert_owner" | "timeline"),
+            visible.len() == count
+                || matches!(op, "browse" | "assert_owner" | "timeline" | "pending"),
             "source revoked, invalidate derived state first"
         );
         visible
@@ -1064,7 +1065,7 @@ fn dispatch_peer(
                 endpoint.call(scope, uid, lease, request)
             })
         }
-        "pending" => review::filtered(db, scope, input.get("id")),
+        "pending" => review::filtered(db, scope, &allowed, input.get("id"), input.get("day")),
         "review" => review::decide(
             db,
             scope,
@@ -1506,8 +1507,11 @@ mod scheduler_tests {
         };
         let mut db = Connection::open_in_memory()?;
         archive::init(&db)?;
+        let stream = "a".repeat(64);
+        let uncited_stream = "b".repeat(64);
+        let unrelated_stream = "c".repeat(64);
         let event = Event {
-            id: "synthetic-event".into(),
+            id: format!("{stream}:0"),
             session: "synthetic-session".into(),
             origin: "primary".into(),
             actor: "owner".into(),
@@ -1515,7 +1519,27 @@ mod scheduler_tests {
             at: 0,
             text: "A synthetic observation.".into(),
         };
-        archive::ingest(&mut db, &cfg.scope, "synthetic-stream", 0, 1, &[event])?;
+        let uncited = Event {
+            id: format!("{uncited_stream}:1"),
+            at: 1,
+            ..event.clone()
+        };
+        archive::ingest(
+            &mut db,
+            &cfg.scope,
+            &stream,
+            0,
+            1,
+            std::slice::from_ref(&event),
+        )?;
+        archive::ingest(
+            &mut db,
+            &cfg.scope,
+            &uncited_stream,
+            0,
+            1,
+            std::slice::from_ref(&uncited),
+        )?;
         let envelope = |request| json!({"workspace":WORKSPACE, "token":token, "request":request});
         let day = "2026-12-11";
         let prepare = envelope(json!({"op":"prepare","day":day}));
@@ -1544,7 +1568,7 @@ mod scheduler_tests {
         assert_eq!(handle(&cfg, &mut db, uid, &exact)?, batch);
         let complete = envelope(json!({"op":"complete","id":id,"proposals":[{
             "kind": "fact", "target": "Synthetic observation",
-            "evidence": [{"id": "synthetic-event", "quote": "A synthetic observation."}]
+            "evidence": [{"id": event.id, "quote": "A synthetic observation."}]
         }]}));
         assert!(
             handle(&cfg, &mut db, uid, &complete)?
@@ -1587,6 +1611,63 @@ mod scheduler_tests {
                 .is_err()
             );
         }
+        let unrelated = Event {
+            id: format!("{unrelated_stream}:2"),
+            ..event.clone()
+        };
+        archive::ingest(&mut db, &cfg.scope, &unrelated_stream, 0, 1, &[unrelated])?;
+        let native = |id: &str| json!({"kind":"native", "id":id, "session":event.session, "origin":"primary"});
+        let policy = |streams| {
+            serde_json::to_vec(&json!({
+                "version":1, "workspace":WORKSPACE, "principal":cfg.scope.principal,
+                "archive_uid":4100, "worker_uids":[uid], "grants":[], "streams":streams
+            }))
+        };
+        let allowed = policy(vec![native(&stream), native(&uncited_stream)])?;
+        let revoked = policy(vec![native(&stream)])?;
+        let read = |db: &mut Connection, selector: Value, bytes: &[u8]| {
+            dispatch(&cfg, db, uid, &envelope(selector), Some(bytes), None)
+        };
+        assert_eq!(read(&mut db, json!({"op":"pending"}), &allowed)?, pending);
+        // A different night freezes the previously unrelated event.
+        let other_day = "2026-12-12";
+        let other_batch = handle(
+            &cfg,
+            &mut db,
+            uid,
+            &envelope(json!({"op":"prepare","day":other_day})),
+        )?;
+        let other_id = field(&other_batch, "id")?;
+        let other_complete = envelope(json!({"op":"complete","id":other_id,"proposals":[{
+            "kind":"fact", "target":"Other observation",
+            "evidence":[{"id":format!("{unrelated_stream}:2"), "quote":event.text}]
+        }]}));
+        handle(&cfg, &mut db, uid, &other_complete)?;
+        let by_id = json!({"op":"pending","id":id});
+        let by_day = json!({"op":"pending","day":day});
+        assert_eq!(read(&mut db, by_id.clone(), &allowed)?, pending);
+        assert_eq!(read(&mut db, by_day.clone(), &allowed)?, pending);
+        assert!(read(&mut db, json!({"op":"pending","day":other_day}), &allowed).is_err());
+        assert!(read(&mut db, json!({"op":"pending"}), &allowed).is_err());
+        assert!(read(&mut db, by_day.clone(), &revoked).is_err());
+        assert!(read(&mut db, by_id, &revoked).is_err());
+        assert!(
+            dispatch_peer(
+                &cfg,
+                &mut db,
+                (uid, true),
+                (&prepare["request"], &cfg.grants[0].token_sha256),
+                Some(&allowed),
+                None,
+                None
+            )
+            .is_err()
+        );
+        db.execute(
+            "DELETE FROM consolidation_events WHERE workspace = ?1 AND principal = ?2 AND id = ?3",
+            params![cfg.scope.workspace, cfg.scope.principal, uncited.id],
+        )?;
+        assert!(read(&mut db, by_day, &allowed).is_err());
         Ok(())
     }
 

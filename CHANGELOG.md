@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.55
+
+- Read a private nightly report by date or cycle even when unrelated archive sources have expired. Every original event of the requested cycle must still be authorized, including events the model did not cite. No new write permissions are granted.
+
 ## 0.8.54
 
 - Keep private daily cleanup records with distinct archive, briefing and budget failure stages. A failed audit write cannot replay a scheduled launch.

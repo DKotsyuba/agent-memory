@@ -350,7 +350,7 @@ JSON
 | `browse` | `args` with optional `session`, `query`, `offset` and `limit` (1–50). Returns matching session summaries, a transcript page and `next`. For newest-first results use `order: "desc"` and continue with the last event ID as `before` and an explicit session, omitting offset. |
 | `checkpoint` | `stream`. Returns committed `offset` and `boundary`. An untouched stream returns zero and an empty boundary. |
 | `ingest`, `projection` | `stream`, integer `expected` and `next` positions, lowercase SHA-256 `boundary`, `events`, optional `skipped`. Native events carry `id`, `session`, `origin`, `actor`, `kind`, `at` and `text`. The native hook handles [generation proofs](../src/consolidation/policy.rs) for rewritten files. |
-| `pending`, `review` | `pending` lists reviewable previews and recorded decisions, each with its proposal `audit` (see below), optionally limited to one exact cycle `id`. `review` uses cycle `id`, `action` (`accept`, `reject`, `undo`) and a nonempty `reason`. |
+| `pending`, `review` | `pending` lists reviewable previews and recorded decisions, each with its proposal `audit` (see below), optionally limited to one cycle by exact `id` or `day`. `review` uses cycle `id`, `action` (`accept`, `reject`, `undo`) and a nonempty `reason`. |
 | `forget`, `clear_vectors` | `forget` takes `session`. `clear_vectors` purges vectors for the scope. |
 | `semantic` | `query`. Requires configured embeddings and returns up to 20 ranked event IDs. |
 | `prepare` | `day` as `YYYY-MM-DD`, optional cycle `id`. Freezes or returns one scheduler cycle, or JSON `null`. Resident peer only. |
@@ -421,12 +421,17 @@ lists empty. Previews completed before the record existed carry no `audit`,
 and nothing is inferred from their text. Purging or forgetting the cycle
 removes its record and receipts with it.
 
-`pending` accepts an optional cycle `id`, the exact 32-character ID that
-`prepare`, `complete` and `review` use. With it, the reply holds that cycle
-only or is empty; the filter is applied before any preview text is read, so
-page a long history one night at a time instead of listing all of it. Omit
-`id` to list every cycle as before. A present `id` of any other type (`null`,
-a number, an object) or shape is refused; it never widens to every cycle.
+`pending` accepts either an exact 32-character cycle `id` or a calendar
+`day` in canonical `YYYY-MM-DD` form. Both selectors resolve within the
+authenticated workspace and principal before any preview text is read.
+An unknown selector returns an empty list. Omit both selectors to list all
+reviewable cycles. Supplying both selectors or an invalid value is refused.
+
+Every preview in the reply requires current access to its entire frozen
+membership, including uncited events. A member that is missing or revoked,
+invalid membership, or a citation outside that membership fails the whole
+request. With a selector, revocation in another cycle does not block the
+selected preview.
 
 `pending` and `review` are separate grants. Both need `owner_wide: true`, but
 a capability may hold either without the other: grant `review` only to the
