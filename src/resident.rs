@@ -2104,13 +2104,18 @@ fn read_worker(
                 continue;
             }
         };
-        let client = context.as_ref().and_then(|(embedding, redactor)| {
-            registry::embedder(&embedding.provider, redactor, target.bm25)
-        });
-        let cache = client.as_ref().and_then(|_| {
-            QueryCache::open(&target.workspace.db.with_file_name("query-cache.sqlite"))
-                .map_err(|error| eprintln!("query embedding cache unavailable: {error:#}"))
-                .ok()
+        // A page hit still validates the workspace configuration above, but only
+        // a search miss needs an embedding client and its writable query cache.
+        let hybrid = std::cell::LazyCell::new(|| {
+            let client = context.as_ref().and_then(|(embedding, redactor)| {
+                registry::embedder(&embedding.provider, redactor, target.bm25)
+            });
+            let cache = client.as_ref().and_then(|_| {
+                QueryCache::open(&target.workspace.db.with_file_name("query-cache.sqlite"))
+                    .map_err(|error| eprintln!("query embedding cache unavailable: {error:#}"))
+                    .ok()
+            });
+            (client, cache)
         });
         let mut search = None;
         let mut blobs = crate::SourceCache::default();
@@ -2198,13 +2203,19 @@ fn read_worker(
                             .as_ref()
                             .map_err(|error| anyhow::anyhow!("{error:#}"))?,
                     };
+                    let (client, cache) = if is_search {
+                        let (client, cache) = &*hybrid;
+                        (client.as_deref(), cache.as_ref())
+                    } else {
+                        (None, None)
+                    };
                     let page = render(
                         target,
                         &conn,
                         redactor,
                         ReadInputs {
-                            client: client.as_deref(),
-                            cache: cache.as_ref(),
+                            client,
+                            cache,
                             vectors: Some(vectors),
                             blobs: &mut blobs,
                             notes: notes.as_ref(),
@@ -2242,7 +2253,7 @@ fn read_worker(
                 Err(()) => {
                     // Drop the borrowed session before its SQLite connections and caches.
                     drop(search);
-                    drop((blobs, notes, cache, conn));
+                    drop((blobs, notes, hybrid, conn));
                     crate::reclaim::after_heavy_work();
                     reopened = true;
                     break;
@@ -4258,12 +4269,15 @@ mod tests {
             None,
             config::InitOptions {
                 name: Some("idle-reader"),
-                embeddings: Some(false),
+                embeddings: Some(true),
                 exclude: false,
             },
         )?;
         let service = dir.path().join("service.toml");
-        fs::write(&service, "")?;
+        // A usable local credential makes eager query-cache creation observable.
+        fs::write(dir.path().join("test-key"), "fixture")?;
+        let settings = "[embedding]\napi_key_file='test-key'\nbase_url='http://127.0.0.1:1/v1'\n";
+        fs::write(&service, settings)?;
         let target = Target::new(
             config::discover(Some(dir.path()), None, None)?,
             &config::ResidentSettings::default(),
@@ -4348,8 +4362,9 @@ mod tests {
                 expired.downcast_ref::<ResidentError>(),
                 Some(ResidentError::NotReady)
             ));
-            fs::write(&service, "")?;
+            fs::write(&service, settings)?;
             ensure!(read(&send, evidence()).await?.text == "warm page");
+            ensure!(!db.with_file_name("query-cache.sqlite").exists());
             store::mark_generation(&store::writable(&db)?)?;
             // Republishing makes the old page unreachable, even with the same last_build.
             let error = read(&send, evidence())

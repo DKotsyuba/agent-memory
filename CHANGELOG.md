@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.57
+
+- Reuse the compiled redaction patterns across readers while keeping credentials separate.
+- Defer the embedding client and query cache until a resident search misses the response cache. Status, other tools and cached pages no longer need this setup.
+
 ## 0.8.56
 
 - Release unused heap pages after indexing and duplicate analysis on glibc Linux. Idle readers release search sessions, including old vectors, even when the dashboard keeps polling status.
