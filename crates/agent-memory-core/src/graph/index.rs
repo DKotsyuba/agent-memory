@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     parse_cache,
-    publication::{CandidateRows, LiveRows, PendingEdge, PendingUnresolved, insert_rows},
+    publication::{CandidateRows, PendingEdge, PendingUnresolved, insert_rows},
 };
 use crate::{
     chunk::{Chunk, Origin, Source, chunks, prefix},
@@ -187,8 +187,6 @@ struct Writer<'a> {
     staged: Option<Staging>,
     /// Child rows written by [`Writer::flush`] after the last node.
     pending: Pending,
-    /// Live rows publication compares with, read on a separate connection meanwhile.
-    live: std::cell::Cell<Option<std::thread::JoinHandle<Result<LiveRows>>>>,
     declaration_order: std::cell::RefCell<HashMap<i64, usize>>,
 }
 
@@ -198,10 +196,8 @@ type SpanKey = (i64, String, i64, i64, i64, i64);
 /// Live identities read once per refresh, so each candidate row is a plain insert instead of
 /// per-row lookups into the live indexes.
 struct Staging {
-    /// Live node IDs by ref. A candidate with the same ref keeps its published ID.
-    live_nodes: HashMap<String, i64>,
-    /// Candidate node IDs by ref. A repeated ref returns the first candidate's ID.
-    nodes: std::cell::RefCell<HashMap<String, i64>>,
+    /// Live and candidate IDs share ref keys. The flag marks refs already staged by this writer.
+    nodes: std::cell::RefCell<HashMap<String, (i64, bool)>>,
     /// Unclaimed live span IDs per exact location, highest last so `pop` takes the lowest.
     live_spans: std::cell::RefCell<HashMap<SpanKey, Vec<i64>>>,
 }
@@ -209,11 +205,11 @@ struct Staging {
 impl Staging {
     /// Read the live node and span identities that candidate rows may keep.
     fn load(conn: &rusqlite::Connection) -> Result<Self> {
-        let mut live_nodes = HashMap::new();
+        let mut node_ids = HashMap::new();
         let mut nodes = conn.prepare("SELECT ref,id FROM main.nodes")?;
         let mut rows = nodes.query([])?;
         while let Some(row) = rows.next()? {
-            live_nodes.insert(row.get(0)?, row.get(1)?);
+            node_ids.insert(row.get(0)?, (row.get(1)?, false));
         }
         let mut live_spans = HashMap::<SpanKey, Vec<i64>>::new();
         let mut spans = conn.prepare(
@@ -235,8 +231,7 @@ impl Staging {
                 .push(row.get(0)?);
         }
         Ok(Self {
-            live_nodes,
-            nodes: Default::default(),
+            nodes: std::cell::RefCell::new(node_ids),
             live_spans: std::cell::RefCell::new(live_spans),
         })
     }
@@ -344,11 +339,14 @@ impl Writer<'_> {
     /// Insert a candidate node once per ref, keeping the live ID of the same ref. A new ref
     /// gets the next ID after the reserved sequence row.
     fn staged_node(&self, staging: &Staging, row: &Node<'_>) -> Result<i64> {
-        if let Some(&id) = staging.nodes.borrow().get(row.reference) {
-            return Ok(id);
-        }
+        let mut nodes = staging.nodes.borrow_mut();
+        let identity = nodes.get_mut(row.reference);
+        let live = match identity.as_deref() {
+            Some(&(id, true)) => return Ok(id),
+            Some(&(id, false)) => Some(id),
+            None => None,
+        };
         let file = row.file;
-        let live = staging.live_nodes.get(row.reference).copied();
         let inserted = self
             .tx
             .prepare_cached(
@@ -375,10 +373,11 @@ impl Writer<'_> {
                 .prepare_cached("SELECT id FROM temp.nodes WHERE ref=?")?
                 .query_row([row.reference], |found| found.get(0))?
         };
-        staging
-            .nodes
-            .borrow_mut()
-            .insert(row.reference.to_owned(), id);
+        if let Some(identity) = identity {
+            *identity = (id, true);
+        } else {
+            nodes.insert(row.reference.to_owned(), (id, true));
+        }
         Ok(id)
     }
 
@@ -486,7 +485,6 @@ impl Writer<'_> {
                 roles,
                 edges,
                 unresolved,
-                live: self.live.take(),
             }));
         }
         insert_rows(
@@ -638,21 +636,18 @@ pub fn index_with_options(
         |row| row.get(0),
     )?;
     // A staged refresh leaves the live graph untouched until publication, so a reader on its
-    // own connection sees the same rows. Identity maps and the rows publication compares
-    // with are read there while the files parse.
+    // own connection can read its stable identities while the files parse.
     let reader = || {
         tx.path()
             .filter(|path| staged && !path.is_empty())
             .and_then(|path| crate::store::readable(Path::new(path)).ok())
     };
     let identities = reader().map(|conn| std::thread::spawn(move || Staging::load(&conn)));
-    let live = reader().map(|conn| std::thread::spawn(move || LiveRows::load(&conn)));
     let mut writer = Writer {
         tx,
         bindings: ChunkLinks::default(),
         declaration_order: std::cell::RefCell::default(),
         pending: Pending::default(),
-        live: std::cell::Cell::new(live),
         staged: None,
     };
     let mut graph = Index::default();

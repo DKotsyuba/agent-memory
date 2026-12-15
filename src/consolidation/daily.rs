@@ -63,6 +63,31 @@ pub(crate) enum Prepared {
     Ready { id: String, appendix: String },
 }
 
+/// The step of [`prepare_with`] that failed, as a fixed code the scheduler records
+/// without the error text. Attached to the error with [`anyhow::Context::context`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stage(pub &'static str);
+
+/// The scoped archive did not answer its `prepare` request or answered nothing usable.
+pub(crate) const ARCHIVE_REQUEST: Stage = Stage("archive_request");
+/// The archive's batch could not be turned into the local briefing, or names no cycle.
+pub(crate) const BRIEFING: Stage = Stage("briefing");
+/// The nightly subscription budget check refused the workspace.
+pub(crate) const BUDGET: Stage = Stage("budget");
+
+impl std::error::Error for Stage {}
+
+impl std::fmt::Display for Stage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+/// The fixed label of the preparation step `error` comes from, when it carries one.
+pub(crate) fn stage(error: &anyhow::Error) -> Option<&'static str> {
+    error.downcast_ref::<Stage>().map(|stage| stage.0)
+}
+
 /// Prepare the workspace's frozen briefing and check its nightly quota before
 /// returning it to the scheduler. An empty provisioned day has no model work.
 pub(crate) fn prepare(workspace: &str, day: &str) -> Result<Prepared> {
@@ -93,18 +118,21 @@ fn prepare_with(
     request: impl FnOnce(Value) -> Result<Option<Value>>,
     check_budget: impl FnOnce(&str) -> Result<()>,
 ) -> Result<Prepared> {
-    let Some(batch) = request(json!({"op": "prepare", "day": day}))? else {
+    let Some(batch) = request(json!({"op": "prepare", "day": day}))
+        .map_err(|error| error.context(ARCHIVE_REQUEST))?
+    else {
         return Ok(Prepared::Unprovisioned);
     };
     if batch.is_null() {
         return Ok(Prepared::Empty);
     }
 
-    let appendix = briefing::build(&batch)?;
+    let appendix = briefing::build(&batch).map_err(|error| error.context(BRIEFING))?;
     let id = batch["id"]
         .as_str()
-        .context("missing consolidation cycle ID")?;
-    check_budget(workspace)?;
+        .context("missing consolidation cycle ID")
+        .map_err(|error| error.context(ARCHIVE_REQUEST))?;
+    check_budget(workspace).map_err(|error| error.context(BUDGET))?;
     Ok(Prepared::Ready {
         id: id.to_owned(),
         appendix,
@@ -212,7 +240,22 @@ fn promote_with(
     );
     for application in applications {
         match application {
-            Preparation::Recorded(_) => promoted.recorded += 1,
+            // The archive already holds this draft's notes receipt from an earlier attempt
+            // of the same completion. Count what that receipt wrote, not the fact that it
+            // was recorded: a written note is an add, an empty application or a receipt
+            // without an outcome is not.
+            Preparation::Recorded(receipt) => {
+                let added = receipt.undo_batch.is_none()
+                    && receipt
+                        .applied
+                        .as_ref()
+                        .is_some_and(|applied| !applied.skipped());
+                if added {
+                    promoted.added += 1
+                } else {
+                    promoted.recorded += 1
+                }
+            }
             Preparation::Dispatch(apply) => {
                 let result = notes.apply(scope, &apply, completion)?;
                 acknowledge(&mut request, scope, &result)?;
@@ -354,7 +397,31 @@ mod tests {
             assert_eq!(request, json!({"op": "prepare", "day": DAY}));
             Ok(Some(batch()))
         };
-        assert!(prepare_with(WORKSPACE, DAY, archive, |_| bail!("quota unavailable")).is_err());
+        let refused = prepare_with(WORKSPACE, DAY, archive, |_| bail!("quota unavailable"))
+            .err()
+            .context("expected a budget refusal")?;
+        assert_eq!(stage(&refused), Some(BUDGET.0));
+        assert!(!refused.to_string().contains("quota unavailable"));
+
+        // An archive that does not answer, and a batch too large for the local briefing,
+        // are three different codes from the budget check.
+        let mut anonymous = batch();
+        anonymous["events"][0]["text"] = json!("x".repeat(40_000));
+        for (archive_error, code) in [(true, ARCHIVE_REQUEST.0), (false, BRIEFING.0)] {
+            let refused = prepare_with(
+                WORKSPACE,
+                DAY,
+                |_| {
+                    ensure!(!archive_error, "archive offline");
+                    Ok(Some(anonymous.clone()))
+                },
+                |_| bail!("unexpected quota check"),
+            )
+            .err()
+            .context("expected a preparation refusal")?;
+            assert_eq!(stage(&refused), Some(code));
+        }
+
         let Prepared::Ready { id, appendix } =
             prepare_with(WORKSPACE, DAY, archive, |workspace| {
                 assert_eq!(workspace, WORKSPACE);
@@ -610,11 +677,13 @@ mod tests {
         archive.lose_acknowledgements.set(false);
         assert_eq!(reconcile_with(&scope, &notes, route)?, 1);
 
+        // The receipt recorded during the lost acknowledgement holds the note this
+        // completion wrote, so the settled pass counts it as an add, not as a skip.
         let settled = promote_with(&scope, &completion, &notes, route)?;
         assert_eq!(
             settled,
             Promoted {
-                recorded: 1,
+                added: 1,
                 ..Promoted::default()
             }
         );

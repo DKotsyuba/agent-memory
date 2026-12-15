@@ -291,9 +291,25 @@ pub fn finish(
 
 /// Keep the same bounded embedding input across fresh and incremental builds.
 pub fn embedding_input(row: &Chunk) -> String {
-    let mut input = format!("{}\n\n{}", row.title, row.body);
-    input.truncate(input.floor_char_boundary(input.len().min(1_800)));
+    let parts = embedding_parts(row);
+    let mut input = String::with_capacity(parts.iter().map(|part| part.len()).sum());
+    for part in parts {
+        input.push_str(part);
+    }
     input
+}
+
+/// Split the bounded UTF-8 input into borrowed slices, including a partial separator.
+fn embedding_parts(row: &Chunk) -> [&str; 3] {
+    let limit = 1_800;
+    let title_end = row.title.floor_char_boundary(row.title.len().min(limit));
+    if title_end < row.title.len() {
+        return [&row.title[..title_end], "", ""];
+    }
+    let separator = &"\n\n"[..(limit - title_end).min(2)];
+    let body_limit = limit - title_end - separator.len();
+    let body_end = row.body.floor_char_boundary(row.body.len().min(body_limit));
+    [&row.title, separator, &row.body[..body_end]]
 }
 
 /// Fingerprint the exact displayed prefix sent to the embedding model.
@@ -301,8 +317,13 @@ pub(crate) fn input_digest(row: &Chunk) -> [u8; 32] {
     digest(row)
 }
 
+/// Hash the same bounded slices directly so unchanged chunks need no staging string.
 fn digest(row: &Chunk) -> [u8; 32] {
-    Sha256::digest(embedding_input(row).as_bytes()).into()
+    let mut digest = Sha256::new();
+    for part in embedding_parts(row) {
+        digest.update(part.as_bytes());
+    }
+    digest.finalize().into()
 }
 
 #[cfg(test)]
@@ -313,6 +334,27 @@ mod tests {
         classify::FileKind,
         store,
     };
+
+    /// The borrowed digest and owned request preserve the original UTF-8 byte limit.
+    #[test]
+    fn embedding_prefix_matches_full_input_truncation() {
+        let mut row = chunks(Origin::Report { id: "ag-test" }, None, "title", "body").remove(0);
+        for (title, body) in [
+            ("title".to_owned(), "é".repeat(900)),
+            ("a".repeat(1_799), "body".to_owned()),
+            ("a".repeat(1_799) + "é", "body".to_owned()),
+            ("a".repeat(1_800), "body".to_owned()),
+            ("a".repeat(1_801), "body".to_owned()),
+        ] {
+            row.title = title;
+            row.body = body;
+            let mut expected = format!("{}\n\n{}", row.title, row.body);
+            expected.truncate(expected.floor_char_boundary(expected.len().min(1_800)));
+            assert_eq!(embedding_input(&row), expected);
+            let expected: [u8; 32] = Sha256::digest(expected.as_bytes()).into();
+            assert_eq!(input_digest(&row), expected);
+        }
+    }
 
     /// Keep a vector and chunk row when an unchanged blob is readdressed by a new commit.
     #[test]

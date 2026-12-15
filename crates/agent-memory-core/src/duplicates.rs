@@ -710,6 +710,7 @@ fn generated(head: &[String]) -> bool {
 }
 
 /// The comparable lines of one file under one normalization.
+#[derive(Default)]
 struct Lines {
     code: Vec<String>,
     digest: Vec<u64>,
@@ -755,7 +756,7 @@ impl File {
             rev: rev.to_owned(),
             path: path.to_owned(),
             line: Vec::new(),
-            exact: Lines::new(Vec::new()),
+            exact: Lines::default(),
             masked: None,
             functions: Vec::new(),
             code: false,
@@ -1114,8 +1115,8 @@ fn blocks(views: &[&Lines], k: usize) -> (Vec<Vec<Span>>, usize) {
 fn runs(files: &[File], views: &[&Lines], k: usize) -> (Vec<Group>, usize) {
     let (blocks, boilerplate) = blocks(views, k);
     let groups = blocks
-        .iter()
-        .map(|members| group(files, views, members))
+        .into_iter()
+        .map(|members| group(files, views, &members))
         .collect();
     (groups, boilerplate)
 }
@@ -1254,18 +1255,17 @@ fn near(files: &[File], views: &[&Lines], k: usize, threshold: u64) -> (Vec<Grou
             }
         }
     }
-    pairs.sort_unstable();
+    drop(bands);
+    // Keep file pairs together for clustering without expanding the pair list.
+    pairs
+        .sort_unstable_by_key(|&(x, y)| (windows[x as usize].file, windows[y as usize].file, x, y));
     pairs.dedup();
-    let mut pairs: Vec<(u32, u32, u32, u32)> = pairs
-        .into_iter()
-        .map(|(x, y)| (windows[x as usize].file, windows[y as usize].file, x, y))
-        .collect();
-    pairs.sort_unstable();
     let floor = f64::from(threshold as u32) / 100.0;
     let mut groups = Vec::new();
     let mut open: Option<Cluster> = None;
-    for (a, b, x, y) in pairs {
+    for (x, y) in pairs {
         let (x, y) = (&windows[x as usize], &windows[y as usize]);
+        let (a, b) = (x.file, y.file);
         // A unit is not compared with one that overlaps it in the same file.
         if a == b && y.start < x.start + x.len && x.start < y.start + y.len {
             continue;
@@ -1399,12 +1399,7 @@ impl Summary {
 /// Exact, renamed and near counts per repository at the defaults of each mode, from one
 /// load of the files: what the resident caches at each index refresh.
 pub fn summary(conn: &Connection) -> Result<Summary> {
-    let files = load(conn, Mode::Near)?;
-    let exact: Vec<&Lines> = files.iter().map(|file| &file.exact).collect();
-    let renamed: Vec<&Lines> = files
-        .iter()
-        .filter_map(|file| file.masked.as_ref())
-        .collect();
+    let mut files = load(conn, Mode::Near)?;
     let near_options = Options::for_mode(Mode::Near);
     let mut summary = Summary {
         files: files.len(),
@@ -1413,19 +1408,34 @@ pub fn summary(conn: &Connection) -> Result<Summary> {
         similarity: near_options.similarity,
         ..Summary::default()
     };
-    let (exact_groups, _) = runs(&files, &exact, DEFAULT_MIN_LINES);
-    for group in &exact_groups {
-        summary.add(group, |counts| &mut counts.exact);
+    let exact: Vec<&Lines> = files.iter().map(|file| &file.exact).collect();
+    let (exact_blocks, _) = blocks(&exact, DEFAULT_MIN_LINES);
+    for members in exact_blocks {
+        summary.add(&group(&files, &exact, &members), |counts| &mut counts.exact);
     }
+    drop(exact);
+    let renamed: Vec<&Lines> = files
+        .iter()
+        .filter_map(|file| file.masked.as_ref())
+        .collect();
     let (reported, _) = blocks(&renamed, DEFAULT_MIN_LINES);
     for members in reported
-        .iter()
+        .into_iter()
         .filter(|members| !all_exact(&files, members))
     {
-        summary.add(&group(&files, &renamed, members), |counts| {
+        summary.add(&group(&files, &renamed, &members), |counts| {
             &mut counts.renamed
         });
     }
+    drop(renamed);
+    // The near pass uses only masked lines and source positions.
+    for file in &mut files {
+        file.exact = Lines::default();
+    }
+    let renamed: Vec<&Lines> = files
+        .iter()
+        .filter_map(|file| file.masked.as_ref())
+        .collect();
     let (near_groups, _) = near(
         &files,
         &renamed,
@@ -1450,9 +1460,11 @@ pub fn find(conn: &Connection, options: &Options) -> Result<Report> {
         "similarity must be between {MIN_SIMILARITY} and {MAX_SIMILARITY}"
     );
     let files = load(conn, options.mode)?;
-    let exact: Vec<&Lines> = files.iter().map(|file| &file.exact).collect();
     let (groups, boilerplate) = match options.mode {
-        Mode::Exact => runs(&files, &exact, k),
+        Mode::Exact => {
+            let exact: Vec<&Lines> = files.iter().map(|file| &file.exact).collect();
+            runs(&files, &exact, k)
+        }
         Mode::Renamed => {
             let renamed: Vec<&Lines> = files
                 .iter()
@@ -1468,6 +1480,8 @@ pub fn find(conn: &Connection, options: &Options) -> Result<Report> {
             near(&files, &renamed, k, options.similarity)
         }
     };
+    let file_count = files.len();
+    drop(files);
     let mut groups = groups;
     let cross_repo = groups.iter().filter(|group| group.cross_repo).count();
     if options.cross_repo {
@@ -1481,7 +1495,7 @@ pub fn find(conn: &Connection, options: &Options) -> Result<Report> {
         min_lines: k,
         similarity: options.similarity,
         cross_only: options.cross_repo,
-        files: files.len(),
+        files: file_count,
         boilerplate,
     })
 }

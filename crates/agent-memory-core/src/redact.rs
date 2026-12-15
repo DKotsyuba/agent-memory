@@ -3,27 +3,39 @@
 use anyhow::Result;
 use regex::Regex;
 use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
+
+/// Credential patterns shared by every [`Redactor`]; they never depend on the exact key.
+const SECRET_PATTERN: &str = concat!(
+    r#"(?i)-----BEGIN [^-\r\n]*PRIVATE KEY-----[^\S\r\n]*[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|\z)"#,
+    r#"|(?P<header>\b(?:OTEL_EXPORTER_OTLP(?:_[A-Z]+)?_HEADERS|Authorization|Proxy-Authorization|X-Api-Key)['"]?[ \t]*[:=][ \t]*)[^\r\n]+"#,
+    r#"|\bBearer[ \t]+[A-Za-z0-9_./+~=-]+"#,
+    r#"|\b(?:sk-[\w-]{8,}|gh[pousr]_[\w]{12,}|github_pat_[\w]{12,}|xox[baprs]-[\w-]{8,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b"#,
+    r#"|\beyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}"#,
+    r#"|\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"#,
+    r#"|(?P<label>\b[\w.-]*(?:key|token|password|passwd|secret|credential)['"]?[ \t]*[:=][ \t]*)"#,
+    r#"(?:"[^"\r\n]*"|'[^'\r\n]*'|[A-Za-z0-9_./+~=%-]{8,})"#,
+);
+
+/// The pattern compiled once per process. Cloning a `Regex` shares its compiled program, so
+/// every [`Redactor`] reuses it; a compile failure is reported by each fallible construction.
+static SECRET: LazyLock<Result<Regex, regex::Error>> = LazyLock::new(|| Regex::new(SECRET_PATTERN));
 
 /// Compiled credential patterns plus the exact configured credential, when available.
+///
+/// The patterns are shared between instances; only the exact credential is owned per instance.
 pub struct Redactor {
     secret: Regex,
     api_key: Option<String>,
 }
 
 impl Redactor {
-    /// Compile the patterns and accept an optional exact credential to redact.
+    /// Reuse the compiled patterns with an optional instance-specific credential.
     pub fn with_key(api_key: Option<String>) -> Result<Self> {
-        let secret = Regex::new(concat!(
-            r#"(?i)-----BEGIN [^-\r\n]*PRIVATE KEY-----[^\S\r\n]*[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|\z)"#,
-            r#"|(?P<header>\b(?:OTEL_EXPORTER_OTLP(?:_[A-Z]+)?_HEADERS|Authorization|Proxy-Authorization|X-Api-Key)['"]?[ \t]*[:=][ \t]*)[^\r\n]+"#,
-            r#"|\bBearer[ \t]+[A-Za-z0-9_./+~=-]+"#,
-            r#"|\b(?:sk-[\w-]{8,}|gh[pousr]_[\w]{12,}|github_pat_[\w]{12,}|xox[baprs]-[\w-]{8,}|(?:AKIA|ASIA)[A-Z0-9]{16})\b"#,
-            r#"|\beyJ[\w-]{10,}\.eyJ[\w-]{10,}\.[\w-]{10,}"#,
-            r#"|\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@"#,
-            r#"|(?P<label>\b[\w.-]*(?:key|token|password|passwd|secret|credential)['"]?[ \t]*[:=][ \t]*)"#,
-            r#"(?:"[^"\r\n]*"|'[^'\r\n]*'|[A-Za-z0-9_./+~=%-]{8,})"#,
-        ))?;
-        Ok(Self { secret, api_key })
+        Ok(Self {
+            secret: SECRET.clone()?,
+            api_key,
+        })
     }
 
     /// Borrow the credential for the fixed OpenAI endpoint.
@@ -148,6 +160,33 @@ mod tests {
         assert_eq!(safe.lines().count(), input.lines().count());
         assert!(safe.starts_with("Use histogram timings."));
         assert!(safe.ends_with("Keep accepted proposals."));
+        Ok(())
+    }
+
+    /// Sharing the compiled patterns must not share exact credentials between instances.
+    #[test]
+    fn exact_keys_stay_isolated() -> Result<()> {
+        let first = Redactor::with_key(Some("first-exact-value".into()))?;
+        let second = Redactor::with_key(Some("second-exact-value".into()))?;
+        let keyless = Redactor::with_key(None)?;
+        let text = "first-exact-value second-exact-value\nAuthorization: Bearer tok\n";
+
+        assert_eq!(
+            first.text(text),
+            "[REDACTED] second-exact-value\nAuthorization: [REDACTED]\n"
+        );
+        assert_eq!(
+            second.text(text),
+            "first-exact-value [REDACTED]\nAuthorization: [REDACTED]\n"
+        );
+        assert_eq!(
+            keyless.text(text),
+            "first-exact-value second-exact-value\nAuthorization: [REDACTED]\n"
+        );
+        assert_eq!(first.key(), Some("first-exact-value"));
+        assert_eq!(keyless.key(), None);
+        assert!(safe_identifier(&first, "second-exact-value"));
+        assert!(!safe_identifier(&first, "first-exact-value"));
         Ok(())
     }
 

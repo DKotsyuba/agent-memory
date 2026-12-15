@@ -12,6 +12,10 @@
 //! runs no other starts, even on a later day. An uncertain transcript-bearing start holds
 //! later windows until reconciled, because Run may have admitted that start.
 //!
+//! Each settled day is also kept as its own private file, `.agent-memory/job-vacuum-<day>.json`
+//! (a [`JobRecord`] in the same schema), written by the same save that settles the launch record and never
+//! read by the scheduler. It is an audit copy only: it cannot start, retry or hold anything.
+//!
 //! After a verified consolidation summary the archive records the review. When the
 //! workspace's scheduler capability names a principal, assisted promotion follows in
 //! split authenticated phases: the archive reserves each draft it derives from the frozen
@@ -236,6 +240,7 @@ pub(crate) fn tick(
                 },
                 None => {
                     rec.state = JobState::Failed;
+                    rec.stage = Some("admission".into());
                     rec.result = Some("started without an agent id".into());
                     log.save(rec)?;
                 }
@@ -246,6 +251,7 @@ pub(crate) fn tick(
                 }
                 rec.consolidation_interrupted = rec.consolidation_cycle.is_some();
                 rec.state = JobState::Failed;
+                rec.stage = Some("interrupted".into());
                 rec.result = Some(
                     "interrupted: the resident stopped before Run answered the start; not retried"
                         .into(),
@@ -270,6 +276,15 @@ pub(crate) fn tick(
         && let Some(day) = window.containing(now)
         && record.as_ref().is_none_or(|rec| rec.key != day.to_string())
     {
+        // Before another day replaces it, a record written before histories existed
+        // (or one the audit could not write) gets its day's file. The same audit rule
+        // as every save: it cannot fail the launch and starts nothing.
+        if let Some(prior) = &record
+            && let Some(history) = prior.history()
+            && log.archive(&history).is_err()
+        {
+            eprintln!("job {JOB}: could not write the history of {}", prior.key);
+        }
         record = Some(launch(inputs, log, run, batches, &day.to_string(), now_ms)?);
     }
     let snapshot = snapshot(
@@ -402,7 +417,10 @@ fn finish(
     let summary = match &rec.context {
         Some(batch) => match batches.close(batch, "finished", Some(agent)) {
             Ok(summary) => summary,
-            Err(error) => format!("agent finished; closing {batch} failed: {error:#}"),
+            Err(error) => {
+                rec.stage = Some("close".into());
+                format!("agent finished; closing {batch} failed: {error:#}")
+            }
         },
         None => "agent finished".into(),
     };
@@ -455,6 +473,9 @@ fn finish_consolidation(
     match result {
         Ok((state, summary)) => {
             rec.state = state;
+            // The kept history carries no result text, so the fixed stage is the only
+            // explanation it gets of a missing sealed answer.
+            rec.stage = (state == JobState::Failed).then(|| "completion".into());
             rec.result = Some(summary);
             rec.consolidation_retry_since = None;
         }
@@ -482,6 +503,7 @@ fn retry_completion(rec: &mut JobRecord, log: &JobLog, now_ms: i64, reason: &str
     let first = *rec.consolidation_retry_since.get_or_insert(now_ms);
     if now_ms.saturating_sub(first) >= COMPLETION_RETRY_MS {
         rec.state = JobState::Failed;
+        rec.stage = Some("completion".into());
         rec.result = Some(format!("{reason}; completion retry window expired"));
     } else {
         rec.result = Some(format!("{reason}; completion will retry"));
@@ -499,10 +521,17 @@ fn launch(
     day: &str,
     now_ms: i64,
 ) -> Result<JobRecord> {
-    let settle = |state: JobState, result: String, cycle: Option<&str>| -> Result<JobRecord> {
+    // `stage` names the step for the day's history; the history keeps no result of a
+    // step that failed with an error, so those results need no label of their own.
+    let settle = |state: JobState,
+                  result: String,
+                  cycle: Option<&str>,
+                  stage: Option<&str>|
+     -> Result<JobRecord> {
         let mut record = JobRecord::new(JOB, day, None, now_ms);
         record.consolidation_cycle = cycle.map(str::to_owned);
         record.state = state;
+        record.stage = stage.map(str::to_owned);
         record.result = Some(result);
         log.save(&record)?;
         Ok(record)
@@ -512,6 +541,7 @@ fn launch(
             JobState::Refused,
             "consolidation reconciliation refused".into(),
             None,
+            Some("reconciliation"),
         );
     }
     let consolidation = match batches.prepare(inputs.workspace, day) {
@@ -521,14 +551,17 @@ fn launch(
                 JobState::Skipped,
                 "no uncovered consolidation evidence".into(),
                 None,
+                None,
             );
         }
         Ok(Prepared::Ready { id, appendix }) => Some((id, appendix)),
-        Err(_) => {
+        Err(error) => {
+            let stage = daily::stage(&error).unwrap_or("preparation");
             return settle(
                 JobState::Refused,
-                "consolidation preparation or subscription budget refused".into(),
+                format!("consolidation {stage} refused"),
                 None,
+                Some(stage),
             );
         }
     };
@@ -539,7 +572,12 @@ fn launch(
         agents::chain_for(inputs.agents, JOB).map(drop)
     };
     if let Err(error) = route {
-        return settle(JobState::Refused, format!("{error:#}"), cycle);
+        return settle(
+            JobState::Refused,
+            format!("{error:#}"),
+            cycle,
+            Some("model_chain"),
+        );
     }
     let plan = match batches.apply(cycle.is_some()) {
         Ok(plan) => plan,
@@ -548,6 +586,7 @@ fn launch(
                 JobState::Failed,
                 format!("vacuum apply failed: {error:#}"),
                 cycle,
+                Some("vacuum_apply"),
             );
         }
     };
@@ -556,6 +595,7 @@ fn launch(
             JobState::Skipped,
             format!("not due: {}", plan.reason),
             cycle,
+            None,
         );
     };
     let mut task = plan.brief;
@@ -569,6 +609,7 @@ fn launch(
                 JobState::Refused,
                 "consolidation evidence recheck refused".into(),
                 cycle,
+                Some("evidence_recheck"),
             );
         }
         task.push_str(appendix);
@@ -937,6 +978,8 @@ mod tests {
         closed: RefCell<Vec<(String, String)>>,
         reconcile_error: bool,
         prepare_error: bool,
+        /// The preparation step a fake refusal reports, when it is not the generic one.
+        stage: Option<daily::Stage>,
         revalidate_error: bool,
         transcripts: bool,
         empty_archive: bool,
@@ -948,6 +991,8 @@ mod tests {
     }
 
     const CYCLE: &str = "0123456789abcdef0123456789abcdef";
+    /// Stands in for note evidence or a path that a result may carry.
+    const SENTINEL: &str = "SENTINEL note-9 SECRET-EVIDENCE /secret/path";
     const APPENDIX: &str = "\nsynthetic transcript appendix";
 
     impl Batches for FakeBatches {
@@ -959,7 +1004,12 @@ mod tests {
 
         fn prepare(&self, _: &str, _: &str) -> Result<Prepared> {
             self.calls.borrow_mut().push("prepare");
-            ensure!(!self.prepare_error, "synthetic budget refusal");
+            ensure!(
+                !self.prepare_error,
+                self.stage
+                    .map(anyhow::Error::new)
+                    .unwrap_or_else(|| anyhow::anyhow!("synthetic secret preparation detail"))
+            );
             Ok(if self.transcripts {
                 Prepared::Ready {
                     id: CYCLE.into(),
@@ -993,11 +1043,10 @@ mod tests {
             Ok(Plan {
                 due,
                 reason: if due {
-                    "12 work items"
+                    "12 work items".into()
                 } else {
-                    "3 work items, fewer than min_work 10"
-                }
-                .into(),
+                    format!("3 work items, fewer than min_work 10; {SENTINEL}")
+                },
                 batch_id: batch,
                 workspace: "atlas".into(),
                 workdir: "/w".into(),
@@ -1022,7 +1071,10 @@ mod tests {
 
         fn close(&self, batch: &str, reason: &str, _: Option<&str>) -> Result<String> {
             self.closed.borrow_mut().push((batch.into(), reason.into()));
-            Ok(format!("vacuum: 2 merge; closed: {reason}"))
+            // Like a real close, the summary carries lines built from note text.
+            Ok(format!(
+                "vacuum: 2 merge; closed: {reason}\nExperiment conflicts for review\n{SENTINEL}"
+            ))
         }
 
         fn complete(
@@ -1134,6 +1186,224 @@ mod tests {
         }
     }
 
+    /// The kept history of `day` and the raw bytes of its file.
+    fn kept_bytes(fx: &Fixture, day: &str) -> Result<(JobRecord, Vec<u8>)> {
+        let record = fx.log.history(JOB, day)?.context("missing history")?;
+        let path = fx.log.dir().join(format!("job-{JOB}-{day}.json"));
+        Ok((record, std::fs::read(&path)?))
+    }
+
+    /// A day settles, the next day replaces the launch record, and the first day stays
+    /// readable while nothing starts again for it.
+    #[test]
+    fn settled_day_is_kept_when_the_next_day_takes_over() -> Result<()> {
+        let fx = Fixture::enabled()?;
+        let run = FakeRun::default();
+        let batches = due();
+        fx.tick(&run, &batches, "2026-12-11 03:00")?;
+        assert!(fx.log.history(JOB, "2026-12-11")?.is_none(), "not settled");
+        let agent = run
+            .active
+            .borrow()
+            .first()
+            .context("missing started agent")?
+            .clone();
+        run.active.borrow_mut().clear();
+        fx.tick(&run, &batches, "2026-12-11 03:05")?;
+        let settled = fx.log.load(JOB)?.context("missing record")?;
+        let (first, bytes) = kept_bytes(&fx, "2026-12-11")?;
+        let mut expected = settled.clone();
+        expected.result = None;
+        assert_eq!(first, expected);
+        assert_eq!(first.state, JobState::Finished);
+        assert_eq!(first.result, None);
+        let settled_text = settled.result.as_deref().unwrap_or_default();
+        assert!(
+            settled_text.contains(SENTINEL),
+            "the launch result is intact"
+        );
+        assert!(!String::from_utf8_lossy(&bytes).contains("SENTINEL"));
+        assert_eq!(first.agent_id.as_deref(), Some(agent.as_str()));
+        assert_eq!(first.context.as_deref(), Some("b-1"));
+        assert!(bytes.starts_with(b"{\n"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(fx.log.dir().join("job-vacuum-2026-12-11.json"))?
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o077, 0);
+        }
+
+        // The next day is used once; the kept first day is unchanged and still read.
+        fx.tick(&run, &batches, "2026-12-12 03:00")?;
+        fx.tick(&run, &batches, "2026-12-12 03:30")?;
+        fx.tick(&run, &batches, "2026-12-13 02:00")?;
+        let (again, _) = kept_bytes(&fx, "2026-12-11")?;
+        assert_eq!(again, first);
+        let current = fx.log.load(JOB)?.context("missing record")?;
+        assert_eq!(current.key, "2026-12-12");
+        assert_eq!(current.state, JobState::Started);
+        assert_eq!(fx.log.history(JOB, "2026-12-12")?, None);
+        assert_eq!(run.starts.borrow().len(), 2);
+        assert_eq!(fx.log.history(JOB, "2026-12-10")?, None, "no attempt");
+        Ok(())
+    }
+
+    /// A launch record written before histories existed, by an older resident, is kept
+    /// when the next day first takes over; its result stays as it was written.
+    #[test]
+    fn legacy_record_is_kept_at_the_first_rollover() -> Result<()> {
+        let fx = Fixture::enabled()?;
+        let legacy = br#"{"job":"vacuum","key":"2026-12-10","consolidation_cycle":null,
+            "consolidation_retry_since":null,"consolidation_request_id":null,
+            "consolidation_task_sha256":null,"consolidation_interrupted":false,
+            "state":"refused","agent_id":null,"model":null,"attempts":[],
+            "result":"consolidation preparation or subscription budget refused",
+            "started_at":1,"updated_at":2}"#;
+        std::fs::write(fx.log.dir().join("job-vacuum.json"), legacy)?;
+        let run = FakeRun::default();
+        fx.tick(&run, &due(), "2026-12-11 03:00")?;
+        let (kept, _) = kept_bytes(&fx, "2026-12-10")?;
+        assert_eq!(kept.state, JobState::Refused);
+        assert_eq!(kept.stage.as_deref(), Some("preparation_or_budget"));
+        assert_eq!(kept.result, None);
+        assert_eq!(
+            fx.log.load(JOB)?.context("missing record")?.key,
+            "2026-12-11"
+        );
+        assert_eq!(run.starts.borrow().len(), 1);
+        Ok(())
+    }
+
+    /// Skips, refusals and failures are kept by state with a fixed step code, and the kept
+    /// copy holds neither the error text, Run's messages, the task nor the transcript.
+    #[test]
+    fn skips_refusals_and_failures_are_kept_without_error_text() -> Result<()> {
+        let fx = Fixture::consolidation()?;
+        let secret = "synthetic secret preparation detail";
+
+        // Budget, archive request and local briefing are three different codes.
+        for (stage, code) in [
+            (daily::BUDGET, "budget"),
+            (daily::ARCHIVE_REQUEST, "archive_request"),
+            (daily::BRIEFING, "briefing"),
+        ] {
+            let fx = Fixture::consolidation()?;
+            let batches = FakeBatches {
+                prepare_error: true,
+                stage: Some(stage),
+                ..FakeBatches::default()
+            };
+            fx.tick(&FakeRun::default(), &batches, "2026-12-11 03:00")?;
+            let (kept, bytes) = kept_bytes(&fx, "2026-12-11")?;
+            assert_eq!(kept.state, JobState::Refused);
+            assert_eq!(kept.stage.as_deref(), Some(code));
+            assert_eq!(kept.result, None);
+            assert!(!String::from_utf8_lossy(&bytes).contains(secret));
+        }
+
+        // A refusal without a step code gets the generic preparation label.
+        let batches = FakeBatches {
+            prepare_error: true,
+            ..FakeBatches::default()
+        };
+        fx.tick(&FakeRun::default(), &batches, "2026-12-11 03:00")?;
+        let (kept, bytes) = kept_bytes(&fx, "2026-12-11")?;
+        assert_eq!(kept.stage.as_deref(), Some("preparation"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains(secret), "{text}");
+
+        // An empty archive is a kept skip with Memory's own summary.
+        let fx = Fixture::consolidation()?;
+        fx.tick(
+            &FakeRun::default(),
+            &FakeBatches {
+                empty_archive: true,
+                ..FakeBatches::default()
+            },
+            "2026-12-11 03:00",
+        )?;
+        let (kept, _) = kept_bytes(&fx, "2026-12-11")?;
+        assert_eq!(kept.state, JobState::Skipped);
+        assert_eq!(kept.result, None);
+
+        // A failed transcript-bearing start: cycle and request ID stay for the joins,
+        // Run's message and the refusal detail do not.
+        let fx = Fixture::consolidation()?;
+        let run = FakeRun {
+            fail: true,
+            ..FakeRun::default()
+        };
+        fx.tick(
+            &run,
+            &FakeBatches {
+                transcripts: true,
+                ..FakeBatches::default()
+            },
+            "2026-12-11 03:00",
+        )?;
+        let (kept, bytes) = kept_bytes(&fx, "2026-12-11")?;
+        assert_eq!(kept.state, JobState::Failed);
+        assert_eq!(kept.consolidation_cycle.as_deref(), Some(CYCLE));
+        assert_eq!(
+            kept.consolidation_request_id.as_deref(),
+            Some(run.starts.borrow()[0].1.as_str())
+        );
+        assert_eq!(kept.attempts[0].detail, None);
+        assert!(kept.result.is_none());
+        let text = String::from_utf8_lossy(&bytes);
+        for hidden in [
+            APPENDIX.trim(),
+            "broker connection reset",
+            "tidy the notes",
+            secret,
+        ] {
+            assert!(!text.contains(hidden), "{hidden} in {text}");
+        }
+
+        // An interrupted launch found after a restart is kept as a failure too.
+        let fx = Fixture::consolidation()?;
+        fx.log.save(&JobRecord::new(JOB, "2026-12-12", None, 0))?;
+        fx.tick(
+            &FakeRun::default(),
+            &FakeBatches::default(),
+            "2026-12-12 03:30",
+        )?;
+        let (kept, _) = kept_bytes(&fx, "2026-12-12")?;
+        assert_eq!(kept.state, JobState::Failed);
+        assert_eq!(kept.stage.as_deref(), Some("interrupted"));
+        Ok(())
+    }
+
+    /// A skip keeps its state and nothing of the store's reason; a later day leaves it
+    /// as it is.
+    #[test]
+    fn skipped_day_is_kept_without_the_store_reason() -> Result<()> {
+        let fx = Fixture::enabled()?;
+        let run = FakeRun::default();
+        let batches = FakeBatches::default();
+        fx.tick(&run, &batches, "2026-12-11 03:00")?;
+        let current = fx.log.load(JOB)?.context("missing skip")?;
+        assert_eq!(current.state, JobState::Skipped);
+        assert!(
+            current
+                .result
+                .as_deref()
+                .is_some_and(|text| text.contains(SENTINEL))
+        );
+        let (kept, bytes) = kept_bytes(&fx, "2026-12-11")?;
+        assert_eq!(kept.state, JobState::Skipped);
+        assert_eq!(kept.result, None);
+        assert!(!String::from_utf8_lossy(&bytes).contains("SENTINEL"));
+        assert!(run.starts.borrow().is_empty());
+
+        fx.tick(&run, &due(), "2026-12-12 03:00")?;
+        assert_eq!(fx.log.history(JOB, "2026-12-11")?, Some(kept));
+        assert_eq!(run.starts.borrow().len(), 1);
+        Ok(())
+    }
+
     fn due() -> FakeBatches {
         FakeBatches {
             due: true,
@@ -1187,11 +1457,10 @@ mod tests {
         let finished = fx.log.load(JOB)?.context("missing finished record")?;
         assert_eq!(finished.state, JobState::Finished);
         assert_eq!(finished.consolidation_retry_since, None);
-        assert_eq!(
-            finished.result.as_deref(),
-            Some(
-                "vacuum: 2 merge; closed: finished; consolidation: 1 unverified added, 1 already recorded"
-            )
+        let text = finished.result.as_deref().unwrap_or_default();
+        assert!(
+            text.ends_with("; consolidation: 1 unverified added, 1 already recorded"),
+            "{text}"
         );
         let reviews = batches.reviews.borrow();
         assert_eq!(
@@ -1357,6 +1626,11 @@ mod tests {
             fx.log.load(JOB)?.context("missing finish record")?.state,
             JobState::Failed
         );
+        // Without its result text the kept day still names the step that failed.
+        let (kept, _) = kept_bytes(&fx, "2026-12-11")?;
+        assert_eq!(kept.state, JobState::Failed);
+        assert_eq!(kept.stage.as_deref(), Some("completion"));
+        assert_eq!(kept.result, None);
         assert_eq!(batches.closed.borrow().len(), 1);
         assert!(batches.reviews.borrow().is_empty());
         assert!(batches.saved.borrow().is_empty());

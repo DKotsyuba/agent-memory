@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.8.57
+
+- Prevent concurrent first searches from racing to initialize the same query cache.
+- Reuse the compiled redaction patterns across readers while keeping credentials separate.
+- Defer the embedding client and query cache until a resident search misses the response cache. Status, other tools and cached pages no longer need this setup.
+
+## 0.8.56
+
+- Release unused heap pages after indexing and duplicate analysis on glibc Linux. Idle readers release search sessions, including old vectors, even when the dashboard keeps polling status.
+- Reduce temporary copies during index and graph publication, bound retained response and source data, and avoid redundant concurrent duplicate scans.
+
+## 0.8.55
+
+- Read a private nightly report by date or cycle even when unrelated archive sources have expired. Every original event of the requested cycle must still be authorized, including events the model did not cite. No new write permissions are granted.
+
+## 0.8.54
+
+- Keep private daily cleanup records with distinct archive, briefing and budget failure stages. A failed audit write cannot replay a scheduled launch.
+- Show proposal eligibility, reasons and confirmed draft outcomes alongside evidence in the owner-only consolidation review. Older previews remain available without inferred results. Ask for self-contained, cited draft titles within the note limit.
+- `memory_note_list` and the `note_list` socket method accept `sort: "priority"` (p0, p1, p2, p3, then notes without a priority; newest change, then id, within a level), applied before pagination. It is the default for `category: task` without an explicit `sort`; other categories and the explicit `updated`, `created` and `stale` orders are unchanged. `agent-memory notes list --sort priority` does the same.
+
 ## 0.8.53
 
 - Share the packed search vectors across readers of the same workspace index to reduce memory use. A refresh keeps older searches on their original snapshot.

@@ -17,14 +17,15 @@
 //! Supersession requires a strictly later source timestamp.
 //! `completion`, `fact`, `todo`, `gotcha`, and `howto` are review candidates.
 //! All output is preview text. Completion claims always require manual review.
+//! [`groups`] lists a validated batch's preview bullets for labels kept off that text.
 
 use std::{
     collections::{BTreeMap, HashMap},
     fmt::Write,
 };
 
-use anyhow::{Result, ensure};
-use serde::Deserialize;
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::Event;
@@ -34,9 +35,9 @@ const MAX_EVIDENCE: usize = 4;
 const MAX_KEY: usize = 512;
 const MAX_QUOTE: usize = 2048;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum Kind {
+pub(super) enum Kind {
     Backlog,
     Open,
     Decision,
@@ -51,6 +52,14 @@ enum Kind {
 }
 
 impl Kind {
+    /// The proposal kind as the validated JSON spells it.
+    fn name(self) -> Result<String> {
+        Ok(serde_json::to_value(self)?
+            .as_str()
+            .context("invalid proposal kind")?
+            .to_owned())
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Backlog => "task/backlog",
@@ -152,6 +161,35 @@ fn inline(value: &str, output: &mut String) -> Result<()> {
 
 /// Reject invalid batches atomically and render distinct candidates in stable order.
 pub(crate) fn validate(events: &[Event], proposals: &Value) -> Result<String> {
+    let (sources, checked) = checked(events, proposals)?;
+    let mut output = String::from("### Daily preview\n");
+    if checked.is_empty() {
+        output.push_str("\nNo proposals.\n");
+    }
+    for ((kind, target, ids), quotes) in checked {
+        write!(output, "\n- **{}** · ", kind.label())?;
+        inline(&target, &mut output)?;
+        for (id, quote) in ids.into_iter().zip(quotes) {
+            let event = sources[id].ok_or_else(|| anyhow::anyhow!("missing validated source"))?;
+            output.push_str("\n  - ");
+            inline(id, &mut output)?;
+            write!(output, " [{} ms UTC] “", event.at)?;
+            inline(&quote, &mut output)?;
+            output.push('”');
+        }
+        output.push('\n');
+    }
+    Ok(output)
+}
+
+/// Validate a batch and return its unambiguous sources and the ordered groups
+/// the preview renders: one per kind, target and cited event set.
+type Checked<'a> = (
+    HashMap<&'a str, Option<&'a Event>>,
+    BTreeMap<(Kind, String, Vec<&'a str>), Vec<String>>,
+);
+
+fn checked<'a>(events: &'a [Event], proposals: &Value) -> Result<Checked<'a>> {
     let rows = proposals
         .as_array()
         .ok_or_else(|| anyhow::anyhow!("expected a daily proposal array"))?;
@@ -228,25 +266,17 @@ pub(crate) fn validate(events: &[Event], proposals: &Value) -> Result<String> {
             *candidate = quotes;
         }
     }
+    Ok((sources, checked))
+}
 
-    let mut output = String::from("### Daily preview\n");
-    if checked.is_empty() {
-        output.push_str("\nNo proposals.\n");
-    }
-    for ((kind, target, ids), quotes) in checked {
-        write!(output, "\n- **{}** · ", kind.label())?;
-        inline(&target, &mut output)?;
-        for (id, quote) in ids.into_iter().zip(quotes) {
-            let event = sources[id].ok_or_else(|| anyhow::anyhow!("missing validated source"))?;
-            output.push_str("\n  - ");
-            inline(id, &mut output)?;
-            write!(output, " [{} ms UTC] “", event.at)?;
-            inline(&quote, &mut output)?;
-            output.push('”');
-        }
-        output.push('\n');
-    }
-    Ok(output)
+/// List one `(kind, target)` per preview bullet, taken from the very groups
+/// the preview renders. Labels are read from this record, never from its text.
+pub(crate) fn groups(events: &[Event], proposals: &Value) -> Result<Vec<(String, String)>> {
+    checked(events, proposals)?
+        .1
+        .into_keys()
+        .map(|(kind, target, _)| Ok((kind.name()?, target)))
+        .collect()
 }
 
 #[cfg(test)]

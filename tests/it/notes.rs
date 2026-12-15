@@ -1534,3 +1534,240 @@ fn documents_are_written_found_by_section_and_read_by_the_hub() -> Result<()> {
     );
     Ok(())
 }
+
+/// The Hub contract over the socket: `note_list` with `category: task` and no sort pages by
+/// priority, and `note_update` with `fields.priority` (a level or null) changes the order.
+/// A refused write is a page with `data.error`; a read that fails validation and an unknown
+/// workspace are top-level protocol errors. The CLI orders the same way.
+#[test]
+fn hub_lists_tasks_by_priority_and_sets_priority_through_the_socket() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("hubprio");
+    fs::create_dir_all(&root)?;
+    let socket_dir = temp.path().join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    let service = temp.path().join("config.toml");
+    fs::write(&service, "")?;
+    let memory = || {
+        let mut command = memory_bin();
+        command
+            .current_dir(&root)
+            .arg("--service-config")
+            .arg(&service);
+        for name in IDENTITY {
+            command.env_remove(name);
+        }
+        command
+    };
+    execute(memory().arg("init"))?;
+    let _server = Process(
+        memory()
+            .args(["serve", "--socket"])
+            .arg(&socket)
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !socket.exists() {
+        ensure!(Instant::now() < deadline, "resident did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut client = Client::start(
+        memory()
+            .args(["mcp", "--structured", "--socket"])
+            .arg(&socket),
+    )?;
+    let mut add = |title: &str, priority: Option<&str>| {
+        let fields = match priority {
+            Some(level) => json!({"priority": level}),
+            None => json!({}),
+        };
+        client
+            .call(
+                "memory_note_add",
+                json!({"category":"task","title":title,"body":"One work item.","fields":fields}),
+            )
+            .and_then(|(_, note)| note_ref(&note))
+    };
+    // Added oldest first, so an older p0 must beat a newer p2.
+    let old_p0 = add("Old p0", Some("p0"))?;
+    let p2 = add("New p2", Some("p2"))?;
+    let unset = add("Unranked", None)?;
+    let p1 = add("Middle", Some("p1"))?;
+    let fact = client
+        .call(
+            "memory_note_add",
+            json!({"category":"fact","title":"Not a task","body":"A fact."}),
+        )
+        .and_then(|(_, note)| note_ref(&note))?;
+    // The continuation is the request's top-level `cursor`, not an argument.
+    let call = |method: &str, cursor: Option<&str>, arguments: Value| {
+        let mut request = json!({"version":1,"client":env!("CARGO_PKG_VERSION"),
+                "selection":{"workspace":"hubprio"},"method":method,"arguments":arguments});
+        if let Some(cursor) = cursor {
+            request["cursor"] = json!(cursor);
+        }
+        socket_call(&socket, &request)
+    };
+    let listed = |arguments: Value| call("note_list", None, arguments);
+
+    // Named workspace selection, no sort: p0, p1 | p2, then the task without a priority.
+    let first = listed(json!({"category":"task","limit":2}))?;
+    let page = |response: &Value| -> Vec<String> {
+        response["result"]["data"]["items"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| item["id"].as_str().unwrap_or_default().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    ensure!(first["result"]["data"]["total"] == 4, "{first}");
+    ensure!(
+        page(&first) == [old_p0.clone(), p1.clone()]
+            && first["result"]["cursor"] == "o2"
+            && first["result"]["data"]["items"][0]["priority"] == "p0",
+        "{first}",
+    );
+    let second = call(
+        "note_list",
+        Some("o2"),
+        json!({"category":"task","limit":2}),
+    )?;
+    ensure!(
+        page(&second) == [p2.clone(), unset.clone()]
+            && second["result"]["cursor"].is_null()
+            && second["result"]["data"]["items"][1]
+                .get("priority")
+                .is_none(),
+        "{second}"
+    );
+    // Explicit orders still win over the task default.
+    let newest = listed(json!({"category":"task","sort":"updated","limit":20}))?;
+    ensure!(
+        page(&newest) == [p1.clone(), unset.clone(), p2.clone(), old_p0.clone()],
+        "{newest}"
+    );
+    let facts = listed(json!({"category":"fact","sort":"priority"}))?;
+    ensure!(page(&facts) == [fact.clone()], "{facts}");
+    // Refusals of a write are pages with data.error, by code and field.
+    let refused = |response: &Value, code: &str, field: &str| {
+        ensure!(
+            response["error"].is_null()
+                && response["result"]["data"]["error"]["code"] == code
+                // A revision conflict names no field.
+                && (field.is_empty() || response["result"]["data"]["error"]["field"] == field),
+            "refused with {code}/{field}: {response}"
+        );
+        Ok(())
+    };
+    // A read that fails validation is a top-level protocol error without a reason, as for
+    // every other `note_list` argument: the Hub validates its own filters before sending.
+    let rejected = |response: &Value| {
+        ensure!(
+            response["error"] == "request_unavailable" && response["result"].is_null(),
+            "{response}"
+        );
+        Ok(())
+    };
+    rejected(&listed(json!({"category":"task","sort":"urgency"}))?)?;
+    rejected(&listed(json!({"category":"task","limit":99}))?)?;
+    let unknown = socket_call(
+        &socket,
+        &json!({"version":1,"selection":{"workspace":"no-such-workspace"},"method":"note_list",
+                "arguments":{"category":"task"}}),
+    )?;
+    ensure!(
+        unknown["error"].is_string() && unknown["result"].is_null(),
+        "{unknown}"
+    );
+
+    // A new level, a cleared level, a bad level, a stale revision and a non-task note.
+    let update = |id: &str, expect_revision: u64, priority: Value| {
+        call(
+            "note_update",
+            None,
+            json!({"id":id,"expect_revision":expect_revision,"fields":{"priority":priority}}),
+        )
+    };
+    let raised = update(&p2, 1, json!("p0"))?;
+    ensure!(
+        raised["result"]["data"]["action"] == "updated"
+            && raised["result"]["data"]["revision"] == 2
+            && raised["result"]["data"]["id"] == 2,
+        "{raised}"
+    );
+    let order = listed(json!({"category":"task","limit":20}))?;
+    ensure!(
+        page(&order) == [p2.clone(), old_p0.clone(), p1.clone(), unset.clone()],
+        "{order}"
+    );
+    let same = update(&p2, 2, json!("p0"))?;
+    ensure!(same["result"]["data"]["action"] == "unchanged", "{same}");
+    let folded = update(&p2, 2, json!(" P1 "))?;
+    ensure!(folded["result"]["data"]["action"] == "updated", "{folded}");
+    let order = listed(json!({"category":"task","sort":"priority","limit":20}))?;
+    ensure!(
+        order["result"]["data"]["items"][1]["priority"] == "p1",
+        "{order}"
+    );
+    let cleared = update(&p2, 3, json!(null))?;
+    ensure!(
+        cleared["result"]["data"]["action"] == "updated"
+            && cleared["result"]["data"]["revision"] == 4,
+        "{cleared}"
+    );
+    let order = listed(json!({"category":"task","limit":20}))?;
+    ensure!(
+        page(&order) == [old_p0.clone(), p1.clone(), p2.clone(), unset.clone()]
+            && order["result"]["data"]["items"][2]
+                .get("priority")
+                .is_none(),
+        "{order}"
+    );
+    let bad_level = update(&p2, 4, json!("urgent"))?;
+    refused(&bad_level, "note_invalid", "fields.priority")?;
+    let stale = update(&p2, 1, json!("p2"))?;
+    refused(&stale, "note_conflict", "")?;
+    let not_a_task = update(&fact, 1, json!("p0"))?;
+    refused(&not_a_task, "note_invalid", "fields.priority")?;
+    let order = listed(json!({"category":"task","limit":20}))?;
+    ensure!(page(&order).len() == 4, "{order}");
+    drop(client);
+    drop(_server);
+
+    // The CLI orders the same way by default for tasks and with an explicit --sort.
+    let cli = |args: &[&str]| {
+        let mut command = memory();
+        command.args(["notes", "list"]).args(args);
+        anyhow::Ok(String::from_utf8_lossy(&execute(&mut command)?.stdout).into_owned())
+    };
+    let positions = |text: &str| {
+        [old_p0.clone(), p1.clone(), p2.clone(), unset.clone()]
+            .map(|id| text.find(&id).unwrap_or(usize::MAX))
+    };
+    for text in [
+        cli(&["--category", "task", "--limit", "20"])?,
+        cli(&["--category", "task", "--limit", "20", "--sort", "priority"])?,
+    ] {
+        let found = positions(&text);
+        ensure!(
+            found[0] < found[1] && found[1] < found[2] && found[2] < found[3],
+            "{text}"
+        );
+    }
+    let newest = cli(&["--category", "task", "--limit", "20", "--sort", "updated"])?;
+    let found = positions(&newest);
+    ensure!(
+        found[2] < found[1] && found[1] < found[3] && found[3] < found[0],
+        "{newest}"
+    );
+    let mut bad = memory();
+    bad.args(["notes", "list", "--sort", "urgency"]);
+    ensure!(!bad.output()?.status.success(), "unknown --sort is refused");
+    Ok(())
+}

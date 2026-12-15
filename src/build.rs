@@ -22,7 +22,7 @@ use crate::{
     progress::{self, Phase},
 };
 use agent_memory_core::{
-    archive::{self, RecordSource, RecordState},
+    archive::{self, RecordSource},
     embedding::{Embedder, Fingerprint, Provider},
     graph,
     notes::{self, project},
@@ -448,11 +448,16 @@ pub(crate) fn build(
         .into_iter()
         .filter(|run| run.finished.is_some() || observed_executions.contains(&run.execution))
         .collect();
+    drop(known.pool_bindings);
+    drop(observed_executions);
     let mut observed = Vec::new();
     for plugin in plugins {
         observed.extend(plugin.work_commits(&recent, redactor)?);
     }
     let work_commits = work::save_commits(&tx, &observed)?;
+    drop(observed);
+    drop(recent);
+    drop(coverage);
     for item in &work_commits {
         let Some(_) = snapshot.revisions.get(&item.repo) else {
             continue;
@@ -482,10 +487,7 @@ pub(crate) fn build(
             });
         }
     }
-    let archive = archive::all(&tx)?;
-    snapshot
-        .chunks
-        .extend(archive::report_chunks(&tx, &archive)?);
+    let archive_counts = archive::append_chunks(&tx, &mut snapshot.chunks)?;
     // Live agent notes are projected like any other source; their marks are recorded once
     // the index commits.
     snapshot
@@ -519,7 +521,7 @@ pub(crate) fn build(
         .collect();
     let cancelled = AtomicBool::new(false);
     let mut history_commits_read = 0;
-    let (mut bindings, generated, reused, tokens, current_stamp) =
+    let (mut bindings, generated, reused, tokens, current_stamp, chunk_count, sources) =
         std::thread::scope(|scope| -> Result<_> {
             // The sources are collected, so the stamp that admits this snapshot is taken again
             // now. A change after this point leaves the recorded stamp stale and the next
@@ -600,9 +602,10 @@ pub(crate) fn build(
                         duplicate_rows = duplicates;
                         let cancel = &cancelled;
                         phase_name(Phase::Embed);
-                        embedding = Some(scope.spawn(move || {
-                            embed_to_spool(file, &inputs, client, cancel, progress)
-                        }));
+                        embedding =
+                            Some(scope.spawn(move || {
+                                embed_to_spool(file, inputs, client, cancel, progress)
+                            }));
                     }
                     let stage_start = Instant::now();
                     let (ids, missing, kept) = refresh::stage(&tx, chunks, model_id.as_deref())?;
@@ -618,9 +621,10 @@ pub(crate) fn build(
                         duplicate_rows = duplicates;
                         let cancel = &cancelled;
                         phase_name(Phase::Embed);
-                        embedding = Some(scope.spawn(move || {
-                            embed_to_spool(file, &inputs, client, cancel, progress)
-                        }));
+                        embedding =
+                            Some(scope.spawn(move || {
+                                embed_to_spool(file, inputs, client, cancel, progress)
+                            }));
                     }
                     if embedding.is_none() {
                         phase_name(Phase::Link);
@@ -643,8 +647,17 @@ pub(crate) fn build(
                     .map(|(phase, elapsed)| (phase.to_owned(), elapsed)),
             );
             timings.insert("graph_and_stage".into(), phase.elapsed().as_secs_f64());
-            snapshot.files.clear();
-            snapshot.changes.clear();
+            drop(std::mem::take(&mut snapshot.files));
+            drop(std::mem::take(&mut snapshot.changes));
+            let chunk_count = snapshot.chunks.len();
+            let mut sources = BTreeMap::<_, usize>::new();
+            for row in std::mem::take(&mut snapshot.chunks) {
+                *sources.entry(row.source.as_str()).or_default() += 1;
+            }
+            let sources = sources
+                .into_iter()
+                .map(|(key, count)| (key.to_owned(), count))
+                .collect();
             let phase = Instant::now();
             let (generated, tokens) = if let Some(job) = embedding {
                 let result = job
@@ -699,10 +712,18 @@ pub(crate) fn build(
                 reused,
                 tokens + probe_tokens,
                 current_stamp,
+                chunk_count,
+                sources,
             ))
         })?;
     let phase = Instant::now();
-    let work_history = work::link(&tx, &work_commits, &archive, snapshot.work_gaps)?;
+    let work_history = work::link(
+        &tx,
+        &work_commits,
+        &archive::work_records(&tx, !work_commits.is_empty())?,
+        snapshot.work_gaps,
+    )?;
+    drop(work_commits);
     timings.insert("work_links".into(), phase.elapsed().as_secs_f64());
     let phase = Instant::now();
     let checked_notes = check_notes(&tx, workspace, &snapshot, &mut notes_plan, notes_limits)?;
@@ -719,10 +740,6 @@ pub(crate) fn build(
     let phase = Instant::now();
     bindings.reconcile(&tx)?;
     timings.insert("chunk_bindings".into(), phase.elapsed().as_secs_f64());
-    let mut sources = BTreeMap::new();
-    for row in &snapshot.chunks {
-        *sources.entry(row.source.as_str().to_owned()).or_default() += 1;
-    }
     let report = BuildReport {
         workspace: workspace.name.clone(),
         mode: if previous { "incremental" } else { "full" }.into(),
@@ -730,7 +747,7 @@ pub(crate) fn build(
         timings,
         built_at_unix: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
         seconds: start.elapsed().as_secs_f64(),
-        chunks: snapshot.chunks.len(),
+        chunks: chunk_count,
         files: file_count,
         sources,
         revisions: snapshot.revisions,
@@ -745,35 +762,11 @@ pub(crate) fn build(
         unavailable_reports: snapshot.unavailable_reports,
         history_commits_read,
         graph_delta,
-        archived_reports: archive
-            .iter()
-            .filter(|row| {
-                row.record.source == RecordSource::Report
-                    && !row.record.kind.starts_with("conversation-")
-            })
-            .count(),
-        retired_reports: archive
-            .iter()
-            .filter(|row| {
-                row.record.source == RecordSource::Report
-                    && !row.record.kind.starts_with("conversation-")
-                    && row.record.state == RecordState::Retired
-            })
-            .count(),
-        imported_reports: archive
-            .iter()
-            .filter(|row| row.record.state == RecordState::ImportedPrototype)
-            .count(),
-        pool_records: archive
-            .iter()
-            .filter(|row| row.record.source == RecordSource::Pool)
-            .count(),
-        retired_pool_records: archive
-            .iter()
-            .filter(|row| {
-                row.record.source == RecordSource::Pool && row.record.state == RecordState::Retired
-            })
-            .count(),
+        archived_reports: archive_counts.reports,
+        retired_reports: archive_counts.retired_reports,
+        imported_reports: archive_counts.imported,
+        pool_records: archive_counts.pool,
+        retired_pool_records: archive_counts.retired_pool,
         work_history,
         warnings: bounded_warnings(snapshot.warnings),
         pool_health,
@@ -1064,22 +1057,30 @@ fn stamp(
     Ok(Some(format!("{:x}", digest.finalize())))
 }
 
-/// Bound batches both by input count and conservatively estimated maximum tokens.
-fn batches(inputs: &[(i64, String)], limit: usize) -> Vec<&[(i64, String)]> {
+/// Request text and its parallel chunk ordinal list.
+#[derive(Default)]
+struct EmbeddingBatch {
+    ids: Vec<i64>,
+    texts: Vec<String>,
+}
+
+/// Move inputs into requests bounded by item count and estimated maximum tokens.
+fn batches(inputs: Vec<(i64, String)>, limit: usize) -> Vec<EmbeddingBatch> {
     let mut result = Vec::new();
-    let mut from = 0;
+    let mut batch = EmbeddingBatch::default();
     let mut bytes = 0;
-    for (i, (_, input)) in inputs.iter().enumerate() {
+    for (id, input) in inputs {
         let size = input.len().min(4096);
-        if i - from >= limit || bytes + size > 280_000 {
-            result.push(&inputs[from..i]);
-            from = i;
+        if batch.ids.len() >= limit || bytes + size > 280_000 {
+            result.push(std::mem::take(&mut batch));
             bytes = 0;
         }
+        batch.ids.push(id);
+        batch.texts.push(input);
         bytes += size;
     }
-    if from < inputs.len() {
-        result.push(&inputs[from..]);
+    if !batch.ids.is_empty() {
+        result.push(batch);
     }
     result
 }
@@ -1095,7 +1096,7 @@ struct Spool {
 /// `progress` counts submitted and completed inputs.
 fn embed_to_spool(
     file: File,
-    inputs: &[(i64, String)],
+    inputs: Vec<(i64, String)>,
     client: &dyn Embedder,
     cancel: &AtomicBool,
     progress: Option<&Progress>,
@@ -1112,21 +1113,18 @@ fn embed_to_spool(
         (1..=2048).contains(&batch_size),
         "provider returned an invalid embedding batch size"
     );
-    let batches = batches(inputs, batch_size);
+    let mut batches = batches(inputs, batch_size);
     let mut tally = (0, 0);
     let mut output = BufWriter::new(file);
-    if let Some((first, remaining)) = batches.split_first() {
-        let initial = client.embed(
-            &first
-                .iter()
-                .map(|(_, text)| text.clone())
-                .collect::<Vec<_>>(),
-        );
+    if !batches.is_empty() {
+        let EmbeddingBatch { ids: first, texts } = batches.remove(0);
+        let initial = client.embed(&texts);
+        drop(texts);
         match initial {
             Ok(initial) => {
                 spool_batch(
                     &mut output,
-                    first,
+                    &first,
                     initial,
                     client.provider().dimensions,
                     &mut tally,
@@ -1139,21 +1137,22 @@ fn embed_to_spool(
                     let failed = AtomicBool::new(false);
                     let job = scope.spawn(move || {
                         pool.install(|| {
-                            remaining.par_iter().for_each(|batch| {
-                                if !cancel.load(Ordering::Relaxed)
-                                    && !failed.load(Ordering::Relaxed)
-                                {
-                                    let texts: Vec<_> =
-                                        batch.iter().map(|(_, text)| text.clone()).collect();
-                                    let result = client.embed(&texts);
-                                    if result.is_err() {
-                                        failed.store(true, Ordering::Relaxed);
+                            batches
+                                .into_par_iter()
+                                .for_each(|EmbeddingBatch { ids, texts }| {
+                                    if !cancel.load(Ordering::Relaxed)
+                                        && !failed.load(Ordering::Relaxed)
+                                    {
+                                        let result = client.embed(&texts);
+                                        drop(texts);
+                                        if result.is_err() {
+                                            failed.store(true, Ordering::Relaxed);
+                                        }
+                                        if send.send((ids, result)).is_err() {
+                                            failed.store(true, Ordering::Relaxed);
+                                        }
                                     }
-                                    if send.send((*batch, result)).is_err() {
-                                        failed.store(true, Ordering::Relaxed);
-                                    }
-                                }
-                            })
+                                })
                         })
                     });
                     let mut warned = false;
@@ -1162,7 +1161,7 @@ fn embed_to_spool(
                             Ok(response) => {
                                 spool_batch(
                                     &mut output,
-                                    batch,
+                                    &batch,
                                     response,
                                     client.provider().dimensions,
                                     &mut tally,
@@ -1204,22 +1203,22 @@ fn embed_to_spool(
 /// Write one checked response and preserve exact input row IDs.
 fn spool_batch(
     out: &mut impl Write,
-    batch: &[(i64, String)],
+    ids: &[i64],
     response: agent_memory_core::embedding::Embeddings,
     dimensions: usize,
     tally: &mut (usize, u64),
 ) -> Result<()> {
     ensure!(
-        response.vectors.len() == batch.len()
+        response.vectors.len() == ids.len()
             && response.vectors.iter().all(|v| v.len() == dimensions),
         "embedding response changed during build"
     );
-    for ((id, _), vector) in batch.iter().zip(response.vectors) {
+    for (id, vector) in ids.iter().zip(response.vectors) {
         out.write_all(&id.to_le_bytes())?;
         let bytes: Vec<_> = vector.iter().flat_map(|x| x.to_le_bytes()).collect();
         out.write_all(&bytes)?;
     }
-    tally.0 += batch.len();
+    tally.0 += ids.len();
     tally.1 += response.tokens;
     Ok(())
 }

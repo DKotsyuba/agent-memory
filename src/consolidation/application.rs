@@ -34,7 +34,7 @@ use agent_memory_core::{
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
@@ -365,6 +365,73 @@ impl NotesResult {
     }
 }
 
+/// The outcome an archive receipt substantiates, without note text.
+pub(super) fn outcome(receipt: &Receipt) -> Value {
+    // Written note versions stay visible while an undo is only requested.
+    let notes: Vec<_> = receipt
+        .applied
+        .iter()
+        .filter(|_| receipt.undo_batch.is_none())
+        .flat_map(|applied| &applied.notes)
+        .map(|note| json!({"id": note.id, "revision": note.revision}))
+        .collect();
+    let written = receipt
+        .applied
+        .as_ref()
+        .is_some_and(|applied| !applied.notes.is_empty());
+    let state = if receipt.undo_batch.is_some() {
+        "undone"
+    } else if receipt.undo_requested {
+        "undo_pending"
+    } else if written {
+        "added"
+    } else if receipt.applied.as_ref().is_some_and(Applied::skipped) {
+        "skipped"
+    } else {
+        "unconfirmed"
+    };
+    let mut outcome = json!({"state": state});
+    if !notes.is_empty() {
+        outcome["notes"] = Value::Array(notes);
+    }
+    outcome
+}
+
+/// Read a scoped cycle's application receipts in a stable order, each with its
+/// archive proposal ID. Reads nothing before the optional ledger exists.
+pub(crate) fn outcomes(
+    db: &Connection,
+    scope: &Scope,
+    cycle: &str,
+) -> Result<Vec<(String, Value)>> {
+    if !has_table(db, "consolidation_applications")? {
+        return Ok(Vec::new());
+    }
+    let mut statement = db.prepare(
+        "SELECT proposal, applied, undo_requested, undo_batch FROM consolidation_applications
+         WHERE workspace = ?1 AND principal = ?2 AND cycle_id = ?3 ORDER BY proposal",
+    )?;
+    let rows = statement.query_map(params![scope.workspace, scope.principal, cycle], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            row.get::<_, bool>(2)?,
+            row.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    let mut outcomes = Vec::new();
+    for row in rows {
+        let (proposal, applied, undo_requested, undo_batch) = row?;
+        let receipt = Receipt {
+            applied: applied.as_deref().map(serde_json::from_str).transpose()?,
+            undo_requested,
+            undo_batch,
+        };
+        outcomes.push((proposal, outcome(&receipt)));
+    }
+    Ok(outcomes)
+}
+
 /// Scoped archive acknowledgement. A missing application or undo batch can be pending.
 #[derive(Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -536,7 +603,7 @@ pub(crate) fn prepare_approved(
 }
 
 /// Derive a promotion's stable proposal ID from its cycle and claim dedup key.
-fn promotion_proposal(cycle: &str, claim: &str) -> Result<String> {
+pub(super) fn promotion_proposal(cycle: &str, claim: &str) -> Result<String> {
     let digest = digest(&("consolidation-promotion-proposal-v1", cycle, claim))?;
     Ok(format!("{PROMOTION}{}", &digest[..32]))
 }

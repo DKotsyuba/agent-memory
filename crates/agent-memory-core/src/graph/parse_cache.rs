@@ -92,13 +92,20 @@ pub(super) fn read(
                     payload: payload.clone(),
                 });
             }
-            let payload: Option<Vec<u8>> = get
+            let payload: Option<Arc<[u8]>> = get
                 .query_row(params![key, left.min(MAX_PAYLOAD_BYTES) as i64], |row| {
-                    row.get(0)
+                    let value = row.get_ref(0)?;
+                    match value {
+                        rusqlite::types::ValueRef::Blob(bytes) => Ok(Arc::from(bytes)),
+                        _ => Err(rusqlite::Error::InvalidColumnType(
+                            0,
+                            "payload".into(),
+                            value.data_type(),
+                        )),
+                    }
                 })
                 .optional()?;
-            left -= payload.as_ref().map_or(0, Vec::len);
-            let payload = payload.map(Arc::from);
+            left -= payload.as_deref().map_or(0, <[u8]>::len);
             seen.insert(key, payload.clone());
             Ok(CachedInput { key, payload })
         })

@@ -1909,3 +1909,120 @@ fn notes_only_list_and_status_share_the_selected_population() -> Result<()> {
     assert!(digest["why"].is_null());
     Ok(())
 }
+
+/// Every id of a paged listing, following the cursors.
+fn all_pages(conn: &Connection, query: &ListQuery) -> Result<Vec<String>> {
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = list(conn, query, cursor.as_deref(), "ws")?;
+        seen.extend(page.items.into_iter().map(|item| item.id));
+        cursor = page.cursor;
+        if cursor.is_none() {
+            return Ok(seen);
+        }
+    }
+}
+
+/// `sort=priority` orders p0, p1, p2, p3, then unset tasks before pagination, so an older
+/// p0 leads and the same order holds on every page. It is the default for tasks only;
+/// explicit orders, other categories and the priority field are unchanged.
+#[test]
+fn priority_sort_precedes_pagination_and_defaults_for_tasks() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let a = agent();
+    let mut add = |title: &str, fields: Value, at: i64| {
+        let mut task = draft("task", title, "One work item.");
+        task.fields = fields.as_object().cloned().unwrap_or_default();
+        f.add(&a, &task, at)
+    };
+    let old_p0 = add("Old p0", json!({"priority": "p0"}), NOW + 1)?;
+    let p3 = add("Low", json!({"priority": "p3"}), NOW + 2)?;
+    let p2 = add("New p2", json!({"priority": "p2"}), NOW + 3)?;
+    let p1 = add("Middle", json!({"priority": "p1"}), NOW + 4)?;
+    let new_p0 = add("New p0", json!({"priority": "p0"}), NOW + 5)?;
+    let unset = add("Unranked", json!({}), NOW + 6)?;
+    let fact = f.add(&a, &draft("fact", "Not a task", "A fact."), NOW + 7)?;
+    let ref_of = |note: &write::Outcome| format!("note-{}", note.id);
+    let by_priority = [&new_p0, &old_p0, &p1, &p2, &p3, &unset].map(&ref_of);
+    let newest_first = [&fact, &unset, &new_p0, &p1, &p2, &p3, &old_p0].map(&ref_of);
+    let tasks = |sort: Option<&str>, limit| ListQuery {
+        category: Some("task".into()),
+        sort: sort.map(str::to_owned),
+        limit: Some(limit),
+        ..ListQuery::default()
+    };
+    let expected = [&by_priority[..2], &by_priority[2..4], &by_priority[4..]].concat();
+
+    // Default for tasks: three pages, priority order across page breaks, no repeats or gaps.
+    let query = tasks(None, 2);
+    let mut cursor = None;
+    let mut seen = Vec::new();
+    let mut pages = 0;
+    loop {
+        let page = list(&f.notes, &query, cursor.as_deref(), "ws")?;
+        pages += 1;
+        assert_eq!(page.total, 6);
+        seen.extend(page.items.iter().map(|item| item.id.clone()));
+        match page.cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(seen, expected);
+    // Explicit priority gives the same whole listing.
+    assert_eq!(all_pages(&f.notes, &tasks(Some("priority"), 3))?, expected);
+    assert_eq!(
+        all_pages(&f.notes, &tasks(Some(" priority "), 20))?,
+        expected
+    );
+    // The page shows the priority it sorted by.
+    let first = list(&f.notes, &query, None, "ws")?;
+    assert_eq!(
+        (
+            first.items[0].priority.as_deref(),
+            first.items[1].priority.as_deref()
+        ),
+        (Some("p0"), Some("p0"))
+    );
+
+    // Explicit orders win, and the default stays `updated` elsewhere.
+    assert_eq!(
+        all_pages(&f.notes, &tasks(Some("updated"), 3))?,
+        &newest_first[1..]
+    );
+    let everything = |sort: Option<&str>| ListQuery {
+        sort: sort.map(str::to_owned),
+        ..ListQuery::default()
+    };
+    assert_eq!(all_pages(&f.notes, &everything(None))?, newest_first);
+    // Without a task row a note ranks with unset tasks, newest change first.
+    assert_eq!(
+        all_pages(&f.notes, &everything(Some("priority")))?,
+        [&by_priority[..5], &[ref_of(&fact), ref_of(&unset)]].concat()
+    );
+    let facts = ListQuery {
+        category: Some("fact".into()),
+        sort: Some("priority".into()),
+        ..ListQuery::default()
+    };
+    assert_eq!(all_pages(&f.notes, &facts)?, [ref_of(&fact)]);
+    let blank = ListQuery {
+        category: Some("task".into()),
+        sort: Some("  ".into()),
+        ..ListQuery::default()
+    };
+    assert_eq!(all_pages(&f.notes, &blank)?, expected);
+    for (sort, message) in [
+        ("urgency", "use updated, created, stale or priority"),
+        ("P0", "use updated, created, stale or priority"),
+    ] {
+        let error = list(&f.notes, &tasks(Some(sort), 5), None, "ws").failure();
+        assert_eq!(
+            (code(&error), error.to_string()),
+            ("note_invalid", format!("note_invalid: sort: {message}"))
+        );
+    }
+    Ok(())
+}

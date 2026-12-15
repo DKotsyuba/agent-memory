@@ -1380,6 +1380,8 @@ type Job = (Request, Reply);
 
 /// The latest refresh outcome and any running build, shared by a workspace's workers.
 struct WorkspaceState {
+    /// Only serialize query-cache setup. Each reader then owns its own connection.
+    query_cache_open: Mutex<()>,
     last: Mutex<String>,
     build: build::Progress,
     /// Refresh outcomes recorded, successes and failures, since the workspace was served.
@@ -1406,6 +1408,7 @@ impl WorkspaceState {
     /// A state with the given fetch board.
     fn with_board(board: fetch::FetchBoard) -> Self {
         Self {
+            query_cache_open: Mutex::new(()),
             last: Mutex::new("awaiting source check".into()),
             build: build::Progress::default(),
             settled: AtomicU64::new(0),
@@ -1416,6 +1419,16 @@ impl WorkspaceState {
             vacuum: Mutex::new(Vec::new()),
             vacuum_snapshot: Mutex::new(None),
         }
+    }
+
+    /// Two readers switching a new database to WAL at once can fail with SQLITE_BUSY
+    /// even with a busy timeout. Release the lock before either starts a query.
+    fn open_query_cache(&self, index: &Path) -> Result<QueryCache> {
+        let _setup = self
+            .query_cache_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        QueryCache::open(&index.with_file_name("query-cache.sqlite"))
     }
 
     /// Record one member's fetch result and return the previous one.
@@ -1844,6 +1857,9 @@ fn workspace_list_page(names: Vec<String>) -> Page {
 /// Worker tasks report whether they stopped because their workspace was unregistered.
 type Workers = JoinSet<bool>;
 
+/// Keep a read session warm across bursts of evidence requests.
+const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Start a workspace's readers and refresh worker. `after` delays the first refresh until a
 /// replaced entry's build has stopped, so two builds never write one index at once.
 fn spawn_resident(
@@ -1877,7 +1893,14 @@ fn spawn_resident(
         let vectors = Arc::clone(&vectors);
         let retired = Arc::clone(&retired);
         workers.spawn_blocking(move || {
-            read_worker(&current, &mut recv, &state, &pages, &vectors);
+            read_worker(
+                &current,
+                &mut recv,
+                &state,
+                &pages,
+                &vectors,
+                READ_IDLE_TIMEOUT,
+            );
             retired.load(Ordering::Relaxed)
         });
         send
@@ -1958,57 +1981,122 @@ fn has_build(target: &Target) -> bool {
 
 type PageKey = ([u8; 32], [u8; 32]);
 
+/// Estimated byte budget for cached pages, including structured data, per workspace.
+const RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// Pages one resident retains.
+const RESPONSE_ENTRIES: usize = 256;
+
 /// Immutable pages shared by the workspace's SQLite readers.
 #[derive(Default)]
-struct ResponseCache(RwLock<VecDeque<(PageKey, Page)>>);
+struct ResponseCache(RwLock<ResponsePages>);
+
+/// Cached pages in insertion order, oldest first, with their retained bytes.
+#[derive(Default)]
+struct ResponsePages {
+    entries: VecDeque<(PageKey, Page, usize)>,
+    bytes: usize,
+}
 
 impl ResponseCache {
     fn get(&self, generation: [u8; 32], query: [u8; 32]) -> Option<Page> {
         self.0
             .read()
             .ok()?
+            .entries
             .iter()
-            .find(|(key, _)| *key == (generation, query))
-            .map(|(_, page)| page.clone())
+            .find(|(key, _, _)| *key == (generation, query))
+            .map(|(_, page, _)| page.clone())
     }
 
+    /// Retain a page whose text, cursor and data fit the estimated byte budget,
+    /// evicting the oldest pages first. An oversized page is not retained; its
+    /// caller still returns it.
     fn put(&self, generation: [u8; 32], query: [u8; 32], page: &Page) {
+        let weight = response_bytes(page);
+        if weight > RESPONSE_BYTES {
+            return;
+        }
         if let Ok(mut pages) = self.0.write() {
-            if pages.iter().any(|(key, _)| *key == (generation, query)) {
+            if pages
+                .entries
+                .iter()
+                .any(|(key, _, _)| *key == (generation, query))
+            {
                 return;
             }
-            if pages.len() >= 256 {
-                pages.pop_front();
+            while pages.bytes + weight > RESPONSE_BYTES || pages.entries.len() >= RESPONSE_ENTRIES {
+                let Some((_, _, old)) = pages.entries.pop_front() else {
+                    break;
+                };
+                pages.bytes -= old;
             }
-            pages.push_back(((generation, query), page.clone()));
+            pages.bytes += weight;
+            pages
+                .entries
+                .push_back(((generation, query), page.clone(), weight));
         }
     }
 
     fn clear(&self) {
         if let Ok(mut pages) = self.0.write() {
-            pages.clear();
+            pages.entries.clear();
+            pages.bytes = 0;
         }
     }
 }
 
-/// Answer read requests from one SQLite connection per job batch. Before the first
-/// completed build only status answers, with build progress; other reads fail with an
-/// index-building or not-ready error.
+/// The bytes a page retains: its text and cursor, and its structured data.
+fn response_bytes(page: &Page) -> usize {
+    let data = page.data.as_ref().map_or(0, value_bytes);
+    page.text.len() + page.cursor.as_ref().map_or(0, String::len) + data
+}
+
+/// Bounded estimate of the memory a JSON value holds, without serializing it: one slot per
+/// value plus the heap bytes of strings, object keys and array capacities.
+fn value_bytes(value: &serde_json::Value) -> usize {
+    let slot = std::mem::size_of::<serde_json::Value>();
+    match value {
+        serde_json::Value::String(text) => slot + text.capacity(),
+        serde_json::Value::Array(items) => {
+            slot + (items.capacity() - items.len()) * slot
+                + items.iter().map(value_bytes).sum::<usize>()
+        }
+        serde_json::Value::Object(fields) => {
+            slot + fields.iter().fold(0, |sum, (key, item)| {
+                sum + std::mem::size_of::<String>() + key.capacity() + value_bytes(item)
+            })
+        }
+        _ => slot,
+    }
+}
+
+/// Reuse the read session until evidence requests go idle. Status polls neither extend
+/// the deadline nor open a warm session. Before the first completed build only status
+/// answers, with build progress; other reads fail with an index-building or not-ready error.
 fn read_worker(
     target: &Target,
     jobs: &mut mpsc::Receiver<Job>,
     refresh: &WorkspaceState,
     pages: &ResponseCache,
     vectors: &SharedVectors,
+    idle_timeout: Duration,
 ) {
+    static STATUS_REDACTOR: std::sync::LazyLock<Result<Redactor>> =
+        std::sync::LazyLock::new(|| Redactor::with_key(None));
+    let runtime = tokio::runtime::Handle::current();
+    let mut reopened = false;
     while let Some((request, reply)) = jobs.blocking_recv() {
+        if reply.is_closed() {
+            continue;
+        }
         let ready = (|| -> Result<_> {
-            Ok((
-                store::readable(&target.workspace.db)?,
-                target.context(false)?,
-            ))
+            let conn = store::readable(&target.workspace.db)?;
+            let context = (!matches!(request.method, Method::Status))
+                .then(|| target.context(false))
+                .transpose()?;
+            Ok((conn, context))
         })();
-        let (conn, (embedding, redactor)) = match ready {
+        let (conn, context) = match ready {
             Ok(ready) => ready,
             // Before the first build only status can answer, with the build's progress.
             Err(_) if matches!(request.method, Method::Status) => {
@@ -2029,11 +2117,19 @@ fn read_worker(
                 continue;
             }
         };
-        let client = registry::embedder(&embedding.provider, &redactor, target.bm25);
-        let cache = client.as_ref().and_then(|_| {
-            QueryCache::open(&target.workspace.db.with_file_name("query-cache.sqlite"))
-                .map_err(|error| eprintln!("query embedding cache unavailable: {error:#}"))
-                .ok()
+        // A page hit still validates the workspace configuration above, but only
+        // a search miss needs an embedding client and its writable query cache.
+        let hybrid = std::cell::LazyCell::new(|| {
+            let client = context.as_ref().and_then(|(embedding, redactor)| {
+                registry::embedder(&embedding.provider, redactor, target.bm25)
+            });
+            let cache = client.as_ref().and_then(|_| {
+                refresh
+                    .open_query_cache(&target.workspace.db)
+                    .map_err(|error| eprintln!("query embedding cache unavailable: {error:#}"))
+                    .ok()
+            });
+            (client, cache)
         });
         let mut search = None;
         let mut blobs = crate::SourceCache::default();
@@ -2041,9 +2137,11 @@ fn read_worker(
         let mut notes = None;
         let mut version = None;
         let mut generation = [0; 32];
+        let mut deadline = None;
         let mut job = Some((request, reply));
         while let Some((request, reply)) = job.take() {
             if !reply.is_closed() {
+                let keep_warm = !matches!(request.method, Method::Status);
                 let state = refresh.report();
                 let scheduler = refresh.vacuum_snapshot();
                 let page = (|| {
@@ -2051,10 +2149,12 @@ fn read_worker(
                     // Reading the publication identity pins the SQLite snapshot used below.
                     let version_key = tx
                         .prepare_cached(
-                            "SELECT value FROM metadata WHERE key='generation'
-                         UNION ALL SELECT value FROM metadata WHERE key='last_build' LIMIT 1",
+                            "SELECT key,value FROM metadata WHERE key='generation'
+                         UNION ALL SELECT key,value FROM metadata WHERE key='last_build' LIMIT 1",
                         )?
-                        .query_row([], |row| row.get::<_, String>(0))
+                        .query_row([], |row| {
+                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                        })
                         .optional()?;
                     // A schema without any published build, e.g. after a failed first build.
                     if version_key.is_none() && !matches!(request.method, Method::Status) {
@@ -2064,8 +2164,9 @@ fn read_worker(
                             ResidentError::NotReady
                         });
                     }
+                    let publication = version_key.as_ref().map(|(_, value)| value.as_str());
                     let key_generation =
-                        Sha256::digest(version_key.as_deref().unwrap_or("").as_bytes()).into();
+                        Sha256::digest(publication.unwrap_or("").as_bytes()).into();
                     let current =
                         tx.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?;
                     if version != Some(current) || generation != key_generation {
@@ -2075,6 +2176,16 @@ fn read_worker(
                         }
                         version = Some(current);
                         generation = key_generation;
+                    }
+                    // Across connections a durable generation and notes stamp identify pages.
+                    // A legacy last_build value cannot replace the old connection's data_version.
+                    if keep_warm
+                        && std::mem::take(&mut reopened)
+                        && !version_key
+                            .as_ref()
+                            .is_some_and(|(key, _)| key == "generation")
+                    {
+                        pages.clear();
                     }
                     // The notes store appears with the first note; open it lazily.
                     if notes.is_none() {
@@ -2100,13 +2211,25 @@ fn read_worker(
                         return Ok(page);
                     }
                     let is_search = matches!(request.method, Method::Search(_));
+                    let redactor = match &context {
+                        Some((_, redactor)) => redactor,
+                        None => STATUS_REDACTOR
+                            .as_ref()
+                            .map_err(|error| anyhow::anyhow!("{error:#}"))?,
+                    };
+                    let (client, cache) = if is_search {
+                        let (client, cache) = &*hybrid;
+                        (client.as_deref(), cache.as_ref())
+                    } else {
+                        (None, None)
+                    };
                     let page = render(
                         target,
                         &conn,
-                        &redactor,
+                        redactor,
                         ReadInputs {
-                            client: client.as_deref(),
-                            cache: cache.as_ref(),
+                            client,
+                            cache,
                             vectors: Some(vectors),
                             blobs: &mut blobs,
                             notes: notes.as_ref(),
@@ -2123,9 +2246,33 @@ fn read_worker(
                     }
                     Ok(page)
                 })();
+                if keep_warm {
+                    deadline = Some(tokio::time::Instant::now() + idle_timeout);
+                }
                 let _ = reply.send(page);
             }
-            job = jobs.blocking_recv();
+            let Some(deadline) = deadline else {
+                break;
+            };
+            // Prioritize expiration even when status polls are already queued.
+            match runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    () = tokio::time::sleep_until(deadline) => Err(()),
+                    job = jobs.recv() => Ok(job),
+                }
+            }) {
+                Ok(Some(next)) => job = Some(next),
+                Ok(None) => return,
+                Err(()) => {
+                    // Drop the borrowed session before its SQLite connections and caches.
+                    drop(search);
+                    drop((blobs, notes, hybrid, conn));
+                    crate::reclaim::after_heavy_work();
+                    reopened = true;
+                    break;
+                }
+            }
         }
     }
 }
@@ -2245,7 +2392,15 @@ async fn build_pass(target: &Arc<Target>, forced: bool, status: &Arc<WorkspaceSt
     {
         let current = Arc::clone(target);
         let state = Arc::clone(status);
-        match tokio::task::spawn_blocking(move || refresh(&current, forced, &state.build)).await {
+        match tokio::task::spawn_blocking(move || {
+            let result = refresh(&current, forced, &state.build);
+            if !matches!(result, Ok(None)) {
+                crate::reclaim::after_heavy_work();
+            }
+            result
+        })
+        .await
+        {
             Ok(Ok(Some(message))) => {
                 status.set(message);
                 // The duplicate counts follow the new index off this worker.
@@ -3824,12 +3979,10 @@ fn render<'a>(
             return Ok(page);
         }
         Method::Duplicates(args) => {
-            return crate::duplicates::method(
-                &args,
-                request.cursor.as_deref(),
-                conn,
-                &workspace.name,
-            );
+            let page =
+                crate::duplicates::method(&args, request.cursor.as_deref(), conn, &workspace.name);
+            crate::reclaim::after_heavy_work();
+            return page;
         }
         Method::DuplicateSummary(args) => {
             ensure!(
@@ -4121,6 +4274,159 @@ mod tests {
 
     use super::*;
 
+    /// Cold readers must both acquire a cache on the first concurrent searches.
+    #[test]
+    fn concurrent_query_cache_setup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = WorkspaceState::with_board(fetch::FetchBoard::empty());
+        let start = std::sync::Barrier::new(2);
+        for n in 0..16 {
+            let root = dir.path().join(n.to_string());
+            fs::create_dir(&root)?;
+            let index = root.join("index.sqlite");
+            std::thread::scope(|scope| -> Result<()> {
+                let open = || {
+                    start.wait();
+                    state.open_query_cache(&index)
+                };
+                let peer = scope.spawn(open);
+                let _first = open()?;
+                let _second = peer
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("reader panicked"))??;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Status polling allows the session to expire while published pages remain reusable.
+    #[tokio::test]
+    async fn read_worker_expires_during_status_polling() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        config::init(
+            Some(dir.path()),
+            None,
+            config::InitOptions {
+                name: Some("idle-reader"),
+                embeddings: Some(true),
+                exclude: false,
+            },
+        )?;
+        let service = dir.path().join("service.toml");
+        // A usable local credential makes eager query-cache creation observable.
+        fs::write(dir.path().join("test-key"), "fixture")?;
+        let settings = "[embedding]\napi_key_file='test-key'\nbase_url='http://127.0.0.1:1/v1'\n";
+        fs::write(&service, settings)?;
+        let target = Target::new(
+            config::discover(Some(dir.path()), None, None)?,
+            &config::ResidentSettings::default(),
+            Some(service.clone()),
+        );
+        let db = target.workspace.db.clone();
+        let version = {
+            let mut conn = store::writable(&db)?;
+            let tx = conn.transaction()?;
+            store::set_meta(&tx, "last_build", "{}")?;
+            store::mark_generation(&tx)?;
+            tx.commit()?;
+            store::meta(&conn, "generation")?.context("missing generation")?
+        };
+        let request = |method| Request {
+            version: VERSION,
+            selection: Selection {
+                workspace: None,
+                cwd: None,
+            },
+            client: None,
+            cursor: None,
+            method,
+        };
+        let evidence = || {
+            request(Method::Show(agent_memory_mcp::ShowArgs {
+                reference: String::new(),
+                query: None,
+                full: None,
+                links: None,
+            }))
+        };
+        let pages = Arc::new(ResponseCache::default());
+        let generation = Sha256::digest(version.as_bytes()).into();
+        let mut hasher = Sha256::new();
+        hasher.update(page_key(&evidence())?.context("expected cache key")?);
+        hasher.update(0_i64.to_le_bytes());
+        let key = hasher.finalize().into();
+        pages.put(generation, key, &paginate("warm page".into(), None)?);
+        let (send, mut recv) = mpsc::channel(8);
+        let idle = Duration::from_millis(100);
+        let worker_pages = Arc::clone(&pages);
+        let worker = tokio::task::spawn_blocking(move || {
+            read_worker(
+                &target,
+                &mut recv,
+                &WorkspaceState::with_board(fetch::FetchBoard::empty()),
+                &worker_pages,
+                &SharedVectors::default(),
+                idle,
+            );
+        });
+        async fn read(send: &mpsc::Sender<Job>, request: Request) -> Result<Page> {
+            let (reply, result) = oneshot::channel();
+            send.send((request, reply))
+                .await
+                .map_err(|_| anyhow::anyhow!("reader stopped"))?;
+            tokio::time::timeout(Duration::from_secs(5), result).await??
+        }
+        let result = async {
+            read(&send, request(Method::Status)).await?;
+            ensure!(read(&send, evidence()).await?.text == "warm page");
+            // A warm batch already loaded its context. With the service file now invalid,
+            // a new evidence batch fails to open, while Status still reports the build.
+            fs::write(&service, "[invalid")?;
+            let until = tokio::time::Instant::now() + 2 * idle;
+            while tokio::time::Instant::now() < until {
+                let status = read(&send, request(Method::Status)).await?;
+                ensure!(
+                    status
+                        .data
+                        .as_ref()
+                        .is_some_and(|data| data["database_bytes"].is_u64())
+                );
+                tokio::time::sleep(idle / 10).await;
+            }
+            let expired = read(&send, evidence())
+                .await
+                .err()
+                .context("session stayed warm")?;
+            ensure!(matches!(
+                expired.downcast_ref::<ResidentError>(),
+                Some(ResidentError::NotReady)
+            ));
+            fs::write(&service, settings)?;
+            ensure!(read(&send, evidence()).await?.text == "warm page");
+            ensure!(!db.with_file_name("query-cache.sqlite").exists());
+            store::mark_generation(&store::writable(&db)?)?;
+            // Republishing makes the old page unreachable, even with the same last_build.
+            let error = read(&send, evidence())
+                .await
+                .err()
+                .context("stale page reused")?;
+            ensure!(
+                matches!(
+                    error.downcast_ref::<ResidentError>(),
+                    Some(ResidentError::Reference)
+                ),
+                "{error:#}"
+            );
+            ensure!(pages.get(generation, key).is_some());
+            Ok(())
+        }
+        .await;
+        drop(send);
+        tokio::time::timeout(Duration::from_secs(5), worker).await??;
+        result
+    }
+
     /// Continuations bind the exact response and retain every byte of multibyte source.
     #[test]
     fn pages_round_trip() -> Result<()> {
@@ -4362,6 +4668,87 @@ mod tests {
             page.data,
             Some(serde_json::json!({"workspaces": ["alpha", "zeta"]}))
         );
+    }
+
+    fn page(text: usize, data: Option<serde_json::Value>) -> Page {
+        Page {
+            text: "t".repeat(text),
+            cursor: None,
+            data,
+        }
+    }
+
+    fn retained(cache: &ResponseCache) -> (Vec<[u8; 32]>, usize) {
+        let pages = cache.0.read().ok();
+        let keys = pages
+            .iter()
+            .flat_map(|pages| pages.entries.iter().map(|(key, _, _)| key.1))
+            .collect();
+        (keys, pages.map_or(0, |pages| pages.bytes))
+    }
+
+    /// A page larger than the whole budget is not retained and evicts nothing.
+    #[test]
+    fn oversized_page_is_not_retained() {
+        let cache = ResponseCache::default();
+        let (generation, key) = ([7; 32], [1; 32]);
+        cache.put(generation, key, &page(4, None));
+        let huge = serde_json::json!({"rows": ["x".repeat(RESPONSE_BYTES)]});
+        cache.put(generation, [2; 32], &page(RESPONSE_BYTES + 1, None));
+        cache.put(generation, [3; 32], &page(1, Some(huge)));
+        assert_eq!(retained(&cache), (vec![key], 4));
+        assert!(cache.get(generation, [3; 32]).is_none());
+        assert!(cache.get(generation, [2; 32]).is_none());
+        assert_eq!(
+            cache.get(generation, key).map(|page| page.text.len()),
+            Some(4)
+        );
+    }
+
+    /// Structured data counts toward the budget: the oldest pages leave first, the
+    /// page count limit still holds, and clearing releases the byte count.
+    #[test]
+    fn response_bytes_bound_retention() {
+        let cache = ResponseCache::default();
+        let generation = [7; 32];
+        let data = serde_json::json!({"rows": ["x".repeat(1_000)]});
+        cache.put(generation, [1; 32], &page(10, Some(data.clone())));
+        cache.put(generation, [2; 32], &page(10, Some(data)));
+        let (keys, bytes) = retained(&cache);
+        assert_eq!(keys, [[1; 32], [2; 32]]);
+        assert!(bytes > 2 * 1_010, "data is not counted: {bytes}");
+
+        let heavy = page(RESPONSE_BYTES / 2, None);
+        cache.put(generation, [3; 32], &heavy);
+        cache.put(generation, [4; 32], &heavy);
+        // The two data pages no longer fit beside the two heavy pages.
+        assert_eq!(
+            retained(&cache),
+            (vec![[3; 32], [4; 32]], 2 * (RESPONSE_BYTES / 2))
+        );
+
+        let unit = RESPONSE_BYTES / RESPONSE_ENTRIES;
+        for at in 5..=u8::MAX {
+            cache.put(generation, [at; 32], &page(unit, None));
+        }
+        let (keys, bytes) = retained(&cache);
+        // The count limit is not reached; the byte budget released both heavy pages.
+        assert_eq!(keys.len(), 251);
+        assert_eq!(keys.first(), Some(&[5; 32]));
+        assert_eq!(keys.last(), Some(&[u8::MAX; 32]));
+        assert_eq!(bytes, 251 * unit);
+
+        // Tiny pages exhaust the count limit long before the byte budget.
+        for at in 0..=u8::MAX {
+            cache.put([8; 32], [at; 32], &page(1, None));
+        }
+        let (keys, bytes) = retained(&cache);
+        assert_eq!(keys.len(), RESPONSE_ENTRIES);
+        assert_eq!(keys.first(), Some(&[0u8; 32]));
+        assert_eq!(bytes, RESPONSE_ENTRIES);
+
+        cache.clear();
+        assert_eq!(retained(&cache), (vec![], 0));
     }
 
     /// The exact v1 Hub request the delegated Hub UID and the service UID send.
