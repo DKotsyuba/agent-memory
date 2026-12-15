@@ -1380,6 +1380,8 @@ type Job = (Request, Reply);
 
 /// The latest refresh outcome and any running build, shared by a workspace's workers.
 struct WorkspaceState {
+    /// Only serialize query-cache setup. Each reader then owns its own connection.
+    query_cache_open: Mutex<()>,
     last: Mutex<String>,
     build: build::Progress,
     /// Refresh outcomes recorded, successes and failures, since the workspace was served.
@@ -1406,6 +1408,7 @@ impl WorkspaceState {
     /// A state with the given fetch board.
     fn with_board(board: fetch::FetchBoard) -> Self {
         Self {
+            query_cache_open: Mutex::new(()),
             last: Mutex::new("awaiting source check".into()),
             build: build::Progress::default(),
             settled: AtomicU64::new(0),
@@ -1416,6 +1419,16 @@ impl WorkspaceState {
             vacuum: Mutex::new(Vec::new()),
             vacuum_snapshot: Mutex::new(None),
         }
+    }
+
+    /// Two readers switching a new database to WAL at once can fail with SQLITE_BUSY
+    /// even with a busy timeout. Release the lock before either starts a query.
+    fn open_query_cache(&self, index: &Path) -> Result<QueryCache> {
+        let _setup = self
+            .query_cache_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        QueryCache::open(&index.with_file_name("query-cache.sqlite"))
     }
 
     /// Record one member's fetch result and return the previous one.
@@ -2111,7 +2124,8 @@ fn read_worker(
                 registry::embedder(&embedding.provider, redactor, target.bm25)
             });
             let cache = client.as_ref().and_then(|_| {
-                QueryCache::open(&target.workspace.db.with_file_name("query-cache.sqlite"))
+                refresh
+                    .open_query_cache(&target.workspace.db)
                     .map_err(|error| eprintln!("query embedding cache unavailable: {error:#}"))
                     .ok()
             });
@@ -4259,6 +4273,32 @@ mod tests {
     }
 
     use super::*;
+
+    /// Cold readers must both acquire a cache on the first concurrent searches.
+    #[test]
+    fn concurrent_query_cache_setup() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state = WorkspaceState::with_board(fetch::FetchBoard::empty());
+        let start = std::sync::Barrier::new(2);
+        for n in 0..16 {
+            let root = dir.path().join(n.to_string());
+            fs::create_dir(&root)?;
+            let index = root.join("index.sqlite");
+            std::thread::scope(|scope| -> Result<()> {
+                let open = || {
+                    start.wait();
+                    state.open_query_cache(&index)
+                };
+                let peer = scope.spawn(open);
+                let _first = open()?;
+                let _second = peer
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("reader panicked"))??;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
 
     /// Status polling allows the session to expire while published pages remain reusable.
     #[tokio::test]

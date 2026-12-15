@@ -2,6 +2,7 @@
 
 ## 0.8.57
 
+- Prevent concurrent first searches from racing to initialize the same query cache.
 - Reuse the compiled redaction patterns across readers while keeping credentials separate.
 - Defer the embedding client and query cache until a resident search misses the response cache. Status, other tools and cached pages no longer need this setup.
 
