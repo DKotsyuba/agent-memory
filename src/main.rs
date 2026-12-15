@@ -19,6 +19,7 @@ mod notes;
 mod nudge;
 mod presentation;
 mod progress;
+mod reclaim;
 mod registration;
 mod registry;
 mod reply;
@@ -1492,6 +1493,11 @@ fn evidence_source(
     )
 }
 
+/// Bytes of source bodies one workspace reader retains.
+const SOURCE_BYTES: usize = 8 * 1024 * 1024;
+/// Source bodies one workspace reader retains.
+const SOURCE_ENTRIES: usize = 64;
+
 /// Share completed Git reads across evidence tools within a workspace reader.
 #[derive(Default)]
 struct SourceCache {
@@ -1540,8 +1546,13 @@ impl SourceCache {
         .to_string()
     }
 
+    /// Retain a body within the byte budget, evicting the oldest entries first. A body
+    /// larger than the whole budget is not retained; its caller still receives it.
     fn remember(&mut self, key: String, body: std::sync::Arc<str>) {
-        while self.bytes + body.len() > 8 * 1024 * 1024 || self.entries.len() >= 64 {
+        if body.len() > SOURCE_BYTES {
+            return;
+        }
+        while self.bytes + body.len() > SOURCE_BYTES || self.entries.len() >= SOURCE_ENTRIES {
             let Some((_, old)) = self.entries.pop_front() else {
                 break;
             };
@@ -1743,4 +1754,39 @@ fn write_report(out: &mut impl Write, mut report: serde_json::Value, size: u64) 
     serde_json::to_writer_pretty(&mut *out, &report)?;
     writeln!(out)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod source_cache_tests {
+    use super::{SOURCE_BYTES, SOURCE_ENTRIES, SourceCache};
+
+    fn body(len: usize) -> std::sync::Arc<str> {
+        "x".repeat(len).into()
+    }
+
+    /// An oversized body evicts nothing and is not retained.
+    #[test]
+    fn oversized_body_is_not_retained() {
+        let mut cache = SourceCache::default();
+        cache.remember("a".into(), body(16));
+        cache.remember("huge".into(), body(SOURCE_BYTES + 1));
+        cache.remember("b".into(), body(32));
+        let keys: Vec<_> = cache.entries.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(keys, ["a", "b"]);
+        assert_eq!(cache.bytes, 48);
+    }
+
+    /// A body of exactly the budget replaces everything else and stays within the budget.
+    #[test]
+    fn full_budget_body_replaces_older_entries() {
+        let mut cache = SourceCache::default();
+        for at in 0..SOURCE_ENTRIES {
+            cache.remember(format!("file-{at}"), body(8));
+        }
+        assert_eq!(cache.bytes, 8 * SOURCE_ENTRIES);
+        cache.remember("full".into(), body(SOURCE_BYTES));
+        let keys: Vec<_> = cache.entries.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(keys, ["full"]);
+        assert_eq!(cache.bytes, SOURCE_BYTES);
+    }
 }

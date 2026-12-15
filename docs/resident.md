@@ -271,6 +271,25 @@ memory_show {"workspace":"atlas","ref":"atlas@HEAD:src/export.rs:20-45","full":t
 
 For `memory_show`, use the reference returned by your search.
 
+## Resident memory
+
+Readers share the decoded vectors for an index generation. After 30 seconds
+without an evidence request a reader drops its search session and closes its
+index connections. Status polling does not extend the deadline. The next
+search can take longer while it loads the current vectors. This does not
+regenerate the index or invalidate stored embeddings.
+
+Each workspace caches up to 256 result pages within an estimated 16 MiB
+budget. Each reader caches up to 8 MiB of source text. Larger results still
+follow the normal response limits. Only one semantic duplicate check computes a
+cache miss for a database and corpus at a time. A concurrent caller can
+receive a busy response and retry without tying up another reader.
+
+On Linux with glibc the resident asks the allocator to return unused heap
+pages after large index and duplicate jobs and when a warm reader expires.
+This is best effort. File-backed SQLite pages can still appear in RSS.
+Other platforms use their normal allocator behavior.
+
 ## Run and Pool archives
 
 Set `broker_socket` under `[run]` to enable conversation ingestion through

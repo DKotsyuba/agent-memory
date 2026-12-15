@@ -278,17 +278,28 @@ pub fn all(tx: &Transaction<'_>) -> Result<Vec<StoredRecord>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRecord> {
-    let source = if row.get_ref(1)?.as_str()? == "report" {
+/// Decode archive namespaces using the same fallback as full record reads.
+fn decode_source(source: &str) -> RecordSource {
+    if source == "report" {
         RecordSource::Report
     } else {
         RecordSource::Pool
-    };
-    let state = match row.get_ref(7)?.as_str()? {
+    }
+}
+
+/// Decode persisted availability, including the legacy retired fallback.
+fn decode_state(state: &str) -> RecordState {
+    match state {
         "live" => RecordState::Live,
         "imported-prototype" => RecordState::ImportedPrototype,
         _ => RecordState::Retired,
-    };
+    }
+}
+
+/// Read an owned archive record at the common projection column offsets.
+fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRecord> {
+    let source = decode_source(row.get_ref(1)?.as_str()?);
+    let state = decode_state(row.get_ref(7)?.as_str()?);
     let digest_kind = match row.get_ref(8)?.as_str()? {
         "answer-sha256" => "answer-sha256",
         "redacted-conversation-sha256" => "redacted-conversation-sha256",
@@ -308,10 +319,79 @@ fn decode(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRecord> {
             state,
             digest_kind,
             title: row.get(9)?,
-            body: Arc::from(row.get::<_, String>(10)?),
+            body: Arc::from(row.get_ref(10)?.as_str()?),
             repo: row.get(11)?,
         },
     })
+}
+
+/// Counts of durable records reported alongside the published index.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Counts {
+    /// Report records other than conversation excerpts.
+    pub reports: usize,
+    /// Retired report records other than conversation excerpts.
+    pub retired_reports: usize,
+    /// Records imported from the prototype index.
+    pub imported: usize,
+    /// Records in the Pool namespace.
+    pub pool: usize,
+    /// Retired records in the Pool namespace.
+    pub retired_pool: usize,
+}
+
+/// Append archive chunks in reference order without retaining a second copy of the archive.
+pub fn append_chunks(tx: &Transaction<'_>, output: &mut Vec<Chunk>) -> Result<Counts> {
+    let mut query = tx.prepare_cached(
+        "SELECT id,source,external_id,kind,source_state,date(completed_at,'unixepoch'),title,body,repo
+         FROM source_records ORDER BY source,external_id",
+    )?;
+    let mut records = query.query([])?;
+    let mut counts = Counts::default();
+    while let Some(row) = records.next()? {
+        let source = decode_source(row.get_ref(1)?.as_str()?);
+        let id = row.get_ref(2)?.as_str()?;
+        let kind = row.get_ref(3)?.as_str()?;
+        let state = decode_state(row.get_ref(4)?.as_str()?);
+        match source {
+            RecordSource::Report if !kind.starts_with("conversation-") => {
+                counts.reports += 1;
+                counts.retired_reports += usize::from(state == RecordState::Retired);
+            }
+            RecordSource::Pool => {
+                counts.pool += 1;
+                counts.retired_pool += usize::from(state == RecordState::Retired);
+            }
+            _ => {}
+        }
+        counts.imported += usize::from(state == RecordState::ImportedPrototype);
+        let date: Option<String> = row.get(5)?;
+        let repo: Option<String> = row.get(8)?;
+        output.extend(record_chunks(
+            row.get(0)?,
+            source,
+            id,
+            date.as_deref(),
+            row.get_ref(6)?.as_str()?,
+            row.get_ref(7)?.as_str()?,
+            repo.as_deref(),
+        ));
+    }
+    Ok(counts)
+}
+
+/// Read the owner-associated conversation excerpts used by work linking.
+/// With no commits, linking only counts messages and chooses anchor IDs.
+pub fn work_records(tx: &Transaction<'_>, include_bodies: bool) -> Result<Vec<StoredRecord>> {
+    let mut query = tx.prepare_cached(
+        "SELECT id,source,external_id,agent_id,kind,digest,completed_at,source_state,digest_kind,
+                title,CASE WHEN ?1 THEN body ELSE '' END,repo
+         FROM source_records WHERE agent_id IS NOT NULL AND substr(kind,1,13)='conversation-'
+         ORDER BY source,external_id",
+    )?;
+    Ok(query
+        .query_map([include_bodies], decode)?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// Chunk archived reports and associate chunks with the durable source record.
@@ -321,18 +401,39 @@ pub fn report_chunks(tx: &Transaction<'_>, records: &[StoredRecord]) -> Result<V
     for row in records {
         let record = &row.record;
         let date = format.query_row([record.completed_at], |r| r.get::<_, Option<String>>(0))?;
-        let origin = match record.source {
-            RecordSource::Report => Origin::Report { id: &record.id },
-            RecordSource::Pool => Origin::Pool { id: &record.id },
-        };
-        let mut rows = chunks(origin, date.as_deref(), &record.title, &record.body);
-        for chunk in &mut rows {
-            chunk.repo = record.repo.clone();
-            chunk.record_id = Some(row.row_id);
-        }
-        result.extend(rows);
+        result.extend(record_chunks(
+            row.row_id,
+            record.source,
+            &record.id,
+            date.as_deref(),
+            &record.title,
+            &record.body,
+            record.repo.as_deref(),
+        ));
     }
     Ok(result)
+}
+
+/// Build the same chunks from either a borrowed SQL row or an owned record.
+fn record_chunks(
+    row_id: i64,
+    source: RecordSource,
+    id: &str,
+    date: Option<&str>,
+    title: &str,
+    body: &str,
+    repo: Option<&str>,
+) -> Vec<Chunk> {
+    let origin = match source {
+        RecordSource::Report => Origin::Report { id },
+        RecordSource::Pool => Origin::Pool { id },
+    };
+    let mut rows = chunks(origin, date, title, body);
+    for chunk in &mut rows {
+        chunk.repo = repo.map(str::to_owned);
+        chunk.record_id = Some(row_id);
+    }
+    rows
 }
 
 /// Reconstruct archived text from a previous chunk-only index when its source is unavailable.
@@ -445,10 +546,16 @@ mod tests {
                 &[]
             };
             refresh(&tx, RecordSource::Report, records, &BTreeSet::new())?;
-            let mut batch = SourceBatch {
-                chunks: report_chunks(&tx, &all(&tx)?)?,
-                ..SourceBatch::default()
-            };
+            let mut batch = SourceBatch::default();
+            let counts = append_chunks(&tx, &mut batch.chunks)?;
+            assert_eq!(
+                counts,
+                Counts {
+                    reports: 1,
+                    retired_reports: iteration,
+                    ..Counts::default()
+                }
+            );
             let bindings = graph::index(&tx, &mut batch, &[], &redactor)?;
             store::insert(&tx, &batch.chunks, None)?;
             bindings.attach(&tx)?;
@@ -467,6 +574,52 @@ mod tests {
         assert!(all(&tx)?.is_empty());
         assert!(store::lexical(&tx, "originalreport", 3)?.is_empty());
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Work linkage sees only owned conversation records, with bodies when requested.
+    #[test]
+    fn work_projection_keeps_eligible_excerpts() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut conn = store::writable(&temp.path().join("archive.sqlite"))?;
+        let tx = conn.transaction()?;
+        for (id, kind, owner) in [
+            ("ag-unowned", "conversation-brief", None),
+            ("ag-excerpt", "conversation-brief", Some("ag-owner")),
+            ("ag-answer", "run-answer", Some("ag-owner")),
+        ] {
+            let record = Record {
+                source: RecordSource::Report,
+                id: id.into(),
+                agent_id: owner.map(str::to_owned),
+                kind: kind.into(),
+                digest: "verified-digest".into(),
+                digest_kind: "answer-sha256",
+                completed_at: None,
+                title: "Title".into(),
+                body: Arc::from("Body"),
+                repo: None,
+                state: RecordState::Live,
+            };
+            save(&tx, &record, false)?;
+        }
+        let mut output = Vec::new();
+        assert_eq!(append_chunks(&tx, &mut output)?.reports, 1);
+        assert_eq!(output.len(), 3);
+        for include_bodies in [true, false] {
+            let records = work_records(&tx, include_bodies)?;
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].record.id, "ag-excerpt");
+            assert_eq!(
+                &*records[0].record.body,
+                if include_bodies { "Body" } else { "" }
+            );
+            assert!(
+                output
+                    .iter()
+                    .any(|chunk| chunk.record_id == Some(records[0].row_id))
+            );
+        }
         Ok(())
     }
 

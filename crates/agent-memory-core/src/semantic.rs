@@ -321,40 +321,45 @@ pub fn candidates(conn: &Connection, corpus: Corpus, limit: usize) -> Result<Can
                 .map(move |(similarity, j)| (i.min(j), i.max(j), similarity))
         })
         .collect();
+    // Drop vectors and comparison metadata before building and ranking the unique pairs.
+    let sides: Vec<Side> = units.into_iter().map(|unit| unit.side).collect();
     let mut unique: HashMap<(usize, usize), f32> = HashMap::new();
     for (i, j, similarity) in edges {
         unique.insert((i, j), similarity);
     }
-    let mut pairs: Vec<Pair> = unique
+    // Rank compact edges by the same rounded score and ordered references as the output.
+    let mut ranked: Vec<_> = unique
         .into_iter()
-        .map(|((i, j), similarity)| {
-            let (mut a, mut b) = (units[i].side.clone(), units[j].side.clone());
-            if b.reference < a.reference {
+        .map(|((mut a, mut b), similarity)| {
+            if sides[b].reference < sides[a].reference {
                 std::mem::swap(&mut a, &mut b);
             }
-            Pair {
-                similarity: (f64::from(similarity) * 1000.0).round() / 1000.0,
-                cross_repo: a.repo != b.repo,
-                a,
-                b,
-            }
+            ((f64::from(similarity) * 1000.0).round() / 1000.0, a, b)
         })
         .collect();
-    pairs.sort_by(|x, y| {
-        y.similarity
-            .partial_cmp(&x.similarity)
+    ranked.sort_by(|&(x, xa, xb), &(y, ya, yb)| {
+        y.partial_cmp(&x)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| x.a.reference.cmp(&y.a.reference))
-            .then_with(|| x.b.reference.cmp(&y.b.reference))
+            .then_with(|| sides[xa].reference.cmp(&sides[ya].reference))
+            .then_with(|| sides[xb].reference.cmp(&sides[yb].reference))
     });
-    let found = pairs.len();
-    pairs.truncate(limit);
+    let found = ranked.len();
+    let pairs = ranked
+        .into_iter()
+        .take(limit)
+        .map(|(similarity, a, b)| Pair {
+            similarity,
+            cross_repo: sides[a].repo != sides[b].repo,
+            a: sides[a].clone(),
+            b: sides[b].clone(),
+        })
+        .collect();
     Ok(Candidates {
         corpus,
         model,
         threshold: (f64::from(THRESHOLD) * 100.0).round() / 100.0,
         top_k: TOP_K,
-        units: units.len(),
+        units: sides.len(),
         found,
         pairs,
     })

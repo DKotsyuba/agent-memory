@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.56
+
+- Release unused heap pages after indexing and duplicate analysis on glibc Linux. Idle readers release search sessions, including old vectors, even when the dashboard keeps polling status.
+- Reduce temporary copies during index and graph publication, bound retained response and source data, and avoid redundant concurrent duplicate scans.
+
 ## 0.8.55
 
 - Read a private nightly report by date or cycle even when unrelated archive sources have expired. Every original event of the requested cycle must still be authorized, including events the model did not cite. No new write permissions are granted.

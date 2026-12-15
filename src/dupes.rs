@@ -6,13 +6,13 @@
 //! any of it: these are socket methods for the Hub, see the README.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::Read as _,
     os::unix::fs::PermissionsExt,
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, LazyLock, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -343,7 +343,11 @@ impl SummaryJob {
         tokio::task::spawn_blocking(move || {
             loop {
                 job.again.store(false, Ordering::Release);
-                if let Err(error) = refresh_summary(&db) {
+                let result = refresh_summary(&db);
+                if !matches!(result, Ok(false)) {
+                    crate::reclaim::after_heavy_work();
+                }
+                if let Err(error) = result {
                     eprintln!("workspace {workspace} duplicate summary failed: {error:#}");
                 }
                 job.running.store(false, Ordering::Release);
@@ -449,9 +453,35 @@ fn generation(conn: &Connection) -> Result<String> {
         .unwrap_or_default())
 }
 
-/// The candidates of `corpus` (up to [`semantic::MAX_PAIRS`]), cached per index generation.
-pub(crate) fn candidates(conn: &Connection, store: &Store, corpus: Corpus) -> Result<Candidates> {
-    let generation = generation(conn)?;
+type CandidateMisses = HashMap<(PathBuf, &'static str), Weak<()>>;
+static CANDIDATE_MISSES: LazyLock<Mutex<CandidateMisses>> = LazyLock::new(Mutex::default);
+
+/// Claim a cache miss for this workspace and corpus until the returned token is dropped.
+fn claim_candidate_miss(store: &Store, corpus: Corpus) -> Result<Option<Arc<()>>> {
+    let Some(path) = store.0.path().filter(|path| !path.is_empty()) else {
+        // A private in-memory store has no file identity to share.
+        return Ok(Some(Arc::new(())));
+    };
+    let key = (fs::canonicalize(path)?, corpus.as_str());
+    let mut active = CANDIDATE_MISSES.lock().unwrap_or_else(|e| e.into_inner());
+    active.retain(|_, gate| gate.strong_count() > 0);
+    if active
+        .get(&key)
+        .is_some_and(|claim| claim.strong_count() > 0)
+    {
+        return Ok(None);
+    }
+    let claim = Arc::new(());
+    active.insert(key, Arc::downgrade(&claim));
+    Ok(Some(claim))
+}
+
+/// A malformed cache entry is a miss, never a partial set of matches.
+fn cached_candidates(
+    store: &Store,
+    corpus: Corpus,
+    generation: &str,
+) -> Result<Option<Candidates>> {
     let cached: Option<String> = store
         .0
         .query_row(
@@ -460,23 +490,49 @@ pub(crate) fn candidates(conn: &Connection, store: &Store, corpus: Corpus) -> Re
             |row| row.get(0),
         )
         .optional()?;
-    if let Some(body) = cached
-        && let Ok(found) = serde_json::from_str(&body)
+    Ok(cached.and_then(|body| serde_json::from_str(&body).ok()))
+}
+
+/// The candidates of `corpus` (up to [`semantic::MAX_PAIRS`]), cached per index generation.
+pub(crate) fn candidates(conn: &Connection, store: &Store, corpus: Corpus) -> Result<Candidates> {
+    candidates_or_compute(conn, store, corpus, || {
+        let result = semantic::candidates(conn, corpus, semantic::MAX_PAIRS);
+        crate::reclaim::after_heavy_work();
+        result
+    })
+}
+
+/// Compute one cold miss per corpus and publish only for the current generation.
+fn candidates_or_compute(
+    conn: &Connection,
+    store: &Store,
+    corpus: Corpus,
+    compute: impl FnOnce() -> Result<Candidates>,
+) -> Result<Candidates> {
+    let pinned_generation = generation(conn)?;
+    if let Some(found) = cached_candidates(store, corpus, &pinned_generation)? {
+        return Ok(found);
+    }
+    let claim = claim_candidate_miss(store, corpus)?;
+    // A caller may have published since the first read.
+    if let Some(found) = cached_candidates(store, corpus, &pinned_generation)? {
+        return Ok(found);
+    }
+    let _claim = claim.context(ResidentError::Busy)?;
+    let started = Instant::now();
+    let found = compute()?;
+    let seconds = started.elapsed().as_secs_f64();
+    let body = serde_json::to_string(&found)?;
+    // A caller can keep reading a pinned snapshot after the live index changes.
+    if let Some(path) = conn.path().filter(|path| !path.is_empty())
+        && generation(&store::readable(Path::new(path))?)? != pinned_generation
     {
         return Ok(found);
     }
-    let started = Instant::now();
-    let found = semantic::candidates(conn, corpus, semantic::MAX_PAIRS)?;
     store.0.execute(
         "INSERT OR REPLACE INTO candidates(corpus, generation, computed_at, seconds, body)
          VALUES(?1,?2,?3,?4,?5)",
-        params![
-            corpus.as_str(),
-            generation,
-            now(),
-            started.elapsed().as_secs_f64(),
-            serde_json::to_string(&found)?
-        ],
+        params![corpus.as_str(), pinned_generation, now(), seconds, body],
     )?;
     Ok(found)
 }
@@ -2079,6 +2135,68 @@ mod tests {
             "the new file copies module_0: {data}"
         );
         assert!(summary_method(&db, &DuplicateSummaryArgs { history: Some(101) }, "ws").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn in_memory_candidate_stores_can_claim_independently() -> Result<()> {
+        let first = Store(Connection::open_in_memory()?);
+        let second = Store(Connection::open_in_memory()?);
+        let _first = claim_candidate_miss(&first, Corpus::Code)?.context("first claim")?;
+        let _second = claim_candidate_miss(&second, Corpus::Code)?.context("second claim")?;
+        Ok(())
+    }
+
+    #[test]
+    fn candidate_miss_contention_returns_busy_and_retry_hits_cache() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = index(dir.path(), 3)?;
+        let conn = store::readable(&db)?;
+        let cache = Store::open(&db)?;
+        let other_conn = store::readable(&db)?;
+        let other_cache = Store::open(&db)?;
+        let leader = candidates_or_compute(&conn, &cache, Corpus::Code, || {
+            let competing = candidates_or_compute(&other_conn, &other_cache, Corpus::Code, || {
+                bail!("a concurrent miss recomputed the candidates");
+            });
+            assert!(matches!(
+                competing
+                    .err()
+                    .and_then(|error| error.downcast::<ResidentError>().ok()),
+                Some(ResidentError::Busy)
+            ));
+            candidates(&other_conn, &other_cache, Corpus::Docs)?;
+            semantic::candidates(&conn, Corpus::Code, semantic::MAX_PAIRS)
+        })?;
+        assert!(!leader.pairs.is_empty());
+        let retry = candidates_or_compute(&other_conn, &other_cache, Corpus::Code, || {
+            bail!("a retry recomputed the cached candidates");
+        })?;
+        assert_eq!(leader, retry);
+        Ok(())
+    }
+
+    #[test]
+    fn stale_candidate_miss_preserves_newer_cache() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db = index(dir.path(), 3)?;
+        let conn = store::readable(&db)?;
+        let snapshot = conn.unchecked_transaction()?;
+        assert_eq!(generation(&snapshot)?, "g1");
+
+        let mut writer = store::writable(&db)?;
+        let refresh = writer.transaction()?;
+        store::set_meta(&refresh, "generation", "g2")?;
+        refresh.commit()?;
+
+        let cache = Store::open(&db)?;
+        let live = store::readable(&db)?;
+        let newer = candidates(&live, &cache, Corpus::Code)?;
+        let stale = candidates(&snapshot, &cache, Corpus::Code)?;
+        assert!(!stale.pairs.is_empty());
+        assert_eq!(generation(&snapshot)?, "g1");
+        assert!(cached_candidates(&cache, Corpus::Code, "g1")?.is_none());
+        assert_eq!(cached_candidates(&cache, Corpus::Code, "g2")?, Some(newer));
         Ok(())
     }
 

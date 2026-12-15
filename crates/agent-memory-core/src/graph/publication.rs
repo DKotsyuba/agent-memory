@@ -118,8 +118,6 @@ pub(crate) struct CandidateRows {
     pub(crate) roles: Vec<(i64, String)>,
     pub(crate) edges: Vec<PendingEdge>,
     pub(crate) unresolved: Vec<PendingUnresolved>,
-    /// The live rows, read in the background while the candidate was built.
-    pub(crate) live: Option<std::thread::JoinHandle<Result<LiveRows>>>,
 }
 
 /// Number of live graph rows whose contents changed during publication.
@@ -268,67 +266,23 @@ pub(crate) fn publish(tx: &Transaction<'_>, rows: Option<CandidateRows>) -> Resu
     Ok(delta)
 }
 
+type RoleKey = (i64, String);
+type EdgeValue = (f64, Option<i64>);
 type EdgeKey = (i64, String, i64, String);
 type UnresolvedKey = (i64, String, String, String);
 
 /// The in-memory reconciliation of the role, edge and unresolved tables: what to write and
 /// what to remove so the live tables equal the candidate.
 struct Merged {
-    roles: Changes<(i64, String)>,
-    edges: Changes<(EdgeKey, f64, Option<i64>), EdgeKey>,
+    roles: Changes<(RoleKey, ()), RoleKey>,
+    edges: Changes<(EdgeKey, EdgeValue), EdgeKey>,
     unresolved: Changes<(UnresolvedKey, String), UnresolvedKey>,
 }
 
 /// Rows to write and keys to remove for one table.
 type Changes<Row, Key = Row> = (Vec<Row>, Vec<Key>);
 
-/// The live role, edge and unresolved rows a candidate is reconciled against, each in
-/// primary-key order.
-pub(crate) struct LiveRows {
-    roles: Vec<((i64, String), ())>,
-    edges: Vec<(EdgeKey, (f64, Option<i64>))>,
-    unresolved: Vec<(UnresolvedKey, String)>,
-}
-
-impl LiveRows {
-    /// Read the published rows. A separate reader sees the same rows as the refresh writer,
-    /// which stages its graph and leaves these tables untouched until publication.
-    pub(crate) fn load(conn: &rusqlite::Connection) -> Result<Self> {
-        Ok(Self {
-            roles: sorted_rows(
-                conn,
-                "SELECT node_id,role FROM main.node_roles ORDER BY node_id,role",
-                |row| Ok(((row.get(0)?, row.get(1)?), ())),
-            )?,
-            edges: sorted_rows(
-                conn,
-                "SELECT src,type,dst,evidence,confidence,evidence_span FROM main.edges
-                 ORDER BY src,type,dst,evidence",
-                edge_row,
-            )?,
-            unresolved: sorted_rows(
-                conn,
-                "SELECT owner,type,target,evidence,reason FROM main.unresolved_links
-                 ORDER BY owner,type,target,evidence",
-                unresolved_row,
-            )?,
-        })
-    }
-}
-
-/// Read rows in the key order the query names. Text keys use SQLite's binary collation,
-/// which orders like Rust strings.
-fn sorted_rows<K, V>(
-    conn: &rusqlite::Connection,
-    sql: &str,
-    row: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<(K, V)>,
-) -> Result<Vec<(K, V)>> {
-    let mut query = conn.prepare(sql)?;
-    let rows = query.query_map([], row)?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-fn edge_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(EdgeKey, (f64, Option<i64>))> {
+fn edge_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(EdgeKey, EdgeValue)> {
     Ok((
         (row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?),
         (row.get(4)?, row.get(5)?),
@@ -342,115 +296,120 @@ fn unresolved_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(UnresolvedKey, S
     ))
 }
 
-/// Merge two key-ordered row lists; on an equal key the `first` row wins, as an
-/// `INSERT OR IGNORE` after it would be ignored.
-fn merge_sorted<K: Ord, V>(first: Vec<(K, V)>, second: Vec<(K, V)>) -> Vec<(K, V)> {
-    let mut merged = Vec::with_capacity(first.len() + second.len());
-    let mut second = second.into_iter().peekable();
-    for row in first {
-        while let Some(next) = second.next_if(|next| next.0 < row.0) {
-            merged.push(next);
-        }
-        let _ = second.next_if(|next| next.0 == row.0);
-        merged.push(row);
-    }
-    merged.extend(second);
-    merged
-}
-
-/// Compare a key-ordered candidate with the key-ordered live rows: the candidate rows that
-/// are new or changed, and the live keys the candidate lacks.
+/// Compare ordered indexed and staged rows with the live table, retaining only changes.
+/// On a shared candidate key the indexed row wins, as with `INSERT OR IGNORE`.
 fn diff_sorted<K: Ord, V: PartialEq>(
-    candidate: Vec<(K, V)>,
-    live: Vec<(K, V)>,
-) -> (Vec<(K, V)>, Vec<K>) {
+    indexed: impl IntoIterator<Item = (K, V)>,
+    mut staged: impl Iterator<Item = rusqlite::Result<(K, V)>>,
+    mut live: impl Iterator<Item = rusqlite::Result<(K, V)>>,
+) -> rusqlite::Result<Changes<(K, V), K>> {
     let mut writes = Vec::new();
     let mut removals = Vec::new();
-    let mut live = live.into_iter().peekable();
-    for row in candidate {
-        while let Some((key, _)) = live.next_if(|next| next.0 < row.0) {
-            removals.push(key);
+    let mut current_live = live.next().transpose()?;
+    let mut compare = |row: (K, V)| -> rusqlite::Result<()> {
+        while let Some(old) = current_live.take() {
+            match old.0.cmp(&row.0) {
+                std::cmp::Ordering::Less => {
+                    removals.push(old.0);
+                    current_live = live.next().transpose()?;
+                }
+                std::cmp::Ordering::Equal => {
+                    current_live = live.next().transpose()?;
+                    if old.1 == row.1 {
+                        return Ok(());
+                    }
+                    break;
+                }
+                std::cmp::Ordering::Greater => {
+                    current_live = Some(old);
+                    break;
+                }
+            }
         }
-        match live.next_if(|next| next.0 == row.0) {
-            Some((_, values)) if values == row.1 => {}
-            _ => writes.push(row),
+        writes.push(row);
+        Ok(())
+    };
+
+    let mut current_staged = staged.next().transpose()?;
+    for row in indexed {
+        while let Some(extra) = current_staged.take() {
+            match extra.0.cmp(&row.0) {
+                std::cmp::Ordering::Less => compare(extra)?,
+                std::cmp::Ordering::Equal => {
+                    current_staged = staged.next().transpose()?;
+                    break;
+                }
+                std::cmp::Ordering::Greater => {
+                    current_staged = Some(extra);
+                    break;
+                }
+            }
+            current_staged = staged.next().transpose()?;
         }
+        compare(row)?;
     }
-    removals.extend(live.map(|(key, _)| key));
-    (writes, removals)
+    for row in current_staged.into_iter().map(Ok).chain(staged) {
+        compare(row?)?;
+    }
+    if let Some((key, _)) = current_live {
+        removals.push(key);
+    }
+    for row in live {
+        removals.push(row?.0);
+    }
+    Ok((writes, removals))
+}
+
+/// Stream both SQL tables in primary-key order using the publication transaction's snapshot.
+/// Text keys use SQLite's binary collation, which orders like Rust strings.
+fn compare_table<K: Ord, V: PartialEq>(
+    tx: &Transaction<'_>,
+    select: &str,
+    table_and_order: &str,
+    indexed: impl IntoIterator<Item = (K, V)>,
+    decode: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<(K, V)>,
+) -> Result<Changes<(K, V), K>> {
+    let mut staged = tx.prepare(&format!("SELECT {select} FROM temp.{table_and_order}"))?;
+    let mut live = tx.prepare(&format!("SELECT {select} FROM main.{table_and_order}"))?;
+    Ok(diff_sorted(
+        indexed,
+        staged.query_map([], &decode)?,
+        live.query_map([], &decode)?,
+    )?)
 }
 
 impl Merged {
-    /// Combine the indexer's rows with the rows staged after indexing, then compare the
-    /// result with the live rows.
+    /// Compare each table in turn without materializing live or merged candidate lists.
     fn prepare(tx: &Transaction<'_>, rows: CandidateRows) -> Result<Self> {
-        let CandidateRows {
-            roles,
-            edges,
-            unresolved,
-            live,
-        } = rows;
-        let live = match live.map(std::thread::JoinHandle::join) {
-            Some(Ok(Ok(live))) => live,
-            // The background read is an optimization; read on the writer instead.
-            _ => LiveRows::load(tx)?,
-        };
-        // Indexed rows come first; a staged row with the same key is ignored, as
-        // `INSERT OR IGNORE` ignored it behind the indexed row.
-        let roles = merge_sorted(
-            roles.into_iter().map(|role| (role, ())).collect(),
-            sorted_rows(
+        Ok(Self {
+            roles: compare_table(
                 tx,
-                "SELECT node_id,role FROM temp.node_roles ORDER BY node_id,role",
+                "node_id,role",
+                "node_roles ORDER BY node_id,role",
+                rows.roles.into_iter().map(|role| (role, ())),
                 |row| Ok(((row.get(0)?, row.get(1)?), ())),
             )?,
-        );
-        let edges = merge_sorted(
-            edges
-                .into_iter()
-                .map(|edge| {
+            edges: compare_table(
+                tx,
+                "src,type,dst,evidence,confidence,evidence_span",
+                "edges ORDER BY src,type,dst,evidence",
+                rows.edges.into_iter().map(|edge| {
                     (
                         (edge.src, edge.kind, edge.dst, edge.evidence),
                         (edge.confidence, None),
                     )
-                })
-                .collect(),
-            sorted_rows(
-                tx,
-                "SELECT src,type,dst,evidence,confidence,evidence_span FROM temp.edges
-                 ORDER BY src,type,dst,evidence",
+                }),
                 edge_row,
             )?,
-        );
-        let unresolved = merge_sorted(
-            unresolved
-                .into_iter()
-                .map(|row| ((row.owner, row.kind, row.target, row.evidence), row.reason))
-                .collect(),
-            sorted_rows(
+            unresolved: compare_table(
                 tx,
-                "SELECT owner,type,target,evidence,reason FROM temp.unresolved_links
-                 ORDER BY owner,type,target,evidence",
+                "owner,type,target,evidence,reason",
+                "unresolved_links ORDER BY owner,type,target,evidence",
+                rows.unresolved
+                    .into_iter()
+                    .map(|row| ((row.owner, row.kind, row.target, row.evidence), row.reason)),
                 unresolved_row,
             )?,
-        );
-        let (role_writes, role_removals) = diff_sorted(roles, live.roles);
-        Ok(Self {
-            roles: (
-                role_writes.into_iter().map(|(role, ())| role).collect(),
-                role_removals,
-            ),
-            edges: {
-                let (writes, removals) = diff_sorted(edges, live.edges);
-                (
-                    writes
-                        .into_iter()
-                        .map(|(key, (confidence, span))| (key, confidence, span))
-                        .collect(),
-                    removals,
-                )
-            },
-            unresolved: diff_sorted(unresolved, live.unresolved),
         })
     }
 
@@ -463,7 +422,7 @@ impl Merged {
                 2,
                 " ON CONFLICT DO NOTHING",
                 &std::mem::take(&mut self.roles.0),
-                |(node, role)| [node as &dyn ToSql, role].into_iter(),
+                |((node, role), ())| [node as &dyn ToSql, role].into_iter(),
             )?,
             "edges" => insert_rows(
                 tx,
@@ -472,7 +431,7 @@ impl Merged {
                 " ON CONFLICT(src,type,dst,evidence) DO UPDATE SET
                    confidence=excluded.confidence,evidence_span=excluded.evidence_span",
                 &std::mem::take(&mut self.edges.0),
-                |((src, kind, dst, evidence), confidence, span)| {
+                |((src, kind, dst, evidence), (confidence, span))| {
                     [src as &dyn ToSql, kind, dst, evidence, confidence, span].into_iter()
                 },
             )?,
@@ -650,7 +609,6 @@ mod tests {
                 unresolved(10, "x", "kept", "no indexed target"),
                 unresolved(11, "y", "changed", "ambiguous target"),
             ],
-            live: None,
         };
         for i in 0..65 {
             rows.edges
@@ -669,8 +627,8 @@ mod tests {
             Ok(())
         };
         let candidate = if memory {
-            // Only the `changes` edges are staged for work links to read back.
-            staged(&tx, &rows.edges[..1])?;
+            // The staged duplicate has a different confidence. The indexed edge wins.
+            staged(&tx, &[edge(12, "changes", 10, "commit", 0.5)])?;
             Some(rows)
         } else {
             staged(&tx, &rows.edges)?;
@@ -726,17 +684,18 @@ mod tests {
     /// Key-ordered merging keeps the first list's row on a shared key, and the diff reports
     /// new and changed rows and the live keys the candidate lacks.
     #[test]
-    fn sorted_merge_and_diff() {
-        let merged = merge_sorted(
-            vec![(1, "first"), (3, "first")],
-            vec![(2, "second"), (3, "second"), (4, "second")],
-        );
-        assert_eq!(
-            merged,
-            vec![(1, "first"), (2, "second"), (3, "first"), (4, "second")]
-        );
-        let (writes, removals) = diff_sorted(merged, vec![(0, "x"), (2, "second"), (3, "old")]);
+    fn sorted_merge_and_diff() -> Result<()> {
+        let (writes, removals) = diff_sorted(
+            [(1, "first"), (3, "first")],
+            [(2, "second"), (3, "second"), (4, "second")]
+                .into_iter()
+                .map(Ok),
+            [(0, "x"), (2, "second"), (3, "old"), (5, "tail")]
+                .into_iter()
+                .map(Ok),
+        )?;
         assert_eq!(writes, vec![(1, "first"), (3, "first"), (4, "second")]);
-        assert_eq!(removals, vec![0]);
+        assert_eq!(removals, vec![0, 5]);
+        Ok(())
     }
 }
