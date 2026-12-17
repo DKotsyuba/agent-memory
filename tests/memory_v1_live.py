@@ -2,7 +2,7 @@
 """Qualify candidate Memory binaries against disposable synthetic MCP residents."""
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -48,13 +48,13 @@ def tool(wire, name, arguments):
 class Fixture:
     """Own a synthetic Git project, resident configuration, and socket."""
 
-    def __init__(self, base):
-        """Create private fixture paths and a lexical-only registration policy."""
+    def __init__(self, base, *, endpoint=None):
+        """Create independent fixture state, optionally reusing a sibling's socket path."""
         self.base = base
         base.mkdir(mode=0o700)
         self.project = base / "projects" / WORKSPACE
         self.project.mkdir(parents=True)
-        self.socket = base / "m"
+        self.socket = endpoint if endpoint is not None else base / "m"
         require(len(os.fsencode(self.socket)) < 108,
                 "Unix socket path is too long. Use a shorter private TMPDIR.")
         self.config = base / "memory.toml"
@@ -189,21 +189,36 @@ def check_candidate(fixture, candidate):
         require(current["revision"] == update["items"][0]["expect_revision"] + 1,
                 "Replay advanced the note revision")
 
+    require(fixture.legacy_total(candidate) == before + 1, "Rejected or replayed request wrote a note")
+    check_legacy_selection(fixture, candidate, wrong_space)
+
+
+def check_legacy_selection(fixture, candidate, wrong_space):
+    """Prove the legacy batch rejects a v1 selection and accepts the same unscoped batch."""
+    before = fixture.legacy_total(candidate)
+    name = "memory_note_add_batch"
+    payload = {
+        "idempotency_key": str(uuid.uuid4()),
+        "items": [{"key": "legacy", "note": {
+            "category": "fact", "title": "Legacy selection control", "body": "Synthetic.",
+        }}],
+    }
     with fixture.mcp(candidate, v1=False) as wire:
-        initialize_legacy(wire)
+        require(name in initialize_legacy(wire), "Legacy batch tool is missing")
         try:
-            reply = tool(wire, "memory_note_add_batch", {
-                "space_id": wrong_space,
-                "items": [{"key": "legacy", "note": {
-                    "category": "fact", "title": "Rejected legacy write", "body": "Synthetic.",
-                }}],
-            })
+            reply = tool(wire, name, dict(payload, space_id=wrong_space))
         except ProtocolError as error:
+            # Stdio reports JSON-RPC argument errors as an unexpected envelope.
             require(str(error) == "MCP reply has an unexpected envelope or request ID",
                     "Legacy selection check failed at transport level")
         else:
             require(reply.get("isError") is True, "Legacy mutation accepted a v1 selection")
-    require(fixture.legacy_total(candidate) == before + 1, "Rejected or replayed request wrote a note")
+        require(fixture.legacy_total(candidate) == before, "Illegal legacy selection wrote a note")
+        reply = tool(wire, name, payload)
+        receipt = reply.get("structuredContent")
+        require(not reply.get("isError") and isinstance(receipt, dict)
+                and receipt.get("replayed") is False, "Unscoped legacy batch did not commit")
+    require(fixture.legacy_total(candidate) == before + 1, "Legacy control did not add one note")
 
 
 def check_old_bridge(fixture, old):
@@ -219,21 +234,33 @@ def check_old_bridge(fixture, old):
     require(fixture.legacy_total(old) == before + 1, "Old bridge write was not visible")
 
 
-def check_old_resident(fixture, candidate, old):
-    """Require v1 discovery to fail against the old generation without a note delta."""
+def check_old_resident(fixture, candidate, old, session):
+    """Require stale discovery and fresh discovery to fail without writing legacy notes."""
+    stale_add = {
+        "workspace": WORKSPACE, "store_id": session.store, "space_id": session.space,
+        "idempotency_key": str(uuid.uuid4()),
+        "items": [{"key": "swap", "on_duplicate": "create", "note": {
+            "category": "fact", "title": "Resident replacement probe", "body": "Synthetic.",
+        }}],
+    }
     before = fixture.legacy_total(old)
+    require(before == 0, "Replacement must have a fresh note store")
+    refused(session, "note_add_batch", stale_add, "unsupported_feature")
+    require(fixture.legacy_total(old) == before, "Scoped write fell back after resident replacement")
     with fixture.mcp(old) as wire:
         try:
             Session(wire, WORKSPACE)
-        except ProtocolError:
-            pass
+        except ProtocolError as error:
+            require(str(error) in {"MCP child closed stdout", "MCP pipe or JSON decoding failed"},
+                    "Old bridge failed unexpectedly during v1 startup")
         else:
             raise ProtocolError("Old bridge exposed the v1 contract")
     with fixture.mcp(candidate) as wire:
         try:
             Session(wire, WORKSPACE)
-        except ApplicationError:
-            pass
+        except ApplicationError as error:
+            require(error.error["code"] == "unsupported_feature",
+                    f"Unexpected old resident capabilities refusal: {error.error['code']}")
         else:
             raise ProtocolError("Candidate bridge discovered v1 on the old resident")
     require(fixture.legacy_total(old) == before, "Mixed-version discovery changed legacy notes")
@@ -265,16 +292,17 @@ def main():
                 "AGENT_MEMORY_HERMETIC": "1", "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0",
             }
-            with patch.dict(os.environ, env, clear=True):
+            with patch.dict(os.environ, env, clear=True), ExitStack() as bridge:
                 fixture = Fixture(root / "c")
                 with fixture.resident(candidate):
                     check_candidate(fixture, candidate)
                     if old:
                         check_old_bridge(fixture, old)
+                        session = Session(bridge.enter_context(fixture.mcp(candidate)), WORKSPACE)
                 if old:
-                    fixture = Fixture(root / "o")
-                    with fixture.resident(old):
-                        check_old_resident(fixture, candidate, old)
+                    replacement = Fixture(root / "o", endpoint=fixture.socket)
+                    with replacement.resident(old):
+                        check_old_resident(replacement, candidate, old, session)
     except (ApplicationError, KeyError, OSError, ProtocolError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Memory v1 live fixture failed: {error}\n")
     print("Memory v1 candidate checks passed"
