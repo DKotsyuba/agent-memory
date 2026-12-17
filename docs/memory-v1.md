@@ -1,19 +1,71 @@
 # Memory v1 for local applications
 
-Launch `agent-memory mcp --structured --api-v1` over MCP stdio. Negotiate the
-MCP protocol with `initialize`, send `notifications/initialized`, call
-`tools/list`, then call `memory_v1_capabilities` for the workspace. The MCP
-protocol version, Memory application contract version, binary version, and
-internal socket envelope version are independent. Confirm the methods you need
-in both discovery results before writing.
+This guide describes the local Memory v1 integration over MCP stdio.
+The protocol is language-neutral. Use the [method reference](memory-v1-reference.md)
+for individual schemas and the [TypeScript integration guide](memory-v1-typescript.md)
+for a TypeScript walkthrough.
 
-Every call requires an explicit `workspace`. Except for capabilities, each
-call also requires that workspace's `store_id`. Capabilities returns
-`api_version: 1`, opaque `store_id` and `general_space_id` values, the full names
-of the enabled `methods`, and a Boolean `can_manage_spaces`. Require the
-methods your workflow uses and allow additional v1 methods. The catalog
-currently has 12 methods covering discovery, point reads, note batches,
-space management, scoped retrieval, publication, and withdrawal.
+## Connect from a local application
+
+Use a local `agent-memory` binary with v1 support, a configured resident
+reachable through its Unix socket, and a registered workspace. The account
+that starts the bridge needs permission to use the socket and the workspace.
+For setup, see [workspace registration](workspaces.md) and [resident setup](resident.md).
+
+Spawn the executable directly with an argument array and pipe stdin and stdout.
+Use the intended service configuration and socket when more than one resident
+is available.
+
+```sh
+agent-memory --service-config "$MEMORY_CONFIG" mcp --structured --api-v1 \
+  --socket "$MEMORY_SOCKET"
+```
+
+Send one compact UTF-8 JSON-RPC message per line, terminated by LF. Read
+protocol responses from stdout and drain diagnostic stderr separately. Keep
+one request in flight for a simple implementation. If using concurrent
+requests, correlate each response with its JSON-RPC ID. Use finite deadlines
+and close and reap the bridge when it fails or the application exits.
+
+Start with these messages, waiting for the response to each request before
+continuing. `notifications/initialized` is a notification and has no response.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"local-app","version":"1"}}}
+```
+
+Verify that the `initialize` response selects an MCP protocol the client
+supports before sending the notification and discovery request.
+
+```json
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+```
+
+```json
+{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+```
+
+Read each tool's `inputSchema` and `outputSchema`. The catalog describes
+the bridge, while capabilities describe the connected workspace and scope.
+Require the methods your workflow uses in both. The MCP protocol version,
+Memory application API version, binary version, and resident socket envelope
+version are independent.
+
+```json
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_v1_capabilities","arguments":{"workspace":"demo"}}}
+```
+
+Every call requires an explicit canonical `workspace`. Default capabilities
+and `scope: "notes"` require only the workspace and discover the notes
+scope. Read `api_version: 1`, the opaque notes `store_id`, the opaque
+`general_space_id`, the enabled full method names in `methods`, and
+`can_manage_spaces`. Subsequent notes calls supply the returned `store_id`.
+Checkpoint scope discovery also needs the notes `store_id`. It returns
+a separate checkpoint generation and its own method subset. The bridge
+catalog currently has 14 tools. Notes capabilities advertise 12 methods,
+and checkpoint capabilities advertise the two checkpoint tools.
+
+### Limits and response handling
 
 Note batches accept up to 20 items and 196,608 bytes in the compact UTF-8
 `items` array. Read `title_max_chars`, `body_max_bytes`,
@@ -29,12 +81,37 @@ all direct provenance, the longest lifecycle state, and room for a
 `note_too_large` with `retryable: false` and no note content. Withdrawal
 remains available for an oversized legacy note.
 
-Read `structuredContent` as a union discriminated by `ok`. Success contains
-`data` and write success also contains boolean `replayed`. Application refusals
-carry `error` with `code`, `retryable`, and `details`, and set the MCP result's
-`isError` to true. A lost or malformed reply after sending a mutation leaves its
-outcome uncertain. Ignore new optional response fields. Requests are strict at
-every level, including unknown fields and duplicate JSON keys. JSON integer
+A correlated JSON-RPC tool response puts the application envelope in
+`result.structuredContent`. Use the Boolean `ok` to select the response
+shape. A success contains `data`, and a mutation success also contains
+Boolean `replayed`.
+This example is the full response envelope for adding a task. The MCP
+`content` array is for display, while `structuredContent` drives the client.
+
+```json
+{"jsonrpc":"2.0","id":4,"result":{"content":[],"structuredContent":{"ok":true,"data":{"items":[{"key":"t1","space_id":"sp_00000000000000000000000000000003","note_id":"note-42","revision":1,"deduplicated":false}]},"replayed":false}}}
+```
+
+An application refusal sets `result.isError: true` and returns
+`error.code`, `error.retryable`, and `error.details` inside the structured
+envelope. Handle the code fields directly.
+
+```json
+{"jsonrpc":"2.0","id":5,"result":{"content":[],"isError":true,"structuredContent":{"ok":false,"error":{"code":"revision_conflict","retryable":false,"details":{"item_key":"t1","current_revision":2}}}}}
+```
+
+A JSON-RPC error instead has a top-level `error` and no `result`. For
+example, after a failed resident exchange the bridge can return:
+
+```json
+{"jsonrpc":"2.0","id":6,"error":{"code":-32603,"message":"The resident did not return a v1 result. The operation outcome is unknown."}}
+```
+
+Treat a missing, malformed, or uncorrelated mutation response as unknown.
+A top-level internal error can also leave the commit outcome unknown. A
+typed refusal from the service conveys the specific application failure.
+Ignore new optional response fields. Requests are strict, including
+unknown fields, duplicate JSON keys and positional arguments. JSON integer
 tokens must fit the signed or unsigned 64-bit range. Experiment parameters
 preserve these integers exactly. Decimal and exponent literals must be finite
 binary64 values with magnitude below 2^53. Experiment patches store every
@@ -45,12 +122,9 @@ key. That integer remains exact in a parameter.
 
 ## Point reads and batches
 
-Send the capabilities call through JSON-RPC as follows. The remaining examples
-show the tool's `arguments` and `structuredContent`.
-
-```json
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_v1_capabilities","arguments":{"workspace":"demo"}}}
-```
+The following examples show the tool's `arguments` and
+`structuredContent`. Wrap the arguments in a `tools/call` request, as in
+the discovery example above.
 
 Add one task with `memory_v1_note_add_batch`. Each batch targets one space and
 has a nonempty array of items with unique client item keys. Item keys are 1–64
@@ -102,6 +176,16 @@ displaying historical data so a withdrawn note never appears active.
 {"ok":true,"data":{"space_id":"sp_00000000000000000000000000000003","note_id":"note-42","revision":2,"current_state":"active","category":"task","title":"Recheck the source","body":"Compare the inputs with the journal.","fields":{"status":"in_progress","priority":"p1"},"published_from":[]}}
 ```
 
+### IDs, retries and recovery
+
+Treat workspace names, store generations, space and note IDs, revisions,
+checkpoint task keys and cursors as separate values. Resolve names to IDs
+through discovery or space listing. Carry the IDs in your own application
+state and do not infer them from display labels or paths. On reconnect,
+renegotiate MCP and rediscover the relevant scope before changing data.
+Compare the original store generation, and for checkpoints compare both
+store generations. A generation mismatch requires explicit reconciliation.
+
 Use a UUIDv4 `idempotency_key` for each new write intent. Save the method,
 arguments, and key before sending. A batch commits atomically with its receipt.
 When mutation quota is metered, an entirely unchanged batch with a fresh key
@@ -111,8 +195,12 @@ local account. Replay the same method and arguments, including the original key
 and store generation. A matching receipt can be returned with `replayed: true`
 even after the note advances. Treat the receipt as evidence of the original
 write and use a point read for current state. Stop recovery if the store changes
-or the result cannot be recovered. A confirmed conflict calls for a fresh read
-and an explicit new intent before any further edit.
+or the result cannot be recovered. On a confirmed revision conflict, read the
+current revision before choosing what to do. Follow `retryable` for transient
+refusals such as `busy`, with bounded backoff and the same intent. Never replace
+an unresolved intent with a fresh key. Keep the saved request and any local
+journal private and avoid putting credentials, raw drafts, command history,
+or incidental source data in diagnostic logs.
 
 **Retries across a decoder upgrade.** Older versions could round a decimal or
 exponent literal differently before computing the receipt fingerprint. A retry
@@ -187,11 +275,33 @@ operation, and request. Expiration or stale ranked data returns
 `stale_cursor`. A malformed cursor or changed binding returns
 `invalid_arguments`.
 
-For a handoff, the application records the workspace, store generation,
-explicit selection, and intended task ID. A successor rediscovers the store
-and reads the selected task from its named space. The example prints this
-skeleton as JSON when run with `--spaces-smoke`. It creates two synthetic
-work spaces and leaves their test tasks open.
+## Resume a task or hand it off without Run
+
+Save a resume pin containing the canonical workspace, notes generation,
+space ID, note ID, and revision. Rediscover the notes store, then call
+`memory_v1_note_get` using that exact revision. Check the returned IDs,
+revision, category, and `current_state`. Handle a missing revision or a
+withdrawn task explicitly. Read scoped context through list, search or brief
+using only the areas intended for that run of the application. Repeating the
+resume is read-only and does not execute any work.
+
+For a handoff, select the destination work space explicitly. An application
+or operator supplies the approved goal and next step. Put only that text
+into a new B task. Omit source notes, transcripts, author hints, links and
+other source metadata unless a separate workflow explicitly calls for them.
+A single note-add batch with one item creates B atomically and leaves A
+untouched. This request is for the destination space:
+
+```json
+{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"memory_v1_note_add_batch","arguments":{"workspace":"demo","store_id":"db_00000000000000000000000000000007","space_id":"sp_00000000000000000000000000000004","idempotency_key":"79f1b062-da80-41b5-ade8-4dec3d04fddf","items":[{"key":"handoff","note":{"category":"task","title":"Confirm the approved outcome","body":"Review the approved checklist."}}]}}}
+```
+
+Save the B request before sending. If the reply is lost, rediscover the notes
+scope and retry the exact same request with the original operation key.
+The receipt identifies B. Use it to address B's task later without repeating
+the handoff. This flow needs no checkpoint store, Run identity, or assignment
+service. Space management permission is only needed if the application
+creates or closes spaces.
 
 ## Publication and withdrawal
 
@@ -269,6 +379,86 @@ truncated edge, unavailable revision, or edge marked `needs_recheck` leaves
 that branch incomplete until resolved. Never count incomplete roots as
 corroboration.
 
+## Optional checkpoints
+
+Checkpoints carry a bounded task draft and reconciled evidence observations for
+authorized checkpoint owners and Run workers. They are separate from notes
+and optional for a notes-only integration. Choose an opaque checkpoint task
+key explicitly. A note ID or selected space does not grant checkpoint access.
+
+To opt in, call capabilities with `scope: "checkpoints"` and the current
+notes generation. An authorized checkpoint owner can provision a missing
+checkpoint generation. A non-owner can discover an existing generation
+only when permitted. Ordinary notes capabilities never provision the
+checkpoint store. Reserve `scope: "archive"` for a later API.
+
+```json
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"memory_v1_capabilities","arguments":{"workspace":"demo","scope":"checkpoints","store_id":"db_00000000000000000000000000000007"}}}
+```
+
+Checkpoint capabilities return the following structured data:
+
+```json
+{"ok":true,"data":{"api_version":1,"scope":"checkpoints","store_id":"db_00000000000000000000000000000007","checkpoint_store_id":"cp_00000000000000000000000000000009","methods":["memory_v1_checkpoint_get","memory_v1_checkpoint_save"],"can_manage_checkpoints":true}}
+```
+
+Both checkpoint tools require `workspace`, `store_id`,
+`checkpoint_store_id`, and `task`. Omit `execution` for the currently
+authorized checkpoint owner path. A worker supplies `"self"` or its exact
+`ag-*` execution ID, and the resident checks its live ancestry and existing
+assignment. The selector identifies the request; it does not prove identity.
+The checkpoint owner is determined by the resident's socket policy, separately
+from ordinary notes permissions. A shared socket requires configured owner
+authority. Do not send `null` for an omitted selector.
+
+`memory_v1_checkpoint_get` reads an existing store without provisioning it,
+migrating it, or recording a lifecycle capture. It returns the task key and
+revision, the authorized stored draft in `saved`, and freshly reconciled
+permitted observations in `current`. An authorized owner can read permitted
+saved content with Run unavailable; unavailable observations are reported as
+unknown rather than widened or reused as evidence.
+
+```json
+{"ok":true,"data":{"task":"review-demo","revision":1,"saved":{"goal":"Confirm the approved outcome","stage":"Verify","assignee":"ag-synthetic","runs":[],"experiments":[],"links":[],"remaining_checks":["Review the approved checklist."],"review_required":false},"current":{"checked_at_ms":1797552000000,"runs":[],"experiments":[],"links":[]}}}
+```
+
+`memory_v1_checkpoint_save` adds `expect_revision`, a UUIDv4
+`idempotency_key`, and the full `draft`. Put `task` only at the top level.
+The draft carries `goal`, `stage`, `assignee`, optional lists `runs`,
+`experiments`, `links`, and `remaining_checks`, and optional
+`review_required`. Omitted lists default to empty and `review_required`
+defaults to false. Only the owner can create at revision 0, with a visible
+assigned execution. That assignment is immutable in v1. Updates use the
+expected revision and preserve the assignment. Owner save and replay require
+assignee visibility, and workers must reprove their live assignment.
+
+```json
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"memory_v1_checkpoint_save","arguments":{"workspace":"demo","store_id":"db_00000000000000000000000000000007","checkpoint_store_id":"cp_00000000000000000000000000000009","task":"review-demo","expect_revision":0,"idempotency_key":"79f1b062-da80-41b5-ade8-4dec3d04fddf","draft":{"goal":"Confirm the approved outcome","stage":"Verify","assignee":"ag-synthetic","remaining_checks":["Review the approved checklist."]}}}}
+```
+
+```json
+{"ok":true,"data":{"task":"review-demo","revision":1},"replayed":false}
+```
+
+An owner GET without an initialized checkpoint generation returns
+`result_unavailable`. An unauthorized caller receives `forbidden`.
+An authorized generation mismatch returns `store_mismatch`. Reconnect
+and compare both generations before retrying an interrupted save. Use the
+original request and operation key only. A matching receipt returns the
+original task and revision, while `checkpoint_get` reports current data.
+The checkpoint generation binds the canonical workspace and root, and each
+head retains its notes generation. Rediscovery does not grant access to
+retained tasks from an older notes generation.
+
+A B checkpoint is a separate optional operation after the B note commits.
+If interrupted between the two writes, recover the B note receipt and
+address its existing task before deciding whether to save a checkpoint.
+Each store commits its operation and receipt independently. For operator
+backup or restoration, keep both private stores and their receipts with the
+required SQLite sidecars. Restore procedures must rotate any generation
+whose recorded history was lost before retries can resume. Use the
+[migration and recovery guide](migration.md).
+
 ## Review decisions
 
 | ID | Contract |
@@ -301,9 +491,10 @@ workspace mismatch returns `store_mismatch`. The client does not automatically
 rename the workspace or rewrite a saved intent.
 Existing clients retain their legacy general-space operations.
 
-## Run the client
+## Synthetic examples and tests
 
-The example uses Python 3.9+ on Linux and the standard library. Run the offline
+The optional smoke example uses Python 3.9+ on Linux and the standard library.
+Applications use the MCP protocol above independently. Run the offline
 fake-subprocess checks from the repository root with your assigned writable
 `TMPDIR`.
 

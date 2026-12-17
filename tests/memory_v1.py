@@ -11,15 +11,18 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 from memory_v1 import (
-    MAX_FRAME, METHODS, PROTOCOL, JsonRpcError, ProtocolError, Stdio,
+    MAX_FRAME, METHODS, PROTOCOL, JsonRpcError, ProtocolError, Session, Stdio,
     check_publication_point, publication_receipt, receipt, smoke, withdrawal_receipt,
 )
-from memory_v1_live import withdraw_publication
+from memory_v1_live import (
+    CHECKPOINT_METHODS, checkpoint_refused, resume_task, tool, withdraw_publication,
+)
 
 
 WORKSPACE = "memory-v1-synthetic"
 STORE = "db_" + "1" * 32
 SPACE = "sp_" + "2" * 32
+CHECKPOINT_STORE = "cp_" + "3" * 32
 
 
 def fake(state_file, mode):
@@ -62,6 +65,8 @@ def fake(state_file, mode):
             result = {"protocolVersion": "1900-01-01" if mode == "version" else PROTOCOL}
         elif method == "tools/list":
             names = ["note_add_batch"] if mode == "legacy" else sorted(methods)
+            if mode == "checkpoint":
+                names.extend(sorted(CHECKPOINT_METHODS))
             if mode == "future-catalog":
                 names.append("memory_v1_future_operation")
             result = {"tools": [{"name": name} for name in names]}
@@ -69,10 +74,34 @@ def fake(state_file, mode):
             assert method == "tools/call"
             name = request["params"]["name"]
             args = request["params"]["arguments"]
-            assert name in methods and args["workspace"] == WORKSPACE
+            assert (name in methods or mode == "checkpoint" and name in CHECKPOINT_METHODS)
+            assert args["workspace"] == WORKSPACE
             state["calls"].append([name, args])
             error = False
-            if name == "memory_v1_capabilities":
+            if name == "memory_v1_capabilities" and args.get("scope") == "checkpoints":
+                assert mode == "checkpoint" and args["store_id"] == STORE
+                state["checkpoint_store_id"] = CHECKPOINT_STORE
+                reply = {"ok": True, "data": {
+                    "api_version": 1, "scope": "checkpoints", "store_id": STORE,
+                    "checkpoint_store_id": CHECKPOINT_STORE,
+                    "methods": sorted(CHECKPOINT_METHODS), "can_manage_checkpoints": True,
+                }}
+            elif name == "memory_v1_checkpoint_get":
+                assert args["store_id"] == STORE and args["checkpoint_store_id"] == CHECKPOINT_STORE
+                if "checkpoint_store_id" not in state:
+                    error = True
+                    reply = {"ok": False, "error": {
+                        "code": "result_unavailable", "retryable": False, "details": {},
+                    }}
+                else:
+                    reply = {"ok": True, "data": {
+                        "task": args["task"], "revision": 1,
+                        "saved": {"goal": "Review approved text", "stage": "Verify",
+                                  "assignee": "ag-synthetic", "runs": [], "experiments": [],
+                                  "links": [], "remaining_checks": [], "review_required": False},
+                        "current": {"checked_at_ms": 1, "runs": [], "experiments": [], "links": []},
+                    }}
+            elif name == "memory_v1_capabilities":
                 data = {"api_version": 1, "store_id": state["store"], "general_space_id": SPACE,
                         "methods": sorted(methods), "can_manage_spaces": mode == "future-catalog"}
                 if mode == "future-catalog":
@@ -170,6 +199,41 @@ class SmokeTests(unittest.TestCase):
         command = [sys.executable, __file__, "--fake", str(self.state), mode]
         with (self.root / "intents.jsonl").open("x", encoding="utf-8") as journal:
             return smoke(lambda: Stdio(command, timeout), workspace, journal)
+
+    def test_resume_twice_is_read_only(self):
+        """Resume a fixed revision twice over fresh MCP processes without sending writes."""
+        self.run_smoke("normal")
+        before = json.loads(self.state.read_text())
+        cmd = [sys.executable, __file__, "--fake", str(self.state), "normal"]
+        pin = {"workspace": WORKSPACE, "store_id": STORE, "space_id": SPACE,
+               "note_id": "note-1", "revision": 2}
+        first = resume_task(lambda: Stdio(cmd, 3), pin)
+        second = resume_task(lambda: Stdio(cmd, 3), pin)
+        after = json.loads(self.state.read_text())
+        self.assertEqual(first, second)
+        self.assertEqual(before["notes"], after["notes"])
+        self.assertEqual(before["receipts"], after["receipts"])
+        self.assertEqual([name for name, _ in after["calls"][len(before["calls"]):]],
+                         ["memory_v1_capabilities", "memory_v1_note_get"] * 2)
+
+    def test_checkpoint_scope_is_explicit(self):
+        """Exercise fake read-only refusal, opt-in discovery and split checkpoint data."""
+        cmd = [sys.executable, __file__, "--fake", str(self.state), "checkpoint"]
+        args = {"workspace": WORKSPACE, "store_id": STORE,
+                "checkpoint_store_id": CHECKPOINT_STORE, "task": "synthetic-handoff"}
+        with Stdio(cmd, 3) as wire:
+            session = Session(wire, WORKSPACE)
+            self.assertTrue(session.methods.isdisjoint(CHECKPOINT_METHODS))
+            checkpoint_refused(wire, "checkpoint_get", args, "result_unavailable")
+            self.assertNotIn("checkpoint_store_id", json.loads(self.state.read_text()))
+            caps = session.call("capabilities", {
+                "workspace": WORKSPACE, "store_id": STORE, "scope": "checkpoints",
+            })["data"]
+            self.assertEqual(set(caps["methods"]), CHECKPOINT_METHODS)
+            data = tool(wire, "memory_v1_checkpoint_get", args)["structuredContent"]["data"]
+            self.assertEqual(data["task"], args["task"])
+            self.assertEqual(data["saved"]["goal"], "Review approved text")
+            self.assertEqual(data["current"]["runs"], [])
 
     def test_success_and_stale_conflict(self):
         """One add and one update persist despite a fresh stale-revision request."""

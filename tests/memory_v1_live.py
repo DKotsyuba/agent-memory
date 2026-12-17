@@ -18,12 +18,14 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 from memory_v1 import (
     ApplicationError, JsonRpcError, LIMIT_KEYS, PROTOCOL, ProtocolError, Session, Stdio,
-    PUBLICATION_METHODS, SPACE_METHODS, mutate, publication_receipt, publication_smoke,
+    PREFIX, PUBLICATION_METHODS, SPACE_METHODS, mutate,
+    publication_receipt, publication_smoke,
     receipt, require, smoke, space_receipt, spaces_smoke, withdrawal_receipt, write_intent,
 )
 
 
 WORKSPACE = "memory-v1-synthetic"
+CHECKPOINT_METHODS = {"memory_v1_checkpoint_get", "memory_v1_checkpoint_save"}
 
 
 def run(command, cwd):
@@ -152,15 +154,19 @@ def refused(session, operation, args, *expected):
 def check_catalog(wire):
     """Check declared input closure and the key success and refusal shapes used by the fixture."""
     catalog = wire.rpc("tools/list", {})
-    require(len(catalog["tools"]) == len(PUBLICATION_METHODS) and not catalog.get("nextCursor")
-            and {spec["name"] for spec in catalog["tools"]} == PUBLICATION_METHODS,
-            "Unexpected publication tool catalog")
+    expected_catalog = PUBLICATION_METHODS | CHECKPOINT_METHODS
+    require(len(catalog["tools"]) == len(expected_catalog) and not catalog.get("nextCursor")
+            and {spec["name"] for spec in catalog["tools"]} == expected_catalog,
+            "Unexpected v1 tool catalog")
     for tool_spec in catalog["tools"]:
         name = tool_spec["name"]
         input_schema = tool_spec["inputSchema"]
         require(input_schema["type"] == "object" and input_schema["additionalProperties"] is False
                 and "workspace" in input_schema["required"], f"Open input schema for {name}")
-        success, failure = tool_spec["outputSchema"]["oneOf"]
+        outcomes = tool_spec["outputSchema"]["oneOf"]
+        successes = [entry for entry in outcomes if entry["properties"]["ok"]["const"] is True]
+        failure, = [entry for entry in outcomes if entry["properties"]["ok"]["const"] is False]
+        success = successes[0]
         success_props, failure_props = success["properties"], failure["properties"]
         require(success_props["ok"]["const"] is True and failure_props["ok"]["const"] is False
                 and {"ok", "data"} <= set(success["required"])
@@ -170,8 +176,18 @@ def check_catalog(wire):
                 and [error["properties"][key]["type"] for key in ("code", "retryable", "details")]
                 == ["string", "boolean", "object"], f"Invalid error schema for {name}")
         data = success_props["data"]
-        fields = data["properties"]
+        fields = data.get("properties", {})
         if name == "memory_v1_capabilities":
+            data_shapes = [shape for outcome in successes
+                           for shape in capability_shapes(outcome["properties"]["data"])]
+            notes, = [shape["properties"] for shape in data_shapes
+                      if "limits" in shape.get("properties", {})]
+            checkpoints, = [shape["properties"] for shape in data_shapes
+                            if "checkpoint_store_id" in shape.get("properties", {})]
+            require("scope" in input_schema["properties"] and
+                    {"scope", "can_manage_checkpoints", "methods"} <= checkpoints.keys(),
+                    "Checkpoint capability schema is missing scoped discovery")
+            fields = notes
             limits = fields["limits"]
             keys = (*LIMIT_KEYS, "max_open_spaces")
             require(set(keys) <= set(limits["required"])
@@ -205,6 +221,25 @@ def check_catalog(wire):
                     and receipt_item["properties"]["revision"]["type"] == "integer"
                     and receipt_item["properties"]["deduplicated"]["type"] == "boolean",
                     f"Invalid receipt schema for {name}")
+        elif name in CHECKPOINT_METHODS:
+            required = {"workspace", "store_id", "checkpoint_store_id", "task"}
+            data_required = {"task", "revision"}
+            if name == "memory_v1_checkpoint_save":
+                required.update({"idempotency_key", "expect_revision", "draft"})
+                require(success_props["replayed"]["type"] == "boolean",
+                        "Checkpoint save receipt has no replay flag")
+            else:
+                data_required.update({"saved", "current"})
+            require(required <= set(input_schema["required"])
+                    and data_required <= set(data["required"])
+                    and "execution" in input_schema["properties"]
+                    and "execution" not in input_schema["required"],
+                    f"Unexpected checkpoint selector or result schema for {name}")
+
+
+def capability_shapes(schema):
+    """Read the scoped capability variants from the advertised schema."""
+    return schema.get("oneOf", schema.get("anyOf", [schema]))
 
 
 def check_candidate(fixture, candidate):
@@ -678,6 +713,154 @@ def check_publication_lifecycle(fixture, candidate, read, discarded, journal):
         require(not section["items"], "Withdrawal or replay left a live conclusion")
 
 
+def create_work_space(connect, workspace, store, label, journal):
+    """Provision one synthetic work space with a fresh client key."""
+    specification = {"client_key": f"{label}-{uuid.uuid4().hex}", "name": f"Synthetic {label}",
+                     "kind": "work"}
+    expected = dict(specification, state="open")
+    created = write_intent(connect, workspace, store, "space_create", specification,
+                           journal, validate=lambda value: space_receipt(value, expected=expected))
+    return space_receipt(created, expected=expected)
+
+
+def resume_task(connect, pin):
+    """Read an exact task revision in a new session without provisioning or writing."""
+    with connect() as wire:
+        session = Session(wire, pin["workspace"], needed={PREFIX + "note_get"})
+        require(session.store == pin["store_id"], "Store changed since the task was pinned")
+        point = session.call("note_get", pin)["data"]
+    require(all(point.get(key) == pin[key] for key in ("space_id", "note_id", "revision"))
+            and point.get("category") == "task" and point["current_state"] in {"active", "unverified"},
+            "Pinned task is unavailable for resume")
+    return point
+
+
+def handoff_smoke(connect, workspace, journal):
+    """Resume A twice and create one B task from separately approved text without Run."""
+    require(is_synthetic(workspace), "An explicit memory-v1-synthetic workspace is required")
+    with connect() as wire:
+        initial = Session(wire, workspace, needed={PREFIX + method for method in (
+            "space_create", "note_add_batch", "note_get", "note_list",
+        )})
+    first, second = [create_work_space(connect, workspace, initial.store, label, journal)["space_id"]
+                     for label in ("handoff-source", "handoff-destination")]
+    marker = "A-only synthetic context"
+    source, _ = mutate(connect, workspace, initial.store, first, "note_add_batch", {
+        "key": "source", "note": {"category": "task", "title": marker, "body": marker,
+                                  "fields": {"priority": "p1"}},
+    }, journal)
+    selection = {"workspace": workspace, "store_id": initial.store}
+    source_pin = dict(selection, **{key: source[key] for key in ("space_id", "note_id", "revision")})
+    first_read = resume_task(connect, source_pin)
+    require(resume_task(connect, source_pin) == first_read, "Repeated resume changed the source view")
+
+    # The caller supplies approved text explicitly. Nothing from first_read is
+    # used to construct B's note, including links, assignees and metadata.
+    goal = "Confirm the synthetic outcome"
+    next_step = "Review the approved checklist."
+    target, replayed = mutate(connect, workspace, initial.store, second, "note_add_batch", {
+        "key": "handoff", "note": {"category": "task", "title": goal, "body": next_step},
+    }, journal)
+    target_pin = dict(selection, **{key: target[key] for key in ("space_id", "note_id", "revision")})
+    point = resume_task(connect, target_pin)
+    require(first != second and source["note_id"] != target["note_id"]
+            and point["title"] == goal and point["body"] == next_step
+            and point["fields"] == {"status": "open"} and point["published_from"] == [],
+            "Handoff copied source content or metadata")
+    with connect() as wire:
+        session = Session(wire, workspace, needed={PREFIX + "note_list"})
+        section, = session.call("note_list", dict(selection, spaces=[second]))["data"]["sections"]
+        require(section["space_id"] == second and not section["truncated"]
+                and [item["note_id"] for item in section["items"]] == [target["note_id"]]
+                and marker not in json.dumps(section), "Handoff did not leave exactly one clean B task")
+    require(resume_task(connect, source_pin) == first_read, "Handoff changed the source view")
+    return source_pin, target_pin, replayed
+
+
+def check_handoff(fixture, candidate):
+    """Exercise exact read-only resume and a single B task despite a dropped B reply."""
+    dropped = {}
+    recovered = []
+    writes = []
+
+    @contextmanager
+    def connect():
+        """Use a fresh MCP child and record only the fixture's note adds."""
+        with fixture.mcp(candidate) as wire:
+            rpc = wire.rpc
+
+            def intercept(method, params, *, notify=False):
+                """Drop the first successful B add reply and check its exact replay."""
+                result = rpc(method, params, notify=notify)
+                if method != "tools/call" or params.get("name") != "memory_v1_note_add_batch":
+                    return result
+                args = params["arguments"]
+                writes.append(args)
+                if args["items"][0]["key"] != "handoff":
+                    return result
+                reply = result["structuredContent"]
+                if not dropped and reply.get("ok") is True:
+                    dropped.update(args=args, data=reply["data"], child=wire.process)
+                    raise ProtocolError("Simulated loss of the committed handoff reply")
+                require(dropped["args"] == args and dropped["child"] is not wire.process
+                        and dropped["child"].poll() is not None and reply.get("replayed") is True
+                        and reply["data"] == dropped["data"], "Handoff retry changed intent or receipt")
+                recovered.append(args)
+                return result
+
+            wire.rpc = intercept
+            yield wire
+
+    with (fixture.base / "handoff-intents.jsonl").open("x", encoding="utf-8") as journal:
+        source, target, replayed = handoff_smoke(connect, WORKSPACE, journal)
+    require(replayed and len(recovered) == 1 and len(writes) == 3,
+            "Handoff did not execute one source add and one receipt-backed destination add")
+    with fixture.mcp(candidate) as wire:
+        session = Session(wire, WORKSPACE)
+        latest = {key: value for key, value in source.items() if key != "revision"}
+        point = session.call("note_get", latest)["data"]
+        require(point["revision"] == source["revision"] and point["fields"]["status"] == "open"
+                and target["revision"] == 1, "Resume or handoff edited a task unexpectedly")
+
+
+def checkpoint_refused(wire, operation, args, expected):
+    """Check a typed refusal directly on the checkpoint tool without legacy fallback."""
+    reply = tool(wire, f"memory_v1_{operation}", args)
+    structured = reply.get("structuredContent", {})
+    error = structured.get("error", {})
+    require(reply.get("isError") is True and structured.get("ok") is False
+            and error.get("code") == expected and type(error.get("retryable")) is bool
+            and isinstance(error.get("details"), dict),
+            f"Expected checkpoint {expected}, received {error.get('code')}")
+
+
+def check_checkpoints_without_run(fixture, candidate):
+    """Exercise owner provisioning and reject a process with no live Run identity."""
+    checkpoint_path = fixture.project / ".agent-memory" / "checkpoints.sqlite"
+    with fixture.mcp(candidate) as wire:
+        session = Session(wire, WORKSPACE)
+        require(not (session.methods & CHECKPOINT_METHODS), "Notes discovery advertised checkpoints")
+        stale = {"workspace": WORKSPACE, "store_id": session.store,
+                 "checkpoint_store_id": "cp_" + "0" * 32, "task": "synthetic-handoff"}
+        require(not checkpoint_path.exists(), "Fresh fixture already has checkpoints")
+        checkpoint_refused(wire, "checkpoint_get", stale, "result_unavailable")
+        require(not checkpoint_path.exists(), "Checkpoint GET provisioned a store")
+        caps = session.call("capabilities", {
+            "workspace": WORKSPACE, "scope": "checkpoints", "store_id": session.store,
+        })["data"]
+        require(caps["api_version"] == 1 and caps["scope"] == "checkpoints"
+                and set(caps["methods"]) == CHECKPOINT_METHODS
+                and caps["store_id"] == session.store and caps["can_manage_checkpoints"] is True,
+                "Invalid checkpoint capabilities for the fixture owner")
+        checkpoint_refused(wire, "checkpoint_get", stale, "store_mismatch")
+        worker = dict(stale, checkpoint_store_id=caps["checkpoint_store_id"], execution="self")
+        checkpoint_refused(wire, "checkpoint_get", worker, "forbidden")
+        checkpoint_refused(wire, "checkpoint_save", dict(
+            worker, expect_revision=0, idempotency_key=str(uuid.uuid4()),
+            draft={"goal": "Check synthetic handoff", "stage": "Verify", "assignee": "ag-synthetic"},
+        ), "forbidden")
+
+
 def check_old_bridge(fixture, old):
     """Show that an old bridge retains the legacy general-space path on the candidate."""
     before = fixture.legacy_total(old)
@@ -848,6 +1031,10 @@ def main():
                 publication = Fixture(root / "p")
                 with publication.resident(candidate):
                     check_publication(publication, candidate)
+                handoff = Fixture(root / "h")
+                with handoff.resident(candidate):
+                    check_handoff(handoff, candidate)
+                    check_checkpoints_without_run(handoff, candidate)
                 if old:
                     replacement = Fixture(root / "o", endpoint=fixture.socket)
                     with replacement.resident(old):
