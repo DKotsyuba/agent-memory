@@ -378,7 +378,7 @@ def spaces_smoke(connect, workspace, journal):
 
 
 def publication_receipt(reply, payload):
-    """Check that the receipt names the requested target and only the immediate source."""
+    """Check target identity, a nondecreasing revision, and the sole immediate source."""
     data = reply["data"]
     source = payload["source"]
     immediate = {key: source[key] for key in ("space_id", "note_id")}
@@ -393,7 +393,7 @@ def publication_receipt(reply, payload):
     if existing:
         expected = payload["expect_target_revision"]
         require(data["note_id"] == payload["target_note_id"]
-                and data["revision"] in (expected, expected + 1), "Unexpected publication target")
+                and data["revision"] >= expected, "Unexpected publication target")
     else:
         require(data["note_id"] != source["note_id"] and data["revision"] == 1,
                 "Unexpected new publication target")

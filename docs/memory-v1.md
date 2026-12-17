@@ -69,7 +69,9 @@ With `memory_v1_note_update_batch`, every item supplies its note ID, positive
 `fields` object patches individual fields. Omission preserves a value and
 explicit null removes an optional field. Updates return the same receipt item
 shape as adds, with `deduplicated: false`. A no-op update can return the
-expected revision unchanged. This example uses a stale revision.
+expected revision unchanged. A change can skip revision numbers if undo
+restored an earlier head and newer revisions remain in history. This example
+uses a stale revision.
 
 ```json
 {"workspace":"demo","store_id":"db_07","space_id":"sp_03","idempotency_key":"932cda75-4767-4895-8ac4-f069ce98da1f","items":[{"key":"t1","note_id":"note-42","expect_revision":1,"fields":{"status":"in_progress"}}]}
@@ -205,7 +207,8 @@ The default `on_duplicate: "reject"` refuses equivalent duplicates. Use
 content and state, use `return_existing` with `target_note_id` and
 `expect_target_revision`. The latter two arguments are required only for
 `return_existing` and forbidden otherwise. A new source attachment advances
-the target revision. Attaching the same pinned source again is a no-op.
+the target revision, which can skip numbers after undo. Attaching the same
+pinned source again leaves the revision unchanged.
 The receipt returns `space_id`, `note_id`, `revision`, `deduplicated`,
 and `published_from` containing only the supplied immediate source and its
 revision. A replay returns that same receipt even if the source is later

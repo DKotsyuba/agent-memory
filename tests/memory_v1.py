@@ -279,12 +279,14 @@ class SmokeTests(unittest.TestCase):
                 wire.rpc("probe", {"text": text + "x"})
 
     def test_no_op_update_receipt(self):
-        """Accept equal revision for a no-op, and reject a lower revision."""
+        """Accept unchanged or higher revisions, and reject an older revision."""
         item = {"key": "task", "note_id": "note-1", "expect_revision": 2}
         entry = {"key": "task", "note_id": "note-1", "space_id": SPACE,
                  "revision": 2, "deduplicated": False}
         reply = {"data": {"items": [entry]}, "replayed": False}
         self.assertEqual(receipt(reply, item, SPACE)["revision"], 2)
+        entry["revision"] = 4
+        self.assertEqual(receipt(reply, item, SPACE)["revision"], 4)
         entry["revision"] = 1
         with self.assertRaisesRegex(ProtocolError, "Unexpected update acknowledgement"):
             receipt(reply, item, SPACE)
@@ -322,11 +324,17 @@ class SmokeTests(unittest.TestCase):
             with self.subTest(override=override), self.assertRaises(ProtocolError):
                 publication_receipt({"data": dict(data, **override), "replayed": False}, payload)
         existing = dict(payload, on_duplicate="return_existing", target_note_id="note-2",
-                        expect_target_revision=3)
-        for revision in (3, 4):
+                        expect_target_revision=1)
+        # Undo restored revision 1 while revision 2 is still reserved in history.
+        for revision in (1, 2, 3):
             publication_receipt(
                 {"data": dict(data, revision=revision, deduplicated=True), "replayed": False},
                 existing,
+            )
+        with self.assertRaisesRegex(ProtocolError, "Unexpected publication target"):
+            publication_receipt(
+                {"data": dict(data, revision=1, deduplicated=True), "replayed": False},
+                dict(existing, expect_target_revision=2),
             )
         with self.assertRaisesRegex(ProtocolError, "Unexpected publication receipt"):
             publication_receipt({"data": dict(data, revision=3), "replayed": False}, existing)
