@@ -17,8 +17,8 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 from memory_v1 import (
-    ApplicationError, JsonRpcError, METHODS, PROTOCOL, ProtocolError, Session, Stdio,
-    require, smoke,
+    ApplicationError, JsonRpcError, LIMIT_KEYS, METHODS, PROTOCOL, ProtocolError, Session, Stdio,
+    receipt, require, smoke,
 )
 
 
@@ -146,6 +146,56 @@ def refused(session, operation, args, *expected):
         raise ProtocolError(f"{operation} unexpectedly succeeded, expected {expected}")
 
 
+def check_catalog(wire):
+    """Check declared input closure and the key success and refusal shapes used by the fixture."""
+    catalog = wire.rpc("tools/list", {})
+    for tool_spec in catalog["tools"]:
+        name = tool_spec["name"]
+        input_schema = tool_spec["inputSchema"]
+        require(input_schema["type"] == "object" and input_schema["additionalProperties"] is False
+                and "workspace" in input_schema["required"], f"Open input schema for {name}")
+        success, failure = tool_spec["outputSchema"]["oneOf"]
+        success_props, failure_props = success["properties"], failure["properties"]
+        require(success_props["ok"]["const"] is True and failure_props["ok"]["const"] is False
+                and {"ok", "data"} <= set(success["required"])
+                and {"ok", "error"} <= set(failure["required"]), f"Invalid result union for {name}")
+        error = failure_props["error"]
+        require({"code", "retryable", "details"} <= set(error["required"])
+                and [error["properties"][key]["type"] for key in ("code", "retryable", "details")]
+                == ["string", "boolean", "object"], f"Invalid error schema for {name}")
+        data = success_props["data"]
+        fields = data["properties"]
+        if name == "memory_v1_capabilities":
+            limits = fields["limits"]
+            require(set(LIMIT_KEYS) <= set(limits["required"])
+                    and all(limits["properties"][key]["type"] == "integer" for key in LIMIT_KEYS),
+                    "Capabilities limits schema differs from the client contract")
+        elif name == "memory_v1_note_get":
+            require("store_id" in input_schema["required"]
+                    and {"note_id", "revision", "current_state", "fields"} <= set(data["required"])
+                    and fields["current_state"]["type"] == "string"
+                    and fields["revision"]["type"] == "integer"
+                    and fields["fields"]["type"] == "object", "Invalid point-read schema")
+        else:
+            item = input_schema["properties"]["items"]["items"]
+            nested_key = "note" if name == "memory_v1_note_add_batch" else "fields"
+            require(item["additionalProperties"] is False
+                    and item["properties"][nested_key]["additionalProperties"] is False,
+                    f"Open batch item schema for {name}")
+            if nested_key == "note":
+                variants = item["properties"]["note"]["oneOf"]
+                require(all(variant["properties"]["category"]["const"] != "experiment"
+                            for variant in variants), "Add schema advertises unsupported experiments")
+            receipt_item = fields["items"]["items"]
+            require("replayed" in success["required"] and success_props["replayed"]["type"] == "boolean"
+                    and fields["items"]["type"] == "array"
+                    and {"key", "space_id", "note_id", "revision", "deduplicated"}
+                    <= set(receipt_item["required"])
+                    and receipt_item["properties"]["revision"]["type"] == "integer"
+                    and receipt_item["properties"]["deduplicated"]["type"] == "boolean",
+                    f"Invalid receipt schema for {name}")
+
+
 def check_candidate(fixture, candidate):
     """Run the example, replay its receipts, and exercise Step 1 scope validation."""
     journal_path = fixture.base / "intents.jsonl"
@@ -159,9 +209,10 @@ def check_candidate(fixture, candidate):
                       for line in journal_path.read_text(encoding="utf-8").splitlines()]
     with fixture.mcp(candidate) as wire:
         session = Session(wire, WORKSPACE)
+        check_catalog(wire)
         for operation, args in (("note_add_batch", add), ("note_update_batch", update)):
             replay = session.call(operation, args)
-            item, = replay["data"]["items"]
+            item = receipt(replay, args["items"][0], session.space)
             require(replay.get("replayed") is True and item["note_id"] == note_id,
                     f"{operation} did not return its original receipt")
             if operation == "note_add_batch":
@@ -181,14 +232,31 @@ def check_candidate(fixture, candidate):
                 "invalid_arguments")
         refused(session, "note_add_batch", dict(fresh, store_id="db_" + "0" * 32),
                 "store_mismatch")
-        refused(session, "note_get", {
-            "workspace": WORKSPACE, "space_id": wrong_space, "note_id": note_id,
-        }, "not_found")
-        current = session.call("note_get", {
-            "workspace": WORKSPACE, "space_id": session.space, "note_id": note_id,
-        })["data"]
-        require(current["revision"] == update["items"][0]["expect_revision"] + 1,
-                "Replay advanced the note revision")
+        point_read = {"workspace": WORKSPACE, "space_id": session.space, "note_id": note_id}
+        refused(session, "note_get", point_read, "invalid_arguments")
+        refused(session, "note_get", dict(point_read, store_id="db_" + "0" * 32),
+                "store_mismatch")
+        refused(session, "note_get", dict(
+            point_read, store_id="db_" + "0" * 32, revision=update["items"][0]["expect_revision"],
+        ), "store_mismatch")
+        refused(session, "note_get", dict(point_read, store_id=session.store, space_id=wrong_space),
+                "not_found")
+        revision = update["items"][0]["expect_revision"] + 1
+        no_op = dict(update["items"][0], expect_revision=revision)
+        result = session.call("note_update_batch", dict(
+            update, idempotency_key=str(uuid.uuid4()), items=[no_op],
+        ))
+        require(receipt(result, no_op, session.space)["revision"] == revision
+                and result["replayed"] is False, "No-op update changed the revision")
+        current = session.call("note_get", dict(point_read, store_id=session.store))["data"]
+        require(current["revision"] == revision and current["current_state"] == "active",
+                "Synthetic task did not remain active at the updated revision")
+        historical = session.call("note_get", dict(
+            point_read, store_id=session.store, revision=revision - 1,
+        ))["data"]
+        require(historical["revision"] == revision - 1 and historical["current_state"] == "active"
+                and historical["fields"]["status"] == "open",
+                "Historical read did not return original fields and current lifecycle state")
 
     require(fixture.legacy_total(candidate) == before + 1, "Rejected or replayed request wrote a note")
     check_legacy_selection(fixture, candidate, wrong_space)

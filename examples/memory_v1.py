@@ -19,6 +19,10 @@ METHODS = {PREFIX + name for name in (
 )}
 PROTOCOL = "2025-11-25"
 MAX_FRAME = 1 << 20
+LIMIT_KEYS = (
+    "max_items", "max_bytes", "title_max_chars", "body_max_bytes",
+    "document_body_max_bytes", "field_max_bytes", "max_note_bytes",
+)
 
 
 class ProtocolError(RuntimeError):
@@ -97,7 +101,9 @@ class Stdio:
         if not notify:
             self.request_id += 1
             request["id"] = self.request_id
-        frame = memoryview((json.dumps(request) + "\n").encode())
+        frame = memoryview(
+            (json.dumps(request, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        )
         require(len(frame) <= MAX_FRAME, "MCP request exceeds frame limit")
         deadline = time.monotonic() + self.timeout
         writer = self.process.stdin.fileno()
@@ -172,6 +178,10 @@ class Session:
                 and set(data["methods"]) == METHODS, "Unsupported Memory capabilities")
         for field in ("store_id", "general_space_id"):
             require(isinstance(data.get(field), str) and data[field], f"Missing {field}")
+        limits = data.get("limits")
+        require(isinstance(limits, dict) and all(
+            type(limits.get(key)) is int and limits[key] >= 0 for key in LIMIT_KEYS
+        ), "Malformed Memory capabilities limits")
         self.store = data["store_id"]
         self.space = data["general_space_id"]
 
@@ -191,6 +201,9 @@ class Session:
             raise ApplicationError(error)
         require(reply.get("ok") is True and result.get("isError", False) is False
                 and isinstance(reply.get("data"), dict), "Malformed Memory success")
+        if operation == "note_get":
+            require(isinstance(reply["data"].get("current_state"), str),
+                    "Point read has no current lifecycle state")
         if validate is not None:
             validate(reply)
         return reply
@@ -208,7 +221,7 @@ def receipt(reply, item, space):
             and type(value.get("revision")) is int and value["revision"] > 0
             and value.get("deduplicated") is False, "Unexpected write receipt item")
     if "note_id" in item:
-        require(note_id == item["note_id"] and value["revision"] > item["expect_revision"],
+        require(note_id == item["note_id"] and value["revision"] >= item["expect_revision"],
                 "Unexpected update acknowledgement")
     return value
 
@@ -277,10 +290,10 @@ def smoke(connect, workspace, journal):
         session = Session(wire, workspace)
         require((session.store, session.space) == (store, space), "Store changed before readback")
         data = session.call("note_get", {
-            "workspace": workspace, "space_id": space, "note_id": note_id,
+            "workspace": workspace, "store_id": store, "space_id": space, "note_id": note_id,
         })["data"]
     expected = {"space_id": space, "note_id": note_id, "revision": updated["revision"],
-                "category": "task", "title": title, "body": body}
+                "category": "task", "title": title, "body": body, "current_state": "active"}
     require(all(data.get(key) == value for key, value in expected.items())
             and isinstance(data.get("fields"), dict)
             and data["fields"].get("status") == "in_progress"

@@ -10,7 +10,9 @@ import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
-from memory_v1 import MAX_FRAME, METHODS, PROTOCOL, JsonRpcError, ProtocolError, Stdio, smoke
+from memory_v1 import (
+    MAX_FRAME, METHODS, PROTOCOL, JsonRpcError, ProtocolError, Stdio, receipt, smoke,
+)
 
 
 WORKSPACE = "memory-v1-synthetic"
@@ -23,8 +25,15 @@ def fake(state_file, mode):
     state = json.loads(state_file.read_text()) if state_file.exists() else {
         "calls": [], "receipts": {}, "notes": {}, "writes": 0, "store": STORE,
     }
-    for line in sys.stdin:
+    for line in sys.stdin.buffer:
         request = json.loads(line)
+        if mode == "utf8-frame":
+            assert line == (json.dumps(
+                request, ensure_ascii=False, separators=(",", ":"),
+            ) + "\n").encode("utf-8")
+            print(json.dumps({"jsonrpc": "2.0", "id": request["id"],
+                              "result": {"bytes": len(line)}}), flush=True)
+            continue
         method = request["method"]
         if method == "notifications/initialized":
             continue
@@ -61,10 +70,20 @@ def fake(state_file, mode):
             if name == "memory_v1_capabilities":
                 data = {"api_version": 1, "store_id": state["store"], "general_space_id": SPACE,
                         "methods": sorted(METHODS), "can_manage_spaces": False}
+                limits = {"max_items": 20, "max_bytes": 196608, "title_max_chars": 256,
+                          "body_max_bytes": 4000, "document_body_max_bytes": 65536,
+                          "field_max_bytes": 1024, "max_note_bytes": 245760}
+                if mode != "missing-limits":
+                    data["limits"] = limits
+                if mode == "invalid-limits":
+                    limits["max_items"] = True
                 reply = {"ok": True, "data": data}
             elif name == "memory_v1_note_get":
-                assert args["space_id"] == SPACE
-                reply = {"ok": True, "data": state["notes"][args["note_id"]]}
+                assert args["store_id"] == state["store"] and args["space_id"] == SPACE
+                data = dict(state["notes"][args["note_id"]])
+                if mode != "missing-state":
+                    data["current_state"] = "forgotten" if mode == "withdrawn" else "active"
+                reply = {"ok": True, "data": data}
             else:
                 assert args["store_id"] == state["store"] and args["space_id"] == SPACE
                 key = args["idempotency_key"]
@@ -220,6 +239,50 @@ class SmokeTests(unittest.TestCase):
         """Reject an oversized line before buffering its complete contents."""
         with self.assertRaisesRegex(ProtocolError, "MCP reply exceeds frame limit"):
             self.run_smoke("oversize")
+
+    def test_utf8_request_limit(self):
+        """Use compact UTF-8 bytes and count the final LF in the raw limit."""
+        command = [sys.executable, __file__, "--fake", str(self.state), "utf8-frame"]
+        empty = b'{"jsonrpc":"2.0","method":"probe","params":{"text":""},"id":1}\n'
+        count, padding = divmod(MAX_FRAME - len(empty), 4)
+        text = "💡" * count + "x" * padding
+        with Stdio(command, 3) as wire:
+            self.assertEqual(wire.rpc("probe", {"text": text}), {"bytes": MAX_FRAME})
+            with self.assertRaisesRegex(ProtocolError, "MCP request exceeds frame limit"):
+                wire.rpc("probe", {"text": text + "x"})
+
+    def test_no_op_update_receipt(self):
+        """Accept equal revision for a no-op, and reject a lower revision."""
+        item = {"key": "task", "note_id": "note-1", "expect_revision": 2}
+        entry = {"key": "task", "note_id": "note-1", "space_id": SPACE,
+                 "revision": 2, "deduplicated": False}
+        reply = {"data": {"items": [entry]}, "replayed": False}
+        self.assertEqual(receipt(reply, item, SPACE)["revision"], 2)
+        entry["revision"] = 1
+        with self.assertRaisesRegex(ProtocolError, "Unexpected update acknowledgement"):
+            receipt(reply, item, SPACE)
+
+    def test_missing_current_state(self):
+        """Require current lifecycle state on the point read."""
+        with self.assertRaisesRegex(ProtocolError, "no current lifecycle state"):
+            self.run_smoke("missing-state")
+
+    def test_withdrawn_note_is_not_active(self):
+        """A withdrawn note fails the synthetic smoke even if its fields match."""
+        with self.assertRaisesRegex(ProtocolError, "Unexpected final note"):
+            self.run_smoke("withdrawn")
+
+    def test_missing_limits(self):
+        """Refuse discovery without limits before sending a write."""
+        with self.assertRaisesRegex(ProtocolError, "Malformed Memory capabilities limits"):
+            self.run_smoke("missing-limits")
+        self.assertEqual(json.loads(self.state.read_text())["writes"], 0)
+
+    def test_invalid_limits(self):
+        """Refuse a boolean limit even though bool is a subclass of int."""
+        with self.assertRaisesRegex(ProtocolError, "Malformed Memory capabilities limits"):
+            self.run_smoke("invalid-limits")
+        self.assertEqual(json.loads(self.state.read_text())["writes"], 0)
 
     def test_synthetic_workspace_required(self):
         """Reject a workspace outside the reserved synthetic namespace."""

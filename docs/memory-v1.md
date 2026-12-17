@@ -12,8 +12,15 @@ call requires an explicit `workspace`. Capabilities returns `api_version: 1`,
 an opaque `store_id`, an opaque `general_space_id`, the full names of the enabled
 `methods`, and `can_manage_spaces: false`. Read the advertised `limits` for
 `max_items`, `max_bytes`, `title_max_chars`, `body_max_bytes`,
-`document_body_max_bytes`, and `field_max_bytes`. Step 1 caps batches at 20
-items and 196,608 bytes of encoded items.
+`document_body_max_bytes`, `field_max_bytes`, and `max_note_bytes`. Step 1 caps batches at 20
+items and 196,608 bytes of compact UTF-8 encoded items. The independent raw
+stdio request limit is 1 MiB per JSON-RPC frame, including the terminating LF.
+An oversized raw frame closes the connection before dispatch. The Python
+client sends compact UTF-8 JSON. The full compact UTF-8 point-read `data`
+object is capped at 245,760 bytes (240 KiB). Writes that would exceed this cap
+account for the longest lifecycle state before committing. An oversized
+write or existing point read returns `note_too_large` with
+`retryable: false` and no note content.
 
 Read `structuredContent` as a union discriminated by `ok`. Success contains
 `data` and write success also contains boolean `replayed`. Application refusals
@@ -34,7 +41,9 @@ show the tool's `arguments` and `structuredContent`.
 Add one task with `memory_v1_note_add_batch`. Each batch targets one space and
 has a nonempty array of items with unique client item keys. Item keys are 1–64
 ASCII letters, digits, or characters from `._:-`. Each note requires
-`category`, `title`, and `body` and accepts optional `fields` and `external_id`.
+`category`, `title`, and `body` and accepts optional `fields` and `external_id`. New `experiment` notes are unavailable
+until the v1 add path supports their links. Authorized reads and patches of
+existing experiment notes remain available.
 
 ```json
 {"workspace":"demo","store_id":"db_07","space_id":"sp_03","idempotency_key":"6bc4ff11-f395-424e-ae33-0932499c20f9","items":[{"key":"t1","on_duplicate":"create","note":{"category":"task","title":"Recheck the source","body":"Compare the inputs with the journal.","fields":{"status":"open","priority":"p1"}}}]}
@@ -48,7 +57,8 @@ With `memory_v1_note_update_batch`, every item supplies its note ID, positive
 `expect_revision`, and at least one of `title`, `body`, or `fields`. The
 `fields` object patches individual fields. Omission preserves a value and
 explicit null removes an optional field. Updates return the same receipt item
-shape as adds, with `deduplicated: false`. This example uses a stale revision.
+shape as adds, with `deduplicated: false`. A no-op update can return the
+expected revision unchanged. This example uses a stale revision.
 
 ```json
 {"workspace":"demo","store_id":"db_07","space_id":"sp_03","idempotency_key":"932cda75-4767-4895-8ac4-f069ce98da1f","items":[{"key":"t1","note_id":"note-42","expect_revision":1,"fields":{"status":"in_progress"}}]}
@@ -58,17 +68,22 @@ shape as adds, with `deduplicated: false`. This example uses a stale revision.
 {"ok":false,"error":{"code":"revision_conflict","retryable":false,"details":{"item_key":"t1","current_revision":2}}}
 ```
 
-Read the current note with `memory_v1_note_get` after a conflict. An optional
-`revision` requests that exact version. An unavailable version returns
+Read the current note with `memory_v1_note_get` after a conflict. Both latest
+and exact reads require the `store_id` from capabilities. A missing ID returns
+`invalid_arguments`, and a stale generation returns `store_mismatch` before
+reading the note. An optional `revision` requests that exact version. An unavailable version returns
 `revision_unavailable`. A note outside the supplied space returns `not_found`.
 Mutations with an invalid space selection return `invalid_selection`.
+The required `current_state` string reports the note's current lifecycle state,
+even when the fields and content come from an older revision. Use it when
+displaying historical data so a withdrawn note never appears active.
 
 ```json
-{"workspace":"demo","space_id":"sp_03","note_id":"note-42"}
+{"workspace":"demo","store_id":"db_07","space_id":"sp_03","note_id":"note-42"}
 ```
 
 ```json
-{"ok":true,"data":{"space_id":"sp_03","note_id":"note-42","revision":2,"category":"task","title":"Recheck the source","body":"Compare the inputs with the journal.","fields":{"status":"in_progress","priority":"p1"}}}
+{"ok":true,"data":{"space_id":"sp_03","note_id":"note-42","revision":2,"current_state":"active","category":"task","title":"Recheck the source","body":"Compare the inputs with the journal.","fields":{"status":"in_progress","priority":"p1"}}}
 ```
 
 Use a UUIDv4 `idempotency_key` for each new write intent. Save the method,
@@ -88,7 +103,7 @@ and an explicit new intent before any further edit.
 | F1 | Independent records retain their `note-N` IDs, including through consolidation. A new add uses `reject` by default, `create` for a separate record, or `return_existing` for an unambiguous exact match of significant fields. |
 | F2 | Keys are unique per notes store across UIDs. An authorized replay by a different UID receives `result_unavailable` without executing the operation again or revealing the receipt. Changed intent under an existing key returns `idempotency_mismatch` to the original authorized caller. |
 | F3 | Fingerprint v1 freezes defaults, including `on_duplicate: "reject"`, omitted `fields` as an empty object, and default statuses of `open` for task and todo, `accepted` for decision, `should` for convention, and `draft` for document. Updates preserve omitted fields and permit explicit removal of optional fields. |
-| F4 | `store_id` identifies the mutable store generation. A stale write gets `store_mismatch`. Supported offline restore operations must rotate the generation before reopening writes. Raw database file replacement is unsupported. |
+| F4 | `store_id` identifies the mutable store generation. A stale read or write gets `store_mismatch`. Supported offline restore operations must rotate the generation before reopening writes. Raw database file replacement is unsupported. |
 | F5 | When scoped link output ships, plain links outside the selection expose only `outside_selection`. Parent and replacement links stay within one space. Publication provenance is separate. |
 | F6 | Future space quotas count open spaces only. The pilot uses preprovisioned spaces unless the application is authorized to manage them. |
 | F7 | The response union uses `ok`. Future sectioned search reports projection lag per section, continuation returns one section, and briefs share a total response budget. |
@@ -99,7 +114,10 @@ to a 0.8.57 resident receives no resident reply for v1 methods. The bridge
 returns a correlated JSON-RPC `-32603` error, including when the resident is
 replaced after discovery. A mutation that returns this protocol error has an
 unknown outcome. Resume only after rediscovery confirms the same store and
-reuse the original intent and key. Stop if that confirmation fails.
+reuse the original intent and key. Stop if that confirmation fails. Calls
+that supply a `store_id` must use its canonical workspace name. A canonical
+workspace mismatch returns `store_mismatch`. The client does not automatically
+rename the workspace or rewrite a saved intent.
 Existing clients retain their legacy general-space operations. Space
 management, scoped list/search/brief, withdrawal, publication, checkpoint and
 handoff flows, and archive history operations are future work. The release plan
