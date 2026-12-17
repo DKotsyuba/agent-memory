@@ -6,7 +6,10 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{ADD, CAPABILITIES, Failure, GET, UPDATE};
+use super::{
+    ADD, BRIEF, CAPABILITIES, CLOSE, CREATE, Failure, GET, LIST, NOTE_LIST, SEARCH, UPDATE,
+    catalog, sections,
+};
 use crate::{
     notes::{
         self, FieldKind, batch,
@@ -16,7 +19,9 @@ use crate::{
 };
 
 /// An explicit null is legal only inside a fields patch.
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<Option<T>, D::Error> {
+pub(super) fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
 }
 
@@ -37,6 +42,8 @@ pub(super) struct Get {
     pub note_id: String,
     #[serde(default, deserialize_with = "present")]
     pub revision: Option<i64>,
+    #[serde(default)]
+    pub include_closed: bool,
 }
 
 /// Items remain separate during decoding to attribute shape errors to a safe key.
@@ -126,6 +133,9 @@ pub(super) enum Request {
     Capabilities(String),
     Get(Get),
     Batch(Batch),
+    Control(catalog::Control),
+    List(catalog::List),
+    Sections(Value),
 }
 
 /// Require the canonical public form even though legacy tools also accept numbers.
@@ -136,7 +146,7 @@ pub(super) fn note_id(value: &str) -> Result<i64, Failure> {
 }
 
 /// Enforce the version and RFC variant as well as hyphen positions and hex digits.
-fn uuid_v4(value: &str) -> bool {
+pub(super) fn uuid_v4(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(at, byte)| match at {
             8 | 13 | 18 | 23 => byte == b'-',
@@ -271,6 +281,21 @@ pub(super) fn parse(method: &str, value: Value, redactor: &Redactor) -> Result<R
                 serde_json::from_value(value).map_err(|_| Failure::invalid())?;
             Ok(Request::Capabilities(args.workspace))
         }
+        CREATE | CLOSE => Ok(Request::Control(catalog::Control::parse(
+            method, value, redactor,
+        )?)),
+        LIST => Ok(Request::List(catalog::List::parse(value, redactor)?)),
+        NOTE_LIST | SEARCH | BRIEF => {
+            if value
+                .get("store_id")
+                .and_then(Value::as_str)
+                .is_none_or(str::is_empty)
+            {
+                return Err(Failure::invalid());
+            }
+            sections::validate(method, &value)?;
+            Ok(Request::Sections(value))
+        }
         GET => {
             let args: Get = serde_json::from_value(value).map_err(|_| Failure::invalid())?;
             note_id(&args.note_id)?;
@@ -324,6 +349,12 @@ pub(super) fn parse(method: &str, value: Value, redactor: &Redactor) -> Result<R
     }
 }
 
+/// Fingerprint a normalized request using the frozen v1 encoding.
+pub(super) fn digest(mut canonical: Value) -> [u8; 32] {
+    canonical.sort_all_objects();
+    Sha256::digest(canonical.to_string().as_bytes()).into()
+}
+
 impl Batch {
     /// Fingerprint v1 fixes defaults independently of future writer settings. Hash compact
     /// serde_json UTF-8 with recursively sorted keys, exact strings and ordered arrays.
@@ -346,12 +377,10 @@ impl Batch {
                     .or_insert_with(|| Value::from(value));
             }
         }
-        let mut canonical = json!({
+        Ok(digest(json!({
             "api_version": 1, "method": method, "workspace": self.workspace,
             "store_id": self.store_id, "space_id": self.space_id, "items": self.items,
-        });
-        canonical.sort_all_objects();
-        Ok(Sha256::digest(canonical.to_string().as_bytes()).into())
+        })))
     }
 }
 
@@ -370,6 +399,7 @@ impl Item {
         tx: &rusqlite::Transaction<'_>,
         ctx: &write::Context<'_>,
         author: &notes::Author,
+        slot: i64,
     ) -> Result<write::Outcome, Failure> {
         match self {
             Self::Add(item) => {
@@ -388,11 +418,12 @@ impl Item {
                     author,
                     &draft,
                     item.on_duplicate,
+                    slot,
                 )?)
             }
             Self::Update(item) => {
                 let id = note_id(&item.note_id)?;
-                let (category, revision, _) = super::current(tx, id)?;
+                let (category, revision, _) = super::current(tx, id, slot)?;
                 if revision != item.expect_revision {
                     let mut failure = Failure::new("revision_conflict");
                     failure.details.current_revision = Some(revision);
@@ -413,7 +444,9 @@ impl Item {
                     body: item.body,
                     ..Default::default()
                 };
-                Ok(write::update(tx, ctx, author, id, &change)?)
+                Ok(write::update_in(
+                    tx, ctx, author, id, &change, "update", slot,
+                )?)
             }
         }
     }

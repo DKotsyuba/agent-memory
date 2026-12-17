@@ -170,7 +170,7 @@ fn open_batch(conn: &Connection) -> Result<Option<(String, i64)>> {
         .optional()?)
 }
 
-/// Collect stale, similar, new and changed notes and eligible old records.
+/// Collect stale, similar, new and changed General notes and eligible old records.
 /// Never schedule age-based forgetting of an independent ID or its protected twin.
 pub fn work(conn: &Connection, settings: &VacuumSettings, now: i64) -> Result<Vec<WorkItem>> {
     let since = last_vacuum(conn)?;
@@ -184,7 +184,7 @@ pub fn work(conn: &Connection, settings: &VacuumSettings, now: i64) -> Result<Ve
                     n.confirmed_at IS NOT NULL,
                     (SELECT CASE WHEN s.a=n.id THEN s.b ELSE s.a END FROM note_similar s
                       JOIN notes o ON o.id=CASE WHEN s.a=n.id THEN s.b ELSE s.a END
-                      WHERE n.independent=0 AND o.independent=0 AND (s.a=n.id OR s.b=n.id)
+                      WHERE n.independent=0 AND o.independent=0 AND o.space_slot=1 AND (s.a=n.id OR s.b=n.id)
                         AND s.seen_at>?1 AND o.state IN ('active','unverified')
                       ORDER BY s.score DESC LIMIT 1),
                     CASE WHEN n.updated_at<?2 AND n.confirmed_at IS NULL
@@ -192,7 +192,7 @@ pub fn work(conn: &Connection, settings: &VacuumSettings, now: i64) -> Result<Ve
                               AND n.category='todo' AND EXISTS (
                                   SELECT 1 FROM note_todo WHERE note_id=n.id AND status='done')))
                          THEN NOT ({PROTECTED_IDENTITY}) ELSE 0 END
-             FROM notes n ORDER BY n.id",
+             FROM notes n WHERE n.space_slot=1 ORDER BY n.id",
         ))?
         .query_map([since, forget_before], |r| {
             Ok((
@@ -490,8 +490,8 @@ pub enum Action<'a> {
     },
 }
 
-/// Confirmed notes may only be re-anchored. Vacuum cannot replace independent IDs
-/// or their legacy twins. Recheck protection here even for a previously planned action.
+/// Vacuum is limited to General. Confirmed notes may only be re-anchored.
+/// Recheck independent IDs and their legacy twins even for previously planned actions.
 /// `forget` needs an exact duplicate, an old superseded note, an old done todo, or an
 /// unverified note rejected by an owner review.
 pub fn check(conn: &Connection, admitted: &Admitted, action: Action<'_>, now: i64) -> Result<()> {
@@ -500,13 +500,22 @@ pub fn check(conn: &Connection, admitted: &Admitted, action: Action<'_>, now: i6
             .query_row(
                 &format!(
                     "SELECT n.confirmed_at IS NOT NULL, ({PROTECTED_IDENTITY})
-                          FROM notes n WHERE n.id=?"
+                          FROM notes n WHERE n.id=? AND n.space_slot=1"
                 ),
                 [id],
                 |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
             )
             .optional()?
-            .unwrap_or_default();
+            .ok_or_else(|| NoteError::not_found(id))?;
+        if matches!(
+            action,
+            Action::Triage {
+                action: "reanchor",
+                ..
+            }
+        ) {
+            return Ok(());
+        }
         if protected_identity
             && matches!(
                 action,
@@ -538,7 +547,6 @@ pub fn check(conn: &Connection, admitted: &Admitted, action: Action<'_>, now: i6
             ids.iter().try_for_each(|id| protect(*id))
         }
         Action::Triage { id, action } => match action {
-            "reanchor" => Ok(()),
             "forget" => {
                 protect(id)?;
                 forgettable(conn, id, admitted.forget_after_days, now)
@@ -548,7 +556,7 @@ pub fn check(conn: &Connection, admitted: &Admitted, action: Action<'_>, now: i6
     }
 }
 
-/// Independent records cannot justify forgetting a legacy duplicate.
+/// Only an ordinary General note can justify forgetting a legacy duplicate.
 fn forgettable(conn: &Connection, id: i64, days: u32, now: i64) -> Result<()> {
     let Some(snap) = super::write::snapshot(conn, id)? else {
         return Err(NoteError::not_found(id).into());
@@ -562,7 +570,7 @@ fn forgettable(conn: &Connection, id: i64, days: u32, now: i64) -> Result<()> {
     let old = snap.updated_at < now - i64::from(days) * DAY;
     let normalized = |text: &str| super::normalized(text);
     let duplicate = conn
-        .prepare("SELECT title,body FROM notes WHERE id<>? AND independent=0 AND state IN ('active','unverified')")?
+        .prepare("SELECT title,body FROM notes WHERE id<>? AND space_slot=1 AND independent=0 AND state IN ('active','unverified')")?
         .query_map([id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
@@ -877,12 +885,12 @@ fn latest_closed_vacuum(conn: &Connection) -> Result<Option<(String, i64, i64)>>
 /// ID, category, title, reason and update time of one queued note.
 type QueuedNote = (i64, String, String, Option<String>, i64);
 
-/// Unverified entries of the workspace store, oldest first.
+/// Unverified General entries, oldest first.
 fn review_queue(conn: &Connection) -> Result<Vec<QueuedNote>> {
     Ok(conn
         .prepare(
             "SELECT id,category,title,unverified_reason,updated_at FROM notes
-             WHERE state='unverified' ORDER BY updated_at,id",
+             WHERE space_slot=1 AND state='unverified' ORDER BY updated_at,id",
         )?
         .query_map([], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))

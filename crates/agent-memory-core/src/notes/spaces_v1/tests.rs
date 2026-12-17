@@ -2,6 +2,7 @@
 
 mod lifecycle;
 mod limits;
+mod spaces;
 
 use std::{
     sync::{Arc, Barrier},
@@ -67,7 +68,21 @@ impl Fixture {
         f.caps = f.call(CAPABILITIES, json!({"workspace":"demo"}))["data"].take();
         assert_eq!(f.caps["api_version"], 1);
         assert_eq!(f.caps["can_manage_spaces"], false);
-        assert_eq!(f.caps["methods"], json!([CAPABILITIES, GET, ADD, UPDATE]));
+        assert_eq!(
+            f.caps["methods"],
+            json!([
+                CAPABILITIES,
+                GET,
+                ADD,
+                UPDATE,
+                CREATE,
+                LIST,
+                CLOSE,
+                NOTE_LIST,
+                SEARCH,
+                BRIEF
+            ])
+        );
         assert_eq!(f.caps["limits"]["max_items"], 20);
         assert_eq!(f.caps["limits"]["max_note_bytes"], 245760);
         Ok(f)
@@ -430,7 +445,7 @@ fn read_current_and_exact_history_after_patch_and_conflict() -> Result<()> {
         "revision_unavailable"
     );
     get["space_id"] = json!("general");
-    assert_eq!(f.call(GET, get)["error"]["code"], "not_found");
+    assert_eq!(f.call(GET, get)["error"]["code"], "invalid_selection");
     let mut exact = f.get(1);
     exact["revision"] = json!(2);
     assert_eq!(f.call(GET, exact.clone()), current);
@@ -816,6 +831,21 @@ fn workspace_guard_reuses_the_current_read_snapshot() -> Result<()> {
     Ok(())
 }
 
+/// Inspect the seeded v5 row without depending on v6 membership columns.
+fn legacy_snapshot(db: &Connection) -> Result<write::Snapshot> {
+    let (title, body, external_id): (String, String, String) = db.query_row(
+        "SELECT title,body,external_id FROM notes WHERE id=1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(serde_json::from_value(json!({
+        "id":1, "category":"task", "state":"active", "revision":1,
+        "title":title,"body":body,"external_id":external_id,"workspace":"demo",
+        "created_at":1,"updated_at":1,"author":peer(),"labels":["review"],
+        "links":[], "fields":write::read_fields(db,"task",1)?
+    }))?)
+}
+
 /// Create a pre-upgrade store without depending on the new insert or migration path.
 fn legacy_store(path: &std::path::Path) -> Result<(write::Snapshot, String)> {
     let mut db = Connection::open(path)?;
@@ -837,9 +867,14 @@ fn legacy_store(path: &std::path::Path) -> Result<(write::Snapshot, String)> {
         INSERT INTO note_labels VALUES(1,'review');
         INSERT INTO note_write_receipts VALUES('1001','legacy',x'02','receipt');")?;
     let tx = write::begin(&mut db)?;
-    let old = write::snapshot(&tx, 1)?.context("legacy note")?;
+    let old = legacy_snapshot(&tx)?;
     write::revision(&tx, &old, "session")?;
-    let batch = write::begin_batch(&tx, &peer(), "write", NOW)?;
+    let batch = String::from("b-legacy");
+    tx.execute(
+        "INSERT INTO note_batches(id,actor_kind,actor_id,kind,started_at,finished_at)
+                VALUES(?1,'session',?2,'write',?3,?3)",
+        params![batch, peer().key(), NOW],
+    )?;
     write::journal(&tx, (&batch, NOW), "add", 1, None, None, Some(&old))?;
     tx.commit()?;
     Ok((old, batch))
@@ -904,7 +939,7 @@ fn migration_rejects_checkpointed_v5_hard_link_before_opening_backup() -> Result
         db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
         5
     );
-    assert_eq!(write::snapshot(&db, 1)?, Some(old));
+    assert_eq!(legacy_snapshot(&db)?, old);
     Ok(())
 }
 
@@ -937,7 +972,7 @@ fn exact_backup_retry_accepts_header_changes_and_rejects_stale_receipts() -> Res
                     .get::<_, String>(0))?,
                 "newer"
             );
-            assert_eq!(write::snapshot(&source, 1)?, Some(old));
+            assert_eq!(legacy_snapshot(&source)?, old);
             assert_eq!(
                 source.query_row(
                     "SELECT count(*) FROM note_meta WHERE key='store_id'",
@@ -954,6 +989,55 @@ fn exact_backup_retry_accepts_header_changes_and_rejects_stale_receipts() -> Res
             );
         }
         assert_eq!(std::fs::read(&backup)?, bytes);
+    }
+    Ok(())
+}
+
+/// An unchanged v5 category registry must still replace the unscoped views once.
+#[test]
+fn legacy_views_are_general_only_on_creation_and_upgrade() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let fresh = dir.path().join("fresh.sqlite");
+    let upgrade = dir.path().join("upgrade.sqlite");
+    let registry: String = notes::open_writable(&fresh)?.query_row(
+        "SELECT value FROM note_meta WHERE key='registry'",
+        [],
+        |r| r.get(0),
+    )?;
+    legacy_store(&upgrade)?;
+    let old = Connection::open(&upgrade)?;
+    old.execute("INSERT INTO note_meta VALUES('registry',?)", [registry])?;
+    old.execute_batch(
+        "CREATE VIEW v_task AS SELECT * FROM notes WHERE category='task';
+                       CREATE VIEW v_unverified AS SELECT * FROM notes WHERE state='unverified'",
+    )?;
+    drop(old);
+    for path in [fresh, upgrade] {
+        let db = notes::open_writable(&path)?;
+        db.execute_batch("INSERT INTO note_spaces VALUES(2,'sp_hidden','hidden','work','Hidden','open',1);
+            INSERT INTO notes(id,category,state,title,body,text_digest,created_at,updated_at,author_kind,author_uid,workspace,seq,space_slot)
+            VALUES(2,'task','unverified','General','body',x'02',1,1,'session',1001,'demo',2,1),
+                  (3,'task','unverified','Draft','body',x'02',1,1,'session',1001,'demo',3,2);
+            INSERT INTO note_task(note_id,status,priority) VALUES(2,'open','p1'),(3,'open','p1');")?;
+        for view in ["v_task", "v_unverified"] {
+            assert_eq!(
+                db.query_row(
+                    &format!("SELECT group_concat(id) FROM {view} WHERE id>=2"),
+                    [],
+                    |r| r.get::<_, String>(0)
+                )?,
+                "2"
+            );
+        }
+        assert!(write::snapshot(&db, 3)?.is_none());
+        assert!(write::snapshot_in(&db, 3, 2)?.is_some());
+        let schema: i64 = db.pragma_query_value(None, "schema_version", |r| r.get(0))?;
+        drop(db);
+        assert_eq!(
+            notes::open_writable(&path)?
+                .pragma_query_value(None, "schema_version", |r| r.get::<_, i64>(0))?,
+            schema
+        );
     }
     Ok(())
 }

@@ -330,6 +330,7 @@ pub fn triage(
     }
 }
 
+/// Move one General note to the legacy review queue without counting private drafts.
 fn move_unverified(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -343,7 +344,7 @@ fn move_unverified(
         return Err(NoteError::invalid("id", format!("note-{id} is already unverified")).into());
     }
     let queued: i64 = tx.query_row(
-        "SELECT count(*) FROM notes WHERE state='unverified'",
+        "SELECT count(*) FROM notes WHERE space_slot=1 AND state='unverified'",
         [],
         |r| r.get(0),
     )?;
@@ -479,10 +480,10 @@ fn confirm(
     Ok(outcome("confirmed", &after, batch, 0, ctx))
 }
 
-/// Whether undoing `batch` needs the service owner: owner review batches do.
+/// Only General owner review batches participate in the legacy undo permission check.
 pub fn owner_only(conn: &Connection, batch: &str) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM note_batches WHERE id=? AND kind='review' AND actor_kind='owner')",
+        "SELECT EXISTS(SELECT 1 FROM note_batches WHERE id=? AND space_slot=1 AND kind='review' AND actor_kind='owner')",
         [batch],
         |r| r.get(0),
     )?)

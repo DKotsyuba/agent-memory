@@ -1,7 +1,10 @@
-//! General-space API v1. The resident authenticates the peer and authorizes each
+//! Space-scoped API v1. The resident authenticates the peer and authorizes each
 //! call before opening the selected notes store, including retries.
 
+mod catalog;
+mod cursor;
 mod input;
+pub(super) mod sections;
 #[cfg(test)]
 mod tests;
 
@@ -21,6 +24,12 @@ const CAPABILITIES: &str = "memory_v1_capabilities";
 const GET: &str = "memory_v1_note_get";
 const ADD: &str = "memory_v1_note_add_batch";
 const UPDATE: &str = "memory_v1_note_update_batch";
+const CREATE: &str = "memory_v1_space_create";
+const LIST: &str = "memory_v1_space_list";
+const CLOSE: &str = "memory_v1_space_close";
+const NOTE_LIST: &str = "memory_v1_note_list";
+const SEARCH: &str = "memory_v1_search";
+const BRIEF: &str = "memory_v1_brief";
 const FINGERPRINT_VERSION: i64 = 1;
 const MAX_NOTE_BYTES: usize = 240 * 1024;
 
@@ -75,6 +84,7 @@ impl Response {
 /// Workspace-specific request bounds in effect for the selected notes store.
 #[derive(Debug, Serialize)]
 struct Bounds {
+    max_open_spaces: i64,
     max_items: usize,
     max_bytes: usize,
     max_note_bytes: usize,
@@ -92,8 +102,9 @@ enum Data {
         api_version: u8,
         store_id: String,
         general_space_id: String,
-        methods: [&'static str; 4],
+        methods: [&'static str; 10],
         can_manage_spaces: bool,
+        open_spaces_remaining: i64,
         limits: Bounds,
     },
     Note {
@@ -108,6 +119,13 @@ enum Data {
     },
     Batch {
         items: Vec<ItemResult>,
+    },
+    Space(catalog::Space),
+    Sections(Value),
+    Catalog {
+        items: Vec<catalog::Space>,
+        next_cursor: Option<String>,
+        truncated: bool,
     },
 }
 
@@ -131,6 +149,8 @@ struct Details {
     current_revision: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     note_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    count: Option<i64>,
 }
 
 /// Stable rejection with no raw input, storage diagnostics or legacy error text.
@@ -221,7 +241,20 @@ pub fn execute(
     method: &str,
     arguments: Value,
 ) -> Response {
-    run(conn, ctx, author, method, arguments).unwrap_or_else(Response::failure)
+    execute_with_access(conn, ctx, author, false, method, arguments)
+}
+
+/// Dispatch after resident authorization. Only the resident's verified management
+/// grant permits lifecycle changes, including retrieval of a previous receipt.
+pub fn execute_with_access(
+    conn: &mut Connection,
+    ctx: &Context<'_>,
+    author: &Author,
+    can_manage_spaces: bool,
+    method: &str,
+    arguments: Value,
+) -> Response {
+    run(conn, ctx, author, can_manage_spaces, method, arguments).unwrap_or_else(Response::failure)
 }
 
 /// Read the canonical name chosen by the first successful v1 call, if any.
@@ -283,6 +316,7 @@ fn run(
     conn: &mut Connection,
     ctx: &Context<'_>,
     author: &Author,
+    can_manage_spaces: bool,
     method: &str,
     arguments: Value,
 ) -> Result<Response, Failure> {
@@ -290,15 +324,30 @@ fn run(
         return Err(Failure::new("forbidden"));
     }
     let request = input::parse(method, arguments, ctx.redactor)?;
-    let workspace = match &request {
-        Request::Capabilities(workspace) => workspace,
-        Request::Get(args) => &args.workspace,
-        Request::Batch(args) => &args.workspace,
+    let (workspace, requested_store): (&str, Option<&str>) = match &request {
+        Request::Capabilities(workspace) => (workspace, None),
+        Request::Get(args) => (&args.workspace, Some(&args.store_id)),
+        Request::Batch(args) => (&args.workspace, Some(&args.store_id)),
+        Request::List(args) => (&args.workspace, Some(&args.store_id)),
+        Request::Sections(args) => (
+            args["workspace"].as_str().ok_or_else(Failure::invalid)?,
+            Some(args["store_id"].as_str().ok_or_else(Failure::invalid)?),
+        ),
+        Request::Control(args) => {
+            if !can_manage_spaces {
+                return Err(Failure::new("forbidden"));
+            }
+            let (workspace, store, _) = args.identity();
+            (workspace, Some(store))
+        }
     };
     if workspace != ctx.workspace {
         return Err(Failure::new("forbidden"));
     }
-    let tx = if matches!(request, Request::Batch(_) | Request::Capabilities(_)) {
+    let tx = if matches!(
+        request,
+        Request::Batch(_) | Request::Control(_) | Request::Capabilities(_)
+    ) {
         write::begin(conn)?
     } else {
         conn.transaction()?
@@ -309,31 +358,41 @@ fn run(
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let requested_store = match &request {
-        Request::Capabilities(_) => None,
-        Request::Get(args) => Some(&args.store_id),
-        Request::Batch(args) => Some(&args.store_id),
-    };
-    if requested_store.is_some_and(|id| id != &store) {
+    if requested_store.is_some_and(|id| id != store) {
         return Err(Failure::new("store_mismatch"));
     }
     bind_workspace(&tx, workspace)?;
     let result = match request {
-        Request::Capabilities(_) => {
-            Response::success(capabilities(ctx.limits, store, general), None, false)
-        }
+        Request::Capabilities(_) => Response::success(
+            capabilities(
+                ctx.limits,
+                store,
+                general,
+                can_manage_spaces,
+                catalog::remaining(&tx)?,
+            ),
+            None,
+            false,
+        ),
         Request::Get(args) => {
-            if args.space_id != general {
-                return Err(Failure::new("not_found"));
-            }
+            let slot = catalog::resolve(&tx, &args.space_id, args.include_closed)?;
             let id = input::note_id(&args.note_id)?;
             Response::success(
-                point_data(&tx, &general, id, args.revision, false)?,
+                point_data(&tx, &args.space_id, slot, id, args.revision, false)?,
                 None,
                 false,
             )
         }
-        Request::Batch(args) => apply(&tx, ctx, author, method, args, &general)?,
+        Request::Batch(args) => apply(&tx, ctx, author, method, args)?,
+        Request::Control(args) => catalog::manage(&tx, ctx, author, method, args)?,
+        Request::List(args) => {
+            Response::success(catalog::list(&tx, author.uid, ctx.now, args)?, None, false)
+        }
+        Request::Sections(args) => Response::success(
+            Data::Sections(sections::read(&tx, ctx, author.uid, method, &args)?),
+            None,
+            false,
+        ),
     };
     tx.commit()?;
     Ok(result)
@@ -352,14 +411,33 @@ pub fn rotate_store_id(conn: &mut Connection) -> Result<String> {
 }
 
 /// Advertise only implemented methods and the limits used by the shared writer.
-fn capabilities(limits: &Limits, store_id: String, general_space_id: String) -> Data {
+fn capabilities(
+    limits: &Limits,
+    store_id: String,
+    general_space_id: String,
+    can_manage_spaces: bool,
+    open_spaces_remaining: i64,
+) -> Data {
     Data::Capabilities {
         api_version: 1,
         store_id,
         general_space_id,
-        methods: [CAPABILITIES, GET, ADD, UPDATE],
-        can_manage_spaces: false,
+        methods: [
+            CAPABILITIES,
+            GET,
+            ADD,
+            UPDATE,
+            CREATE,
+            LIST,
+            CLOSE,
+            NOTE_LIST,
+            SEARCH,
+            BRIEF,
+        ],
+        can_manage_spaces,
+        open_spaces_remaining,
         limits: Bounds {
+            max_open_spaces: catalog::MAX_OPEN,
             max_items: batch::MAX_ITEMS,
             max_bytes: batch::MAX_BYTES,
             max_note_bytes: MAX_NOTE_BYTES,
@@ -372,11 +450,11 @@ fn capabilities(limits: &Limits, store_id: String, general_space_id: String) -> 
 }
 
 /// Read the mutable head separately from the content saved at a revision.
-fn current(tx: &Connection, id: i64) -> Result<(String, i64, State), Failure> {
+fn current(tx: &Connection, id: i64, slot: i64) -> Result<(String, i64, State), Failure> {
     let (category, revision, state): (String, i64, String) = tx
         .query_row(
-            "SELECT category,revision,state FROM notes WHERE id=? AND space_slot=1",
-            [id],
+            "SELECT category,revision,state FROM notes WHERE id=? AND space_slot=?",
+            [id, slot],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
@@ -401,11 +479,12 @@ struct RevisionFields {
 fn point_data(
     tx: &Connection,
     space_id: &str,
+    slot: i64,
     id: i64,
     requested: Option<i64>,
     reserve_state: bool,
 ) -> Result<Data, Failure> {
-    let (_, latest, current_state) = current(tx, id)?;
+    let (_, latest, current_state) = current(tx, id, slot)?;
     let revision = requested.unwrap_or(latest);
     let unavailable = || Failure::new("revision_unavailable");
     let (title, body, stored): (String, String, String) = tx
@@ -463,23 +542,35 @@ struct Saved {
     receipt: String,
 }
 
-/// Look up the key before current note, quota or duplicate checks. A new receipt
-/// costs one mutation when there are no journaled changes. Every failure rolls
-/// back the caller-owned transaction, including journal and receipt.
-fn apply(
+/// A fresh operation can be charged and committed once. Replays bypass all
+/// checks on mutable content, including space closure and mutation budgets.
+enum Lookup {
+    Replay(String),
+    Fresh(Pending),
+}
+
+/// Minimal identity of the receipt about to be written in the caller's transaction.
+struct Pending {
+    actor: String,
+    method: String,
+    key: String,
+    fingerprint: [u8; 32],
+}
+
+/// Share one operation-key namespace across batches and space management.
+fn lookup(
     tx: &Transaction<'_>,
-    ctx: &Context<'_>,
     author: &Author,
     method: &str,
-    mut args: Batch,
-    general: &str,
-) -> Result<Response, Failure> {
+    key: String,
+    fingerprint: impl FnOnce(i64) -> Result<[u8; 32], Failure>,
+) -> Result<Lookup, Failure> {
     let actor = format!("v1:{}", author.uid);
     let saved = tx
         .query_row(
             "SELECT actor,fingerprint_version,method,fingerprint,receipt FROM note_write_receipts
          WHERE request_key=? AND fingerprint_version IS NOT NULL",
-            [&args.idempotency_key],
+            [&key],
             |r| {
                 Ok(Saved {
                     actor: r.get(0)?,
@@ -495,28 +586,83 @@ fn apply(
         if saved.actor != actor {
             return Err(Failure::new("result_unavailable"));
         }
-        if saved.method != method || saved.fingerprint != args.fingerprint(saved.version, method)? {
+        if saved.method != method || saved.fingerprint != fingerprint(saved.version)? {
             return Err(Failure::new("idempotency_mismatch"));
         }
-        let items: Vec<ItemResult> =
-            serde_json::from_str(&saved.receipt).map_err(|_| Failure::new("result_unavailable"))?;
-        if items.len() != args.items.len()
-            || items.iter().zip(&args.items).any(|(result, item)| {
-                result.key != item.key()
-                    || result.space_id != args.space_id
-                    || result.revision < 1
-                    || input::note_id(&result.note_id).is_err()
-            })
-        {
-            return Err(Failure::new("result_unavailable"));
+        return Ok(Lookup::Replay(saved.receipt));
+    }
+    Ok(Lookup::Fresh(Pending {
+        actor,
+        method: method.into(),
+        key,
+        fingerprint: fingerprint(FINGERPRINT_VERSION)?,
+    }))
+}
+
+impl Pending {
+    /// Charge one unit for management or unchanged batches. Journaled changes
+    /// already consume quota. A refused charge rolls the entire transaction back.
+    fn save(
+        self,
+        tx: &Transaction<'_>,
+        ctx: &Context<'_>,
+        author: &Author,
+        receipt: &impl Serialize,
+        journaled: bool,
+    ) -> Result<(), Failure> {
+        let (mutation_actor, mutation_at) =
+            if !journaled && !author.exempt && !ctx.limits.migration_mode {
+                write::check_quota(tx, ctx, author, false, &mut Vec::new())?;
+                (Some(author.key()), Some(ctx.now))
+            } else {
+                (None, None)
+            };
+        let receipt = serde_json::to_string(receipt).map_err(|_| Failure::new("unavailable"))?;
+        tx.execute(
+            "INSERT INTO note_write_receipts(actor,request_key,fingerprint,receipt,fingerprint_version,method,
+                                             mutation_actor,mutation_at)
+             VALUES(?,?,?,?,?,?,?,?)",
+            params![self.actor, self.key, self.fingerprint.as_slice(), receipt, FINGERPRINT_VERSION, self.method,
+                    mutation_actor, mutation_at],
+        )?;
+        Ok(())
+    }
+}
+
+/// Apply ordered items to a single open space or return the original result.
+fn apply(
+    tx: &Transaction<'_>,
+    ctx: &Context<'_>,
+    author: &Author,
+    method: &str,
+    mut args: Batch,
+) -> Result<Response, Failure> {
+    let pending = match lookup(
+        tx,
+        author,
+        method,
+        args.idempotency_key.clone(),
+        |version| args.fingerprint(version, method),
+    )? {
+        Lookup::Fresh(pending) => pending,
+        Lookup::Replay(receipt) => {
+            let items: Vec<ItemResult> =
+                serde_json::from_str(&receipt).map_err(|_| Failure::new("result_unavailable"))?;
+            if items.len() != args.items.len()
+                || items.iter().zip(&args.items).any(|(result, item)| {
+                    result.key != item.key()
+                        || result.space_id != args.space_id
+                        || result.revision < 1
+                        || input::note_id(&result.note_id).is_err()
+                })
+            {
+                return Err(Failure::new("result_unavailable"));
+            }
+            return Ok(Response::success(Data::Batch { items }, Some(true), false));
         }
-        return Ok(Response::success(Data::Batch { items }, Some(true), false));
-    }
-    if args.space_id != general {
-        return Err(Failure::new("invalid_selection"));
-    }
-    let fingerprint = args.fingerprint(FINGERPRINT_VERSION, method)?;
-    let batch = write::begin_batch(tx, author, "write", ctx.now)?;
+    };
+    let slot = catalog::resolve(tx, &args.space_id, false)?;
+    let batch = write::begin_batch_in(tx, author, "write", ctx.now, slot)?;
     let ctx = Context {
         batch: Some(&batch),
         ..*ctx
@@ -525,9 +671,18 @@ fn apply(
     let mut changed = false;
     for item in args.items {
         let key = item.key().to_owned();
-        let outcome = item.apply(tx, &ctx, author).map_err(|e| e.item(&key))?;
-        point_data(tx, general, outcome.id, Some(outcome.revision), true)
+        let outcome = item
+            .apply(tx, &ctx, author, slot)
             .map_err(|e| e.item(&key))?;
+        point_data(
+            tx,
+            &args.space_id,
+            slot,
+            outcome.id,
+            Some(outcome.revision),
+            true,
+        )
+        .map_err(|e| e.item(&key))?;
         changed |= !outcome.batch.is_empty();
         items.push(ItemResult {
             key,
@@ -537,25 +692,11 @@ fn apply(
             deduplicated: outcome.action == "duplicate",
         });
     }
-    let (mutation_actor, mutation_at) = if !changed && !author.exempt && !ctx.limits.migration_mode
-    {
-        write::check_quota(tx, &ctx, author, false, &mut Vec::new())?;
-        (Some(author.key()), Some(ctx.now))
-    } else {
-        (None, None)
-    };
     batch::finish_journal(tx, ctx.limits, author, &batch, changed)?;
-    let receipt = serde_json::to_string(&items).map_err(|_| Failure::new("unavailable"))?;
-    tx.execute(
-        "INSERT INTO note_write_receipts(actor,request_key,fingerprint,receipt,fingerprint_version,method,
-                                         mutation_actor,mutation_at)
-         VALUES(?,?,?,?,?,?,?,?)",
-        params![actor, args.idempotency_key, fingerprint.as_slice(), receipt, FINGERPRINT_VERSION, method,
-                mutation_actor, mutation_at],
-    )?;
+    pending.save(tx, &ctx, author, &items, changed)?;
     Ok(Response::success(
         Data::Batch { items },
         Some(false),
-        changed,
+        changed && slot == 1,
     ))
 }

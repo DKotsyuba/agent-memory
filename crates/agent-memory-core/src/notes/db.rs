@@ -229,7 +229,8 @@ pub fn open_readable(path: &Path) -> Result<Option<Connection>> {
     }
 }
 
-/// Initialize only pristine files and back up older supported stores under the writer lock.
+/// Initialize only pristine files, back up older stores, and rebuild the
+/// general-only legacy views when migrating or changing the category registry.
 fn migrate(conn: &mut Connection, path: &Path) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version = schema_version(&tx)?;
@@ -273,7 +274,7 @@ fn migrate(conn: &mut Connection, path: &Path) -> Result<()> {
             |row| row.get(0),
         )
         .optional()?;
-    if stored.as_deref() == Some(fingerprint.as_str()) {
+    if version == VERSION && stored.as_deref() == Some(fingerprint.as_str()) {
         tx.commit()?;
         return Ok(());
     }
@@ -296,13 +297,14 @@ fn migrate(conn: &mut Connection, path: &Path) -> Result<()> {
             .collect();
         tx.execute_batch(&format!(
             "DROP VIEW IF EXISTS v_{name}; CREATE VIEW v_{name} AS SELECT n.*{columns}
-             FROM notes n JOIN note_{name} e ON e.note_id=n.id;",
+             FROM notes n JOIN note_{name} e ON e.note_id=n.id WHERE n.space_slot=1;",
             name = category.name
         ))?;
     }
     tx.execute_batch(
-        "CREATE VIEW IF NOT EXISTS v_unverified AS
-         SELECT * FROM notes WHERE state='unverified' ORDER BY updated_at;",
+        "DROP VIEW IF EXISTS v_unverified;
+         CREATE VIEW v_unverified AS
+         SELECT * FROM notes WHERE space_slot=1 AND state='unverified' ORDER BY updated_at;",
     )?;
     tx.commit()?;
     Ok(())
