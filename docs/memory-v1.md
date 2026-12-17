@@ -27,7 +27,10 @@ Read `structuredContent` as a union discriminated by `ok`. Success contains
 carry `error` with `code`, `retryable`, and `details`, and set the MCP result's
 `isError` to true. A lost or malformed reply after sending a mutation leaves its
 outcome uncertain. Ignore new optional response fields. Requests are strict at
-every level, including unknown fields and duplicate JSON keys.
+every level, including unknown fields and duplicate JSON keys. JSON integer
+tokens are accepted exactly within the signed or unsigned 64-bit range.
+Decimal and exponent literals use finite binary64 values with magnitude below
+2^53. Out-of-range numbers are refused.
 
 ## Step 1 examples
 
@@ -88,6 +91,8 @@ displaying historical data so a withdrawn note never appears active.
 
 Use a UUIDv4 `idempotency_key` for each new write intent. Save the method,
 arguments, and key before sending. A batch commits atomically with its receipt.
+When mutation quota is metered, an entirely unchanged batch with a fresh key
+uses one mutation unit for its receipt. Replaying an existing intent is free.
 If a reply is interrupted, reconnect and rediscover the capabilities as the same
 local account. Replay the same method and arguments, including the original key
 and store generation. A matching receipt can be returned with `replayed: true`

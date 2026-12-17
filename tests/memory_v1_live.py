@@ -87,8 +87,8 @@ class Fixture:
                                   "--workspace", WORKSPACE, "mcp", *flags), 5)
 
     @contextmanager
-    def resident(self, binary):
-        """Start and register against a private resident, then reap its process group."""
+    def resident(self, binary, *, register=True):
+        """Serve the private fixture, optionally registering it before yielding."""
         process = subprocess.Popen(
             self.command(binary, "serve"), cwd=self.base, stdin=subprocess.DEVNULL,
             start_new_session=True,
@@ -105,8 +105,9 @@ class Fixture:
                     except (FileNotFoundError, ConnectionRefusedError, TimeoutError):
                         require(time.monotonic() < deadline, "Fixture resident readiness timed out")
                         time.sleep(0.05)
-            run(self.command(binary, "--root", str(self.project), "--workspace", WORKSPACE,
-                             "init", "--embeddings", "off"), self.base)
+            if register:
+                run(self.command(binary, "--root", str(self.project), "--workspace", WORKSPACE,
+                                 "init", "--embeddings", "off"), self.base)
             yield
         finally:
             try:
@@ -262,6 +263,74 @@ def check_candidate(fixture, candidate):
     check_legacy_selection(fixture, candidate, wrong_space)
 
 
+def check_lost_replies(fixture, candidate):
+    """Simulate reply loss after a real commit, then check replay after a clean restart."""
+    operations = {"memory_v1_note_add_batch", "memory_v1_note_update_batch"}
+    discarded = {}
+    recovered = set()
+
+    @contextmanager
+    def connect():
+        """Wrap each real MCP subprocess and close it on the simulated transport failure."""
+        with fixture.mcp(candidate) as wire:
+            rpc = wire.rpc
+
+            def intercept(method, params, *, notify=False):
+                """Discard each operation's first successful reply before the client sees it."""
+                response = rpc(method, params, notify=notify)
+                name = params.get("name")
+                if method != "tools/call" or name not in operations:
+                    return response
+                arguments = params["arguments"]
+                reply = response.get("structuredContent", {})
+                if name not in discarded and reply.get("ok") is True:
+                    item = receipt(reply, arguments["items"][0], arguments["space_id"])
+                    require(reply["replayed"] is False, "Expected a new committed write")
+                    discarded[name] = (arguments, item, wire.process)
+                    raise ProtocolError(f"Simulated loss of committed {name} response")
+                if name in discarded and name not in recovered:
+                    original, item, child = discarded[name]
+                    require(arguments == original, "Retry changed the original write arguments")
+                    require(child is not wire.process and child.poll() is not None,
+                            "Replay did not reconnect in a new MCP process")
+                    require(receipt(reply, arguments["items"][0], arguments["space_id"]) == item
+                            and reply["replayed"] is True, "Retry changed the committed receipt")
+                    recovered.add(name)
+                return response
+
+            wire.rpc = intercept
+            yield wire
+
+    with fixture.resident(candidate):
+        require(fixture.legacy_total(candidate) == 0, "Reply-loss fixture must start empty")
+        with (fixture.base / "lost-intents.jsonl").open("x", encoding="utf-8") as journal:
+            note_id, add_replayed, update_replayed = smoke(connect, WORKSPACE, journal)
+        require(recovered == operations and add_replayed and update_replayed,
+                "Client did not recover both discarded replies")
+        require(fixture.legacy_total(candidate) == 1, "Reply recovery did not leave exactly one note")
+
+    with fixture.resident(candidate, register=False):
+        with fixture.mcp(candidate) as wire:
+            session = Session(wire, WORKSPACE)
+            for name, (arguments, item, _) in discarded.items():
+                require((session.store, session.space) == (arguments["store_id"], arguments["space_id"]),
+                        "Restart did not reopen the same notes store")
+                replay = session.call(name.removeprefix("memory_v1_"), arguments)
+                require(receipt(replay, arguments["items"][0], session.space) == item
+                        and replay["replayed"] is True, "Restart did not preserve the committed receipt")
+            _, added, _ = discarded["memory_v1_note_add_batch"]
+            _, updated, _ = discarded["memory_v1_note_update_batch"]
+            current = session.call("note_get", {
+                "workspace": WORKSPACE, "store_id": session.store,
+                "space_id": session.space, "note_id": note_id,
+            })["data"]
+            require(current["note_id"] == updated["note_id"] == added["note_id"] == note_id
+                    and current["revision"] == updated["revision"] == added["revision"] + 1
+                    and current["current_state"] == "active",
+                    "Replay or restart changed note identity, revision, or lifecycle state")
+        require(fixture.legacy_total(candidate) == 1, "Restart replay did not leave exactly one note")
+
+
 def check_legacy_selection(fixture, candidate, wrong_space):
     """Prove the legacy batch rejects a v1 selection and accepts the same unscoped batch."""
     before = fixture.legacy_total(candidate)
@@ -367,6 +436,7 @@ def main():
                     if old:
                         check_old_bridge(fixture, old)
                         session = Session(bridge.enter_context(fixture.mcp(candidate)), WORKSPACE)
+                check_lost_replies(Fixture(root / "r"), candidate)
                 if old:
                     replacement = Fixture(root / "o", endpoint=fixture.socket)
                     with replacement.resident(old):
