@@ -2,6 +2,7 @@
 
 mod checkpoint;
 pub mod replay;
+pub mod spaces_v1;
 
 pub use checkpoint::{
     CheckpointDraft, CheckpointEvent, CheckpointGetArgs, CheckpointLink, CheckpointLinkKind,
@@ -907,6 +908,8 @@ pub enum Method {
     /// requires `selection.workspace` and action-specific arguments. Mutations require
     /// the revision from the current settings page.
     WorkspaceSettings(serde_json::Value),
+    /// Explicit integration operations, served only by the authenticated resident.
+    SpacesV1(spaces_v1::Call),
 }
 
 impl Method {
@@ -918,7 +921,7 @@ impl Method {
         )
     }
 
-    /// Whether the method can change `notes.sqlite`. The legacy review digest and vacuum
+    /// Whether the legacy method can change `notes.sqlite`. The legacy review digest and vacuum
     /// may close expired batches. The notes-only review digest is a pure read.
     pub fn writes_notes(&self) -> bool {
         matches!(
@@ -954,9 +957,10 @@ impl Method {
     /// The largest reply frame of the method, reserving room for full bodies in detail reads.
     pub fn reply_limit(&self) -> usize {
         match self {
-            Self::DocumentGet(_) | Self::DocumentRevision(_) | Self::ShowBatch(_) => {
-                MAX_DOCUMENT_FRAME
-            }
+            Self::DocumentGet(_)
+            | Self::DocumentRevision(_)
+            | Self::ShowBatch(_)
+            | Self::SpacesV1(_) => MAX_DOCUMENT_FRAME,
             Self::NoteList(args) if args.include_detail == Some(true) => MAX_DOCUMENT_FRAME,
             _ => MAX_FRAME,
         }
@@ -978,6 +982,32 @@ impl Method {
             _ => {}
         }
     }
+}
+
+/// Detect v1 selection supplied to a legacy note operation, including batch note inputs.
+/// Category field maps are content and do not control routing.
+pub fn has_space_selection(value: &serde_json::Value) -> bool {
+    fn has_fields(value: &serde_json::Value) -> bool {
+        [
+            "space_id",
+            "spaces",
+            "include_closed",
+            "source_space_id",
+            "target_space_id",
+        ]
+        .iter()
+        .any(|field| value.get(*field).is_some())
+    }
+
+    has_fields(value)
+        || value
+            .get("items")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| has_fields(item) || item.get("note").is_some_and(has_fields))
+            })
 }
 
 /// One bounded socket request.
@@ -1164,6 +1194,8 @@ pub enum ResidentError {
     NotesUnavailable,
     /// The workspace settings request has invalid selection, continuation or arguments.
     InvalidSettings,
+    /// A legacy note operation carried a v1 space selection.
+    LegacySpaceSelection,
     /// The workspace settings revision changed before the mutation.
     SettingsConflict,
     /// Workspace settings could not be read or changed.
@@ -1207,6 +1239,7 @@ impl ResidentError {
             Self::StaticWorkspace,
             Self::NotesUnavailable,
             Self::InvalidSettings,
+            Self::LegacySpaceSelection,
             Self::SettingsConflict,
             Self::SettingsUnavailable,
         ]
@@ -1330,6 +1363,10 @@ impl ResidentError {
                 "Note writes need the agent-memory resident, and this MCP could not reach it, so it answers from its in-process read-only fallback. Start the resident (or wait for its restart) and retry; if the resident is running, restart the MCP server or the session.",
             ),
             Self::InvalidSettings => ("invalid_settings", "Invalid workspace settings request."),
+            Self::LegacySpaceSelection => (
+                "invalid_space_selection",
+                "Space selection requires the memory v1 integration tools.",
+            ),
             Self::SettingsConflict => (
                 "settings_conflict",
                 "Workspace settings changed. Refresh the settings and retry.",
@@ -1541,12 +1578,14 @@ struct StatusArgs {
     cursor: Option<String>,
 }
 
-/// Which note tools an MCP front end offers (design §5.2, §10.3).
+/// Which tools an MCP front end exposes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Profile {
     /// Every client: read tools, note writes, review and undo.
     #[default]
     Default,
+    /// The dedicated structured integration contract.
+    ApiV1,
     /// A vacuum agent: read tools plus update, supersede, merge and triage, all joined to
     /// the batch.
     Vacuum {
@@ -1560,7 +1599,8 @@ impl Profile {
     pub fn offers(&self, tool: &str) -> bool {
         let vacuum_only = matches!(tool, "memory_note_merge" | "memory_note_triage");
         match self {
-            Self::Default => !vacuum_only,
+            Self::Default => !vacuum_only && spaces_v1::Operation::from_name(tool).is_none(),
+            Self::ApiV1 => spaces_v1::Operation::from_name(tool).is_some(),
             Self::Vacuum { .. } => {
                 vacuum_only
                     || matches!(
@@ -1923,6 +1963,11 @@ impl Memory {
     /// Every tool of the profile with its description and schema.
     fn tools(&self) -> Vec<Tool> {
         use serde_json::json;
+
+        if self.profile == Profile::ApiV1 {
+            return spaces_v1::tools();
+        }
+
         // Keep the full note guide on a tool offered by the current profile.
         let vacuum = matches!(&self.profile, Profile::Vacuum { .. });
         let note_guide = if vacuum {
@@ -2183,7 +2228,7 @@ impl Memory {
     fn conversation_handler(&self) -> Option<&ConversationHandler> {
         match self.profile {
             Profile::Default => self.conversations.as_ref(),
-            Profile::Vacuum { .. } => None,
+            Profile::ApiV1 | Profile::Vacuum { .. } => None,
         }
     }
 
@@ -2249,6 +2294,21 @@ impl ServerHandler for Memory {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, ErrorData> {
+        if self.profile == Profile::ApiV1 {
+            let operation = spaces_v1::Operation::from_name(&request.name).ok_or_else(|| {
+                ErrorData::invalid_params(
+                    "This memory tool is not offered by this MCP profile.",
+                    None,
+                )
+            })?;
+            return spaces_v1::invoke(
+                &self.backend,
+                operation,
+                serde_json::Value::Object(request.arguments.unwrap_or_default()),
+            )
+            .await
+            .map(Into::into);
+        }
         if replay::is_tool(&request.name) {
             return self
                 .call_conversation(request, ctx.meta.0.0.get(CODEX_TURN_METADATA))
@@ -2263,6 +2323,12 @@ impl ServerHandler for Memory {
         }
         let mut value = serde_json::Value::Object(request.arguments.unwrap_or_default());
         let note_tool = request.name.starts_with("memory_note_");
+        if (note_tool || request.name == "memory_brief") && has_space_selection(&value) {
+            return Err(ErrorData::invalid_params(
+                "Space selection requires the memory v1 integration tools.",
+                None,
+            ));
+        }
         if note_tool && let Some(map) = value.as_object_mut() {
             // Attribution comes from the front end only.
             map.remove("author");
@@ -2420,6 +2486,11 @@ impl ServerHandler for Memory {
 
     fn get_info(&self) -> ServerConfig {
         let server = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        if self.profile == Profile::ApiV1 {
+            return server.with_instructions(
+                "Start with memory_v1_capabilities for the explicit workspace.",
+            );
+        }
         if matches!(self.profile, Profile::Vacuum { .. }) {
             return server.with_instructions(
                 "Agent-memory vacuum profile: tidy the notes named in your brief with memory_note_merge, memory_note_triage, memory_note_update and memory_note_supersede. Every change needs a reason and counts against the batch budget. Check code with memory_show before re-anchoring. When in doubt, move the note to unverified with a reason.",
@@ -2459,6 +2530,7 @@ pub async fn serve_with_profile(
 
 /// Run MCP over stdio with the selected profile and optional read-only transcript tools.
 /// A supplied handler runs on Tokio's blocking pool and is exposed by the default profile.
+/// The v1 profile validates raw input before rmcp decodes its maps.
 pub async fn serve_with_conversations(
     backend: Backend,
     cwd: PathBuf,
@@ -2474,11 +2546,29 @@ pub async fn serve_with_conversations(
         profile,
         structured,
         conversations,
+    };
+    if server.profile == Profile::ApiV1 {
+        let (reader, writer) = tokio::io::duplex(MAX_DOCUMENT_FRAME);
+        let ingest = tokio::spawn(spaces_v1::check_stdio(tokio::io::stdin(), writer));
+        let result = async {
+            server
+                .serve((reader, tokio::io::stdout()))
+                .await?
+                .waiting()
+                .await?;
+            Ok(())
+        }
+        .await;
+        ingest.abort();
+        result
+    } else {
+        server
+            .serve(rmcp::transport::stdio())
+            .await?
+            .waiting()
+            .await?;
+        Ok(())
     }
-    .serve(rmcp::transport::stdio())
-    .await?;
-    server.waiting().await?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2499,6 +2589,94 @@ mod tests {
             structured,
             conversations,
         }
+    }
+
+    /// Exercise the integration-only profile through the actual MCP JSON-RPC runtime.
+    #[tokio::test]
+    async fn spaces_v1_mcp_wire() -> Result<()> {
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let mut memory = memory_with_conversations(Profile::ApiV1, true, None);
+        memory.backend = Arc::new(|request| {
+            Box::pin(async move {
+                let Method::SpacesV1(call) = request.method else {
+                    anyhow::bail!("wrong resident dispatch");
+                };
+                assert_eq!(call.operation, spaces_v1::Operation::Capabilities);
+                assert_eq!(call.arguments, json!({"workspace":"demo"}));
+                Ok(spaces_v1::page(json!({
+                    "ok":true,"data":{
+                        "api_version":1,
+                        "store_id":"db_00000000000000000000000000000001",
+                        "general_space_id":"sp_00000000000000000000000000000001",
+                        "methods":spaces_v1::Operation::ALL.map(|operation| operation.name()),
+                        "can_manage_spaces":false,
+                        "limits":{"max_items":20,"max_bytes":196608,"title_max_chars":120,
+                                  "body_max_bytes":4000,"document_body_max_bytes":65536,"field_max_bytes":512}
+                    }
+                })))
+            })
+        });
+
+        let (server, client) = tokio::io::duplex(32 * 1024);
+        let (input, output) = tokio::io::split(server);
+        let (checked, sink) = tokio::io::duplex(8192);
+        let ingress = tokio::spawn(spaces_v1::check_stdio(input, sink));
+        let session = tokio::spawn(async move {
+            memory.serve((checked, output)).await?.waiting().await?;
+            Ok::<(), anyhow::Error>(())
+        });
+        let (read, mut write) = tokio::io::split(client);
+        let mut responses = BufReader::new(read).lines();
+        let receive = async |responses: &mut tokio::io::Lines<_>| -> Result<Value> {
+            let line = tokio::time::timeout(Duration::from_secs(3), responses.next_line())
+                .await??
+                .context("MCP server closed")?;
+            Ok(serde_json::from_str(&line)?)
+        };
+
+        write.write_all(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}
+"#).await?;
+        assert!(receive(&mut responses).await?["result"]["capabilities"]["tools"].is_object());
+        write
+            .write_all(
+                br#"{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+"#,
+            )
+            .await?;
+        let listed = receive(&mut responses).await?;
+        assert_eq!(
+            listed["result"]["tools"]
+                .as_array()
+                .context("missing tools")?
+                .len(),
+            4
+        );
+        write.write_all(br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_v1_capabilities","arguments":{"workspace":"other","workspace":"demo"}}}
+"#).await?;
+        let rejected = receive(&mut responses).await?;
+        assert_eq!(rejected["id"], 3);
+        assert_eq!(rejected["result"]["isError"], true);
+        assert_eq!(
+            rejected["result"]["structuredContent"],
+            spaces_v1::failure("invalid_arguments", false)
+        );
+        write.write_all(br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"memory_v1_capabilities","arguments":{"workspace":"demo"}}}
+"#).await?;
+        let successful = receive(&mut responses).await?;
+        assert_eq!(successful["id"], 4);
+        assert_eq!(successful["result"]["isError"], false);
+        assert_eq!(successful["result"]["structuredContent"]["ok"], true);
+        write.write_all(br#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"memory_note_add","arguments":{"workspace":"demo"}}}
+"#).await?;
+        assert!(receive(&mut responses).await?["error"].is_object());
+        drop(write);
+        drop(responses);
+        ingress.await??;
+        session.await??;
+        Ok(())
     }
 
     #[tokio::test]

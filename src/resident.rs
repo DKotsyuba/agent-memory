@@ -50,6 +50,7 @@ use crate::{
 mod fetch;
 pub(super) mod mode;
 mod show_batch;
+mod spaces_v1;
 mod vacuum;
 
 const READERS: usize = 2;
@@ -1134,7 +1135,11 @@ fn registered_targets(
     list
 }
 
+/// Start the selected stdio profile. Integration requests require the authenticated resident.
 async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> Result<()> {
+    if matches!(cli.command, Operation::Mcp { api_v1: true, .. }) {
+        return spaces_v1::serve(settings, socket).await;
+    }
     let cwd = cli.cwd()?;
     let structured = matches!(
         cli.command,
@@ -3220,8 +3225,8 @@ fn describe_members(report: &config::Initialized) -> String {
     text
 }
 
-/// Authenticate one connection by peer UID, then answer its single request: reads go to the
-/// selected workspace, registration changes to the registrar (refused when it is absent).
+/// Authenticate one connection by peer UID, then answer its single request. Integration calls
+/// take the strict v1 route before legacy dispatch or fallback can apply.
 async fn handle(
     mut stream: UnixStream,
     served: &Served,
@@ -3238,9 +3243,28 @@ async fn handle(
         gid: credentials.gid(),
         pid: credentials.pid(),
     };
+    let frame = agent_memory_mcp::read_frame(&mut stream).await?;
+    if spaces_v1::is_request(&frame)? {
+        let page = spaces_v1::dispatch(&frame, served, peer).await?;
+        return reply(
+            &mut stream,
+            Some(page),
+            None,
+            agent_memory_mcp::MAX_DOCUMENT_FRAME,
+        )
+        .await;
+    }
     let request: Request =
-        serde_json::from_slice(&agent_memory_mcp::read_frame(&mut stream).await?)
-            .map_err(|_| anyhow::anyhow!("invalid resident request"))?;
+        serde_json::from_slice(&frame).map_err(|_| anyhow::anyhow!("invalid resident request"))?;
+    if request.method.is_note_method() && spaces_v1::legacy_has_selection(&frame)? {
+        return reply(
+            &mut stream,
+            None,
+            Some(ResidentError::LegacySpaceSelection.code()),
+            MAX_FRAME,
+        )
+        .await;
+    }
     if uid != access.owner && matches!(request.method, Method::Refresh) {
         return reply(&mut stream, None, Some("unauthorized"), MAX_FRAME).await;
     }
@@ -3532,6 +3556,7 @@ fn page_key(request: &Request) -> Result<Option<[u8; 32]>> {
             | Method::DuplicateCheck(_)
             | Method::WorkspaceList
             | Method::WorkspaceSettings(_)
+            | Method::SpacesV1(_)
             | Method::ShowBatch(_)
     ) {
         return Ok(None);
@@ -4048,6 +4073,7 @@ fn render<'a>(
         // The socket handler answers it from the served list, never a workspace reader.
         Method::WorkspaceList => bail!("workspace_list is not a workspace read"),
         Method::WorkspaceSettings(_) => bail!(ResidentError::SettingsUnavailable),
+        Method::SpacesV1(_) => bail!(ResidentError::Unavailable),
     }
     let text = String::from_utf8(text)?;
     if scope.is_none() {
@@ -4615,6 +4641,125 @@ mod tests {
         Ok(serde_json::from_slice(
             &agent_memory_mcp::read_frame(&mut client).await?,
         )?)
+    }
+
+    /// The public ingress resolves one workspace, rejects forged identity and selection before
+    /// opening its store, then preserves both structured v1 results and ordinary legacy reads.
+    #[tokio::test]
+    async fn spaces_v1_socket_contract() -> Result<()> {
+        use serde_json::{Value, json};
+
+        let uid = rustix::process::geteuid().as_raw();
+        let mut policy = Ingress {
+            owner: if uid == 42 { 43 } else { 42 },
+            allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
+            check_uid: None,
+        };
+        let temp = tempfile::tempdir()?;
+        let entry = listed_entry(&temp.path().join("demo"), "demo")?;
+        let path = agent_memory_core::notes::path_for(&entry.target.workspace.db);
+        let served = Served::default();
+        served.insert(entry);
+        let capability = json!({
+            "version": VERSION,
+            "method": "spaces_v1",
+            "selection": {"workspace": "demo"},
+            "arguments": {
+                "operation": "memory_v1_capabilities",
+                "arguments": {"workspace": "demo"}
+            }
+        });
+        let denied = raw_exchange(&policy, &served, &capability.to_string()).await?;
+        assert_eq!(denied.error.as_deref(), Some("unauthorized"));
+        policy.allowed_uids.insert(uid);
+
+        let page_data = |response: Response| -> Result<Value> {
+            assert_eq!(response.version, VERSION);
+            assert!(response.error.is_none(), "{:?}", response.error);
+            response
+                .result
+                .context("missing result")?
+                .page
+                .data
+                .context("missing data")
+        };
+        let wire = capability.to_string();
+        let duplicate = wire.replacen(
+            r#""workspace":"demo""#,
+            r#""workspace":"bad","workspace":"demo""#,
+            1,
+        );
+        for bad in [
+            duplicate,
+            wire.replace(r#""workspace":"demo""#, r#""workspace":"demo","uid":0"#),
+        ] {
+            let response = page_data(raw_exchange(&policy, &served, &bad).await?)?;
+            assert_eq!(response["error"]["code"], "invalid_arguments");
+        }
+        let mut spoofed = capability.clone();
+        spoofed["arguments"]["arguments"]["author"] = json!({"uid":0});
+        let response = page_data(raw_exchange(&policy, &served, &spoofed.to_string()).await?)?;
+        assert_eq!(response["error"]["code"], "invalid_arguments");
+        assert!(!path.exists());
+
+        let result = page_data(raw_exchange(&policy, &served, &wire).await?)?;
+        assert_eq!(result["ok"], true);
+        let capabilities = &result["data"];
+        assert_eq!(capabilities["api_version"], 1);
+        assert_eq!(capabilities["can_manage_spaces"], false);
+        assert_eq!(
+            capabilities["methods"],
+            json!(agent_memory_mcp::spaces_v1::Operation::ALL.map(|operation| operation.name()))
+        );
+
+        let mut add = capability.clone();
+        add["arguments"] = json!({
+            "operation":"memory_v1_note_add_batch",
+            "arguments":{
+                "workspace":"demo", "space_id":capabilities["general_space_id"],
+                "store_id":capabilities["store_id"],
+                "idempotency_key":"6bc4ff11-f395-424e-ae33-0932499c20f9",
+                "items":[{"key":"t1","on_duplicate":"create","note":{
+                    "category":"task", "title":"Verify the source", "body":"Compare input and journal.",
+                    "fields":{"status":"open", "priority":"p1"}
+                }}]
+            }
+        });
+        let mut forged = add.clone();
+        forged["arguments"]["arguments"]["uid"] = json!(0);
+        let refused = page_data(raw_exchange(&policy, &served, &forged.to_string()).await?)?;
+        assert_eq!(refused["error"]["code"], "invalid_arguments");
+        let added = page_data(raw_exchange(&policy, &served, &add.to_string()).await?)?;
+        assert_eq!(added["ok"], true, "{added}");
+        assert_eq!(added["replayed"], false);
+        let item = &added["data"]["items"][0];
+        let note_id = item["note_id"].as_str().context("missing note ID")?;
+        assert!(note_id.starts_with("note-"));
+        assert_eq!(item["revision"], 1);
+
+        let ordinary =
+            r#"{"version":1,"method":"note_list","selection":{"workspace":"demo"},"arguments":{}}"#;
+        let ordinary_page = raw_exchange(&policy, &served, ordinary).await?;
+        assert!(ordinary_page.error.is_none());
+        assert!(
+            ordinary_page
+                .result
+                .context("legacy page")?
+                .page
+                .text
+                .contains("Verify the source")
+        );
+        let selected = ordinary.replace(r#""arguments":{}"#, r#""arguments":{"spaces":[]}"#);
+        let selected = raw_exchange(&policy, &served, &selected).await?;
+        assert_eq!(selected.error.as_deref(), Some("invalid_space_selection"));
+        let batch = r#"{"version":1,"method":"note_add_batch","selection":{"workspace":"demo"},
+            "arguments":{"idempotency_key":"old","items":[{"key":"1","note":{
+                "category":"fact","title":"Unexpected change","body":"Ignored selection","space_id":"general"
+            }}]}}"#;
+        let selected = raw_exchange(&policy, &served, &batch.replace('\n', "")).await?;
+        assert_eq!(selected.error.as_deref(), Some("invalid_space_selection"));
+        Ok(())
     }
 
     /// A served entry for a freshly initialized workspace whose workers never run: enough

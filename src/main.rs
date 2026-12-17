@@ -475,6 +475,9 @@ enum Operation {
         /// Claude Code shows it to the model instead of the text.
         #[arg(long)]
         structured: bool,
+        /// Offer only the structured v1 integration tools.
+        #[arg(long, requires = "structured", conflicts_with_all = ["notes_profile", "batch", "conversations_config"])]
+        api_v1: bool,
     },
     /// Queue a refresh in the resident service.
     Refresh {
@@ -1754,6 +1757,53 @@ fn write_report(out: &mut impl Write, mut report: serde_json::Value, size: u64) 
     serde_json::to_writer_pretty(&mut *out, &report)?;
     writeln!(out)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod mcp_profile_tests {
+    use super::*;
+
+    /// The integration opt-in requires structured stdio and excludes other profiles.
+    #[test]
+    fn spaces_v1_cli_opt_in() -> Result<()> {
+        let legacy = Cli::try_parse_from(["agent-memory", "mcp", "--structured"])?;
+        assert!(matches!(
+            legacy.command,
+            Operation::Mcp { api_v1: false, .. }
+        ));
+        let integration = Cli::try_parse_from(["agent-memory", "mcp", "--structured", "--api-v1"])?;
+        assert!(matches!(
+            integration.command,
+            Operation::Mcp { api_v1: true, .. }
+        ));
+        for flags in [
+            &["--api-v1"][..],
+            &[
+                "--structured",
+                "--api-v1",
+                "--conversations-config",
+                "archive.toml",
+            ],
+            &[
+                "--structured",
+                "--api-v1",
+                "--notes-profile",
+                "vacuum",
+                "--batch",
+                "b-1",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    ["agent-memory", "mcp"]
+                        .into_iter()
+                        .chain(flags.iter().copied())
+                )
+                .is_err()
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
