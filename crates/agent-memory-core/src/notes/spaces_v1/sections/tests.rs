@@ -262,6 +262,35 @@ fn bundled_search_ranks_each_section_before_limiting() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A redactor change invalidates a cursor only when it changes the effective search.
+#[test]
+fn search_cursor_rejects_changed_redacted_expression() -> anyhow::Result<()> {
+    let mut f = Fixture::new()?;
+    f.db.execute_batch(
+        "INSERT INTO notes(id,space_slot,category,title,body,text_digest,created_at,
+             updated_at,author_kind,author_uid,workspace,seq,independent)
+         VALUES (1,2,'fact','Sample','alpha',randomblob(32),1,1,'cli',1001,'demo',1,1),
+                (2,2,'fact','Sample','beta',randomblob(32),2,2,'cli',1001,'demo',2,1);
+         INSERT INTO notes_fts(rowid,title,body) SELECT id,title,body FROM notes;
+         UPDATE note_counter SET value=2;",
+    )?;
+    let args = f.args(&["sp_a"], json!({"query":"alpha beta","limit_per_space":1}));
+    let first = f.success(SEARCH, &args)?;
+    assert_eq!(note_ids(&first["sections"][0]), ["note-1"]);
+    let next = continue_section(&args, &first["sections"][0]);
+
+    f.redactor = Redactor::with_key(Some("unrelated-fixture-key".into()))?;
+    let second = f.success(SEARCH, &next)?;
+    assert_eq!(note_ids(&second["sections"][0]), ["note-2"]);
+
+    f.redactor = Redactor::with_key(Some("beta".into()))?;
+    let restarted = f.success(SEARCH, &args)?;
+    assert_eq!(note_ids(&restarted["sections"][0]), ["note-1"]);
+    assert!(restarted["sections"][0]["next_cursor"].is_null());
+    assert_refusal(f.read(SEARCH, &next), "stale_cursor");
+    Ok(())
+}
+
 /// Cap an ascending walk at the first page's high-water ID and bind its continuation.
 #[test]
 fn list_keyset_survives_mutations_and_binds_the_original_request() -> anyhow::Result<()> {

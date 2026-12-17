@@ -71,7 +71,7 @@ pub(super) fn page(
         });
     }
 
-    let boundary = Boundary::Ranked(rank_stamp(conn, method, slot)?);
+    let boundary = Boundary::Ranked(rank_stamp(conn, method, slot, expression)?);
     if let Some(position) = previous {
         if !matches!(position.boundary, Boundary::Ranked(_)) {
             return Err(Failure::invalid());
@@ -94,9 +94,15 @@ pub(super) fn page(
     Ok(Page { ids, boundary })
 }
 
-/// Use the global mutation counter for FTS corpus statistics. Brief order depends
-/// on this section's notes only. Bind the stamp without exposing the counters.
-fn rank_stamp(conn: &Connection, method: &str, slot: i64) -> Result<String, Failure> {
+/// Bind ranked search to the global FTS corpus and the effective redacted
+/// expression. Brief depends on this section's notes only. Keep the inputs
+/// out of the cursor payload.
+fn rank_stamp(
+    conn: &Connection,
+    method: &str,
+    slot: i64,
+    expression: Option<&str>,
+) -> Result<String, Failure> {
     let (seq, count): (i64, i64) = if method == SEARCH {
         (read::stamp(conn)?, 0)
     } else {
@@ -118,6 +124,10 @@ fn rank_stamp(conn: &Connection, method: &str, slot: i64) -> Result<String, Fail
     digest.update(slot.to_be_bytes());
     digest.update(seq.to_be_bytes());
     digest.update(count.to_be_bytes());
+    if let Some(expression) = expression {
+        digest.update(b"fts\0");
+        digest.update(expression.as_bytes());
+    }
     Ok(format!("{:x}", digest.finalize()))
 }
 
