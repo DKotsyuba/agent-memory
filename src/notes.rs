@@ -462,6 +462,7 @@ fn join_batch(
 }
 
 /// Run one note mutation in the caller's transaction and render its outcome.
+/// The caller rolls back errors, including a capacity refusal after staging undo.
 fn mutate(
     tx: &rusqlite::Transaction<'_>,
     ctx: &Context<'_>,
@@ -622,7 +623,21 @@ fn mutate(
                 )
                 .into());
             }
+            // A replacement may temporarily restore both notes. Check net growth
+            // across all spaces after the complete undo, including any conflicts.
+            let before = (!author.exempt)
+                .then(|| write::live_note_count(tx))
+                .transpose()?;
             let report = write::undo(tx, author, &target, ctx.now)?;
+            if let Some(before) = before
+                && write::live_note_count(tx)? > before.max(ctx.limits.max_live)
+            {
+                return Err(NoteError::quota(format!(
+                    "undo would exceed the workspace limit of {} live notes",
+                    ctx.limits.max_live
+                ))
+                .into());
+            }
             // An undo is not rate-limited, but its rows count toward the hourly window.
             if batch::unmetered(ctx.limits, author) {
                 batch::mark_unmetered(tx, &report.batch)?;
@@ -1652,7 +1667,8 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .expect_err("foreign document");
+            .err()
+            .context("foreign document link accepted")?;
             assert!(invalid.to_string().contains("does not exist"));
             assert!(!invalid.to_string().contains("draftmarker"));
         }
@@ -2235,6 +2251,95 @@ mod batch_tests {
         let late = fixture.call(request(false))?;
         assert_eq!(late["items"], replay["items"]);
         assert_eq!(fixture.counts()?, (1, 4, 1));
+        Ok(())
+    }
+
+    /// A forgotten General note cannot reclaim capacity consumed by a work draft.
+    /// Both forms of undo roll back cleanly and can retry when capacity returns.
+    #[test]
+    fn undo_counts_work_drafts_against_live_capacity() -> Result<()> {
+        let mut f = Fixture::new(10)?;
+        f.limits.max_live = 1;
+        f.call(add_request(
+            "seed",
+            vec![add_item("general", "Original")],
+            false,
+        ))?;
+        let forgotten = f.call(json!({"method":"note_forget",
+            "arguments":{"id":"note-1","reason":"obsolete"}}))?;
+        let batch = forgotten["batch"].as_str().context("forget batch")?;
+        let mut db = notes::open_writable(&notes::path_for(&f.workspace.db))?;
+        let ctx = Context {
+            workspace: &f.workspace.name,
+            now: notes::now_ms(),
+            redactor: &Redactor::with_key(None)?,
+            index: None,
+            limits: &f.limits,
+            batch: None,
+        };
+        let author = Author {
+            uid: 1001,
+            kind: "session".into(),
+            ..Default::default()
+        };
+        let ids = add_work_drafts(&mut db, &ctx, &author, json!([add_item("work", "Draft")]))?;
+        assert_eq!(ids, [2]);
+        let journal: i64 = db.query_row(
+            "SELECT id FROM note_journal WHERE batch_id=?",
+            [batch],
+            |r| r.get(0),
+        )?;
+        let undo = json!({"method":"note_undo","arguments":{"batch":batch}});
+        let before = f.counts()?;
+        for migration_mode in [false, true] {
+            f.limits.migration_mode = migration_mode;
+            for request in [
+                undo.clone(),
+                json!({"method":"note_undo","arguments":{"journal_id":journal}}),
+            ] {
+                assert_eq!(f.call(request)?["error"]["code"], "note_quota");
+                assert_eq!(f.counts()?, before);
+                assert_eq!(write::live_note_count(&db)?, 1);
+                assert_eq!(
+                    write::snapshot(&db, 1)?.context("original")?.state,
+                    "forgotten"
+                );
+                assert_eq!(db.query_row("SELECT count(*) FROM note_batches WHERE kind='undo' OR undone_by IS NOT NULL",[],|row|row.get::<_,i64>(0))?,0);
+            }
+        }
+        f.limits.migration_mode = false;
+        f.limits.mutations_per_hour = 0;
+        f.limits.max_live = 2;
+        assert_eq!(f.call(undo)?["restored"], json!([1]));
+        assert_eq!(write::live_note_count(&db)?, 2);
+        Ok(())
+    }
+
+    /// Owners remain exempt, and an ordinary caller can undo a replacement even
+    /// if the intermediate restore or an earlier limit change puts usage over capacity.
+    #[test]
+    fn undo_checks_net_growth_and_preserves_owner_exemption() -> Result<()> {
+        let mut f = Fixture::new(10)?;
+        f.call(add_request(
+            "seed",
+            vec![add_item("one", "First"), add_item("two", "Second")],
+            false,
+        ))?;
+        let forgotten = f.call(
+            json!({"method":"note_forget","arguments":{"id":"note-1","reason":"obsolete"}}),
+        )?;
+        let replaced=f.call(json!({"method":"note_supersede","arguments":{"id":"note-2","title":"Replacement","body":"Third"}}))?;
+        f.limits.max_live = 1;
+        let restored = f.call_as(
+            1000,
+            json!({"method":"note_undo","arguments":{"batch":forgotten["batch"]}}),
+        )?;
+        assert_eq!(restored["restored"], json!([1]));
+        let neutral =
+            f.call(json!({"method":"note_undo","arguments":{"batch":replaced["batch"]}}))?;
+        assert_eq!(neutral["restored"], json!([2, 3]));
+        let db = notes::open_readable(&notes::path_for(&f.workspace.db))?.context("store")?;
+        assert_eq!(write::live_note_count(&db)?, 2);
         Ok(())
     }
 

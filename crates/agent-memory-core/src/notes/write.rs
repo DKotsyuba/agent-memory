@@ -2418,14 +2418,24 @@ pub fn forget(
     Ok(outcome("forgotten", &after, batch, 0, ctx))
 }
 
-/// Legacy undo must not restore a foreign identity or a relationship that the
-/// General writer could not create. Historic dangling metadata stays untouched.
+/// Legacy undo accepts only canonical parent IDs and General relationships.
+/// Historic dangling metadata stays untouched.
 fn check_restore(tx: &Connection, note: i64, restored: &Snapshot) -> Result<()> {
     super::spaces_v1::verify_workspace_binding(tx, &restored.workspace)?;
     if restored.id != note {
         return Err(NoteError::conflict("journal note identity mismatch").into());
     }
-    let parent = restored.fields.get("parent").and_then(Value::as_i64);
+    // SQLite's INTEGER affinity would turn a string like "1" into an ID after
+    // validation. Only the integer form emitted by the journal can name a parent.
+    let parent = match restored.fields.get("parent") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_i64()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| NoteError::conflict("invalid journal parent"))?,
+        ),
+    };
     let links = restored
         .links
         .iter()

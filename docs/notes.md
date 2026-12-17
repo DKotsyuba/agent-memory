@@ -247,6 +247,11 @@ calls of one review session (30 minutes idle) share one batch. `memory_note_undo
 are skipped and reported. Only the owner, without a Run launch, may undo an owner review
 batch.
 
+Undo skips rate checks. For callers subject to quotas, the whole undo rolls back if
+it increases the workspace's live note count above `max_live`, even in migration mode.
+Active and unverified notes in every space count toward this limit. An undo that
+keeps or lowers the total can still proceed when the workspace is full.
+
 The vacuum is an agent that tidies notes: it merges near duplicates, rewrites verbose
 notes, re-anchors or unflags stale notes and moves doubtful notes to the unverified queue.
 Memory decides whether a vacuum is due and what it may touch; Agent Run launches the

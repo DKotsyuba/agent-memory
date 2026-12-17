@@ -630,15 +630,39 @@ fn legacy_journal_references_and_vacuum_are_general_only() -> Result<()> {
         write::snapshot_in(&f.db, 1, 2)?.context("work")?.revision,
         1
     );
-    let tx = write::begin(&mut f.db)?;
-    let entry: i64 = tx.query_row(
-        "UPDATE note_journal SET before=json_set(before,'$.fields.parent',1)
-           WHERE note_id=2 AND op='update' RETURNING id",
-        [],
-        |r| r.get(0),
-    )?;
-    assert!(write::undo(&tx, &f.author, &UndoTarget::Journal(entry), NOW).is_err());
-    tx.rollback()?;
+    // The journal must reject a foreign integer and noncanonical values before
+    // SQLite can coerce a numeric string to a foreign or local ID.
+    for parent in [
+        json!(1),
+        json!("1"),
+        json!("2"),
+        json!(0),
+        json!(1.5),
+        json!(false),
+        Value::Null,
+    ] {
+        let tx = write::begin(&mut f.db)?;
+        let entry: i64 = tx.query_row(
+            "UPDATE note_journal SET before=json_set(before,'$.fields.parent',json(?))
+               WHERE note_id=2 AND op='update' RETURNING id",
+            [parent.to_string()],
+            |r| r.get(0),
+        )?;
+        let result = write::undo(&tx, &f.author, &UndoTarget::Journal(entry), NOW);
+        if parent.is_null() {
+            assert_eq!(result?.restored, [2]);
+        } else {
+            let error = result.err().context("unexpected journal restore")?;
+            assert_eq!(
+                error
+                    .downcast_ref::<NoteError>()
+                    .context("restore error")?
+                    .code,
+                "note_conflict"
+            );
+        }
+        tx.rollback()?;
+    }
     Ok(())
 }
 
@@ -649,7 +673,12 @@ fn scoped_document_mentions_require_a_local_target() -> Result<()> {
     let id = f.provision(1, "a");
     assert_eq!(f.call(ADD, f.batch(2, json!([task()])))["ok"], true);
     assert_eq!(f.call(ADD, f.scoped(3, &id, json!([task()])))["ok"], true);
-    let mut doc=f.scoped(4,&id,json!([{"key":"d","note":{"category":"document","title":"Plan","body":"See [task](mem:note-1)."}}]));
+    let mut doc = f.scoped(
+        4,
+        &id,
+        json!([{"key":"d","note":{"category":"document","title":"Plan",
+            "body":"See [task](mem:note-1).","fields":{"doc_kind":"plan","summary":"Plan"}}}]),
+    );
     let before = f.counts()?;
     assert_eq!(f.call(ADD, doc.clone())["ok"], false);
     assert_eq!(before, f.counts()?);
