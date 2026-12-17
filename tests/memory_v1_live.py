@@ -692,30 +692,37 @@ def check_old_bridge(fixture, old):
 
 
 def check_migration(fixture, candidate, old):
-    """Seed with 0.8.57 and check the candidate's migration without reopening it on old."""
+    """Verify the migrated head, old CLI schema refusal and undo of a v5 journal batch."""
     title = "Synthetic pre-v1 migration note"
+    original = "Original synthetic content."
+    original_fields = {"source_hint": "Original synthetic evidence"}
     body = "Preserve the migrated revision."
     with fixture.resident(old):
         with fixture.mcp(old, v1=False) as wire:
             initialize_legacy(wire)
             added = tool(wire, "memory_note_add", {
-                "category": "fact", "title": title, "body": "Original synthetic content.",
+                "category": "fact", "title": title, "body": original, "fields": original_fields,
             })
             added_data = added.get("structuredContent", {})
             require(not added.get("isError") and type(added_data.get("id")) is int,
                     "Old resident failed to seed migration note")
             note_id = f"note-{added_data['id']}"
-            updated = tool(wire, "memory_note_update", {"id": note_id, "body": body})
-            revision = updated.get("structuredContent", {}).get("revision")
-            require(not updated.get("isError") and type(revision) is int and revision > 1,
-                    "Old resident failed to create a second revision")
+            updated = tool(wire, "memory_note_update", {
+                "id": note_id, "body": body, "fields": {"source_hint": "Updated synthetic evidence"},
+            })
+            updated_data = updated.get("structuredContent", {})
+            revision, batch = updated_data.get("revision"), updated_data.get("batch")
+            require(not updated.get("isError") and updated_data.get("action") == "updated"
+                    and type(revision) is int and revision == 2
+                    and isinstance(batch, str) and batch.startswith("b-"),
+                    "Old resident failed to journal the second revision")
 
     with fixture.resident(candidate, register=False):
         with fixture.mcp(candidate) as wire:
             session = Session(wire, WORKSPACE, needed=SPACE_METHODS)
             selection = {"workspace": WORKSPACE, "store_id": session.store}
-            point = session.call("note_get", dict(selection, space_id=session.space,
-                                                   note_id=note_id))["data"]
+            point_args = dict(selection, space_id=session.space, note_id=note_id)
+            point = session.call("note_get", point_args)["data"]
             require(point["note_id"] == note_id and point["revision"] == revision
                     and point["space_id"] == session.space and point["title"] == title
                     and point["body"] == body, "Migration did not preserve the old general note")
@@ -728,6 +735,44 @@ def check_migration(fixture, candidate, old):
             require(not result.get("isError") and data.get("total") == 1
                     and [item["id"] for item in data["items"]] == [note_id],
                     "Legacy list did not retain only the migrated general note")
+
+    # Probe the normal local CLI paths on the disposable migrated store with
+    # both residents stopped. The undo target is a real, still-pending batch.
+    cli = [str(old), "--service-config", str(fixture.config), "--root", str(fixture.project),
+           "--workspace", WORKSPACE, "notes"]
+    for args, diagnostic in (
+        (["list"], "notes store schema is unsupported (version 6)"),
+        (["undo", batch], "database is not an agent-memory notes store with a supported version"),
+    ):
+        result = subprocess.run(
+            [*cli, *args], cwd=fixture.base, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, timeout=10,
+        )
+        require(result.returncode == 1 and diagnostic in result.stderr,
+                f"Released notes {args[0]} did not refuse the migrated schema: {result.stderr.strip()}")
+
+    with fixture.resident(candidate, register=False):
+        with fixture.mcp(candidate) as wire:
+            session = Session(wire, WORKSPACE)
+            require(session.call("note_get", point_args)["data"] == point,
+                    "Released CLI probes changed the migrated head")
+        with fixture.mcp(candidate, v1=False) as wire:
+            require("memory_note_undo" in initialize_legacy(wire), "Candidate lacks legacy undo")
+            result = tool(wire, "memory_note_undo", {"batch": batch})
+            data = result.get("structuredContent", {})
+            require(not result.get("isError") and data.get("restored") == [added_data["id"]]
+                    and data.get("conflicts") == [], "Candidate did not undo the v5 journal batch")
+        with fixture.mcp(candidate) as wire:
+            session = Session(wire, WORKSPACE)
+            restored = session.call("note_get", point_args)["data"]
+            require(restored["note_id"] == note_id and restored["space_id"] == point_args["space_id"]
+                    and restored["revision"] == 1 and restored["title"] == title
+                    and restored["body"] == original and restored["fields"] == original_fields
+                    and restored["current_state"] == "active",
+                    "Undo did not restore the old before snapshot as an active note")
+            retained = session.call("note_get", dict(point_args, revision=revision))["data"]
+            require(retained == point, "Undo discarded or changed the migrated historical revision")
+        require(fixture.legacy_total(candidate) == 1, "Undo changed the General note count")
 
 
 def check_old_resident(fixture, candidate, old, session):
