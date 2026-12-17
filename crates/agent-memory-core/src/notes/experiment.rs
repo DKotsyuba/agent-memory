@@ -178,6 +178,7 @@ fn resolve_metric_source(ctx: &Context<'_>, source: &str, links: &[LinkRow]) -> 
     .into())
 }
 
+/// Check experiment fields and require note evidence in general.
 pub(super) fn validate(
     tx: &Connection,
     ctx: &Context<'_>,
@@ -246,7 +247,7 @@ pub(super) fn validate(
         let id = super::note_id(&link.target)?;
         let category: Option<String> = tx
             .query_row(
-                "SELECT category FROM notes WHERE workspace=? AND id=?",
+                "SELECT category FROM notes WHERE space_slot=1 AND workspace=? AND id=?",
                 (ctx.workspace, id),
                 |r| r.get(0),
             )
@@ -482,7 +483,7 @@ impl Discovery {
     }
 }
 
-/// Finds a bounded set of plausible disagreements for full comparison. Shared metric names
+/// Finds plausible disagreements within general for full comparison. Shared metric names
 /// and differing values find candidates while scope and unit checks happen in the review.
 fn related_disagreements(conn: &Connection, run: &Snapshot) -> Result<Vec<i64>> {
     Ok(conn
@@ -491,7 +492,7 @@ fn related_disagreements(conn: &Connection, run: &Snapshot) -> Result<Vec<i64>> 
              FROM note_experiment origin
              JOIN note_experiment e ON e.subject=origin.subject
              JOIN notes n ON n.id=e.note_id
-             WHERE origin.note_id=?1 AND n.id<>?1 AND n.workspace=?2 AND n.repo IS ?3
+             WHERE n.space_slot=1 AND origin.note_id=?1 AND n.id<>?1 AND n.workspace=?2 AND n.repo IS ?3
                AND n.state IN ('active','unverified')
                AND EXISTS(
                    SELECT 1 FROM json_each(origin.metrics) original
@@ -517,7 +518,7 @@ fn related_disagreements(conn: &Connection, run: &Snapshot) -> Result<Vec<i64>> 
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// Returns up to three disagreements among recent live experiments for the nightly
+/// Returns up to three disagreements among recent live general experiments for the nightly
 /// vacuum summary. Each line cites evidence from both runs. The review only reads notes.
 pub fn recent_conflict_lines(conn: &Connection, workspace: &str) -> Result<Vec<String>> {
     let consistent = conn
@@ -528,7 +529,7 @@ pub fn recent_conflict_lines(conn: &Connection, workspace: &str) -> Result<Vec<S
     let ids: Vec<i64> = conn
         .prepare_cached(
             "SELECT id FROM notes
-             WHERE workspace=?1 AND category='experiment' AND state IN ('active','unverified')
+             WHERE space_slot=1 AND workspace=?1 AND category='experiment' AND state IN ('active','unverified')
              ORDER BY updated_at DESC, id DESC LIMIT ?2",
         )?
         .query_map(params![workspace, RECENT_RUN_LIMIT], |r| r.get(0))?

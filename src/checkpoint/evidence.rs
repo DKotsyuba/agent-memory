@@ -187,33 +187,10 @@ impl<'a> Evidence<'a> {
             && store::snapshot_source(index, &file, self.redactor).is_ok_and(|body| body.is_some())
     }
 
+    /// Resolve a checkpoint reference only against general notes.
     fn note(&self, reference: &str, experiment: bool) -> Option<(Status, i64)> {
         let id = notes::note_id(reference).ok()?;
-        let conn = self.notes.as_ref()?;
-        let (mut status, revision) = conn
-            .query_row(
-                "SELECT state, stale_since, revision FROM notes
-             WHERE id=?1 AND workspace=?2 AND state<>'forgotten'
-             AND (NOT ?3 OR category='experiment')",
-                params![id, self.workspace.name, experiment],
-                |row| {
-                    let state: String = row.get(0)?;
-                    let stale: Option<i64> = row.get(1)?;
-                    let status = match (state.as_str(), stale) {
-                        ("active", None) => Status::Recorded,
-                        ("active" | "unverified" | "superseded", _) => Status::Review,
-                        _ => Status::Unknown,
-                    };
-                    Ok((status, row.get(2)?))
-                },
-            )
-            .optional()
-            .ok()
-            .flatten()?;
-        if experiment && status == Status::Recorded {
-            status = dependency_status(notes::dependencies::warning_lines(conn, id));
-        }
-        Some((status, revision))
+        note_evidence(self.notes.as_ref()?, &self.workspace.name, id, experiment)
     }
 
     pub(super) fn restrict_history(&self, snapshot: &mut Snapshot) {
@@ -236,6 +213,51 @@ impl<'a> Evidence<'a> {
             },
         )
     }
+}
+
+/// Pin schema detection and the lookup together so a concurrent upgrade
+/// cannot add work notes between them. Checkpoint reads never migrate stores.
+fn note_evidence(
+    conn: &Connection,
+    workspace: &str,
+    id: i64,
+    experiment: bool,
+) -> Option<(Status, i64)> {
+    let tx = conn.unchecked_transaction().ok()?;
+    let version = tx
+        .pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
+        .ok()?;
+    let scope = match version {
+        1..=5 => "",
+        6..=notes::SCHEMA_VERSION => "AND space_slot=1",
+        _ => return None,
+    };
+    let (mut status, revision) = tx
+        .query_row(
+            &format!(
+                "SELECT state, stale_since, revision FROM notes
+             WHERE id=?1 AND workspace=?2 AND state<>'forgotten' {scope}
+             AND (NOT ?3 OR category='experiment')"
+            ),
+            params![id, workspace, experiment],
+            |row| {
+                let state: String = row.get(0)?;
+                let stale: Option<i64> = row.get(1)?;
+                let status = match (state.as_str(), stale) {
+                    ("active", None) => Status::Recorded,
+                    ("active" | "unverified" | "superseded", _) => Status::Review,
+                    _ => Status::Unknown,
+                };
+                Ok((status, row.get(2)?))
+            },
+        )
+        .optional()
+        .ok()
+        .flatten()?;
+    if experiment && status == Status::Recorded {
+        status = dependency_status(notes::dependencies::warning_lines(&tx, id));
+    }
+    Some((status, revision))
 }
 
 fn dependency_status(warnings: anyhow::Result<Vec<String>>) -> Status {
@@ -333,6 +355,37 @@ fn reconcile(
 mod tests {
     use super::*;
     use agent_memory_mcp::{CheckpointLink, CheckpointRun};
+
+    /// Evidence reads leave older stores alone and resolve only general IDs after upgrade.
+    #[test]
+    fn note_evidence_across_space_migration() -> anyhow::Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "PRAGMA user_version=5;
+             CREATE TABLE notes(id,workspace,state,stale_since,revision,category);
+             INSERT INTO notes VALUES(1,'ws','active',NULL,3,'experiment');
+             CREATE TABLE research_warnings(workspace,note_id,revision,issue_id,possible,trace);
+             CREATE TABLE research_issues(id,workspace,target,reason);
+             CREATE TABLE research_reviews(id,issue_id,note_id,revision,action);
+             CREATE TABLE research_issue_actions(id,issue_id,restored);",
+        )?;
+        let recorded = Some((Status::Recorded, 3));
+        assert_eq!(note_evidence(&db, "ws", 1, true), recorded);
+        assert_eq!(note_evidence(&db, "other", 1, true), None);
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?,
+            5
+        );
+        db.execute_batch(
+            "ALTER TABLE notes ADD COLUMN space_slot INTEGER DEFAULT 1;
+             INSERT INTO notes VALUES(2,'ws','active',NULL,9,'experiment',2);
+             PRAGMA user_version=6;",
+        )?;
+        assert_eq!(note_evidence(&db, "ws", 1, true), recorded);
+        assert_eq!(note_evidence(&db, "ws", 2, true), None);
+        assert_eq!(note_evidence(&db, "ws", 2, false), None);
+        Ok(())
+    }
 
     #[test]
     fn unresolved_experiment_dependencies_require_review() {

@@ -411,12 +411,13 @@ fn offending(error: anyhow::Error, link: &MdLink, target: &str) -> anyhow::Error
     }
 }
 
-/// Resolve one `mem:` target (without the scheme).
+/// Resolve one `mem:` target, restricting note and heading lookups to the writing space.
 fn mention(
     ctx: &Context<'_>,
     tx: &Connection,
     own: Option<(i64, &[Heading])>,
     written: &str,
+    slot: i64,
 ) -> Result<LinkRow> {
     const FORMS: &str = "use mem:note-N, mem:note-N#section, mem:repo@rev:path[:A-B], mem:repo@sha, mem:ag-… or mem:pool-…";
     if written.is_empty() || written.len() > 1024 || !safe_identifier(ctx.redactor, written) {
@@ -430,9 +431,11 @@ fn mention(
         let id = super::parse_ref(base)
             .ok_or_else(|| NoteError::invalid("body", format!("expected note-N; {FORMS}")))?;
         let found: Option<(String, String)> = tx
-            .query_row("SELECT category,body FROM notes WHERE id=?", [id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                "SELECT category,body FROM notes WHERE id=? AND space_slot=? AND workspace=?",
+                params![id, slot, ctx.workspace],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?;
         let own_headings = own.filter(|(own, _)| *own == id).map(|(_, h)| h);
         let (category, headings) = match (own_headings, found) {
@@ -479,15 +482,28 @@ fn mention(
     Ok(row)
 }
 
-/// The `mentions` and `source` links of a (redacted) body. A `mem:` link written exactly as
-/// in `previous` keeps its stored anchor and status, so an edit elsewhere does not re-anchor
-/// it; note targets and section anchors are checked again on every save.
+/// Derive links from a redacted document in general.
 pub(crate) fn derive_links(
     ctx: &Context<'_>,
     tx: &Connection,
     own: Option<i64>,
     body: &str,
     previous: &[LinkRow],
+) -> Result<Vec<LinkRow>> {
+    derive_links_in(ctx, tx, own, body, previous, 1)
+}
+
+/// Resolve links in a redacted document for the authorized space. Markdown
+/// contains the literal target, so even a plain note mention must stay in
+/// this space. Recheck note headings on every save and retain unchanged
+/// non-note anchors from the previous revision.
+pub(crate) fn derive_links_in(
+    ctx: &Context<'_>,
+    tx: &Connection,
+    own: Option<i64>,
+    body: &str,
+    previous: &[LinkRow],
+    slot: i64,
 ) -> Result<Vec<LinkRow>> {
     let own_headings = headings(body);
     let own = own.map(|id| (id, own_headings.as_slice()));
@@ -509,7 +525,8 @@ pub(crate) fn derive_links(
             });
             let row = match kept {
                 Some(row) => row.clone(),
-                None => mention(ctx, tx, own, &written).map_err(|e| offending(e, &link, target))?,
+                None => mention(ctx, tx, own, &written, slot)
+                    .map_err(|e| offending(e, &link, target))?,
             };
             out.push(row);
         } else if web(target) {
@@ -693,12 +710,13 @@ pub struct Backlink {
     pub section: Option<String>,
 }
 
-/// Live notes linking to `id`, newest first, at most `limit` distinct notes.
+/// Return up to `limit` live backlinks, newest first, with both ends in general.
 pub fn backlinks(conn: &Connection, id: i64, limit: usize) -> Result<Vec<Backlink>> {
     let rows: Vec<(i64, String, String, String, Option<String>)> = conn
         .prepare_cached(
             "SELECT n.id,n.category,n.title,k.kind,k.label FROM note_links k
-             JOIN notes n ON n.id=k.note_id
+             JOIN notes n ON n.id=k.note_id AND n.space_slot=1
+             JOIN notes target ON target.id=?2 AND target.space_slot=1
              WHERE k.target_type='note' AND k.target=?1 AND k.note_id<>?2
                AND n.state IN ('active','unverified')
              ORDER BY n.id DESC, k.id",
@@ -973,7 +991,7 @@ fn choice(value: Option<&str>, field: &str, values: &[&str]) -> Result<Option<St
     }
 }
 
-/// List documents for the Hub.
+/// List general documents for the Hub.
 pub fn list(
     conn: &Connection,
     query: &DocumentQuery,
@@ -1014,7 +1032,7 @@ pub fn list(
         .map(|l| l.trim().to_ascii_lowercase())
         .filter(|l| !l.is_empty());
     let mut filter = String::from("FROM notes n JOIN note_document d ON d.note_id=n.id
-         WHERE n.category='document' AND (SELECT count(*) FROM json_each(?1) s WHERE s.value=n.state)>0
+         WHERE n.space_slot=1 AND n.category='document' AND (SELECT count(*) FROM json_each(?1) s WHERE s.value=n.state)>0
            AND (?2 IS NULL OR d.doc_kind=?2) AND (?3 IS NULL OR d.status=?3)
            AND (?4 IS NULL OR EXISTS(SELECT 1 FROM note_labels l WHERE l.note_id=n.id AND l.label=?4))");
     if state == "needs_recheck" {
@@ -1149,7 +1167,7 @@ fn document_snapshot(conn: &Connection, id: i64) -> Result<Snapshot> {
     Ok(snap)
 }
 
-/// Read one document with outline, backlinks and revision list.
+/// Read a general document with its outline, general backlinks and revisions.
 pub fn get(conn: &Connection, id: i64) -> Result<Document> {
     let snap = document_snapshot(conn, id)?;
     let revisions = conn
@@ -1166,7 +1184,7 @@ pub fn get(conn: &Connection, id: i64) -> Result<Document> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     let supersedes = conn
-        .prepare_cached("SELECT id FROM notes WHERE superseded_by=? ORDER BY id")?
+        .prepare_cached("SELECT id FROM notes WHERE space_slot=1 AND superseded_by=? ORDER BY id")?
         .query_map([id], |r| r.get::<_, i64>(0))?
         .map(|row| row.map(|id| format!("note-{id}")))
         .collect::<rusqlite::Result<_>>()?;

@@ -26,7 +26,7 @@
 
 use agent_memory_core::{
     notes::{
-        Author, NoteError, read,
+        Author, NoteError,
         write::{self, Change, Context as WriteContext, Draft, LinkInput, UndoTarget},
     },
     redact::Redactor,
@@ -332,7 +332,7 @@ pub(crate) struct NoteVersion {
     pub journal_id: Option<i64>,
 }
 
-/// Note versions written by one application. A promotion whose claim a live note
+/// Note versions written by one application. A promotion whose claim a live general note
 /// or an earlier application already records is kept as an empty, batchless
 /// application so that retries stay idempotent.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -855,10 +855,10 @@ pub(crate) fn recover_notes(
     notes_result(db, &req.key)
 }
 
-/// Snapshot the journal membership and revisions of a just-written batch.
+/// Snapshot the whole batch, rejecting targets outside general in this workspace.
 fn batch_versions(db: &Connection, workspace: &str, batch: &str) -> Result<Vec<NoteVersion>> {
     let mut statement = db.prepare(
-        "SELECT j.id, j.note_id, n.workspace, n.revision
+        "SELECT j.id, j.note_id, n.workspace, n.revision, n.space_slot
          FROM note_journal AS j JOIN notes AS n ON n.id = j.note_id
          WHERE j.batch_id = ?1 ORDER BY j.id",
     )?;
@@ -866,7 +866,7 @@ fn batch_versions(db: &Connection, workspace: &str, batch: &str) -> Result<Vec<N
     let mut notes = Vec::new();
     while let Some(row) = rows.next()? {
         ensure!(
-            row.get::<_, String>(2)? == workspace,
+            row.get::<_, String>(2)? == workspace && row.get::<_, i64>(4)? == 1,
             "consolidation journal scope mismatch"
         );
         notes.push(NoteVersion {
@@ -920,9 +920,9 @@ fn applied_from(
 ///
 /// Lost acknowledgements must retry the exact request. An existing marker returns
 /// its original note versions and batch even when later edits changed the notes.
-/// A promotion whose claim an earlier application or a live note's external ID
-/// already records writes no note: its marker keeps an empty application, so the
-/// owner's later edits or deletion of that note are never undone by a new cycle.
+/// A claim already recorded by an earlier application or live general note
+/// gets an empty application. A tracker ID held outside general is a conflict
+/// and leaves the reservation without a notes receipt for manual review.
 fn apply_notes(
     db: &mut Connection,
     scope: &Scope,
@@ -963,7 +963,25 @@ fn apply_notes(
                 [&claim_key],
                 |row| row.get(0),
             )?;
-            if recorded || !read::by_external_id(&tx, ctx.workspace, claim)?.is_empty() {
+            // Uniqueness spans the project. Only a general note can satisfy
+            // this promotion. Never load a foreign ID, title or body here.
+            let general: Option<bool> = tx
+                .query_row(
+                    "SELECT space_slot=1 FROM notes
+                     WHERE workspace=? AND external_id=? COLLATE NOCASE
+                       AND state IN ('active','unverified')",
+                    params![ctx.workspace, claim],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if general == Some(false) {
+                return Err(NoteError {
+                    field: Some("external_id".into()),
+                    ..NoteError::conflict("promotion external_id is already in use")
+                }
+                .into());
+            }
+            if recorded || general == Some(true) {
                 let skipped = Applied {
                     batch: None,
                     notes: Vec::new(),
@@ -1161,6 +1179,7 @@ pub(crate) fn undo_notes(
         );
     }
     for note in &current {
+        // batch_versions verified every ID in this transaction belongs to general.
         // A later edit followed by its undo can restore the same revision. An
         // intervening manual journal entry still requires conflict resolution.
         let later: bool = tx.query_row(
@@ -1585,6 +1604,54 @@ mod tests {
         let receipt = record_result(&mut archive, scope, &result)?;
         assert!(receipt.applied.is_some_and(|applied| applied.skipped()));
         assert!(prepare_undo(&mut archive, scope, &req.key.proposal).is_err());
+        Ok(())
+    }
+
+    /// A work note cannot fulfil a general promotion. The conflict leaves the
+    /// frozen review available even after reconciliation releases the reservation.
+    #[test]
+    fn foreign_tracker_id_blocks_promotion_without_receipt() -> Result<()> {
+        let writer = Writer::new()?;
+        let scope = &writer.scope;
+        let (mut archive, cycle, event, proposals) = archive(scope, false)?;
+        let visible = std::slice::from_ref(&event);
+        let expected = promotion::candidates(visible, &proposals)?;
+        let mut db = writer.open()?;
+        let ids = crate::notes::add_work_drafts(
+            &mut db,
+            &writer.context(),
+            &writer.author,
+            json!([{"key":"claim","note":{"category":"fact","title":"DraftMarker",
+                "body":"DraftMarker body","external_id":expected[0].external_id}}]),
+        )?;
+        let request = reserve(&mut archive, scope, &cycle, visible, &proposals)?;
+        let failure = writer
+            .apply(&mut db, &request, &cycle, &expected)
+            .expect_err("foreign claim");
+        let conflict = failure
+            .downcast_ref::<NoteError>()
+            .context("typed conflict")?;
+        assert_eq!(conflict.code, "note_conflict");
+        assert_eq!(conflict.field.as_deref(), Some("external_id"));
+        assert!(!failure.to_string().contains("DraftMarker"));
+        assert!(!failure.to_string().contains(&format!("note-{}", ids[0])));
+        assert_eq!(journal_count(&db)?, 1);
+        assert!(
+            agent_memory_core::notes::read::by_external_id(
+                &db,
+                &scope.workspace,
+                &expected[0].external_id
+            )?
+            .is_empty()
+        );
+        let pending = pending_recoveries(&archive, scope, RECONCILE_LIMIT)?
+            .pop()
+            .context("missing pending reservation")?;
+        assert!(recover_notes(&db, scope, &writer.context(), &pending)?.is_none());
+        assert!(release(&mut archive, scope, &pending)?);
+        verify_completion(&archive, scope, &cycle, &proposals)?;
+        let reserved_again = reserve(&mut archive, scope, &cycle, visible, &proposals)?;
+        assert_eq!(request.key.notes_key()?, reserved_again.key.notes_key()?);
         Ok(())
     }
 

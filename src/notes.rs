@@ -642,14 +642,17 @@ fn mutate(
     })
 }
 
-/// The batch an undo target belongs to.
+/// Resolve journal IDs in general before checking batch ownership.
 fn undo_batch(conn: &Connection, target: &UndoTarget) -> Result<Option<String>> {
     Ok(match target {
         UndoTarget::Batch(batch) => Some(batch.clone()),
         UndoTarget::Journal(id) => conn
-            .query_row("SELECT batch_id FROM note_journal WHERE id=?", [id], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT j.batch_id FROM note_journal j JOIN notes n ON n.id=j.note_id
+                 WHERE j.id=? AND n.space_slot=1",
+                [id],
+                |r| r.get(0),
+            )
             .optional()?,
     })
 }
@@ -1509,9 +1512,250 @@ fn undo_target(text: &str) -> Result<UndoTarget> {
     }
 }
 
+/// Create a real work space and commit its drafts in a fresh test store.
+/// Return the new notes' IDs in item order for legacy and scheduler tests.
+#[cfg(test)]
+pub(crate) fn add_work_drafts(
+    db: &mut Connection,
+    ctx: &Context<'_>,
+    author: &Author,
+    items: Value,
+) -> Result<Vec<i64>> {
+    let mut call = |method, args| {
+        let response = notes::spaces_v1::execute_with_access(db, ctx, author, true, method, args);
+        assert!(response.ok(), "{method} failed: {response:?}");
+        assert!(
+            !response.changed(),
+            "work writes must not request projection"
+        );
+        json!(response)["data"].take()
+    };
+    let caps = call(
+        "memory_v1_capabilities",
+        json!({"workspace": ctx.workspace}),
+    );
+    let space = call(
+        "memory_v1_space_create",
+        json!({"workspace":ctx.workspace, "store_id":caps["store_id"],
+            "client_key":"scratch", "kind":"work", "name":"Scratch",
+            "idempotency_key":"00000000-0000-4000-8000-000000000001"}),
+    );
+    let batch = call(
+        "memory_v1_note_add_batch",
+        json!({"workspace":ctx.workspace, "store_id":caps["store_id"],
+            "space_id":space["space_id"], "items":items,
+            "idempotency_key":"00000000-0000-4000-8000-000000000002"}),
+    );
+    batch["items"]
+        .as_array()
+        .context("missing receipt items")?
+        .iter()
+        .map(|item| {
+            Ok(notes::note_id(
+                item["note_id"].as_str().context("missing note ID")?,
+            )?)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exercise legacy reads against the same committed work notes before and
+    /// after projection, including repeated queries on each fresh reader.
+    #[test]
+    fn legacy_reads_and_projection_stay_in_general() -> Result<()> {
+        use agent_memory_core::notes::{document, project};
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("notes.sqlite");
+        let mut db = notes::open_writable(&path)?;
+        let mut index = store::writable(&root.path().join("index.sqlite"))?;
+        let redactor = Redactor::with_key(None)?;
+        let limits = Limits::default();
+        let ctx = Context {
+            redactor: &redactor,
+            index: None,
+            limits: &limits,
+            now: notes::now_ms(),
+            workspace: "demo",
+            batch: None,
+        };
+        let author = Author::cli(123);
+        let ids = add_work_drafts(
+            &mut db,
+            &ctx,
+            &author,
+            json!([
+                {"key":"t","note":{"category":"task","title":"draftmarker task",
+                    "body":"draftmarker evidence","external_id":"WORK-17",
+                    "fields":{"status":"in_progress","priority":"p0"}}},
+                {"key":"d","note":{"category":"document","title":"draftmarker plan",
+                    "body":"# draftmarker\n[Draft task](mem:note-1)",
+                    "fields":{"doc_kind":"plan","summary":"draftmarker summary"}}}
+            ]),
+        )?;
+        let task = format!("note-{}", ids[0]);
+        assert_eq!(task, "note-1");
+        assert!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM note_links WHERE note_id=? AND target='note-1')",
+            [ids[1]],
+            |row| row.get::<_, bool>(0)
+        )?);
+        assert!(document::backlinks(&db, ids[0], 10)?.is_empty());
+        let options = brief::Options {
+            workspace: ctx.workspace,
+            repo: None,
+            budget: brief::DEFAULT_BUDGET,
+            now: ctx.now,
+            focus: brief::Focus::default(),
+        };
+        assert_eq!(write::live_note_count(&db)?, 2);
+        assert!(brief::counts(&db, ctx.workspace)?.is_none());
+        assert!(brief::build(&db, &options)?.is_none());
+        assert!(vacuum::work(&db, &limits.vacuum, ctx.now)?.is_empty());
+        assert_eq!(
+            project::fast_path(&mut index, &db, None)?,
+            Default::default()
+        );
+
+        // A missing anchor must not suggest headings from another space.
+        {
+            let tx = write::begin(&mut db)?;
+            let target = dependencies::Target::Note(dependencies::NoteVersion {
+                id: ids[1],
+                revision: 1,
+            });
+            assert!(
+                dependencies::register_issue(
+                    &tx,
+                    ctx.workspace,
+                    &redactor,
+                    &target,
+                    "Check the plan",
+                    ctx.now
+                )
+                .is_err()
+            );
+            let invalid = write::add(
+                &tx,
+                &ctx,
+                &author,
+                &Draft {
+                    category: "document".into(),
+                    title: "General plan".into(),
+                    body: format!("[link](mem:note-{}#missing)", ids[1]),
+                    fields: serde_json::from_value(
+                        json!({"doc_kind":"plan","summary":"General plan"}),
+                    )?,
+                    ..Default::default()
+                },
+            )
+            .expect_err("foreign document");
+            assert!(invalid.to_string().contains("does not exist"));
+            assert!(!invalid.to_string().contains("draftmarker"));
+        }
+        let tx = write::begin(&mut db)?;
+        let general = write::add(
+            &tx,
+            &ctx,
+            &author,
+            &Draft {
+                category: "task".into(),
+                title: "generalmarker task".into(),
+                body: "generalmarker evidence".into(),
+                fields: serde_json::from_value(json!({"priority":"p1"}))?,
+                ..Default::default()
+            },
+        )?;
+        tx.commit()?;
+        let general_ref = format!("note-{}", general.id);
+        for projected in [false, true] {
+            if projected {
+                assert_eq!(project::fast_path(&mut index, &db, None)?.projected, 1);
+            }
+            let conn = notes::open_readable(&path)?.context("missing notes store")?;
+            for _ in 0..2 {
+                let page = read::list(
+                    &conn,
+                    &ListQuery {
+                        state: Some("all".into()),
+                        include_detail: true,
+                        limit: Some(1),
+                        ..Default::default()
+                    },
+                    None,
+                    ctx.workspace,
+                )?;
+                assert_eq!(page.total, 1);
+                assert_eq!(page.items[0].id, general_ref);
+                assert!(page.cursor.is_none());
+                assert!(!json!(page).to_string().contains("draftmarker"));
+                let search = ListQuery {
+                    query: Some("draftmarker".into()),
+                    ..Default::default()
+                };
+                assert_eq!(read::list(&conn, &search, None, ctx.workspace)?.total, 0);
+                assert!(read::by_external_id(&conn, ctx.workspace, "work-17")?.is_empty());
+                assert!(!read::exists(&conn, ids[0])?);
+                assert!(read::show(&conn, ids[0], None).is_err());
+                assert!(document::get(&conn, ids[1]).is_err());
+                assert!(document::revision(&conn, ids[1], 1).is_err());
+                assert!(document::show_section(&conn, ids[1], "draftmarker").is_err());
+                assert_eq!(document::list(&conn, &Default::default(), None)?.total, 0);
+                assert_eq!(
+                    read::journal(&conn, None, Some(ids[0]), 1)?,
+                    "No journal entries.\n"
+                );
+                assert!(read::journal(&conn, None, None, 1)?.contains(&general_ref));
+                let (_, status) = read::status(&conn)?;
+                assert_eq!(status["live"], 1);
+                assert_eq!(status["openTasks"], 1);
+                assert_eq!(status["pending"], i64::from(!projected));
+                let counts = brief::counts(&conn, ctx.workspace)?.context("missing counts")?;
+                assert_eq!((counts.open, counts.in_progress), (1, 0));
+                for focus in [None, Some(task.as_str()), Some(general_ref.as_str())] {
+                    let result = brief::build(
+                        &conn,
+                        &brief::Options {
+                            focus: brief::Focus {
+                                task: focus,
+                                ..Default::default()
+                            },
+                            ..options
+                        },
+                    )?
+                    .context("missing general brief")?;
+                    assert!(result.text.contains("generalmarker"));
+                    assert!(!json!(result).to_string().contains("draftmarker"));
+                }
+                let fresh = read::fresh(&conn, "draftmarker")?;
+                assert!(fresh.hits.is_empty());
+                assert!(!fresh.hidden.contains(&task));
+                assert_eq!(
+                    read::fresh(&conn, "generalmarker")?.hits.len(),
+                    usize::from(!projected)
+                );
+                let full = project::plan(&conn, false)?;
+                assert_eq!(full.live.len(), 1);
+                assert_eq!(full.live[0].id, general.id);
+                assert_eq!(full.marks.len(), usize::from(!projected));
+                assert!(store::lexical(&index, "draftmarker", 10)?.is_empty());
+                assert_eq!(
+                    store::lexical(&index, "generalmarker", 10)?.len(),
+                    usize::from(projected)
+                );
+                let nodes: i64 = index.query_row(
+                    "SELECT count(*) FROM nodes WHERE kind LIKE 'note:%'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(nodes, i64::from(projected));
+            }
+        }
+        Ok(())
+    }
 
     /// The ordinary note list and scheduler close cite the reports from both experiments.
     #[test]

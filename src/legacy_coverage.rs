@@ -28,7 +28,7 @@ struct Covered {
 pub(crate) struct Coverage(BTreeMap<String, BTreeMap<String, Covered>>);
 
 impl Coverage {
-    /// Read the coverage ledger and active, current revision pins in one notes snapshot.
+    /// Read the coverage ledger and active general-space pins in one notes snapshot.
     /// A notes database without the legacy table has no coverage.
     pub(crate) fn load(conn: &Connection, workspace: &str) -> Result<Self> {
         let tx = conn.unchecked_transaction()?;
@@ -46,7 +46,7 @@ impl Coverage {
                 tx.prepare("SELECT repo,path,digest,pins FROM migration_coverage")?;
             let mut candidates = candidates.query([])?;
             let mut live = tx.prepare(
-                "SELECT seq FROM notes WHERE id=? AND revision=? AND workspace=?
+                "SELECT seq FROM notes WHERE space_slot=1 AND id=? AND revision=? AND workspace=?
                  AND state='active' AND stale_since IS NULL AND superseded_by IS NULL",
             )?;
             while let Some(row) = candidates.next()? {
@@ -145,14 +145,15 @@ pub(crate) fn record_legacy(
 mod tests {
     use super::*;
 
+    /// One missing, outdated or non-general pin invalidates file coverage.
     #[test]
     fn legacy_coverage_requires_every_current_pin() -> Result<()> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(
-            "CREATE TABLE notes(id,revision,workspace,state,seq,stale_since,superseded_by);
+            "CREATE TABLE notes(id,revision,workspace,state,seq,stale_since,superseded_by,space_slot);
              INSERT INTO notes VALUES
-                (1,2,'ws','active',7,NULL,NULL),
-                (2,3,'ws','active',8,NULL,NULL);",
+                (1,2,'ws','active',7,NULL,NULL,1),
+                (2,3,'ws','active',8,NULL,NULL,1);",
         )?;
         let current_stamp = || Coverage::load(&conn, "ws")?.stamp();
         assert!(current_stamp()?.is_none());
@@ -163,7 +164,9 @@ mod tests {
         assert_eq!(coverage.digest("repo", "docs/other.md"), None);
         assert!(Coverage::load(&conn, "other")?.stamp()?.is_none());
 
-        conn.execute("UPDATE notes SET revision=4 WHERE id=2", [])?;
+        conn.execute("UPDATE notes SET space_slot=2 WHERE id=2", [])?;
+        assert!(current_stamp()?.is_none());
+        conn.execute("UPDATE notes SET space_slot=1,revision=4 WHERE id=2", [])?;
         assert!(current_stamp()?.is_none());
         for state in ["forgotten", "unverified"] {
             conn.execute("UPDATE notes SET revision=3,state=? WHERE id=2", [state])?;

@@ -1,4 +1,4 @@
-//! The project memory brief: a compact, deterministic digest of the notes an agent should not
+//! The general-space memory brief: a compact, deterministic digest of the notes an agent should not
 //! lose after a context compaction or in a fresh session.
 //!
 //! Pure SQLite reads of `notes.sqlite`; no index and no embedding calls. The text is plain
@@ -269,10 +269,10 @@ impl Section {
     }
 }
 
-/// Build the brief, or `None` when the workspace has no live notes.
+/// Build the brief, or `None` when general has no live notes.
 pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> {
     let live: i64 = conn.query_row(
-        "SELECT count(*) FROM notes WHERE state IN ('active','unverified')",
+        "SELECT count(*) FROM notes WHERE space_slot=1 AND state IN ('active','unverified')",
         [],
         |r| r.get(0),
     )?;
@@ -319,13 +319,13 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
     let (unverified, stale): (i64, i64) = conn.query_row(
         "SELECT coalesce(sum(state='unverified'),0),
                 coalesce(sum(stale_since IS NOT NULL),0)
-         FROM notes WHERE state IN ('active','unverified')",
+         FROM notes WHERE space_slot=1 AND state IN ('active','unverified')",
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let backlog: i64 = conn.query_row(
         "SELECT count(*) FROM notes n JOIN note_task e ON e.note_id=n.id
-         WHERE n.state='active' AND e.status='backlog'",
+         WHERE n.space_slot=1 AND n.state='active' AND e.status='backlog'",
         [],
         |r| r.get(0),
     )?;
@@ -540,12 +540,12 @@ fn cut(text: &str, limit: usize) -> String {
 const MATCHES_REPO: &str = "(?1 IS NOT NULL AND (n.repo=?1
     OR EXISTS(SELECT 1 FROM note_labels l WHERE l.note_id=n.id AND l.label=lower(?1))))";
 
-/// Active conventions: `must` before `should`, then the caller's repo, then newest. Rules
-/// scoped to another repository come last.
+/// Rank active general conventions by strength, repository match and recency.
+/// Rules scoped to another repository come last.
 fn conventions(conn: &Connection, repo: Option<&str>) -> Result<Vec<Item>> {
     let sql = format!(
         "SELECT n.id,n.revision,n.title,c.strength FROM notes n
-         JOIN note_convention c ON c.note_id=n.id WHERE n.state='active'
+         JOIN note_convention c ON c.note_id=n.id WHERE n.space_slot=1 AND n.state='active'
          ORDER BY (?1 IS NOT NULL AND n.repo IS NOT NULL AND n.repo<>?1) ASC,
                   (c.strength='must') DESC, {MATCHES_REPO} DESC,
                   n.updated_at DESC, n.id DESC"
@@ -569,13 +569,13 @@ fn conventions(conn: &Connection, repo: Option<&str>) -> Result<Vec<Item>> {
     Ok(out)
 }
 
-/// Gotchas: the caller's repo first, then high severity first, then newest. With a repo:
-/// that repo's and the workspace-wide ones.
+/// Rank general gotchas by repository match, severity and recency. A repository
+/// selection includes workspace-wide gotchas.
 fn gotchas(conn: &Connection, repo: Option<&str>) -> Result<Vec<Item>> {
     let sql = format!(
         "SELECT n.id,n.revision,n.title,g.workaround,g.severity FROM notes n
          JOIN note_gotcha g ON g.note_id=n.id
-         WHERE n.state='active' AND (?1 IS NULL OR n.repo IS NULL OR n.repo=?1)
+         WHERE n.space_slot=1 AND n.state='active' AND (?1 IS NULL OR n.repo IS NULL OR n.repo=?1)
          ORDER BY {MATCHES_REPO} DESC,
                   CASE g.severity WHEN 'high' THEN 0 WHEN 'med' THEN 1 WHEN 'low' THEN 2 ELSE 3 END,
                   n.updated_at DESC, n.id DESC"
@@ -603,11 +603,11 @@ fn gotchas(conn: &Connection, repo: Option<&str>) -> Result<Vec<Item>> {
     Ok(out)
 }
 
-/// Active tasks matching `filter`, most urgent first.
+/// Active general tasks matching `filter`, most urgent first.
 fn tasks(conn: &Connection, filter: &str) -> Result<Vec<Item>> {
     let mut statement = conn.prepare(&format!(
         "SELECT n.id,n.revision,n.title,e.status,e.priority,e.assignee FROM notes n
-         JOIN note_task e ON e.note_id=n.id WHERE n.state='active' AND {filter}
+         JOIN note_task e ON e.note_id=n.id WHERE n.space_slot=1 AND n.state='active' AND {filter}
          ORDER BY CASE e.priority WHEN 'p0' THEN 0 WHEN 'p1' THEN 1 WHEN 'p2' THEN 2
                   WHEN 'p3' THEN 3 ELSE 4 END, n.id"
     ))?;
@@ -653,25 +653,25 @@ fn rules(conn: &Connection, sql: &str, bind: impl rusqlite::Params) -> Result<Ve
     Ok(out)
 }
 
-/// Decisions accepted in the last week, newest first.
+/// General decisions accepted in the last week, newest first.
 fn decisions(conn: &Connection, since: i64) -> Result<Vec<Item>> {
     rules(
         conn,
         "SELECT n.id,n.revision,n.title FROM notes n
          JOIN note_decision d ON d.note_id=n.id
-         WHERE n.state='active' AND coalesce(d.status,'accepted')='accepted' AND n.created_at>=?1
+         WHERE n.space_slot=1 AND n.state='active' AND coalesce(d.status,'accepted')='accepted' AND n.created_at>=?1
          ORDER BY n.created_at DESC, n.id DESC",
         [since],
     )
 }
 
-/// Owner-confirmed facts, and facts anchored in the caller's repo; newest first.
+/// General facts confirmed by the owner or anchored in the caller's repo, newest first.
 fn facts(conn: &Connection, repo: Option<&str>) -> Result<Vec<Item>> {
     rules(
         conn,
         "SELECT n.id,n.revision,n.title FROM notes n
          JOIN note_fact f ON f.note_id=n.id
-         WHERE n.state='active' AND (n.confirmed_at IS NOT NULL
+         WHERE n.space_slot=1 AND n.state='active' AND (n.confirmed_at IS NOT NULL
             OR (?1 IS NOT NULL AND (n.repo=?1
                 OR EXISTS(SELECT 1 FROM note_links k WHERE k.note_id=n.id AND k.repo=?1))))
          ORDER BY n.updated_at DESC, n.id DESC",
@@ -704,12 +704,12 @@ pub struct Counts {
     pub text: String,
 }
 
-/// Count tasks, todos and the review queue, or `None` when the workspace has no live notes.
+/// Count tasks, todos and the review queue, or `None` when general has no live notes.
 pub fn counts(conn: &Connection, workspace: &str) -> Result<Option<Counts>> {
     let (live, unverified, stale): (i64, i64, i64) = conn.query_row(
         "SELECT count(*),coalesce(sum(state='unverified'),0),
                 coalesce(sum(stale_since IS NOT NULL),0)
-         FROM notes WHERE state IN ('active','unverified')",
+         FROM notes WHERE space_slot=1 AND state IN ('active','unverified')",
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
@@ -720,7 +720,7 @@ pub fn counts(conn: &Connection, workspace: &str) -> Result<Option<Counts>> {
         Ok(conn.query_row(
             &format!(
                 "SELECT count(*) FROM notes n JOIN {table} e ON e.note_id=n.id
-                 WHERE n.state='active' AND e.status=?"
+                 WHERE n.space_slot=1 AND n.state='active' AND e.status=?"
             ),
             [status],
             |r| r.get(0),

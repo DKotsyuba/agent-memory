@@ -1,4 +1,4 @@
-//! Note reads: per-category lists, `show note-N`, the journal, the status line and the
+//! General-space note reads: per-category lists, `show note-N`, the journal, the status line and the
 //! search fresh lane.
 
 use std::{collections::BTreeSet, fmt::Write as _};
@@ -149,7 +149,7 @@ pub struct ListPage {
     pub cursor: Option<String>,
 }
 
-/// List one page of notes. `cursor` is the offset from an earlier page.
+/// List one page of general notes. `cursor` is the offset from an earlier page.
 /// An experiment list without a comparison reference includes up to two discovered
 /// disagreements per listed run.
 pub fn list(
@@ -172,7 +172,7 @@ pub fn list(
     .then(|| conn.unchecked_transaction())
     .transpose()?;
     let conn = consistent.as_deref().unwrap_or(conn);
-    let mut clauses: Vec<String> = Vec::new();
+    let mut clauses = vec![String::from("n.space_slot=1")];
     let mut values: Vec<rusqlite::types::Value> = Vec::new();
     let mut bind = |value: rusqlite::types::Value| {
         values.push(value);
@@ -391,11 +391,7 @@ pub fn list(
             .ok_or_else(|| NoteError::invalid("cursor", "use the cursor of the previous page"))?,
         None => 0,
     };
-    let filter = if clauses.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", clauses.join(" AND "))
-    };
+    let filter = format!("WHERE {}", clauses.join(" AND "));
     let total: i64 = conn.query_row(
         &format!("SELECT count(*) FROM notes n {filter}"),
         rusqlite::params_from_iter(values.iter()),
@@ -493,7 +489,7 @@ fn item(conn: &Connection, snap: super::write::Snapshot, include_detail: bool) -
     })
 }
 
-/// Live notes of the workspace whose tracker id is exactly `text` (ASCII case-insensitive),
+/// Live general notes of the workspace whose tracker id is exactly `text` (ASCII case-insensitive),
 /// for search to name first. Empty unless `text` has the shape of a tracker id.
 pub fn by_external_id(conn: &Connection, workspace: &str, text: &str) -> Result<Vec<ListItem>> {
     let text = text.trim();
@@ -502,7 +498,7 @@ pub fn by_external_id(conn: &Connection, workspace: &str, text: &str) -> Result<
     }
     let ids: Vec<i64> = conn
         .prepare_cached(
-            "SELECT id FROM notes WHERE workspace=?1 AND external_id=?2 COLLATE NOCASE
+            "SELECT id FROM notes WHERE space_slot=1 AND workspace=?1 AND external_id=?2 COLLATE NOCASE
                AND state IN ('active','unverified') ORDER BY id LIMIT 3",
         )?
         .query_map(params![workspace, text], |r| r.get(0))?
@@ -696,17 +692,19 @@ fn revision_labels(conn: &Connection, id: i64) -> Result<Vec<String>> {
         .collect())
 }
 
-/// References replaced by this note, in ID order. A negative limit returns them all.
+/// General notes replaced by this note, in ID order. A negative limit returns them all.
 fn superseded_notes(conn: &Connection, id: i64, limit: i64) -> Result<Vec<String>> {
     Ok(conn
-        .prepare_cached("SELECT id FROM notes WHERE superseded_by=? ORDER BY id LIMIT ?")?
+        .prepare_cached(
+            "SELECT id FROM notes WHERE space_slot=1 AND superseded_by=? ORDER BY id LIMIT ?",
+        )?
         .query_map(params![id, limit], |row| {
             Ok(format!("note-{}", row.get::<_, i64>(0)?))
         })?
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// Revisions, supersede chain, similar notes and journal lines of `memory_show`.
+/// General-space revisions, supersede chain, similar notes and journal lines of `memory_show`.
 fn history(conn: &Connection, snap: &super::write::Snapshot, out: &mut String) -> Result<()> {
     let id = snap.id;
     let revisions = revision_labels(conn, id)?;
@@ -722,7 +720,9 @@ fn history(conn: &Connection, snap: &super::write::Snapshot, out: &mut String) -
     }
     let similar: Vec<(i64, f64)> = conn
         .prepare_cached(
-            "SELECT CASE WHEN a=?1 THEN b ELSE a END,score FROM note_similar WHERE a=?1 OR b=?1
+            "SELECT n.id,s.score FROM note_similar s
+             JOIN notes n ON n.id=CASE WHEN s.a=?1 THEN s.b ELSE s.a END
+             WHERE (s.a=?1 OR s.b=?1) AND n.space_slot=1
              ORDER BY score DESC LIMIT 3",
         )?
         .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -762,7 +762,7 @@ type JournalRow = (
     Option<String>,
 );
 
-/// Journal entries, newest first, optionally for one batch or note.
+/// General-space journal entries, newest first, optionally for one batch or note.
 pub fn journal(
     conn: &Connection,
     batch: Option<&str>,
@@ -773,6 +773,7 @@ pub fn journal(
         .prepare(
             "SELECT j.id,j.batch_id,j.at,j.op,j.note_id,j.reason,b.actor_kind,b.undone_by
              FROM note_journal j JOIN note_batches b ON b.id=j.batch_id
+             JOIN notes n ON n.id=j.note_id AND n.space_slot=1
              WHERE (?1 IS NULL OR j.batch_id=?1) AND (?2 IS NULL OR j.note_id=?2)
              ORDER BY j.id DESC LIMIT ?3",
         )?
@@ -811,7 +812,7 @@ pub fn journal(
     Ok(out)
 }
 
-/// Produce the legacy status line and the structured non-document counts from one read snapshot.
+/// Report general-space status and non-document counts from one read snapshot.
 pub fn status(conn: &Connection) -> Result<(String, Value)> {
     let consistent = conn
         .is_autocommit()
@@ -825,7 +826,7 @@ pub fn status(conn: &Connection) -> Result<(String, Value)> {
                 min(CASE WHEN state='unverified' THEN updated_at END),
                 count(CASE WHEN stale_since IS NOT NULL AND state IN ('active','unverified') THEN 1 END),
                 count(CASE WHEN projected_seq<seq THEN 1 END)
-         FROM notes GROUP BY category ORDER BY category",
+         FROM notes WHERE space_slot=1 GROUP BY category ORDER BY category",
     )?;
     let rows = groups.query_map([], |row| {
         Ok((
@@ -868,7 +869,7 @@ pub fn status(conn: &Connection) -> Result<(String, Value)> {
         "SELECT count(CASE WHEN e.status IN ('open','in_progress','blocked') THEN 1 END),
                 count(CASE WHEN e.status='backlog' THEN 1 END)
          FROM note_task e JOIN notes n ON n.id=e.note_id
-         WHERE n.state IN ('active','unverified')",
+         WHERE n.space_slot=1 AND n.state IN ('active','unverified')",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -914,17 +915,19 @@ pub struct FreshNote {
 /// live notes matching the query are fused in lexically.
 #[derive(Debug, Clone, Default)]
 pub struct Fresh {
-    /// Refs whose projected rows are outdated (all dirty notes).
+    /// General refs whose projected rows are outdated.
     pub hidden: BTreeSet<String>,
     /// Matching dirty live notes.
     pub hits: Vec<FreshNote>,
 }
 
-/// Build the fresh lane for an FTS5 expression (as produced by search).
+/// Match dirty general notes before applying the search overlay limits.
 pub fn fresh(conn: &Connection, expression: &str) -> Result<Fresh> {
     let mut out = Fresh::default();
     let dirty: Vec<i64> = conn
-        .prepare_cached("SELECT id FROM notes WHERE projected_seq<seq ORDER BY id LIMIT 200")?
+        .prepare_cached(
+            "SELECT id FROM notes WHERE space_slot=1 AND projected_seq<seq ORDER BY id LIMIT 200",
+        )?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     if dirty.is_empty() {
@@ -937,7 +940,7 @@ pub fn fresh(conn: &Connection, expression: &str) -> Result<Fresh> {
     let matched: Vec<(i64, i64)> = conn
         .prepare_cached(
             "SELECT n.id,n.seq FROM notes_fts f JOIN notes n ON n.id=f.rowid
-             WHERE notes_fts MATCH ? AND n.projected_seq<n.seq AND n.state IN ('active','unverified')
+             WHERE n.space_slot=1 AND notes_fts MATCH ? AND n.projected_seq<n.seq AND n.state IN ('active','unverified')
              ORDER BY bm25(notes_fts),n.id LIMIT 8",
         )?
         .query_map([expression], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -957,7 +960,8 @@ pub fn fresh(conn: &Connection, expression: &str) -> Result<Fresh> {
     Ok(out)
 }
 
-/// The latest mutation sequence, used to key cached search pages.
+/// The store-wide mutation sequence invalidates cached pages, including on
+/// dependency changes that leave note revisions untouched.
 pub fn stamp(conn: &Connection) -> Result<i64> {
     Ok(conn
         .query_row("SELECT value FROM note_counter WHERE id=1", [], |r| {
@@ -967,11 +971,11 @@ pub fn stamp(conn: &Connection) -> Result<i64> {
         .unwrap_or(0))
 }
 
-/// Ids of notes, for the given state filter, used by CLI helpers.
+/// Whether a general note with this ID exists, in any state.
 pub fn exists(conn: &Connection, id: i64) -> Result<bool> {
-    Ok(
-        conn.query_row("SELECT EXISTS(SELECT 1 FROM notes WHERE id=?)", [id], |r| {
-            r.get(0)
-        })?,
-    )
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM notes WHERE id=? AND space_slot=1)",
+        [id],
+        |r| r.get(0),
+    )?)
 }

@@ -15,7 +15,7 @@ pub struct Focus<'a> {
     pub path: Option<&'a str>,
 }
 
-/// Resolve focus without reading the worktree or turning caller text into a search expression.
+/// Resolve focus and follow prerequisites only within general.
 pub(super) fn select(conn: &Connection, options: &Options<'_>) -> Result<Option<Vec<Section>>> {
     let Focus { task, repo, path } = options.focus;
     if task.is_none() && repo.is_none() && path.is_none() {
@@ -31,7 +31,7 @@ pub(super) fn select(conn: &Connection, options: &Options<'_>) -> Result<Option<
         };
         let found = conn
             .query_row(
-                "SELECT id FROM notes WHERE id=?1 AND state='active'
+                "SELECT id FROM notes WHERE id=?1 AND space_slot=1 AND state='active'
                  AND category IN ('task','experiment')",
                 [id],
                 |r| r.get::<_, i64>(0),
@@ -51,7 +51,7 @@ pub(super) fn select(conn: &Connection, options: &Options<'_>) -> Result<Option<
              UNION
              SELECT target.id FROM linked
              JOIN note_links k ON k.note_id=linked.id AND k.target_type='note'
-             JOIN notes target ON k.target='note-' || target.id
+             JOIN notes target ON target.space_slot=1 AND k.target='note-' || target.id
              WHERE k.kind IN ('blocked_by','requires') AND target.state IN ('active','unverified')
          ), candidates AS (
              SELECT n.id,n.revision,n.title,n.category,n.state,n.author_kind,n.confirmed_at,
@@ -97,7 +97,7 @@ pub(super) fn select(conn: &Connection, options: &Options<'_>) -> Result<Option<
              LEFT JOIN note_decision d ON d.note_id=n.id
              LEFT JOIN note_howto h ON h.note_id=n.id
              LEFT JOIN note_document doc ON doc.note_id=n.id
-             WHERE n.state IN ('active','unverified')
+             WHERE n.space_slot=1 AND n.state IN ('active','unverified')
          )
          SELECT id,revision,title,category,state,author_kind,confirmed_at,stale_since,
                 status,priority,severity,workaround,strength,decision_status,verified_at,

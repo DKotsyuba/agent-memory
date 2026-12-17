@@ -1,4 +1,4 @@
-//! Projection of live notes into the main index: one chunk, one `note:<category>` node and
+//! Projection of live general notes into the main index: one chunk, one `note:<category>` node and
 //! one `note_<kind>` edge per resolved link. Runs inside full refreshes and as a short
 //! notes-only fast path after writes.
 
@@ -245,18 +245,18 @@ pub fn render(snap: &Snapshot, seq: i64) -> Projection {
 pub struct Plan {
     /// Live notes to (re)project.
     pub live: Vec<Projection>,
-    /// Every dirty note, live or not, at the sequence read.
+    /// Every dirty general note, live or not, at the sequence read.
     pub marks: Vec<(i64, i64)>,
 }
 
-/// Read a consistent plan: all live notes for a full refresh, or only dirty ones.
+/// Plan a full or dirty refresh from one snapshot of general notes.
 pub fn plan(notes: &Connection, dirty_only: bool) -> Result<Plan> {
     let tx = notes.unchecked_transaction()?;
     let sql = if dirty_only {
-        "SELECT id,seq,state,projected_seq<seq FROM notes WHERE projected_seq<seq ORDER BY id"
+        "SELECT id,seq,state,projected_seq<seq FROM notes WHERE space_slot=1 AND projected_seq<seq ORDER BY id"
     } else {
         "SELECT id,seq,state,projected_seq<seq FROM notes
-         WHERE projected_seq<seq OR state IN ('active','unverified') ORDER BY id"
+         WHERE space_slot=1 AND (projected_seq<seq OR state IN ('active','unverified')) ORDER BY id"
     };
     let rows: Vec<(i64, i64, String, bool)> = tx
         .prepare(sql)?
@@ -277,7 +277,7 @@ pub fn plan(notes: &Connection, dirty_only: bool) -> Result<Plan> {
     Ok(plan)
 }
 
-/// Record projected sequences; a note changed meanwhile stays dirty.
+/// Record projected sequences only for unchanged general notes.
 pub fn mark(notes: &Connection, marks: &[(i64, i64)]) -> Result<()> {
     if marks.is_empty() {
         return Ok(());
@@ -285,7 +285,7 @@ pub fn mark(notes: &Connection, marks: &[(i64, i64)]) -> Result<()> {
     let tx = notes.unchecked_transaction()?;
     {
         let mut update = tx.prepare_cached(
-            "UPDATE notes SET projected_seq=?2 WHERE id=?1 AND seq=?2 AND projected_seq<?2",
+            "UPDATE notes SET projected_seq=?2 WHERE id=?1 AND space_slot=1 AND seq=?2 AND projected_seq<?2",
         )?;
         for (id, seq) in marks {
             update.execute(params![id, seq])?;

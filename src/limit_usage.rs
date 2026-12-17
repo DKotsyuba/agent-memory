@@ -60,7 +60,8 @@ struct Usage {
 }
 
 impl Usage {
-    /// Match the write quota's journal and receipt windows and count live and unverified states.
+    /// Match project-wide write quotas across all spaces, including closed ones.
+    /// Legacy status and brief counts have a separate general-space scope.
     /// Confirmed migration batches count toward storage and use separate rate accounting.
     /// Hourly metrics can peak for different authors. Tied add counts use the earliest release.
     fn query(conn: &Connection, now: i64, version: i32) -> Result<Self> {
