@@ -11,20 +11,23 @@ Every call requires an explicit `workspace`. Except for capabilities, each
 call also requires that workspace's `store_id`. Capabilities returns
 `api_version: 1`, opaque `store_id` and `general_space_id` values, the full names
 of the enabled `methods`, and a Boolean `can_manage_spaces`. Require the
-methods your workflow uses and allow additional v1 methods. The general-space
-operations are capabilities, point reads, and note batches. The space API adds
-six methods for space management and scoped retrieval. Read the advertised
-`limits` for
-`max_items`, `max_bytes`, `title_max_chars`, `body_max_bytes`,
-`document_body_max_bytes`, `field_max_bytes`, and `max_note_bytes`. Step 1 caps batches at 20
-items and 196,608 bytes of compact UTF-8 encoded items. The independent raw
-stdio request limit is 1 MiB per JSON-RPC frame, including the terminating LF.
-An oversized raw frame closes the connection before dispatch. The Python
-client sends compact UTF-8 JSON. The full compact UTF-8 point-read `data`
-object is capped at 245,760 bytes (240 KiB). Writes that would exceed this cap
-account for the longest lifecycle state before committing. An oversized
-write or existing point read returns `note_too_large` with
-`retryable: false` and no note content.
+methods your workflow uses and allow additional v1 methods. The catalog
+currently has 12 methods covering discovery, point reads, note batches,
+space management, scoped retrieval, publication, and withdrawal.
+
+Note batches accept up to 20 items and 196,608 bytes in the compact UTF-8
+`items` array. Read `title_max_chars`, `body_max_bytes`,
+`document_body_max_bytes`, and `field_max_bytes` from capabilities.
+The raw stdio request limit is 1 MiB per JSON-RPC frame,
+including the terminating LF. An oversized raw frame closes the connection
+before dispatch.
+
+The compact UTF-8 point-read `data` object is capped at 245,760 bytes
+(240 KiB). Adds, updates, and publications are checked before commit with
+all direct provenance, the longest lifecycle state, and room for a
+19-digit revision number. An oversized mutation or point read returns
+`note_too_large` with `retryable: false` and no note content. Withdrawal
+remains available for an oversized legacy note.
 
 Read `structuredContent` as a union discriminated by `ok`. Success contains
 `data` and write success also contains boolean `replayed`. Application refusals
@@ -57,11 +60,11 @@ until the v1 add path supports their links. Authorized reads and patches of
 existing experiment notes remain available.
 
 ```json
-{"workspace":"demo","store_id":"db_07","space_id":"sp_03","idempotency_key":"6bc4ff11-f395-424e-ae33-0932499c20f9","items":[{"key":"t1","on_duplicate":"create","note":{"category":"task","title":"Recheck the source","body":"Compare the inputs with the journal.","fields":{"status":"open","priority":"p1"}}}]}
+{"workspace":"demo","store_id":"db_00000000000000000000000000000007","space_id":"sp_00000000000000000000000000000003","idempotency_key":"6bc4ff11-f395-424e-ae33-0932499c20f9","items":[{"key":"t1","on_duplicate":"create","note":{"category":"task","title":"Recheck the source","body":"Compare the inputs with the journal.","fields":{"status":"open","priority":"p1"}}}]}
 ```
 
 ```json
-{"ok":true,"data":{"items":[{"key":"t1","space_id":"sp_03","note_id":"note-42","revision":1,"deduplicated":false}]},"replayed":false}
+{"ok":true,"data":{"items":[{"key":"t1","space_id":"sp_00000000000000000000000000000003","note_id":"note-42","revision":1,"deduplicated":false}]},"replayed":false}
 ```
 
 With `memory_v1_note_update_batch`, every item supplies its note ID, positive
@@ -74,7 +77,7 @@ restored an earlier head and newer revisions remain in history. This example
 uses a stale revision.
 
 ```json
-{"workspace":"demo","store_id":"db_07","space_id":"sp_03","idempotency_key":"932cda75-4767-4895-8ac4-f069ce98da1f","items":[{"key":"t1","note_id":"note-42","expect_revision":1,"fields":{"status":"in_progress"}}]}
+{"workspace":"demo","store_id":"db_00000000000000000000000000000007","space_id":"sp_00000000000000000000000000000003","idempotency_key":"932cda75-4767-4895-8ac4-f069ce98da1f","items":[{"key":"t1","note_id":"note-42","expect_revision":1,"fields":{"status":"in_progress"}}]}
 ```
 
 ```json
@@ -92,11 +95,11 @@ even when the fields and content come from an older revision. Use it when
 displaying historical data so a withdrawn note never appears active.
 
 ```json
-{"workspace":"demo","store_id":"db_07","space_id":"sp_03","note_id":"note-42"}
+{"workspace":"demo","store_id":"db_00000000000000000000000000000007","space_id":"sp_00000000000000000000000000000003","note_id":"note-42"}
 ```
 
 ```json
-{"ok":true,"data":{"space_id":"sp_03","note_id":"note-42","revision":2,"current_state":"active","category":"task","title":"Recheck the source","body":"Compare the inputs with the journal.","fields":{"status":"in_progress","priority":"p1"}}}
+{"ok":true,"data":{"space_id":"sp_00000000000000000000000000000003","note_id":"note-42","revision":2,"current_state":"active","category":"task","title":"Recheck the source","body":"Compare the inputs with the journal.","fields":{"status":"in_progress","priority":"p1"},"published_from":[]}}
 ```
 
 Use a UUIDv4 `idempotency_key` for each new write intent. Save the method,
@@ -128,7 +131,7 @@ controls context and does not grant confidentiality, Run authority or owner
 access. Legacy clients and the general index continue to see general notes.
 
 Only an authorized resident owner sees `can_manage_spaces: true`. Other
-applications use preprovisioned spaces. Step 2 capabilities report
+applications use preprovisioned spaces. Capabilities report
 `limits.max_open_spaces: 1024` and `open_spaces_remaining`. The limit counts
 open non-general spaces. Closing a work space frees a slot, while its notes
 remain stored.
@@ -220,8 +223,10 @@ evidence between records.
 
 `memory_v1_note_withdraw` takes `space_id`, `note_id`, `expect_revision`,
 and `idempotency_key`. It withdraws the live head from scoped retrieval
-without discarding its historical revisions or releasing its reserved
-`external_id`. The receipt gives the record ID, space ID, revision, and
+while preserving its historical revisions. Withdrawn notes still count
+toward workspace capacity and reserve their `external_id` until authorized
+disposal. Automatic cleanup leaves these reservations intact. The receipt
+gives the record ID, space ID, revision, and
 `current_state: "withdrawn"`. A retry on the original key returns that
 receipt. A fresh key cannot withdraw the same inactive head again. Historical
 readers should use the current lifecycle state to mark withdrawn results.
@@ -272,7 +277,7 @@ corroboration.
 | F2 | Keys are unique per notes store across UIDs. An authorized replay by a different UID receives `result_unavailable` without executing the operation again or revealing the receipt. Changed intent under an existing key returns `idempotency_mismatch` to the original authorized caller. |
 | F3 | Fingerprint v1 freezes defaults, including `on_duplicate: "reject"`, omitted `fields` as an empty object, and default statuses of `open` for task and todo, `accepted` for decision, `should` for convention, and `draft` for document. Updates preserve omitted fields and permit explicit removal of optional fields. |
 | F4 | `store_id` identifies the mutable store generation. A stale read or write gets `store_mismatch`. Supported offline restore operations must rotate the generation before reopening writes. Raw database file replacement is unsupported. |
-| F5 | When scoped link output ships, plain links outside the selection expose only `outside_selection`. Parent and replacement links stay within one space. Publication provenance is separate. |
+| F5 | References outside the selection may expose only an `outside_selection` stub. Parent and replacement links stay within one space. Publication provenance records exact revisions. |
 | F6 | The space quota counts open non-general spaces. The pilot uses preprovisioned spaces unless the application is authorized to manage them. |
 | F7 | The response union uses `ok`. Sectioned search reports lag per section, continuation returns one section, and briefs share a total response budget. |
 | F8 | `--api-v1` discovers only v1 tools and has no legacy fallback. Legacy note paths retain general-space scope and reject new selection fields on the updated service. |
@@ -294,9 +299,7 @@ reuse the original intent and key. Stop if that confirmation fails. Calls
 that supply a `store_id` must use its canonical workspace name. A canonical
 workspace mismatch returns `store_mismatch`. The client does not automatically
 rename the workspace or rewrite a saved intent.
-Existing clients retain their legacy general-space operations. Checkpoint,
-managed handoff and archive history operations remain future work. The combined release follows
-the migration and scope checks.
+Existing clients retain their legacy general-space operations.
 
 ## Run the client
 
@@ -333,7 +336,13 @@ point-read arguments for its combined evidence.
 
 To provision and clean up the resident automatically, run the integration fixture
 with a local candidate binary. Supply the released 0.8.57 binary to also
-check both old/new bridge and resident pairings and v5-to-v6 migration.
+check the old/new bridge and resident pairings and v5-to-v6 migration. The
+migration fixture creates and updates a General note on 0.8.57 and checks
+that migration preserves its identity and revision. With the candidate
+resident stopped, the old local CLI must refuse both `notes list` and
+`notes undo` on the migrated store. The candidate then verifies the head
+is intact, undoes the original update through `memory_note_undo`, and
+checks the restored active note and retained later revision.
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 tests/memory_v1_live.py \
