@@ -568,12 +568,39 @@ pub fn fast_path(
     Ok(report)
 }
 
-/// The "Notes on shown code" footer: at most two notes linked to the shown refs (gotchas,
-/// conventions, accepted decisions), within 300 bytes.
+/// Render the index snapshot's footer. Resident requests must use
+/// [`attached_live`] to check for withdrawals since publication.
 pub fn attached(
     index: &Connection,
     shown: &[String],
     exclude: &BTreeSet<String>,
+) -> Result<Option<String>> {
+    attached_if(index, shown, exclude, |_| Ok(true))
+}
+
+/// Return at most two active General recommendations on shown code. Missing
+/// notes storage disables the footer while leaving code evidence available.
+pub fn attached_live(
+    index: &Connection,
+    notes: Option<&Connection>,
+    shown: &[String],
+    exclude: &BTreeSet<String>,
+) -> Result<Option<String>> {
+    let Some(notes) = notes else {
+        return Ok(None);
+    };
+    attached_if(index, shown, exclude, |reference| {
+        super::read::recommendable(Some(notes), reference, false)
+    })
+}
+
+/// Check bounded graph and glob candidates before spending the two footer
+/// slots or the 300-byte budget.
+fn attached_if(
+    index: &Connection,
+    shown: &[String],
+    exclude: &BTreeSet<String>,
+    eligible: impl Fn(&str) -> Result<bool>,
 ) -> Result<Option<String>> {
     let mut found: Vec<(String, String, NoteMeta)> = Vec::new();
     let mut add = |reference: String, title: String, meta: NoteMeta| {
@@ -653,7 +680,10 @@ pub fn attached(
     }
     let mut parts = Vec::new();
     let mut used = "Notes on shown code: ".len();
-    for (reference, title, meta) in found.into_iter().take(2) {
+    for (reference, title, meta) in found {
+        if !eligible(&reference)? {
+            continue;
+        }
         let kind = match (&meta.category[..], &meta.strength) {
             ("convention", Some(strength)) => format!("convention ({strength})"),
             (category, _) => category.to_owned(),
@@ -671,6 +701,9 @@ pub fn attached(
         }
         used += part.len() + 3;
         parts.push(part);
+        if parts.len() == 2 {
+            break;
+        }
     }
     Ok((!parts.is_empty()).then(|| format!("Notes on shown code: {}\n", parts.join(" · "))))
 }

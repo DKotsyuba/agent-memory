@@ -149,7 +149,8 @@ pub struct ListPage {
     pub cursor: Option<String>,
 }
 
-/// List one page of general notes. `cursor` is the offset from an earlier page.
+/// List one page of general notes. Withdrawals leave the stale review queue.
+/// `cursor` is the offset from an earlier page.
 /// An experiment list without a comparison reference includes up to two discovered
 /// disagreements per listed run.
 pub fn list(
@@ -209,7 +210,7 @@ pub fn list(
     let state = query.state.as_deref().unwrap_or("active").trim();
     match state {
         "all" => {}
-        "stale" => clauses.push("n.stale_since IS NOT NULL".into()),
+        "stale" => clauses.push("n.stale_since IS NOT NULL AND n.withdrawn=0".into()),
         "needs_recheck" => {
             clauses.push(format!("n.workspace={}", bind(workspace.to_owned().into())));
             clauses.push("n.state IN ('active','unverified')".into());
@@ -964,6 +965,32 @@ pub fn fresh(conn: &Connection, expression: &str) -> Result<Fresh> {
         }
     }
     Ok(out)
+}
+
+/// Check a final search or footer candidate against the notes store. A
+/// section shares its note's lifecycle. Search may rank unverified notes,
+/// while the footer needs an active note. Without a readable store, keep
+/// unrelated evidence and omit note recommendations.
+pub(crate) fn recommendable(
+    notes: Option<&Connection>,
+    reference: &str,
+    include_unverified: bool,
+) -> Result<bool> {
+    let base = reference
+        .split_once('#')
+        .map_or(reference, |(base, _)| base);
+    let Some(id) = super::parse_ref(base).filter(|_| base.starts_with("note-")) else {
+        return Ok(true);
+    };
+    let Some(notes) = notes else {
+        return Ok(false);
+    };
+    Ok(notes
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1 AND space_slot=1
+                       AND (state='active' OR (?2 AND state='unverified')))",
+        )?
+        .query_row(params![id, include_unverified], |row| row.get(0))?)
 }
 
 /// The store-wide mutation sequence invalidates cached pages, including on

@@ -95,6 +95,52 @@ pub struct FacetedHits {
     pub facets: Vec<Option<usize>>,
 }
 
+/// Recheck final search results against General, including graph neighbors
+/// and facet-only hits. A withdrawal can fall beyond the bounded dirty-note
+/// overlay while an older index snapshot is still serving requests.
+pub fn retain_live_notes(
+    notes: Option<&Connection>,
+    hits: &mut Vec<RankedHit>,
+    facets: &mut [Option<usize>],
+    related: &mut Vec<crate::graph::Related>,
+    chains: &mut Vec<crate::graph::Chain>,
+) -> Result<()> {
+    let refs = hits
+        .iter()
+        .map(|seed| &seed.hit.reference)
+        .chain(related.iter().flat_map(|row| [&row.from, &row.reference]))
+        .chain(chains.iter().flat_map(|chain| {
+            std::iter::once(&chain.root).chain(chain.hops.iter().map(|hop| &hop.target))
+        }));
+    let mut hidden = BTreeSet::new();
+    for reference in refs {
+        if !crate::notes::read::recommendable(notes, reference, true)? {
+            hidden.insert(reference.clone());
+        }
+    }
+    if hidden.is_empty() {
+        return Ok(());
+    }
+
+    // Facets refer to positions in the original hit list.
+    let mut positions = Vec::with_capacity(hits.len());
+    let mut next = 0;
+    hits.retain(|seed| {
+        let keep = !hidden.contains(&seed.hit.reference);
+        positions.push(keep.then_some(next));
+        next += usize::from(keep);
+        keep
+    });
+    for position in facets {
+        *position = position.and_then(|old| positions.get(old).copied().flatten());
+    }
+    related.retain(|row| !hidden.contains(&row.from) && !hidden.contains(&row.reference));
+    chains.retain(|chain| {
+        !hidden.contains(&chain.root) && chain.hops.iter().all(|hop| !hidden.contains(&hop.target))
+    });
+    Ok(())
+}
+
 /// Keep the normalized f32 query alongside its compact search projection.
 struct QueryVector {
     exact: Vec<f32>,
@@ -2421,6 +2467,136 @@ mod tests {
             expression("What is AGENT_RUN? agent RUN"),
             "\"agent\" OR \"run\""
         );
+    }
+
+    /// Simulate a withdrawal with the same inactive state as a General
+    /// forget. Its projection may still be reachable after 200 earlier
+    /// dirty IDs have filled the overlay.
+    #[test]
+    fn recommendations_check_live_notes_beyond_the_dirty_limit() -> Result<()> {
+        use crate::notes::{self, Author, Limits, project, read, write};
+        use anyhow::Context as _;
+
+        let dir = tempfile::tempdir()?;
+        let mut index = store::writable(&dir.path().join("index.sqlite"))?;
+        let mut db = notes::open_writable(&dir.path().join("notes.sqlite"))?;
+        let redactor = Redactor::with_key(None)?;
+        let ctx = write::Context {
+            redactor: &redactor,
+            limits: &Limits::default(),
+            index: None,
+            now: notes::now_ms(),
+            workspace: "demo",
+            batch: None,
+        };
+        let author = Author::cli(123);
+        let tx = write::begin(&mut db)?;
+        for i in 0..200 {
+            write::add(
+                &tx,
+                &ctx,
+                &author,
+                &write::Draft {
+                    category: "fact".into(),
+                    title: format!("Filler{i}"),
+                    body: format!("Body{i}"),
+                    ..Default::default()
+                },
+            )?;
+        }
+        let mut rules = Vec::new();
+        for title in ["firstpolicy", "secondpolicy", "retiredpolicy"] {
+            let mut links = vec![write::LinkInput {
+                kind: "applies_to".into(),
+                target: "repo:src/*.rs".into(),
+            }];
+            if title == "retiredpolicy" {
+                links.push(write::LinkInput {
+                    kind: "see".into(),
+                    target: format!("note-{}", rules[0]),
+                });
+            }
+            rules.push(
+                write::add(
+                    &tx,
+                    &ctx,
+                    &author,
+                    &write::Draft {
+                        category: "convention".into(),
+                        title: title.into(),
+                        body: format!("Follow {title}."),
+                        links,
+                        ..Default::default()
+                    },
+                )?
+                .id,
+            );
+        }
+        tx.commit()?;
+        project::fast_path(&mut index, &db, None)?;
+
+        let tx = write::begin(&mut db)?;
+        // Simulate a backlog of earlier unprojected writes.
+        tx.execute("UPDATE notes SET projected_seq=0 WHERE id<=200", [])?;
+        write::forget(&tx, &ctx, &author, rules[2], "retired")?;
+        tx.commit()?;
+        let retired = format!("note-{}", rules[2]);
+        let overlay = read::fresh(&db, "retiredpolicy")?;
+        assert_eq!(overlay.hidden.len(), 200);
+        assert!(!overlay.hidden.contains(&retired));
+        let mut search = Search::new(&index, None, &redactor)?;
+        search.set_fresh_notes(overlay);
+        let mut hits = search.query("retiredpolicy", 1)?;
+        assert_eq!(hits[0].hit.reference, retired);
+        let live = search.query("firstpolicy", 1)?;
+        let mut related = search.related("retiredpolicy", &live, 10)?;
+        assert!(related.iter().any(|row| row.reference == retired));
+        let code = "repo@0123456789012345678901234567890123456789:src/lib.rs:1-3";
+        hits.push(seed(code, "code", "fn keep() {}").2);
+        hits.extend(live);
+        let mut facets = [Some(0), Some(1), Some(2)];
+        let mut chains = vec![crate::graph::Chain {
+            root: retired.clone(),
+            hops: vec![],
+            unresolved: None,
+        }];
+        retain_live_notes(Some(&db), &mut hits, &mut facets, &mut related, &mut chains)?;
+        assert_eq!(facets, [None, Some(0), Some(1)]);
+        assert!(chains.is_empty());
+        assert_eq!(hits[0].hit.reference, code);
+        assert_eq!(hits[1].hit.reference, format!("note-{}", rules[0]));
+        assert!(related.iter().all(|row| row.reference != retired));
+        assert!(!read::recommendable(
+            Some(&db),
+            &format!("{retired}#section"),
+            true
+        )?);
+
+        let shown = [code.to_owned()];
+        let exclude = BTreeSet::new();
+        let footer = project::attached_live(&index, Some(&db), &shown, &exclude)?
+            .context("missing live conventions")?;
+        assert!(!footer.contains("retiredpolicy"));
+        assert!(footer.contains("firstpolicy") && footer.contains("secondpolicy"));
+
+        db.execute("UPDATE notes SET state='unverified' WHERE id=?", [rules[0]])?;
+        let footer = project::attached_live(&index, Some(&db), &shown, &exclude)?
+            .context("missing active convention")?;
+        assert!(footer.contains("secondpolicy") && !footer.contains("firstpolicy"));
+        assert!(read::recommendable(
+            Some(&db),
+            &hits[1].hit.reference,
+            true
+        )?);
+
+        // Missing notes storage must not suppress unrelated code.
+        retain_live_notes(None, &mut hits, &mut facets, &mut related, &mut chains)?;
+        assert_eq!(facets, [None, Some(0), None]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].hit.reference, code);
+        assert!(project::attached_live(&index, None, &shown, &exclude)?.is_none());
+        assert!(read::show(&db, rules[2], None)?.contains("retiredpolicy"));
+        Ok(())
     }
 
     /// Build a code seed for collapse tests.

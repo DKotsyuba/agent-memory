@@ -544,7 +544,15 @@ struct QueryResult {
 }
 
 impl QueryResult {
+    /// Omit inactive recommendations before attaching live dependency warnings.
     fn annotate_dependencies(&mut self, notes: Option<&rusqlite::Connection>) -> Result<()> {
+        agent_memory_core::search::retain_live_notes(
+            notes,
+            &mut self.hits,
+            &mut self.facets,
+            &mut self.related,
+            &mut self.chains,
+        )?;
         let Some(notes) = notes else {
             return Ok(());
         };

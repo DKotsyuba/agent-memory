@@ -61,11 +61,14 @@ struct Usage {
 
 impl Usage {
     /// Match project-wide write quotas across all spaces, including closed ones.
+    /// Withdrawn notes count toward max_live and leave the unverified queue.
     /// Legacy status and brief counts have a separate general-space scope.
     /// Confirmed migration batches count toward storage and use separate rate accounting.
     /// Hourly metrics can peak for different authors. Tied add counts use the earliest release.
     fn query(conn: &Connection, now: i64, version: i32) -> Result<Self> {
         let events = notes::batch::metered_mutations_sql(version);
+        // Settings readers also open pre-v6 stores without migrating them.
+        let withdrawn = if version >= 6 { " OR withdrawn=1" } else { "" };
         Ok(conn.query_row(
             &format!(
                 "WITH events AS NOT MATERIALIZED ({events}), hourly AS (
@@ -79,16 +82,16 @@ impl Usage {
              ), daily AS (
                  SELECT count(*) AS adds, min(at) AS oldest_add
                  FROM events WHERE at >= ?2 AND op = 'add'
-             ), live AS (
+             ), capacity AS (
                  SELECT count(*) AS total,
                         count(*) FILTER (WHERE state = 'unverified') AS unverified
-                 FROM notes WHERE state IN ('active', 'unverified')
+                 FROM notes WHERE state IN ('active', 'unverified'){withdrawn}
              )
              SELECT coalesce(busiest_adds.adds, 0),
                     coalesce((SELECT max(mutations) FROM hourly), 0),
-                    daily.adds, live.total, live.unverified,
+                    daily.adds, capacity.total, capacity.unverified,
                     busiest_adds.oldest_add, daily.oldest_add
-             FROM daily CROSS JOIN live LEFT JOIN busiest_adds ON true"
+             FROM daily CROSS JOIN capacity LEFT JOIN busiest_adds ON true"
             ),
             params![now - HOUR_MS, now - DAY_MS],
             |row| {
@@ -293,6 +296,40 @@ mod tests {
         assert_eq!(usage["adds_per_hour"], 1);
         assert_eq!(usage["mutations_per_hour"], 1);
         assert_eq!(usage["adds_per_day"], 1);
+        Ok(())
+    }
+
+    /// Schema v6 counts withdrawn notes across spaces. Ordinary forgotten
+    /// notes and superseded notes cost no slot.
+    #[test]
+    fn withdrawn_notes_reserve_capacity_across_spaces() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let conn = Connection::open(file.path())?;
+        conn.pragma_update(None, "application_id", NOTES_APPLICATION_ID)?;
+        conn.pragma_update(None, "user_version", 6)?;
+        conn.execute_batch(
+            "CREATE TABLE notes(space_slot INTEGER, state TEXT, withdrawn INTEGER);
+             CREATE TABLE note_batches(id TEXT, actor_id TEXT);
+             CREATE TABLE note_journal(batch_id TEXT, at INTEGER, op TEXT);
+             CREATE TABLE note_write_receipts(actor TEXT, request_key TEXT, fingerprint BLOB,
+                 receipt TEXT, mutation_actor TEXT, mutation_at INTEGER);
+             INSERT INTO notes VALUES
+                 (1,'active',0), (2,'unverified',0), (1,'forgotten',0),
+                 (2,'superseded',0), (1,'forgotten',1), (3,'forgotten',1);",
+        )?;
+        let usage = || read_path(file.path(), 2 * DAY_MS);
+        let before = usage()?;
+        assert_eq!(before["max_live"], 4);
+        assert_eq!(before["max_unverified"], 1);
+        assert_eq!(before["adds_per_day"], 0);
+        // Undoing a withdrawal changes visibility without increasing capacity.
+        conn.execute(
+            "UPDATE notes SET state='active',withdrawn=0 WHERE space_slot=1 AND withdrawn=1",
+            [],
+        )?;
+        assert_eq!(usage()?["max_live"], before["max_live"]);
+        conn.execute("UPDATE notes SET withdrawn=0 WHERE space_slot=3", [])?;
+        assert_eq!(usage()?["max_live"], 3);
         Ok(())
     }
 

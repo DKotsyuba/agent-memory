@@ -916,14 +916,15 @@ fn applied_from(
     Ok(Applied { batch, notes })
 }
 
-/// Only a live general note can satisfy a new claim. Check project-wide
-/// uniqueness without reading the conflicting note's ID, title or body.
+/// Only a live General note can satisfy a new claim. Withdrawn notes in any
+/// space reserve their tracker ID and cause the same conflict as a live
+/// note outside General. Never load the conflicting note's ID, title or body.
 fn general_claim_exists(db: &Connection, workspace: &str, claim: &str) -> Result<bool> {
     let general: Option<bool> = db
         .query_row(
-            "SELECT space_slot=1 FROM notes
+            "SELECT space_slot=1 AND withdrawn=0 FROM notes
              WHERE workspace=? AND external_id=? COLLATE NOCASE
-               AND state IN ('active','unverified')",
+               AND (state IN ('active','unverified') OR withdrawn=1)",
             params![workspace, claim],
             |row| row.get(0),
         )
@@ -1586,6 +1587,38 @@ mod tests {
         Ok(())
     }
 
+    /// A withdrawn tracker blocks a new claim just like an out-of-scope
+    /// live tracker. A plain legacy forget releases the tracker.
+    #[test]
+    fn withdrawn_tracker_is_reserved_but_never_satisfies_a_claim() -> Result<()> {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch(
+            "CREATE TABLE notes(workspace TEXT, space_slot INTEGER, external_id TEXT,
+                                state TEXT, withdrawn INTEGER);
+             INSERT INTO notes VALUES
+                 ('ws',1,'General','forgotten',1),
+                 ('ws',2,'Work','forgotten',1),
+                 ('ws',2,'Foreign','active',0),
+                 ('ws',1,'Forgotten','forgotten',0),
+                 ('ws',1,'Live','unverified',0);",
+        )?;
+        for id in ["general", "work", "foreign"] {
+            let failure = general_claim_exists(&db, "ws", id)
+                .err()
+                .context("reserved tracker was accepted")?;
+            let conflict = failure
+                .downcast_ref::<NoteError>()
+                .context("missing note error")?;
+            assert_eq!(conflict.code, "note_conflict");
+            assert_eq!(conflict.field.as_deref(), Some("external_id"));
+            assert_eq!(conflict.reason, "promotion external_id is already in use");
+        }
+        assert!(!general_claim_exists(&db, "ws", "forgotten")?);
+        assert!(!general_claim_exists(&db, "other", "general")?);
+        assert!(general_claim_exists(&db, "ws", "live")?);
+        Ok(())
+    }
+
     /// A live note that already holds the claim's tracker ID gets no second note.
     #[test]
     fn live_tracker_id_skips_the_promotion() -> Result<()> {
@@ -1609,6 +1642,90 @@ mod tests {
         let receipt = record_result(&mut archive, scope, &result)?;
         assert!(receipt.applied.is_some_and(|applied| applied.skipped()));
         assert!(prepare_undo(&mut archive, scope, &req.key.proposal).is_err());
+        Ok(())
+    }
+
+    /// Withdrawing a manually recorded claim removes it from search while
+    /// retaining its capacity and tracker reservation. The scheduler cannot
+    /// resurrect it or acknowledge the promotion as a successful skip.
+    #[test]
+    fn withdrawn_general_note_blocks_promotion_without_receipt() -> Result<()> {
+        use agent_memory_core::{
+            notes::{project, read, spaces_v1},
+            store,
+        };
+
+        let writer = Writer::new()?;
+        let scope = &writer.scope;
+        let (mut archive, cycle, event, proposals) = archive(scope, false)?;
+        let visible = std::slice::from_ref(&event);
+        let expected = promotion::candidates(visible, &proposals)?;
+        let claim = &expected[0].external_id;
+        let mut db = writer.open()?;
+        let mut index = store::writable(&writer.dir.path().join("index.sqlite"))?;
+        writer.add_claim(&mut db, "withdrawmarker", claim)?;
+        let note = read::by_external_id(&db, &scope.workspace, claim)?
+            .pop()
+            .context("missing live claim")?;
+        db.execute(
+            "UPDATE notes SET stale_since=1 WHERE external_id=?",
+            [claim],
+        )?;
+        let stale = read::ListQuery {
+            state: Some("stale".into()),
+            ..Default::default()
+        };
+        assert_eq!(read::list(&db, &stale, None, &scope.workspace)?.total, 1);
+        project::fast_path(&mut index, &db, None)?;
+        assert_eq!(store::lexical(&index, "withdrawmarker", 1)?.len(), 1);
+        let call = |db: &mut Connection, method, args| {
+            json!(spaces_v1::execute(
+                db,
+                &writer.context(),
+                &writer.author,
+                method,
+                args
+            ))
+        };
+        let caps = call(
+            &mut db,
+            "memory_v1_capabilities",
+            json!({"workspace":scope.workspace}),
+        );
+        let withdrawn = call(
+            &mut db,
+            "memory_v1_note_withdraw",
+            json!({
+                "workspace":scope.workspace, "store_id":caps["data"]["store_id"],
+                "space_id":caps["data"]["general_space_id"], "note_id":note.id,
+                "expect_revision":1, "idempotency_key":"00000000-0000-4000-8000-000000000003"
+            }),
+        );
+        assert_eq!(
+            withdrawn["data"]["current_state"], "withdrawn",
+            "{withdrawn}"
+        );
+        let before = journal_count(&db)?;
+        let req = reserve(&mut archive, scope, &cycle, visible, &proposals)?;
+        let error = writer
+            .apply(&mut db, &req, &cycle, &expected)
+            .err()
+            .context("withdrawn claim was accepted")?;
+        let conflict = error
+            .downcast_ref::<NoteError>()
+            .context("missing note error")?;
+        assert_eq!(conflict.code, "note_conflict");
+        assert_eq!(conflict.field.as_deref(), Some("external_id"));
+        assert_eq!(journal_count(&db)?, before);
+        let pending = prepare_recovery(&archive, scope, &req.key.proposal)?;
+        assert!(recover_notes(&db, scope, &writer.context(), &pending)?.is_none());
+        assert_eq!(write::live_note_count(&db)?, 1);
+        assert_eq!(read::list(&db, &stale, None, &scope.workspace)?.total, 0);
+        assert!(read::by_external_id(&db, &scope.workspace, claim)?.is_empty());
+        let overlay = read::fresh(&db, "withdrawmarker")?;
+        assert!(overlay.hidden.contains(&note.id) && overlay.hits.is_empty());
+        project::fast_path(&mut index, &db, None)?;
+        assert!(store::lexical(&index, "withdrawmarker", 1)?.is_empty());
         Ok(())
     }
 
