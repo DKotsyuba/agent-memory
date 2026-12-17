@@ -256,13 +256,50 @@ pub struct RegisterArgs {
     pub embeddings: Option<bool>,
 }
 
-/// One requested note link.
+/// One requested legacy note link. A link target uses the general-space rules.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(try_from = "NoteLinkInput")]
 pub struct NoteLink {
     /// Link kind from the category's vocabulary.
     pub kind: String,
     /// Memory ref of the target.
     pub target: String,
+}
+
+/// Preserve both legacy link representations and inspect object extensions before
+/// the typed link discards them.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum NoteLinkInput {
+    Object {
+        kind: String,
+        target: String,
+        #[serde(flatten)]
+        extra: serde_json::Map<String, serde_json::Value>,
+    },
+    Positional(String, String),
+}
+
+impl TryFrom<NoteLinkInput> for NoteLink {
+    type Error = &'static str;
+
+    /// Reject v1 selectors on a legacy link, even when its surrounding note was
+    /// decoded from a positional argument list.
+    fn try_from(input: NoteLinkInput) -> Result<Self, Self::Error> {
+        match input {
+            NoteLinkInput::Object {
+                kind,
+                target,
+                extra,
+            } => {
+                if has_space_selector(&serde_json::Value::Object(extra)) {
+                    return Err("space selection requires the memory v1 integration tools");
+                }
+                Ok(Self { kind, target })
+            }
+            NoteLinkInput::Positional(kind, target) => Ok(Self { kind, target }),
+        }
+    }
 }
 
 /// Attribution hint attached by the MCP front end; never taken from tool arguments.
@@ -452,9 +489,10 @@ where
     T: serde::de::DeserializeOwned,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
-    if ["workspace", "cwd", "cursor", "author"]
-        .iter()
-        .any(|field| value.get(*field).is_some())
+    if has_space_selection(&value)
+        || ["workspace", "cwd", "cursor", "author"]
+            .iter()
+            .any(|field| value.get(*field).is_some())
     {
         return Err(serde::de::Error::custom(
             "batch item carries a selection, cursor or author",
@@ -984,11 +1022,9 @@ impl Method {
     }
 }
 
-/// Detect reserved v1 selection keys in legacy request arguments, including batch note
-/// inputs. Only the routing and argument objects are inspected. Note content may use
-/// these keys inside field maps.
-pub fn has_space_selection(value: &serde_json::Value) -> bool {
-    fn has_fields(value: &serde_json::Value) -> bool {
+/// Detect reserved v1 selection keys in an object or its routing selection.
+fn has_space_selector(value: &serde_json::Value) -> bool {
+    let selected = |object: &serde_json::Value| {
         [
             "space",
             "space_id",
@@ -998,21 +1034,36 @@ pub fn has_space_selection(value: &serde_json::Value) -> bool {
             "target_space_id",
         ]
         .iter()
-        .any(|field| value.get(*field).is_some())
+        .any(|field| object.get(*field).is_some())
+    };
+    selected(value) || value.get("selection").is_some_and(selected)
+}
+
+/// Detect reserved v1 selection keys at the legacy routing, note, batch, and link
+/// boundaries. Category fields and other content maps remain opaque.
+pub fn has_space_selection(value: &serde_json::Value) -> bool {
+    fn note_selected(value: &serde_json::Value) -> bool {
+        has_space_selector(value)
+            || ["links", "add_links"].into_iter().any(|field| {
+                value
+                    .get(field)
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|links| links.iter().any(has_space_selector))
+            })
     }
 
-    fn selected(value: &serde_json::Value) -> bool {
-        has_fields(value) || value.get("selection").is_some_and(has_fields)
-    }
-
-    selected(value)
+    note_selected(value)
         || value
             .get("items")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|item| selected(item) || item.get("note").is_some_and(selected))
+                items.iter().any(|item| {
+                    has_space_selector(item)
+                        || item
+                            .get("note")
+                            .or_else(|| item.get(1))
+                            .is_some_and(note_selected)
+                })
             })
 }
 
@@ -2617,14 +2668,52 @@ mod tests {
             json!({"selection":{"space":"general"}}),
             json!({"items":[{"key":"1","space":"general"}]}),
             json!({"items":[{"key":"1","note":{"space":"general"}}]}),
+            json!({"items":[["1",{"space_id":"general"}]]}),
+            json!({"links":[{"kind":"see","target":"note-1","spaces":["general"]}]}),
+            json!({"items":[["1",{"add_links":[{"kind":"see","target":"note-1","target_space_id":"general"}]}]]}),
         ] {
             assert!(has_space_selection(&args), "{args}");
         }
-        let fields = json!({"metrics":{"space":"units","spaces":12}});
+        let fields = json!({"metrics":{"space":"units","spaces":12,"links":[{"space_id":"lab"}]}});
         assert!(!has_space_selection(&json!({"fields":fields})));
         assert!(!has_space_selection(
             &json!({"items":[{"note":{"fields":fields}}]})
         ));
+    }
+
+    /// Legacy decoding still accepts ordinary positional items and link extensions,
+    /// but refuses selectors at either typed boundary.
+    #[test]
+    fn legacy_space_selection_typed_note_inputs() -> Result<()> {
+        use serde_json::json;
+
+        for (method, ordinary) in [
+            (
+                "note_add_batch",
+                json!({"category":"fact","title":"Claim","body":"Evidence"}),
+            ),
+            (
+                "note_update_batch",
+                json!({"id":"note-1","expect_revision":1,"title":"Updated"}),
+            ),
+        ] {
+            let frame = |note| json!({"method":method,"arguments":{"idempotency_key":"old","items":[["1",note]]}});
+            assert!(serde_json::from_value::<Method>(frame(ordinary.clone())).is_ok());
+            let mut selected = ordinary;
+            selected["space_id"] = "general".into();
+            assert!(serde_json::from_value::<Method>(frame(selected)).is_err());
+        }
+        let link: NoteLink =
+            serde_json::from_value(json!({"kind":"see","target":"note-1","extension":"value"}))?;
+        let positional: NoteLink = serde_json::from_value(json!(["see", "note-1"]))?;
+        assert_eq!(link, positional);
+        assert!(
+            serde_json::from_value::<NoteLink>(
+                json!({"kind":"see","target":"note-1","selection":{"space_id":"general"}})
+            )
+            .is_err()
+        );
+        Ok(())
     }
 
     /// The default MCP profile rejects space selection before dispatch, including on
@@ -2662,6 +2751,32 @@ mod tests {
                         "category":"fact", "title":"Claim", "body":"Evidence", "space":"general"
                     }}]
                 }),
+            ),
+            (
+                "memory_note_add_batch",
+                json!({"idempotency_key":"old","items":[["1",{
+                    "category":"fact","title":"Claim","body":"Evidence","space_id":"general"
+                }]]}),
+            ),
+            (
+                "memory_note_update_batch",
+                json!({"idempotency_key":"old","items":[["1",{
+                    "id":"note-1","expect_revision":1,"title":"Updated","space_id":"general"
+                }]]}),
+            ),
+            (
+                "memory_note_add",
+                json!({"category":"fact","title":"Claim","body":"Evidence",
+                       "links":[{"kind":"see","target":"note-1","space_id":"general"}]}),
+            ),
+            (
+                "memory_note_update",
+                json!({"id":"note-1","links":[{"kind":"see","target":"note-1","spaces":["general"]}]}),
+            ),
+            (
+                "memory_note_update",
+                json!({"id":"note-1","add_links":[{"kind":"see","target":"note-1",
+                                                   "target_space_id":"general"}]}),
             ),
             ("memory_brief", json!({"space":"general"})),
             ("memory_search", json!({"query":"claim","space":"general"})),

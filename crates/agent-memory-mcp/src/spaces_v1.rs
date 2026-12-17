@@ -291,7 +291,7 @@ impl Operation {
                         json!({
                             "max_items":count, "max_bytes":count, "title_max_chars":count,
                             "body_max_bytes":count, "document_body_max_bytes":count, "field_max_bytes":count,
-                            "max_open_spaces":{"const":1024},
+                            "max_open_spaces":{"type":"integer","const":1024},
                             "max_note_bytes":{
                                 "type":"integer","minimum":1,
                                 "description":"Maximum bytes of note_get.data encoded as compact UTF-8 JSON."
@@ -896,7 +896,10 @@ mod tests {
                 .contains(&json!("max_note_bytes"))
         );
         assert_eq!(limits["properties"]["max_note_bytes"]["type"], "integer");
-        assert_eq!(limits["properties"]["max_open_spaces"]["const"], 1024);
+        assert_eq!(
+            limits["properties"]["max_open_spaces"],
+            json!({"type":"integer","const":1024})
+        );
         let caps_data = &Operation::Capabilities.output()["oneOf"][0]["properties"]["data"];
         assert_eq!(
             caps_data["properties"]["can_manage_spaces"]["type"],

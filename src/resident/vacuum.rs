@@ -1843,9 +1843,29 @@ mod tests {
     /// for the batch the record names, nulls for what is unknown, and no agent id.
     #[test]
     fn data_reads_recorded_operations() -> Result<()> {
-        use agent_memory_core::notes::vacuum as store;
+        use agent_memory_core::notes::{self, vacuum as store, write};
         let dir = tempfile::tempdir()?;
-        let notes = agent_memory_core::notes::open_writable(&dir.path().join("notes.sqlite"))?;
+        let mut notes = notes::open_writable(&dir.path().join("notes.sqlite"))?;
+        let tx = write::begin(&mut notes)?;
+        let fixture = write::add(
+            &tx,
+            &write::Context {
+                redactor: &Redactor::with_key(None)?,
+                index: None,
+                limits: &Limits::default(),
+                now: 0,
+                workspace: "atlas",
+                batch: None,
+            },
+            &notes::Author::cli(0),
+            &write::Draft {
+                category: "fact".into(),
+                title: "Vacuum fixture".into(),
+                body: "A General note with synthetic vacuum journal history.".into(),
+                ..Default::default()
+            },
+        )?;
+        tx.commit()?;
         let settings = VacuumSettings::default();
         let open = |now: i64| -> Result<String> {
             store::plan(&notes, &settings, ("atlas", "/w"), now, true, true)?
@@ -1854,8 +1874,8 @@ mod tests {
         };
         let journal = |batch: &str, op: &str| {
             notes.execute(
-                "INSERT INTO note_journal(batch_id,at,op,note_id) VALUES(?,1,?,1)",
-                [batch, op],
+                "INSERT INTO note_journal(batch_id,at,op,note_id) VALUES(?,1,?,?)",
+                rusqlite::params![batch, op, fixture.id],
             )
         };
         let first = open(1_000)?;

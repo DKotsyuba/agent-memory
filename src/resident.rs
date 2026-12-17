@@ -4679,7 +4679,25 @@ mod tests {
             checkpoint_owner: None,
             check_uid: None,
         };
+        let temp = tempfile::tempdir()?;
         let served = Served::default();
+        let entry = listed_entry(&temp.path().join("demo"), "demo")?;
+        let path = notes::path_for(&entry.target.workspace.db);
+        served.insert(entry);
+        let seed = r#"{"version":1,"method":"note_add","selection":{"workspace":"demo"},"arguments":{"category":"fact","title":"Seed","body":"General note."}}"#;
+        let seed = raw_exchange(&policy, &served, seed).await?;
+        assert!(seed.error.is_none());
+        let conn = notes::open_readable(&path)?.context("missing notes store")?;
+        let counts = || -> rusqlite::Result<(i64, i64, i64)> {
+            conn.query_row(
+                "SELECT (SELECT count(*) FROM notes), (SELECT count(*) FROM note_journal),
+                        (SELECT count(*) FROM note_write_receipts)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        };
+        let before = counts()?;
+        assert_eq!(before, (1, 1, 0));
         for (method, arguments) in [
             ("note_list", json!({"space":"general"})),
             (
@@ -4693,6 +4711,32 @@ mod tests {
                 json!({"idempotency_key":"old","items":[{"key":"1",
                     "note":{"id":"note-1","expect_revision":1,"title":"Updated"}, "space":"general"
                 }]}),
+            ),
+            (
+                "note_add_batch",
+                json!({"idempotency_key":"old","items":[["1",{
+                    "category":"fact","title":"Claim","body":"Evidence","space_id":"general"
+                }]]}),
+            ),
+            (
+                "note_update_batch",
+                json!({"idempotency_key":"old","items":[["1",{
+                    "id":"note-1","expect_revision":1,"title":"Updated","space_id":"general"
+                }]]}),
+            ),
+            (
+                "note_add",
+                json!({"category":"fact","title":"Claim","body":"Evidence",
+                       "links":[{"kind":"see","target":"note-1","space_id":"general"}]}),
+            ),
+            (
+                "note_update",
+                json!({"id":"note-1","links":[{"kind":"see","target":"note-1","spaces":["general"]}]}),
+            ),
+            (
+                "note_update",
+                json!({"id":"note-1","add_links":[{"kind":"see","target":"note-1",
+                                                   "target_space_id":"general"}]}),
             ),
             ("brief", json!({"space":"general"})),
             ("search", json!({"query":"claim","space":"general"})),
@@ -4716,6 +4760,7 @@ mod tests {
             "arguments":{"query":"claim"}}"#;
         let response = raw_exchange(&policy, &served, &wire.replace('\n', "")).await?;
         assert_eq!(response.error.as_deref(), Some("invalid_space_selection"));
+        assert_eq!(counts()?, before);
         Ok(())
     }
 
@@ -4883,6 +4928,212 @@ mod tests {
             }}]}}"#;
         let selected = raw_exchange(&policy, &served, &batch.replace('\n', "")).await?;
         assert_eq!(selected.error.as_deref(), Some("invalid_space_selection"));
+        Ok(())
+    }
+
+    /// Legacy evidence must stay in General on both a cache miss and a real cache hit.
+    /// Batch show keeps its uncached pinned read and refuses a guessed work note ID.
+    #[tokio::test]
+    async fn legacy_space_scope_survives_page_cache_hit() -> Result<()> {
+        use serde_json::{Value, json};
+
+        let temp = tempfile::tempdir()?;
+        let mut entry = listed_entry(&temp.path().join("demo"), "demo")?;
+        let target = Arc::clone(&entry.target);
+        let workspace = &target.workspace;
+        let uid = rustix::process::geteuid().as_raw();
+        let redactor = Redactor::with_key(None)?;
+        let limits = notes::Limits::default();
+        let context = notes::write::Context {
+            redactor: &redactor,
+            index: None,
+            limits: &limits,
+            now: notes::now_ms(),
+            workspace: &workspace.name,
+            batch: None,
+        };
+        let author = notes::Author::cli(uid);
+        let (general_id, work_id) = {
+            let mut store = notes::open_writable(&notes::path_for(&workspace.db))?;
+            let mut execute = |method, arguments| -> Result<Value> {
+                let response = json!(notes::spaces_v1::execute_with_access(
+                    &mut store, &context, &author, true, method, arguments,
+                ));
+                ensure!(response["ok"] == true, "{response}");
+                Ok(response["data"].clone())
+            };
+            let caps = execute("memory_v1_capabilities", json!({"workspace":"demo"}))?;
+            let work = execute(
+                "memory_v1_space_create",
+                json!({
+                    "workspace":"demo","store_id":caps["store_id"],
+                    "kind":"work","client_key":"work","name":"Work",
+                    "idempotency_key":"30000000-0000-4000-8000-000000000001"
+                }),
+            )?;
+            let mut add = |title: &str,
+                           body: &str,
+                           space_id: &Value,
+                           suffix: u8|
+             -> Result<String> {
+                let response = execute(
+                    "memory_v1_note_add_batch",
+                    json!({
+                        "workspace":"demo","store_id":caps["store_id"],"space_id":space_id,
+                        "idempotency_key":format!("30000000-0000-4000-8000-{suffix:012}"),
+                        "items":[{"key":"1","note":{"category":"fact","title":title,"body":body}}]
+                    }),
+                )?;
+                Ok(response["items"][0]["note_id"]
+                    .as_str()
+                    .context("missing note ID")?
+                    .into())
+            };
+            (
+                add(
+                    "GeneralCacheMarker",
+                    "cacheproof GeneralCacheMarker",
+                    &caps["general_space_id"],
+                    2,
+                )?,
+                add(
+                    "WorkCacheMarker",
+                    "cacheproof WorkCacheMarker",
+                    &work["space_id"],
+                    3,
+                )?,
+            )
+        };
+        let (embedding, _) = target.context(false)?;
+        build::build(
+            workspace,
+            &redactor,
+            &embedding.provider,
+            None,
+            &[],
+            build::Options {
+                preserve_vectors: false,
+                progress: None,
+                notes: &limits,
+            },
+        )?;
+
+        let pages = Arc::new(ResponseCache::default());
+        let vectors = Arc::new(SharedVectors::default());
+        let state = Arc::clone(&entry.state);
+        let mut workers = JoinSet::new();
+        Arc::get_mut(&mut entry)
+            .context("fixture unexpectedly shared")?
+            .readers = std::array::from_fn(|_| {
+            let (send, mut recv) = mpsc::channel(8);
+            let target = Arc::clone(&target);
+            let state = Arc::clone(&state);
+            let pages = Arc::clone(&pages);
+            let vectors = Arc::clone(&vectors);
+            workers.spawn_blocking(move || {
+                read_worker(
+                    &target,
+                    &mut recv,
+                    &state,
+                    &pages,
+                    &vectors,
+                    READ_IDLE_TIMEOUT,
+                )
+            });
+            send
+        });
+        let served = Served::default();
+        served.insert(entry);
+        let policy = Ingress {
+            owner: uid,
+            allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
+            check_uid: None,
+        };
+        let read = async |method: &str, arguments: &Value| {
+            let wire = json!({
+                "version":VERSION,"method":method,"selection":{"workspace":"demo"},"arguments":arguments
+            });
+            raw_exchange(&policy, &served, &wire.to_string()).await
+        };
+        let page = |response: Response| -> Result<Page> {
+            ensure!(response.error.is_none(), "{:?}", response.error);
+            Ok(response.result.context("missing evidence page")?.page)
+        };
+        const CACHE_MARKER: &str = "\n[cache fixture]";
+        for (method, arguments, positive) in [
+            (
+                "search",
+                json!({"query":"cacheproof"}),
+                "GeneralCacheMarker",
+            ),
+            (
+                "pack",
+                json!({"refs":[general_id],"query":"cacheproof"}),
+                "GeneralCacheMarker",
+            ),
+            // Trace renders graph refs, not note bodies.
+            (
+                "trace",
+                json!({"reference":general_id}),
+                general_id.as_str(),
+            ),
+        ] {
+            pages.clear();
+            let cold = page(read(method, &arguments).await?)?;
+            assert!(cold.text.contains(positive), "{method}: {}", cold.text);
+            assert!(!cold.text.contains("WorkCacheMarker") && !cold.text.contains(&work_id));
+            let (generation, key) = {
+                let state = pages
+                    .0
+                    .read()
+                    .map_err(|_| anyhow::anyhow!("cache fixture poisoned"))?;
+                assert_eq!(
+                    state.entries.len(),
+                    1,
+                    "{method} did not retain the cold page"
+                );
+                state.entries[0].0
+            };
+            // Mark only the stored response, so a warm render cannot masquerade as a hit.
+            let mut marked = pages
+                .get(generation, key)
+                .context("missing cold cache entry")?;
+            assert_eq!(marked.text, cold.text);
+            marked.text.push_str(CACHE_MARKER);
+            pages.clear();
+            pages.put(generation, key, &marked);
+            let warm = page(read(method, &arguments).await?)?;
+            assert_eq!(
+                warm.text.strip_suffix(CACHE_MARKER),
+                Some(cold.text.as_str()),
+                "{method}"
+            );
+            assert!(!warm.text.contains("WorkCacheMarker") && !warm.text.contains(&work_id));
+        }
+
+        let found = |page: &Page, position: usize| {
+            page.data
+                .as_ref()
+                .and_then(|data| data["items"][position]["found"].as_bool())
+        };
+        let refs = json!({"refs":[general_id,work_id]});
+        for _ in 0..2 {
+            let shown = page(read("show_batch", &refs).await?)?;
+            assert!(shown.text.contains("GeneralCacheMarker"));
+            assert!(!shown.text.contains("WorkCacheMarker"));
+            assert_eq!(found(&shown, 0), Some(true));
+            assert_eq!(found(&shown, 1), Some(false));
+        }
+        let hidden_pack = read("pack", &json!({"refs":[work_id],"query":"cacheproof"})).await?;
+        assert_eq!(hidden_pack.error.as_deref(), Some("invalid_references"));
+        let hidden_trace = read("trace", &json!({"reference":work_id})).await?;
+        assert_eq!(hidden_trace.error.as_deref(), Some("invalid_reference"));
+
+        drop(served);
+        while let Some(worker) = workers.join_next().await {
+            worker?;
+        }
         Ok(())
     }
 
