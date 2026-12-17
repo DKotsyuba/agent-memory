@@ -276,7 +276,8 @@ def check_owner(fixture, binary, store):
     """Provision via discovery, then create and advance a checkpoint under owner authority."""
     fixture.set_shared(False)
     with fixture.resident(binary, register=False), fixture.mcp(binary) as wire:
-        require(client(wire).store == store, "Notes store changed on private restart")
+        notes = client(wire)
+        require(notes.store == store, "Notes store changed on private restart")
         request(wire, GET, arguments(store, UNKNOWN_CP), error="result_unavailable")
         require(not fixture.checkpoint_files(), "Owner GET initialized checkpoint storage")
         legacy(fixture, binary, seed=True)
@@ -306,7 +307,20 @@ def check_owner(fixture, binary, store):
         updated = dict(initial, expect_revision=1, idempotency_key=str(uuid4()),
                        draft=draft("Updated checkpoint"))
         saved_receipt(request(wire, SAVE, updated), 2, replayed=False)
-        return initial
+
+        destination = notes.call("space_create", {
+            "workspace": WORKSPACE, "store_id": store, "idempotency_key": str(uuid4()),
+            "kind": "work", "client_key": "handoff-b", "name": "Successor work",
+        })["data"]["space_id"]
+        item = {"key": "original", "note": {
+            "category": "task", "title": "Original synthetic assignment",
+            "body": "Original context stays with its author.",
+        }}
+        original = receipt(notes.call("note_add_batch", {
+            "workspace": WORKSPACE, "store_id": store, "space_id": notes.space,
+            "idempotency_key": str(uuid4()), "items": [item],
+        }), item, notes.space)
+        return initial, destination, original
 
 
 def check_restart(fixture, binary, initial):
@@ -319,6 +333,10 @@ def check_restart(fixture, binary, initial):
         require(client(wire).store == store and discovery(wire, store, owner=True) == generation,
                 "Store generation changed on restart")
         saved_receipt(request(wire, SAVE, initial), 1, replayed=True)
+        defaults = dict(initial["draft"], experiments=[], links=[], runs=[
+            {"id": run["id"], "review_required": False} for run in initial["draft"]["runs"]
+        ])
+        saved_receipt(request(wire, SAVE, dict(initial, draft=defaults)), 1, replayed=True)
         request(wire, SAVE, dict(initial, draft=draft("Different intent")), error="idempotency_mismatch")
         request(wire, SAVE, dict(initial, idempotency_key=str(uuid4())), error="revision_conflict")
         for claim in ("self", RUN, UNKNOWN_RUN):
@@ -339,7 +357,7 @@ def check_restart(fixture, binary, initial):
             unavailable.rename(fixture.run_state)
 
 
-def check_role_downgrade(fixture, binary, initial):
+def check_role_downgrade(fixture, binary, initial, destination, original):
     """Permit existing discovery and notes use while refusing owner access and receipt recovery."""
     fixture.set_shared(True)
     store, generation = initial["store_id"], initial["checkpoint_store_id"]
@@ -354,22 +372,31 @@ def check_role_downgrade(fixture, binary, initial):
         request(wire, GET, dict(args, execution="self"), error="forbidden")
         request(wire, SAVE, initial, error="forbidden")
 
+        source = {"workspace": WORKSPACE, "store_id": store, "space_id": original["space_id"],
+                  "note_id": original["note_id"]}
+        before = notes.call("note_get", source)["data"]
+        require(before["revision"] == original["revision"], "Original task revision changed")
         item = {"key": "handoff", "note": {
             "category": "task", "title": "Notes-only synthetic handoff",
             "body": "Continue from the explicitly authored task note.",
         }}
-        payload = {"workspace": WORKSPACE, "store_id": store, "space_id": notes.space,
+        payload = {"workspace": WORKSPACE, "store_id": store, "space_id": destination,
                    "idempotency_key": initial["idempotency_key"], "items": [item]}
         added = notes.call("note_add_batch", payload)
-        value = receipt(added, item, notes.space)
+        value = receipt(added, item, destination)
         require(added["replayed"] is False, "Checkpoint key interfered with a notes-only handoff")
-        require(notes.call("note_add_batch", payload)["replayed"] is True,
-                "Notes-only handoff did not replay safely")
+        successor = dict(initial, task="successor-checkpoint", idempotency_key=str(uuid4()),
+                         draft=draft("Optional successor checkpoint"))
+        request(wire, SAVE, successor, error="forbidden")
+        replay = notes.call("note_add_batch", payload)
+        require(replay["replayed"] is True and receipt(replay, item, destination) == value,
+                "Notes-only handoff did not recover its original receipt")
         data = notes.call("note_get", {
             "workspace": WORKSPACE, "store_id": store,
-            "space_id": notes.space, "note_id": value["note_id"],
+            "space_id": destination, "note_id": value["note_id"],
         })["data"]
         require(data.get("title") == item["note"]["title"], "Notes-only handoff did not survive")
+        require(notes.call("note_get", source)["data"] == before, "Handoff changed the original note")
         require(fixture.checkpoint_files() == snapshot, "Non-owner operations modified checkpoints")
 
 
@@ -392,9 +419,9 @@ def main():
             with patch.dict(os.environ, fixture_environment(root), clear=True):
                 fixture = CheckpointFixture(root / "c")
                 store = check_unconfigured(fixture, candidate)
-                initial = check_owner(fixture, candidate, store)
+                initial, destination, original = check_owner(fixture, candidate, store)
                 check_restart(fixture, candidate, initial)
-                check_role_downgrade(fixture, candidate, initial)
+                check_role_downgrade(fixture, candidate, initial, destination, original)
     except (ApplicationError, KeyError, OSError, ProtocolError, sqlite3.Error,
             subprocess.SubprocessError, TypeError, ValueError) as error:
         parser.exit(1, f"Checkpoint v1 fixture failed: {error}\n")
