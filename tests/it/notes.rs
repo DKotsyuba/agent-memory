@@ -1288,7 +1288,7 @@ fn versions_fallback_reasons_file_links_and_external_ids() -> Result<()> {
 }
 
 /// Documents end to end: a large Markdown document is written through MCP with `mem:` links,
-/// projected per section, found by search as `note-N#slug`, read whole and by section,
+/// searched as `note-N#slug` after projection completes, read whole and by section,
 /// edited by section, listed as a backlink, and read through the Hub socket methods.
 #[test]
 fn documents_are_written_found_by_section_and_read_by_the_hub() -> Result<()> {
@@ -1377,7 +1377,24 @@ fn documents_are_written_found_by_section_and_read_by_the_hub() -> Result<()> {
     let doc_ref = note_ref(&doc)?;
     let section = format!("{doc_ref}#wombat-rollout");
     projected(&index, &section, true)?;
-    let (page, _) = client.call("memory_search", json!({"query":"wombat importer rollout"}))?;
+    let search_section = |client: &mut Client| {
+        // Index chunks commit before the notes store marks them projected.
+        // Until then search substitutes the base note for its sections.
+        // The status line includes documents, which notes_summary excludes.
+        wait_for(
+            client,
+            "memory_status",
+            &json!({}),
+            "document projection still pending",
+            |_, data| {
+                data["notes"].as_str().is_some_and(|line| {
+                    line.contains("document 1") && !line.contains("pending projection")
+                })
+            },
+        )?;
+        client.call("memory_search", json!({"query":"wombat importer rollout"}))
+    };
+    let (page, _) = search_section(&mut client)?;
     ensure!(
         page.contains(&format!(
             "[note:document] {section} Upload retry plan — Background › Wombat rollout"
@@ -1510,7 +1527,7 @@ fn documents_are_written_found_by_section_and_read_by_the_hub() -> Result<()> {
         shown.contains("Needs recheck") && shown.contains(&fact_version),
         "{shown}"
     );
-    let (warned, _) = client.call("memory_search", json!({"query":"wombat importer rollout"}))?;
+    let (warned, _) = search_section(&mut client)?;
     assert!(
         warned.contains("Needs recheck") && warned.contains("Retry data from a faulty run"),
         "{warned}"

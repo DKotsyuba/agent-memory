@@ -921,8 +921,14 @@ pub struct Fresh {
     pub hits: Vec<FreshNote>,
 }
 
-/// Match dirty general notes before applying the search overlay limits.
+/// Read hidden refs, lexical matches and their contents from one snapshot.
+/// A concurrent projection mark must not hide a note without its replacement.
 pub fn fresh(conn: &Connection, expression: &str) -> Result<Fresh> {
+    let consistent = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    let conn = consistent.as_deref().unwrap_or(conn);
     let mut out = Fresh::default();
     let dirty: Vec<i64> = conn
         .prepare_cached(
@@ -978,4 +984,68 @@ pub fn exists(conn: &Connection, id: i64) -> Result<bool> {
         [id],
         |r| r.get(0),
     )?)
+}
+
+/// A projection committed during dirty-ID selection must not remove the
+/// replacement hit until the next search can see the projected note.
+#[test]
+fn fresh_keeps_the_dirty_snapshot_through_projection() -> Result<()> {
+    use crate::notes::{self, Author, Limits, project, write};
+    use anyhow::Context as _;
+    use rusqlite::functions::FunctionFlags;
+    use std::cell::Cell;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("notes.sqlite");
+    let mut writer = notes::open_writable(&path)?;
+    let tx = write::begin(&mut writer)?;
+    let note = write::add(
+        &tx,
+        &write::Context {
+            redactor: &crate::redact::Redactor::with_key(None)?,
+            limits: &Limits::default(),
+            index: None,
+            now: notes::now_ms(),
+            workspace: "demo",
+            batch: None,
+        },
+        &Author::cli(123),
+        &write::Draft {
+            category: "fact".into(),
+            title: "Importer".into(),
+            body: "Wombat rollout".into(),
+            ..Default::default()
+        },
+    )?;
+    tx.commit()?;
+    let reader = notes::open_readable(&path)?.context("missing notes store")?;
+    // The dirty query pins its WAL snapshot before reading the row. Have a
+    // separate writer mark that row before the next query starts.
+    let writer = Cell::new(Some(writer));
+    reader.create_scalar_function(
+        "finish_projection",
+        2,
+        FunctionFlags::SQLITE_UTF8,
+        move |row| {
+            if let Some(writer) = writer.take() {
+                project::mark(&writer, &[(row.get(0)?, row.get(1)?)])
+                    .map_err(|error| rusqlite::Error::UserFunctionError(error.into()))?;
+            }
+            Ok(true)
+        },
+    )?;
+    reader.execute_batch(
+        "CREATE TEMP VIEW notes AS SELECT * FROM main.notes WHERE finish_projection(id,seq)",
+    )?;
+    let overlay = fresh(&reader, "wombat")?;
+    let reference = format!("note-{}", note.id);
+    assert!(overlay.hidden.contains(&reference));
+    assert_eq!(overlay.hits.len(), 1);
+    assert_eq!(overlay.hits[0].reference, reference);
+
+    let tx = reader.unchecked_transaction()?;
+    let after = fresh(&tx, "wombat")?;
+    assert!(after.hidden.is_empty() && after.hits.is_empty());
+    tx.commit()?;
+    Ok(())
 }
