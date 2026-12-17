@@ -383,16 +383,20 @@ def publication_receipt(reply, payload):
     source = payload["source"]
     immediate = {key: source[key] for key in ("space_id", "note_id")}
     immediate["revision"] = source["expect_revision"]
-    require(type(reply.get("replayed")) is bool and type(data.get("deduplicated")) is bool
+    existing = payload.get("on_duplicate") == "return_existing"
+    require(type(reply.get("replayed")) is bool and data.get("deduplicated") is existing
             and data.get("space_id") == payload["target_space_id"]
             and isinstance(data.get("note_id"), str)
             and re.fullmatch(r"note-[1-9][0-9]{0,17}", data["note_id"])
             and type(data.get("revision")) is int and data["revision"] > 0
             and data.get("published_from") == [immediate], "Unexpected publication receipt")
-    if "target_note_id" in payload:
+    if existing:
+        expected = payload["expect_target_revision"]
         require(data["note_id"] == payload["target_note_id"]
-                and data["revision"] >= payload["expect_target_revision"],
-                "Unexpected publication target")
+                and data["revision"] in (expected, expected + 1), "Unexpected publication target")
+    else:
+        require(data["note_id"] != source["note_id"] and data["revision"] == 1,
+                "Unexpected new publication target")
 
 
 def withdrawal_receipt(reply, payload):
@@ -401,7 +405,7 @@ def withdrawal_receipt(reply, payload):
     require(type(reply.get("replayed")) is bool and data.get("current_state") == "withdrawn"
             and data.get("space_id") == payload["space_id"]
             and data.get("note_id") == payload["note_id"]
-            and type(data.get("revision")) is int and data["revision"] >= payload["expect_revision"],
+            and type(data.get("revision")) is int and data["revision"] > payload["expect_revision"],
             "Unexpected withdrawal receipt")
 
 
@@ -433,6 +437,13 @@ def publication_smoke(connect, workspace, journal):
     )["data"]
     require(attached["revision"] == target["revision"] + 1 and attached["deduplicated"] is True,
             "Attaching a second source did not advance the target revision")
+    payload = dict(payload, expect_target_revision=attached["revision"])
+    no_op = write_intent(
+        connect, workspace, initial.store, "note_publish", payload, journal,
+        validate=lambda reply: publication_receipt(reply, payload),
+    )
+    require(no_op["replayed"] is False and no_op["data"] == attached,
+            "Attaching the same pinned source changed the target")
     read = {"workspace": workspace, "store_id": initial.store, "space_id": initial.space,
             "note_id": target["note_id"], "revision": attached["revision"],
             "source_spaces": [area["space_id"] for area in areas]}

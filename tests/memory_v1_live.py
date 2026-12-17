@@ -563,6 +563,25 @@ def check_publication(fixture, candidate):
         check_publication_lifecycle(fixture, candidate, read, discarded, journal)
 
 
+def withdraw_publication(connect, workspace, store, payload, journal):
+    """Withdraw and recover the exact journaled arguments for the fixture's replay."""
+    result = write_intent(connect, workspace, store, "note_withdraw", payload, journal,
+                          validate=lambda value: withdrawal_receipt(value, payload))
+    # write_intent flushes and fsyncs before dispatch. Read separately so the
+    # fixture's exclusive write-only journal remains positioned for appends.
+    logged = {}
+    with Path(journal.name).open(encoding="utf-8") as entries:
+        for line in entries:
+            logged = json.loads(line)
+    arguments = logged.get("arguments", {})
+    require(logged.get("method") == "memory_v1_note_withdraw"
+            and {key: value for key, value in arguments.items() if key != "idempotency_key"}
+            == dict(payload, workspace=workspace, store_id=store)
+            and isinstance(arguments.get("idempotency_key"), str),
+            "Withdrawal intent was not recorded at the end of the journal")
+    return result, arguments
+
+
 def check_publication_lifecycle(fixture, candidate, read, discarded, journal):
     """Check selected visibility, frozen receipt, and live head after retiring a publication."""
     def connect():
@@ -626,10 +645,7 @@ def check_publication_lifecycle(fixture, candidate, read, discarded, journal):
                 "Source drift did not retain and flag its original pinned edge")
 
     withdraw = {"space_id": target, "note_id": read["note_id"], "expect_revision": read["revision"]}
-    retired = write_intent(connect, WORKSPACE, store, "note_withdraw", withdraw, journal,
-                           validate=lambda value: withdrawal_receipt(value, withdraw))
-    journal.seek(0)
-    withdrawal_args = json.loads(list(journal)[-1])["arguments"]
+    retired, withdrawal_args = withdraw_publication(connect, WORKSPACE, store, withdraw, journal)
     with connect() as wire:
         session = Session(wire, WORKSPACE, needed=PUBLICATION_METHODS)
         replay = session.call("note_publish", discarded["args"])

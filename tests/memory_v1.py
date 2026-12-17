@@ -12,8 +12,9 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 from memory_v1 import (
     MAX_FRAME, METHODS, PROTOCOL, JsonRpcError, ProtocolError, Stdio,
-    publication_receipt, receipt, smoke,
+    publication_receipt, receipt, smoke, withdrawal_receipt,
 )
+from memory_v1_live import withdraw_publication
 
 
 WORKSPACE = "memory-v1-synthetic"
@@ -26,6 +27,7 @@ def fake(state_file, mode):
     state = json.loads(state_file.read_text()) if state_file.exists() else {
         "calls": [], "receipts": {}, "notes": {}, "writes": 0, "store": STORE,
     }
+    methods = METHODS | ({"memory_v1_note_withdraw"} if mode == "withdrawal-journal" else set())
     for line in sys.stdin.buffer:
         request = json.loads(line)
         if mode == "utf8-frame":
@@ -59,7 +61,7 @@ def fake(state_file, mode):
                 return
             result = {"protocolVersion": "1900-01-01" if mode == "version" else PROTOCOL}
         elif method == "tools/list":
-            names = ["note_add_batch"] if mode == "legacy" else sorted(METHODS)
+            names = ["note_add_batch"] if mode == "legacy" else sorted(methods)
             if mode == "future-catalog":
                 names.append("memory_v1_future_operation")
             result = {"tools": [{"name": name} for name in names]}
@@ -67,12 +69,12 @@ def fake(state_file, mode):
             assert method == "tools/call"
             name = request["params"]["name"]
             args = request["params"]["arguments"]
-            assert name in METHODS and args["workspace"] == WORKSPACE
+            assert name in methods and args["workspace"] == WORKSPACE
             state["calls"].append([name, args])
             error = False
             if name == "memory_v1_capabilities":
                 data = {"api_version": 1, "store_id": state["store"], "general_space_id": SPACE,
-                        "methods": sorted(METHODS), "can_manage_spaces": mode == "future-catalog"}
+                        "methods": sorted(methods), "can_manage_spaces": mode == "future-catalog"}
                 if mode == "future-catalog":
                     data["methods"].append("memory_v1_future_operation")
                 if mode == "missing-capability":
@@ -93,6 +95,12 @@ def fake(state_file, mode):
                 if mode != "missing-state":
                     data["current_state"] = "forgotten" if mode == "withdrawn" else "active"
                 reply = {"ok": True, "data": data}
+            elif name == "memory_v1_note_withdraw":
+                assert args["store_id"] == state["store"] and args["space_id"] == SPACE
+                reply = {"ok": True, "replayed": False, "data": {
+                    "space_id": SPACE, "note_id": args["note_id"],
+                    "revision": args["expect_revision"] + 1, "current_state": "withdrawn",
+                }}
             else:
                 assert args["store_id"] == state["store"] and args["space_id"] == SPACE
                 key = args["idempotency_key"]
@@ -289,7 +297,9 @@ class SmokeTests(unittest.TestCase):
     def test_publication_receipt_contains_only_supplied_source(self):
         """Require one exact immediate source in a publication acknowledgement."""
         source = {"space_id": SPACE, "note_id": "note-1", "expect_revision": 1}
-        payload = {"source": source, "target_space_id": "sp_" + "3" * 32}
+        payload = {"source": source, "target_space_id": "sp_" + "3" * 32,
+                   "on_duplicate": "return_existing", "target_note_id": "note-2",
+                   "expect_target_revision": 2}
         edge = {"space_id": SPACE, "note_id": "note-1", "revision": 1}
         reply = {"replayed": True, "data": {
             "space_id": payload["target_space_id"], "note_id": "note-2",
@@ -299,6 +309,42 @@ class SmokeTests(unittest.TestCase):
         reply["data"]["published_from"].append(dict(edge, revision=2))
         with self.assertRaisesRegex(ProtocolError, "Unexpected publication receipt"):
             publication_receipt(reply, payload)
+
+    def test_publication_receipt_distinguishes_new_and_existing_targets(self):
+        """Check new identity, duplicate flag, and equal revision only for an existing target."""
+        source = {"space_id": SPACE, "note_id": "note-1", "expect_revision": 1}
+        target = "sp_" + "3" * 32
+        payload = {"source": source, "target_space_id": target, "on_duplicate": "create"}
+        data = {"space_id": target, "note_id": "note-2", "revision": 1, "deduplicated": False,
+                "published_from": [{"space_id": SPACE, "note_id": "note-1", "revision": 1}]}
+        publication_receipt({"data": data, "replayed": False}, payload)
+        for override in ({"deduplicated": True}, {"revision": 2}, {"note_id": "note-1"}):
+            with self.subTest(override=override), self.assertRaises(ProtocolError):
+                publication_receipt({"data": dict(data, **override), "replayed": False}, payload)
+        existing = dict(payload, on_duplicate="return_existing", target_note_id="note-2",
+                        expect_target_revision=3)
+        for revision in (3, 4):
+            publication_receipt(
+                {"data": dict(data, revision=revision, deduplicated=True), "replayed": False},
+                existing,
+            )
+        with self.assertRaisesRegex(ProtocolError, "Unexpected publication receipt"):
+            publication_receipt({"data": dict(data, revision=3), "replayed": False}, existing)
+
+    def test_withdrawal_journal_recovery(self):
+        """Recover exactly the dispatched withdrawal from the fixture's write-only journal."""
+        payload = {"space_id": SPACE, "note_id": "note-1", "expect_revision": 2}
+        command = [sys.executable, __file__, "--fake", str(self.state), "withdrawal-journal"]
+        with (self.root / "publish-intents.jsonl").open("x", encoding="utf-8") as journal:
+            result, arguments = withdraw_publication(lambda: Stdio(command, 3), WORKSPACE,
+                                                     STORE, payload, journal)
+        dispatched, = [args for name, args in json.loads(self.state.read_text())["calls"]
+                       if name == "memory_v1_note_withdraw"]
+        self.assertEqual(arguments, dispatched)
+        self.assertEqual(result["data"]["revision"], 3)
+        result["data"]["revision"] = payload["expect_revision"]
+        with self.assertRaisesRegex(ProtocolError, "Unexpected withdrawal receipt"):
+            withdrawal_receipt(result, payload)
 
     def test_missing_provenance(self):
         """Refuse a point read that omits its direct provenance array."""
