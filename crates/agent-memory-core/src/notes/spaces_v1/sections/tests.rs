@@ -48,11 +48,16 @@ impl Fixture {
 
     /// Make a request with the synthetic workspace and current store generation.
     fn args(&self, spaces: &[&str], extra: Value) -> Value {
-        let mut args = json!({"workspace":"demo","store_id":self.store,"spaces":spaces});
-        args.as_object_mut()
-            .unwrap()
-            .extend(extra.as_object().unwrap().clone());
-        args
+        let Value::Object(mut args) =
+            json!({"workspace":"demo","store_id":self.store,"spaces":spaces})
+        else {
+            unreachable!("base arguments are an object");
+        };
+        let Value::Object(extra) = extra else {
+            panic!("expected an object for additional fixture arguments");
+        };
+        args.extend(extra);
+        Value::Object(args)
     }
 
     /// Exercise the module within the snapshot the storage adapter supplies.
@@ -66,12 +71,21 @@ impl Fixture {
             workspace: "demo",
             batch: None,
         };
-        read(&tx, &ctx, uid, method, args)
+        super::super::bind_workspace(&tx, ctx.workspace)?;
+        let result = read(&tx, &ctx, uid, method, args)?;
+        tx.commit()?;
+        Ok(result)
     }
 
     /// Call as the default authenticated principal.
     fn read(&self, method: &str, args: &Value) -> Result<Value, Failure> {
         self.read_at(method, args, UID, NOW)
+    }
+
+    /// Propagate a surprising refusal with the method and public error code.
+    fn success(&self, method: &str, args: &Value) -> anyhow::Result<Value> {
+        self.read(method, args)
+            .map_err(|failure| anyhow::anyhow!("{method} failed: {failure:?}"))
     }
 
     /// Add a deterministic task and its corresponding matching FTS row.
@@ -98,12 +112,25 @@ impl Fixture {
 
 /// Read the IDs in response order.
 fn note_ids(section: &Value) -> Vec<&str> {
-    section["items"]
-        .as_array()
-        .unwrap()
+    let Some(items) = section["items"].as_array() else {
+        panic!("missing items in {section}");
+    };
+    items
         .iter()
-        .map(|item| item["note_id"].as_str().unwrap())
+        .map(|item| {
+            item["note_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("missing note ID in {item}"))
+        })
         .collect()
+}
+
+/// Check the exact public refusal and fail if the operation unexpectedly succeeds.
+fn assert_refusal<T: std::fmt::Debug>(result: Result<T, Failure>, code: &str) {
+    match result {
+        Err(failure) => assert_eq!(failure.code, code),
+        Ok(data) => panic!("expected {code}, got {data:?}"),
+    }
 }
 
 /// Keep all original options when requesting the continuation of one section.
@@ -122,14 +149,14 @@ fn rejects_invalid_selections_and_requires_closed_opt_in() -> anyhow::Result<()>
     f.task(1, 2, "visible", "open")?;
     for spaces in [&[][..], &["sp_a", "sp_a"], &["sp_a", "missing"]] {
         let args = f.args(spaces, json!({}));
-        assert_eq!(f.read(LIST, &args).unwrap_err().code, "invalid_selection");
+        assert_refusal(f.read(LIST, &args), "invalid_selection");
     }
     let list = f.args(&["sp_a", "sp_b"], json!({}));
     f.db.execute("UPDATE note_spaces SET state='closed' WHERE slot=3", [])?;
-    assert_eq!(f.read(LIST, &list).unwrap_err().code, "space_closed");
+    assert_refusal(f.read(LIST, &list), "space_closed");
     let mut opt_in = list.clone();
     opt_in["include_closed"] = true.into();
-    let answer = f.read(LIST, &opt_in).unwrap();
+    let answer = f.success(LIST, &opt_in)?;
     assert_eq!(note_ids(&answer["sections"][0]), ["note-1"]);
     assert_eq!(
         answer["sections"][1],
@@ -149,10 +176,7 @@ fn rejects_invalid_selections_and_requires_closed_opt_in() -> anyhow::Result<()>
         (BRIEF, json!({"budget_bytes":2047})),
     ] {
         let args = f.args(&["sp_a", "sp_b"], extra);
-        assert_eq!(
-            validate(method, &args).unwrap_err().code,
-            "invalid_arguments"
-        );
+        assert_refusal(validate(method, &args), "invalid_arguments");
     }
     Ok(())
 }
@@ -186,11 +210,11 @@ fn bundled_search_ranks_each_section_before_limiting() -> anyhow::Result<()> {
         let fts = details
             .iter()
             .position(|step| step.contains("VIRTUAL TABLE INDEX"));
-        let pk = details
-            .iter()
-            .position(|step| step.contains("INTEGER PRIMARY KEY"));
+        let lookup = details.iter().position(|step| {
+            step.starts_with("SEARCH n ") && (step.contains("rowid=?") || step.contains("id=?"))
+        });
         assert!(
-            fts.zip(pk).is_some_and(|(fts, pk)| fts < pk),
+            fts.zip(lookup).is_some_and(|(fts, lookup)| fts < lookup),
             "SQLite {version} should scan MATCH postings before rowid lookup (analyzed={analyzed}): {details:?}"
         );
     }
@@ -208,7 +232,7 @@ fn bundled_search_ranks_each_section_before_limiting() -> anyhow::Result<()> {
         &["sp_b", "sp_a"],
         json!({"query":"common","limit_per_space":20}),
     );
-    let result = f.read(SEARCH, &args).unwrap();
+    let result = f.success(SEARCH, &args)?;
     for (section, slot, space_id) in [
         (&result["sections"][0], 3, "sp_b"),
         (&result["sections"][1], 2, "sp_a"),
@@ -222,19 +246,19 @@ fn bundled_search_ranks_each_section_before_limiting() -> anyhow::Result<()> {
             .map(|(id, _)| format!("note-{id}"))
             .collect();
         assert_eq!(note_ids(section), expected[..20]);
-        let next = f.read(SEARCH, &continue_section(&args, section)).unwrap();
-        assert_eq!(next["sections"].as_array().unwrap().len(), 1);
+        let next = f.success(SEARCH, &continue_section(&args, section))?;
+        assert_eq!(next["sections"].as_array().map(Vec::len), Some(1));
         assert_eq!(note_ids(&next["sections"][0]), expected[20..]);
         assert!(next["sections"][0]["next_cursor"].is_null());
     }
     let rare = f.args(&["sp_b", "sp_a"], json!({"query":"rare"}));
-    let rare = f.read(SEARCH, &rare).unwrap();
+    let rare = f.success(SEARCH, &rare)?;
     assert!(note_ids(&rare["sections"][0]).is_empty());
     assert_eq!(note_ids(&rare["sections"][1]), ["note-3941"]);
 
     let next = continue_section(&args, &result["sections"][0]);
     f.task(4001, 1, "common changes corpus statistics", "open")?;
-    assert_eq!(f.read(SEARCH, &next).unwrap_err().code, "stale_cursor");
+    assert_refusal(f.read(SEARCH, &next), "stale_cursor");
     Ok(())
 }
 
@@ -258,38 +282,21 @@ fn list_keyset_survives_mutations_and_binds_the_original_request() -> anyhow::Re
             "category":"task","label":"tracked","status":"open","limit_per_space":1
         }),
     );
-    let initial = f.read(LIST, &args).unwrap();
+    let initial = f.success(LIST, &args)?;
     assert_eq!(note_ids(&initial["sections"][0]), ["note-2"]);
     let next = continue_section(&args, &initial["sections"][0]);
 
     let mut changed = next.clone();
     changed["spaces"] = json!(["sp_b", "sp_a"]);
-    assert_eq!(
-        f.read(LIST, &changed).unwrap_err().code,
-        "invalid_arguments"
-    );
+    assert_refusal(f.read(LIST, &changed), "invalid_arguments");
     changed["spaces"] = next["spaces"].clone();
     changed["label"] = json!("elsewhere");
-    assert_eq!(
-        f.read(LIST, &changed).unwrap_err().code,
-        "invalid_arguments"
-    );
+    assert_refusal(f.read(LIST, &changed), "invalid_arguments");
     changed["label"] = next["label"].clone();
     changed["cursor"] = json!("malformed");
-    assert_eq!(
-        f.read(LIST, &changed).unwrap_err().code,
-        "invalid_arguments"
-    );
-    assert_eq!(
-        f.read_at(LIST, &next, UID + 1, NOW).unwrap_err().code,
-        "invalid_arguments"
-    );
-    assert_eq!(
-        f.read_at(LIST, &next, UID, NOW + 3_600_001)
-            .unwrap_err()
-            .code,
-        "stale_cursor"
-    );
+    assert_refusal(f.read(LIST, &changed), "invalid_arguments");
+    assert_refusal(f.read_at(LIST, &next, UID + 1, NOW), "invalid_arguments");
+    assert_refusal(f.read_at(LIST, &next, UID, NOW + 3_600_001), "stale_cursor");
 
     f.task(6, 2, "inserted after the fence", "open")?;
     f.db.execute("INSERT INTO note_labels VALUES(6,'tracked')", [])?;
@@ -298,15 +305,15 @@ fn list_keyset_survives_mutations_and_binds_the_original_request() -> anyhow::Re
          UPDATE notes SET title='edited',updated_at=100 WHERE id=2;
          UPDATE notes SET state='forgotten' WHERE id=4;",
     )?;
-    let continued = f.read(LIST, &next).unwrap();
-    assert_eq!(continued["sections"].as_array().unwrap().len(), 1);
+    let continued = f.success(LIST, &next)?;
+    assert_eq!(continued["sections"].as_array().map(Vec::len), Some(1));
     assert_eq!(note_ids(&continued["sections"][0]), ["note-5"]);
     assert!(continued["sections"][0]["next_cursor"].is_null());
 
     let mut fresh = args;
     fresh["limit_per_space"] = json!(50);
     assert_eq!(
-        note_ids(&f.read(LIST, &fresh).unwrap()["sections"][0]),
+        note_ids(&f.success(LIST, &fresh)?["sections"][0]),
         ["note-1", "note-2", "note-5", "note-6"]
     );
     Ok(())
@@ -325,14 +332,14 @@ fn brief_preserves_budget_progress_and_scoped_refs() -> anyhow::Result<()> {
         [&body],
     )?;
     let args = f.args(&["sp_a", "sp_b"], json!({"budget_bytes":2048}));
-    let result = f.read(BRIEF, &args).unwrap();
+    let result = f.success(BRIEF, &args)?;
     for (section, head, tail) in [
         (&result["sections"][0], "note-3", "note-2"),
         (&result["sections"][1], "note-5", "note-4"),
     ] {
         assert_eq!(note_ids(section), [head]);
         let items = &section["items"];
-        assert!(item::encoded_len(items).unwrap() <= 1024);
+        assert!(serde_json::to_vec(items)?.len() <= 1024);
         assert_eq!(items[0]["truncated"], true);
         assert_eq!(items[0]["fields"]["priority"], "p1");
         assert_eq!(
@@ -340,13 +347,13 @@ fn brief_preserves_budget_progress_and_scoped_refs() -> anyhow::Result<()> {
             json!({"outside_selection":true})
         );
         assert!(!serde_json::to_string(items)?.contains("note-1"));
-        let next = f.read(BRIEF, &continue_section(&args, section)).unwrap();
+        let next = f.success(BRIEF, &continue_section(&args, section))?;
         assert_eq!(note_ids(&next["sections"][0]), [tail]);
         assert!(next["sections"][0]["next_cursor"].is_null());
     }
 
     let with_parent = f.args(&["sp_a", &f.general], json!({"budget_bytes":2048}));
-    let result_with_parent = f.read(BRIEF, &with_parent).unwrap();
+    let result_with_parent = f.success(BRIEF, &with_parent)?;
     assert_eq!(
         result_with_parent["sections"][0]["items"][0]["fields"]["parent"],
         "note-1"
@@ -359,11 +366,11 @@ fn brief_preserves_budget_progress_and_scoped_refs() -> anyhow::Result<()> {
     let next = continue_section(&args, &result["sections"][0]);
     f.task(6, 3, "outside the continued section", "open")?;
     assert_eq!(
-        note_ids(&f.read(BRIEF, &next).unwrap()["sections"][0]),
+        note_ids(&f.success(BRIEF, &next)?["sections"][0]),
         ["note-2"]
     );
     f.task(7, 2, "changes the continued section ordering", "open")?;
-    assert_eq!(f.read(BRIEF, &next).unwrap_err().code, "stale_cursor");
+    assert_refusal(f.read(BRIEF, &next), "stale_cursor");
 
     Ok(())
 }
