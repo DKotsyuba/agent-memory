@@ -88,6 +88,31 @@ impl Fixture {
             .map_err(|failure| anyhow::anyhow!("{method} failed: {failure:?}"))
     }
 
+    /// Seed provenance through the same authenticated writes used by the resident.
+    fn mutate(&mut self, method: &str, key: usize, mut args: Value) -> Value {
+        args["workspace"] = json!("demo");
+        args["store_id"] = json!(self.store);
+        args["idempotency_key"] = json!(format!("aaaaaaaa-0000-4000-8000-{key:012}"));
+        let ctx = Context {
+            redactor: &self.redactor,
+            index: None,
+            limits: &self.limits,
+            now: NOW,
+            workspace: "demo",
+            batch: None,
+        };
+        let mut result = json!(super::super::execute_with_access(
+            &mut self.db,
+            &ctx,
+            &notes::Author::cli(UID),
+            true,
+            method,
+            args,
+        ));
+        assert_eq!(result["ok"], true, "{method}: {result}");
+        result["data"].take()
+    }
+
     /// Add a deterministic task and its corresponding matching FTS row.
     fn task(&self, id: i64, slot: i64, body: &str, status: &str) -> anyhow::Result<()> {
         self.db.execute(
@@ -401,5 +426,145 @@ fn brief_preserves_budget_progress_and_scoped_refs() -> anyhow::Result<()> {
     f.task(7, 2, "changes the continued section ordering", "open")?;
     assert_refusal(f.read(BRIEF, &next), "stale_cursor");
 
+    Ok(())
+}
+
+/// Bound the direct evidence in all section methods and preserve selection on a byte split.
+#[test]
+fn sections_bound_provenance_by_selection_and_budget() -> anyhow::Result<()> {
+    let mut f = Fixture::new()?;
+    let general = f.general.clone();
+    let a = f.mutate(
+        "memory_v1_space_create",
+        1,
+        json!({"client_key":"published-a","name":"Source A","kind":"work"}),
+    )["space_id"]
+        .clone();
+    let b = f.mutate(
+        "memory_v1_space_create",
+        2,
+        json!({"client_key":"published-b","name":"Source B","kind":"work"}),
+    )["space_id"]
+        .clone();
+    let content = json!({
+        "category":"fact", "title":"🦀".repeat(100),
+        "body":"publishedmarker \"🦀\n".repeat(70),
+    });
+    let mut target = Value::Null;
+    let mut expected = Vec::new();
+    for (index, space) in [&a, &b, &a, &b].into_iter().enumerate() {
+        let mut source = f.mutate(
+            "memory_v1_note_add_batch",
+            3 + index * 2,
+            json!({"space_id":space,"items":[{"key":"source","note":{
+                "category":"fact","title":format!("Evidence {index}"),"body":"Synthetic source."
+            }}]}),
+        );
+        let source = source["items"][0].take();
+        let mut publish = json!({
+            "source":{"space_id":space,"note_id":source["note_id"],"expect_revision":source["revision"]},
+            "target_space_id":general, "content":content,
+        });
+        if index != 0 {
+            publish["on_duplicate"] = json!("return_existing");
+            publish["target_note_id"] = target["note_id"].clone();
+            publish["expect_target_revision"] = target["revision"].clone();
+        }
+        target = f.mutate("memory_v1_note_publish", 4 + index * 2, publish);
+        expected.push(json!({
+            "space_id":space,"note_id":source["note_id"],"revision":source["revision"],
+            "target_revision":target["revision"],"needs_recheck":false,
+        }));
+    }
+    let closed = f.mutate(
+        "memory_v1_space_close",
+        11,
+        json!({"space_id":b,"expect_revision":1}),
+    );
+    assert_eq!(closed["state"], "closed");
+    let a = a
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing source space A"))?;
+    let b = b
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing source space B"))?;
+    let selected = [general.as_str(), a, b];
+
+    let mut first_sources = Value::Null;
+    for (method, options) in [
+        (LIST, json!({})),
+        (SEARCH, json!({"query":"publishedmarker"})),
+        (BRIEF, json!({"budget_bytes":3072})),
+    ] {
+        let args = f.args(&[&general], options.clone());
+        let hidden = f.success(method, &args)?;
+        let hidden = &hidden["sections"][0]["items"][0];
+        assert_eq!(hidden["note_id"], target["note_id"]);
+        assert_eq!(
+            hidden["published_from"],
+            json!([{"outside_selection":true}])
+        );
+        assert_eq!(hidden["published_from_truncated"], false);
+
+        let mut args = f.args(&selected, options);
+        assert_refusal(f.read(method, &args), "space_closed");
+        args["include_closed"] = json!(true);
+        let visible = f.success(method, &args)?;
+        let item = &visible["sections"][0]["items"][0];
+        assert_eq!(item["note_id"], target["note_id"]);
+        assert_eq!(item["published_from_truncated"], true);
+        let entries = item["published_from"]
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("missing provenance array"))?;
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[0], entries[1]);
+        assert!(entries.iter().all(|entry| expected.contains(entry)));
+        first_sources = item["published_from"].clone();
+    }
+
+    let closed_only = f.args(&[&general, b], json!({"include_closed":true}));
+    let result = f.success(LIST, &closed_only)?;
+    let entries = result["sections"][0]["items"][0]["published_from"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing provenance for closed selection"))?;
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().any(|entry| entry["space_id"] == b));
+    assert!(entries.iter().all(|entry| {
+        entry == &json!({"outside_selection":true})
+            || (entry["space_id"] == b && expected.contains(entry))
+    }));
+
+    let newer = f.mutate(
+        "memory_v1_note_add_batch",
+        12,
+        json!({"space_id":general,"items":[{"key":"newer","note":{
+            "category":"fact","title":"Later note","body":"Other details. ".repeat(80)
+        }}]}),
+    );
+    let original = f.args(
+        &selected,
+        json!({"include_closed":true,"budget_bytes":3072}),
+    );
+    let page = f.success(BRIEF, &original)?;
+    let section = &page["sections"][0];
+    assert_eq!(section["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(section["items"][0]["note_id"], newer["items"][0]["note_id"]);
+    assert_eq!(section["items"][0]["published_from"], json!([]));
+    assert_eq!(section["items"][0]["published_from_truncated"], false);
+    let next = continue_section(&original, section);
+    let page = f.success(BRIEF, &next)?;
+    assert_eq!(page["sections"].as_array().map(Vec::len), Some(1));
+    let section = &page["sections"][0];
+    let item = &section["items"][0];
+    assert_eq!(item["note_id"], target["note_id"]);
+    assert_eq!(item["published_from"], first_sources);
+    assert_eq!(item["published_from_truncated"], true);
+    assert_eq!(item["truncated"], true);
+    assert!(serde_json::to_vec(&section["items"])?.len() <= 1024);
+    assert_eq!(section["next_cursor"], Value::Null);
+
+    let mut changed = next;
+    changed["spaces"] = json!([general, a]);
+    assert_refusal(f.read(BRIEF, &changed), "invalid_arguments");
     Ok(())
 }

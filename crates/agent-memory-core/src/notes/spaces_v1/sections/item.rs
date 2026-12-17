@@ -5,12 +5,13 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use super::{Failure, MIN_SECTION_BYTES};
-use crate::notes::{self, FieldKind, write};
+use crate::notes::{self, FieldKind, spaces_v1::published_from, write};
 
 // Keep space for the JSON array even at the smallest allowed section budget.
 const ITEM_BYTES: usize = MIN_SECTION_BYTES - 2;
 const TITLE_BYTES: usize = 224;
 const EXCERPT_BYTES: usize = 320;
+const MAX_SOURCES: usize = 2;
 
 /// Compact current note data. Full content is available by scoped point read.
 #[derive(Serialize)]
@@ -24,9 +25,11 @@ pub(super) struct Item<'a> {
     fields: Map<String, Value>,
     excerpt: String,
     truncated: bool,
+    published_from: Vec<Value>,
+    published_from_truncated: bool,
 }
 
-/// Read a candidate from the scoped page without hydrating its body or links.
+/// Read a candidate and reserve room for its scoped provenance before packing text and fields.
 pub(super) fn load<'a>(
     conn: &Connection,
     selected: &[i64],
@@ -37,59 +40,75 @@ pub(super) fn load<'a>(
     let title_chars = i64::try_from(TITLE_BYTES + 1).map_err(|_| Failure::new("unavailable"))?;
     let excerpt_chars =
         i64::try_from(EXCERPT_BYTES + 1).map_err(|_| Failure::new("unavailable"))?;
-    let mut item = conn
+    let (mut item, mut title, mut excerpt) = conn
         .prepare_cached(
             "SELECT revision,state,category,substr(title,1,?3),substr(body,1,?4)
              FROM notes WHERE space_slot=?1 AND id=?2",
         )?
         .query_row(params![slot, id, title_chars, excerpt_chars], |row| {
-            Ok(Item {
-                space_id,
-                note_id: format!("note-{id}"),
-                revision: row.get(0)?,
-                current_state: row.get(1)?,
-                category: row.get(2)?,
-                title: row.get(3)?,
-                fields: Map::new(),
-                excerpt: row.get(4)?,
-                truncated: false,
-            })
+            Ok((
+                Item {
+                    space_id,
+                    note_id: format!("note-{id}"),
+                    revision: row.get(0)?,
+                    current_state: row.get(1)?,
+                    category: row.get(2)?,
+                    title: String::new(),
+                    fields: Map::new(),
+                    excerpt: String::new(),
+                    truncated: false,
+                    published_from: Vec::new(),
+                    published_from_truncated: false,
+                },
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
         })?;
-    let text_clipped = clip(&mut item.title, TITLE_BYTES) | clip(&mut item.excerpt, EXCERPT_BYTES);
+    (item.published_from, item.published_from_truncated) =
+        published_from(conn, id, item.revision, selected, MAX_SOURCES)?;
+
     // Measure with false, the longer of the two encoded boolean values.
-    let mut bytes = encoded_len(&item)?;
+    let mut remaining = ITEM_BYTES
+        .checked_sub(encoded_len(&item)?)
+        .ok_or_else(|| Failure::new("unavailable"))?;
+    let (title_len, excerpt_len) = (title.len(), excerpt.len());
+    remaining -= clip(&mut title, TITLE_BYTES.min(remaining));
+    remaining -= clip(&mut excerpt, EXCERPT_BYTES.min(remaining));
+    item.truncated = title.len() != title_len || excerpt.len() != excerpt_len;
+    item.title = title;
+    item.excerpt = excerpt;
+
     let mut fields = write::read_fields(conn, &item.category, id)?;
     scoped_fields(conn, selected, &item.category, &mut fields)?;
-    let mut field_clipped = false;
     for (name, value) in fields {
         let cost =
             encoded_len(&name)? + encoded_len(&value)? + 1 + usize::from(!item.fields.is_empty());
-        if bytes + cost <= ITEM_BYTES {
-            bytes += cost;
+        if cost <= remaining {
+            remaining -= cost;
             item.fields.insert(name, value);
         } else {
-            field_clipped = true;
+            item.truncated = true;
         }
     }
-    item.truncated = text_clipped || field_clipped;
     Ok(item)
 }
 
-/// Clip at an original UTF-8 character boundary, accounting for JSON escaping.
-fn clip(text: &mut String, max_bytes: usize) -> bool {
+/// Clip at a UTF-8 boundary and return the retained JSON string length without quotes.
+fn clip(text: &mut String, max_bytes: usize) -> usize {
     let mut bytes = 0;
     for (at, ch) in text.char_indices() {
-        bytes += match ch {
+        let cost = match ch {
             '"' | '\\' | '\n' | '\r' | '\t' | '\u{08}' | '\u{0c}' => 2,
             '\0'..='\u{1f}' => 6,
             _ => ch.len_utf8(),
         };
-        if bytes > max_bytes {
+        if cost > max_bytes - bytes {
             text.truncate(at);
-            return true;
+            break;
         }
+        bytes += cost;
     }
-    false
+    bytes
 }
 
 /// Resolve typed note refs only in selected slots. Free text remains user content.
