@@ -186,6 +186,10 @@ pub struct Snapshot {
     pub category: String,
     /// Lifecycle state.
     pub state: String,
+    /// Withdrawn recommendations are hidden like forgotten notes but retain
+    /// storage and tracker reservations until explicit disposal.
+    #[serde(default)]
+    pub withdrawn: bool,
     /// Redacted title.
     pub title: String,
     /// Redacted body.
@@ -356,8 +360,7 @@ pub fn valid_external_id(text: &str) -> bool {
         && !text.chars().any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
-/// The live note of the workspace holding a tracker id (ASCII case-insensitive), other than
-/// `except`.
+/// Find the live or withdrawn holder of a workspace tracker ID, excluding `except`.
 pub(crate) fn external_owner(
     tx: &Connection,
     workspace: &str,
@@ -367,14 +370,14 @@ pub(crate) fn external_owner(
     Ok(tx
         .query_row(
             "SELECT id,title FROM notes WHERE workspace=?1 AND external_id=?2 COLLATE NOCASE
-               AND state IN ('active','unverified') AND id<>?3 ORDER BY id LIMIT 1",
+               AND (state IN ('active','unverified') OR withdrawn=1) AND id<>?3 ORDER BY id LIMIT 1",
             params![workspace, external_id, except.unwrap_or(0)],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?)
 }
 
-/// Tracker IDs stay project-wide. Only disclose holders in the selected space.
+/// Tracker IDs stay project-wide. Only disclose live holders in the selected space.
 pub(crate) fn check_external(
     tx: &Connection,
     ctx: &Context<'_>,
@@ -387,7 +390,7 @@ pub(crate) fn check_external(
     };
     if let Some((id, title)) = external_owner(tx, ctx.workspace, external_id, except)? {
         let visible: bool = tx.query_row(
-            "SELECT space_slot=? FROM notes WHERE id=?",
+            "SELECT space_slot=? AND withdrawn=0 FROM notes WHERE id=?",
             [slot, id],
             |r| r.get(0),
         )?;
@@ -1124,7 +1127,7 @@ pub(crate) fn snapshot_in(conn: &Connection, id: i64, slot: i64) -> Result<Optio
             "SELECT category,state,title,body,repo,revision,superseded_by,created_at,updated_at,
                 author_kind,author_id,author_launch,author_model,author_uid,author_verified,client,
                 workspace,confirmed_at,confirmed_by,stale_since,stale_reason,unverified_reason,
-                external_id
+                external_id,withdrawn
              FROM notes WHERE id=? AND space_slot=?",
             [id, slot],
             |r| {
@@ -1136,6 +1139,7 @@ pub(crate) fn snapshot_in(conn: &Connection, id: i64, slot: i64) -> Result<Optio
                     body: r.get(3)?,
                     repo: r.get(4)?,
                     external_id: r.get(22)?,
+                    withdrawn: r.get(23)?,
                     revision: r.get(5)?,
                     superseded_by: r.get(6)?,
                     created_at: r.get(7)?,
@@ -1440,13 +1444,13 @@ pub(crate) fn store(tx: &Connection, snap: &Snapshot) -> Result<()> {
 }
 
 /// Replace within a single slot without moving the note or projecting a draft.
-fn store_in(tx: &Connection, snap: &Snapshot, slot: i64) -> Result<()> {
+pub(super) fn store_in(tx: &Connection, snap: &Snapshot, slot: i64) -> Result<()> {
     let seq = next_seq(tx)?;
     let updated = tx.execute(
         "UPDATE notes SET category=?,state=?,title=?,body=?,repo=?,revision=?,superseded_by=?,text_digest=?,
             created_at=?,updated_at=?,author_kind=?,author_id=?,author_launch=?,author_model=?,author_uid=?,
             author_verified=?,client=?,workspace=?,confirmed_at=?,confirmed_by=?,stale_since=?,stale_reason=?,
-            unverified_reason=?,seq=?,external_id=?,projected_seq=CASE WHEN space_slot=1 THEN projected_seq ELSE ? END
+            unverified_reason=?,seq=?,external_id=?,withdrawn=?,projected_seq=CASE WHEN space_slot=1 THEN projected_seq ELSE ? END
             WHERE id=? AND space_slot=?",
         params![
             snap.category,
@@ -1474,6 +1478,7 @@ fn store_in(tx: &Connection, snap: &Snapshot, slot: i64) -> Result<()> {
             snap.unverified_reason,
             seq,
             snap.external_id,
+            snap.withdrawn,
             seq,
             snap.id,
             slot
@@ -1494,6 +1499,7 @@ pub(crate) fn next_revision(tx: &Connection, snap: &Snapshot) -> Result<i64> {
     )?)
 }
 
+/// Persist a first revision or the immutable content of an existing note's new head.
 pub(crate) fn revision(tx: &Connection, snap: &Snapshot, actor: &str) -> Result<()> {
     tx.execute(
         "INSERT INTO note_revisions(note_id,revision,at,actor,title,body,fields)
@@ -1511,6 +1517,30 @@ pub(crate) fn revision(tx: &Connection, snap: &Snapshot, actor: &str) -> Result<
                 "labels": snap.labels,
             }))?
         ],
+    )?;
+    Ok(())
+}
+
+/// Preserve direct evidence from the actual parent revision. An intervening undo
+/// can leave newer, abandoned revisions in history. Wording or field changes
+/// require rechecking inherited evidence, unlike a metadata-only attachment.
+pub(super) fn revision_from(
+    tx: &Connection,
+    before: &Snapshot,
+    after: &Snapshot,
+    actor: &str,
+) -> Result<()> {
+    revision(tx, after, actor)?;
+    let derived = before.category != after.category
+        || before.title != after.title
+        || before.body != after.body
+        || before.fields != after.fields;
+    tx.execute(
+        "INSERT INTO note_publications(note_id,revision,source_id,source_revision,source_slot,
+                                       publisher_uid,attached_revision,derived)
+         SELECT note_id,?1,source_id,source_revision,source_slot,publisher_uid,attached_revision,derived OR ?2
+         FROM note_publications WHERE note_id=?3 AND revision=?4",
+        params![after.revision, derived, before.id, before.revision],
     )?;
     Ok(())
 }
@@ -1564,10 +1594,13 @@ fn duplicate_in(
     }
 }
 
-/// Count active and unverified notes charged to the ordinary live capacity.
+/// Count active, unverified and withdrawn notes across all spaces. The schema
+/// keeps these two indexed counts disjoint. Undo and ordinary additions share
+/// this storage limit even during migration mode.
 pub fn live_note_count(conn: &Connection) -> Result<u32> {
     Ok(conn.query_row(
-        "SELECT count(*) FROM notes WHERE state IN ('active','unverified')",
+        "SELECT (SELECT count(*) FROM notes WHERE state IN ('active','unverified'))
+              + (SELECT count(*) FROM notes WHERE withdrawn=1)",
         [],
         |r| r.get(0),
     )?)
@@ -1824,7 +1857,7 @@ fn merge_duplicate(
         after.updated_at = ctx.now;
         let batch = batch_for(tx, ctx, author)?;
         store(tx, &after)?;
-        revision(tx, &after, &author.kind)?;
+        revision_from(tx, &before, &after, &author.kind)?;
         super::dependencies::inherit_exact_duplicate(tx, &before, &after)?;
         journal(
             tx,
@@ -1855,6 +1888,7 @@ fn new_snapshot(
         id: 0,
         category: prepared.category.name.to_owned(),
         state: prepared.state.as_str().to_owned(),
+        withdrawn: false,
         title: prepared.title.clone(),
         body: prepared.body.clone(),
         repo: prepared.repo.clone(),
@@ -1917,6 +1951,44 @@ impl std::fmt::Display for Duplicate {
 
 impl std::error::Error for Duplicate {}
 
+/// Both add and publication may reuse a target only if every significant
+/// prepared field, including its verification state, matches the stored note.
+fn equivalent(old: &Snapshot, prepared: &Prepared) -> bool {
+    old.category == prepared.category.name
+        && old.state == prepared.state.as_str()
+        && old.title == prepared.title
+        && old.body == prepared.body
+        && old.fields == prepared.fields
+        && old.external_id == prepared.external_id
+        && old.repo == prepared.repo
+        && old.labels == prepared.labels
+        && old.links == prepared.links
+}
+
+/// Publication onto a pinned target cannot create on a miss or choose between
+/// duplicates. The caller checks the revision while holding the same writer lock.
+pub(super) fn publication_target(
+    tx: &Connection,
+    ctx: &Context<'_>,
+    draft: &Draft,
+    slot: i64,
+    id: i64,
+) -> Result<Snapshot> {
+    let old = live_in(tx, id, "publish", slot)?;
+    let prepared = prepare(ctx, tx, draft, false, slot)?;
+    let matches = matches_in(
+        tx,
+        slot,
+        prepared.category.name,
+        &prepared.title,
+        &prepared.body,
+    )?;
+    if matches != [id] || !equivalent(&old, &prepared) {
+        return Err(Duplicate(id).into());
+    }
+    Ok(old)
+}
+
 /// Apply duplicate policy in the selected open space after validating the draft.
 pub(super) fn add_independent(
     tx: &Transaction<'_>,
@@ -1938,16 +2010,7 @@ pub(super) fn add_independent(
         if let Some(&id) = matches.first() {
             if policy == OnDuplicate::ReturnExisting && matches.len() == 1 {
                 let old = live_in(tx, id, "return_existing", slot)?;
-                if old.category == prepared.category.name
-                    && old.state == prepared.state.as_str()
-                    && old.title == prepared.title
-                    && old.body == prepared.body
-                    && old.fields == prepared.fields
-                    && old.external_id == prepared.external_id
-                    && old.repo == prepared.repo
-                    && old.labels == prepared.labels
-                    && old.links == prepared.links
-                {
+                if equivalent(&old, &prepared) {
                     return Ok(outcome(
                         "duplicate",
                         &old,
@@ -2281,7 +2344,7 @@ pub(super) fn update_in(
     after.updated_at = ctx.now;
     let batch = batch_for(tx, ctx, author)?;
     store_in(tx, &after, slot)?;
-    revision(tx, &after, &author.kind)?;
+    revision_from(tx, &before, &after, &author.kind)?;
     super::dependencies::inherit(tx, &after, &[(&before).into()])?;
     let mut ignored = 0;
     let reason = change
@@ -2382,7 +2445,8 @@ pub fn supersede(
     Ok(result)
 }
 
-/// Soft-delete a General note, retaining show and journal access.
+/// Dispose of a General note, retaining show and journal access. An explicit
+/// forget releases a withdrawn note's storage and tracker reservations.
 pub fn forget(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -2397,12 +2461,13 @@ pub fn forget(
         return Err(NoteError::invalid("reason", "say why the note is forgotten").into());
     }
     let before = snapshot(tx, id)?.ok_or_else(|| NoteError::not_found(id))?;
-    if before.state() == State::Forgotten {
+    if before.state() == State::Forgotten && (!before.withdrawn || author.kind == "vacuum") {
         return Err(NoteError::invalid("id", format!("note-{id} is already forgotten")).into());
     }
     check_quota(tx, ctx, author, false, &mut Vec::new())?;
     let mut after = before.clone();
     after.state = State::Forgotten.as_str().to_owned();
+    after.withdrawn = false;
     after.updated_at = ctx.now;
     let batch = batch_for(tx, ctx, author)?;
     store(tx, &after)?;
@@ -2575,6 +2640,7 @@ pub fn undo(
                 None => {
                     let mut gone = current.clone();
                     gone.state = State::Forgotten.as_str().to_owned();
+                    gone.withdrawn = false;
                     gone.updated_at = now;
                     gone
                 }

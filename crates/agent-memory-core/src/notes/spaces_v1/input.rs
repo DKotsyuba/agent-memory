@@ -7,8 +7,8 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use super::{
-    ADD, BRIEF, CAPABILITIES, CLOSE, CREATE, Failure, GET, LIST, NOTE_LIST, SEARCH, UPDATE,
-    catalog, sections,
+    ADD, BRIEF, CAPABILITIES, CLOSE, CREATE, Failure, GET, LIST, NOTE_LIST, PUBLISH, SEARCH,
+    UPDATE, WITHDRAW, catalog, publication, sections,
 };
 use crate::{
     notes::{
@@ -44,6 +44,8 @@ pub(super) struct Get {
     pub revision: Option<i64>,
     #[serde(default)]
     pub include_closed: bool,
+    #[serde(default, deserialize_with = "present")]
+    pub source_spaces: Option<Vec<String>>,
 }
 
 /// Items remain separate during decoding to attribute shape errors to a safe key.
@@ -60,7 +62,7 @@ struct Envelope {
 /// The subset of a draft exposed by API v1.
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Note {
+pub(super) struct Note {
     category: String,
     title: String,
     body: String,
@@ -72,6 +74,56 @@ struct Note {
         skip_serializing_if = "Option::is_none"
     )]
     external_id: Option<String>,
+}
+
+impl Note {
+    /// Validate explicit add and publication content before receipt admission.
+    /// Experiment additions require evidence links unavailable in this API.
+    pub(super) fn validate(&self) -> Result<(), Failure> {
+        let category = notes::category(&self.category).ok_or_else(Failure::invalid)?;
+        if category.name == notes::experiment::CATEGORY
+            || self.title.trim().is_empty()
+            || self.body.trim().is_empty()
+            || self
+                .external_id
+                .as_deref()
+                .is_some_and(|id| !write::valid_external_id(id))
+            || !fields_valid(Some(category), &self.fields, false)
+            || category
+                .fields
+                .iter()
+                .any(|field| field.required && !self.fields.contains_key(field.name))
+        {
+            return Err(Failure::invalid());
+        }
+        Ok(())
+    }
+
+    /// Freeze v1 defaults independently of future category registry changes.
+    pub(super) fn defaults_v1(&mut self) {
+        let (name, value) = match self.category.as_str() {
+            "decision" => ("status", "accepted"),
+            "convention" => ("strength", "should"),
+            "todo" | "task" => ("status", "open"),
+            "document" => ("status", "draft"),
+            _ => return,
+        };
+        self.fields
+            .entry(name)
+            .or_insert_with(|| Value::from(value));
+    }
+
+    /// Construct a draft only from the supplied target content.
+    pub(super) fn draft(self) -> write::Draft {
+        write::Draft {
+            category: self.category,
+            title: self.title,
+            body: self.body,
+            fields: self.fields,
+            external_id: self.external_id,
+            ..Default::default()
+        }
+    }
 }
 
 /// Explicit creation policy and client correlation key.
@@ -136,6 +188,7 @@ pub(super) enum Request {
     Control(catalog::Control),
     List(catalog::List),
     Sections(Value),
+    Publication(publication::Command),
 }
 
 /// Require the canonical public form even though legacy tools also accept numbers.
@@ -227,23 +280,7 @@ fn parse_item(method: &str, value: Value, targets: &mut BTreeSet<String>) -> Res
             return Err(Failure::invalid());
         }
         let item: Add = serde_json::from_value(value).map_err(|_| Failure::invalid())?;
-        let note = &item.note;
-        let category = notes::category(&note.category).ok_or_else(Failure::invalid)?;
-        if category.name == notes::experiment::CATEGORY
-            || note.title.trim().is_empty()
-            || note.body.trim().is_empty()
-            || note
-                .external_id
-                .as_deref()
-                .is_some_and(|id| !write::valid_external_id(id))
-            || !fields_valid(Some(category), &note.fields, false)
-            || category
-                .fields
-                .iter()
-                .any(|field| field.required && !note.fields.contains_key(field.name))
-        {
-            return Err(Failure::invalid());
-        }
+        item.note.validate()?;
         Ok(Item::Add(item))
     } else {
         let item: Update = serde_json::from_value(value).map_err(|_| Failure::invalid())?;
@@ -285,6 +322,9 @@ pub(super) fn parse(method: &str, value: Value, redactor: &Redactor) -> Result<R
             method, value, redactor,
         )?)),
         LIST => Ok(Request::List(catalog::List::parse(value, redactor)?)),
+        PUBLISH | WITHDRAW => Ok(Request::Publication(publication::Command::parse(
+            method, value, redactor,
+        )?)),
         NOTE_LIST | SEARCH | BRIEF => {
             if value
                 .get("store_id")
@@ -299,6 +339,14 @@ pub(super) fn parse(method: &str, value: Value, redactor: &Redactor) -> Result<R
         GET => {
             let args: Get = serde_json::from_value(value).map_err(|_| Failure::invalid())?;
             note_id(&args.note_id)?;
+            if let Some(spaces) = &args.source_spaces {
+                let mut unique = BTreeSet::from([&args.space_id]);
+                if !(1..=7).contains(&spaces.len())
+                    || spaces.iter().any(|s| s.is_empty() || !unique.insert(s))
+                {
+                    return Err(Failure::invalid());
+                }
+            }
             if args.store_id.is_empty()
                 || args.space_id.is_empty()
                 || args.revision.is_some_and(|rev| rev <= 0)
@@ -364,17 +412,7 @@ impl Batch {
         }
         for item in &mut self.items {
             if let Item::Add(add) = item {
-                let (name, value) = match add.note.category.as_str() {
-                    "decision" => ("status", "accepted"),
-                    "convention" => ("strength", "should"),
-                    "todo" | "task" => ("status", "open"),
-                    "document" => ("status", "draft"),
-                    _ => continue,
-                };
-                add.note
-                    .fields
-                    .entry(name)
-                    .or_insert_with(|| Value::from(value));
+                add.note.defaults_v1();
             }
         }
         Ok(digest(json!({
@@ -403,15 +441,7 @@ impl Item {
     ) -> Result<write::Outcome, Failure> {
         match self {
             Self::Add(item) => {
-                let note = item.note;
-                let draft = write::Draft {
-                    category: note.category,
-                    title: note.title,
-                    body: note.body,
-                    fields: note.fields,
-                    external_id: note.external_id,
-                    ..Default::default()
-                };
+                let draft = item.note.draft();
                 Ok(write::add_independent(
                     tx,
                     ctx,
@@ -422,13 +452,8 @@ impl Item {
                 )?)
             }
             Self::Update(item) => {
-                let id = note_id(&item.note_id)?;
-                let (category, revision, _) = super::current(tx, id, slot)?;
-                if revision != item.expect_revision {
-                    let mut failure = Failure::new("revision_conflict");
-                    failure.details.current_revision = Some(revision);
-                    return Err(failure);
-                }
+                let (id, category) =
+                    super::live_pin(tx, slot, &item.note_id, item.expect_revision)?;
                 let category = notes::category(&category).ok_or_else(Failure::invalid)?;
                 if item
                     .fields

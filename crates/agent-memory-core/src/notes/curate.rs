@@ -10,7 +10,7 @@ use super::{
     Author, NoteError, State, TargetType,
     write::{
         self, Change, Context, LinkInput, Outcome, Snapshot, batch_for, check_quota, clean_body,
-        clean_labels, clean_title, journal, live, outcome, redact, revision, store, update_as,
+        clean_labels, clean_title, journal, live, outcome, redact, store, update_as,
     },
 };
 use crate::reference::Labels;
@@ -27,8 +27,8 @@ fn reason(ctx: &Context<'_>, text: &str) -> Result<String> {
     Ok(text)
 }
 
-/// Merge within the bound workspace. The survivor gets a new revision with the given
-/// text and the union of labels and links; the others become superseded by it.
+/// Merge General notes. The survivor gets new text, combined links and labels
+/// and its own inherited publication evidence. Other notes become superseded.
 #[allow(clippy::too_many_arguments)]
 pub fn merge(
     tx: &Transaction<'_>,
@@ -163,7 +163,7 @@ pub fn merge(
         .into());
     }
     store(tx, &after)?;
-    revision(tx, &after, &author.kind)?;
+    write::revision_from(tx, &before, &after, &author.kind)?;
     super::dependencies::inherit(tx, &after, &dependency_sources)?;
     journal(
         tx,

@@ -5,7 +5,7 @@ use crate::notes::write::Change;
 
 impl Fixture {
     /// Simulate a verified resident grant without changing the quota identity.
-    fn manage(&mut self, method: &str, args: Value) -> Value {
+    pub(super) fn manage(&mut self, method: &str, args: Value) -> Value {
         let response = execute_with_access(
             &mut self.db,
             &context(&self.redactor, &self.limits),
@@ -19,24 +19,24 @@ impl Fixture {
     }
 
     /// Build a creation intent independently of its operation UUID.
-    fn create_args(&self, n: u32, key: &str) -> Value {
+    pub(super) fn create_args(&self, n: u32, key: &str) -> Value {
         json!({"workspace":"demo","store_id":self.caps["store_id"],"name":"Shared name","client_key":key,"kind":"work","idempotency_key":format!("aaaaaaaa-0000-4000-8000-{n:012}")})
     }
 
     /// Provision a work space through the same dispatch as a real resident.
-    fn provision(&mut self, n: u32, key: &str) -> Value {
+    pub(super) fn provision(&mut self, n: u32, key: &str) -> Value {
         let response = self.manage(CREATE, self.create_args(n, key));
         assert_eq!(response["ok"], true, "{response}");
         response["data"]["space_id"].clone()
     }
 
     /// Build a closure intent against the observed revision.
-    fn close_args(&self, n: u32, id: &Value, revision: i64) -> Value {
+    pub(super) fn close_args(&self, n: u32, id: &Value, revision: i64) -> Value {
         json!({"workspace":"demo","store_id":self.caps["store_id"],"space_id":id,"expect_revision":revision,"idempotency_key":format!("aaaaaaaa-0000-4000-8000-{n:012}")})
     }
 
     /// Select a space explicitly instead of implicitly using the general fixture.
-    fn scoped(&self, n: u32, id: &Value, items: Value) -> Value {
+    pub(super) fn scoped(&self, n: u32, id: &Value, items: Value) -> Value {
         let mut args = self.batch(n, items);
         args["space_id"] = id.clone();
         args

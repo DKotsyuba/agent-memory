@@ -1,4 +1,4 @@
--- Unreleased. Extend this migration with provenance before shipping.
+-- One upgrade for spaces, withdrawals, pinned publications and receipts.
 -- All earlier rows and journal snapshots belong to General (slot 1).
 INSERT INTO note_meta(key,value) VALUES
     ('store_id','db_' || lower(hex(randomblob(16)))),
@@ -45,6 +45,34 @@ CREATE UNIQUE INDEX note_legacy_digest ON notes(space_slot,text_digest)
     WHERE state IN ('active','unverified') AND category <> 'experiment' AND independent=0;
 CREATE INDEX note_live_digest ON notes(space_slot,text_digest)
     WHERE state IN ('active','unverified');
+
+-- A withdrawn recommendation leaves the live set without releasing its quota
+-- or tracker ID. Pre-v6 forgets remain ordinary, uncharged disposals.
+ALTER TABLE notes ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0
+    CHECK(withdrawn=0 OR (withdrawn=1 AND state='forgotten'));
+-- Use narrow indexes for storage quota checks.
+CREATE INDEX note_withdrawn ON notes(withdrawn) WHERE withdrawn=1;
+DROP INDEX note_live_external;
+CREATE UNIQUE INDEX note_live_external ON notes(workspace,external_id COLLATE NOCASE)
+    WHERE external_id IS NOT NULL AND (state IN ('active','unverified') OR withdrawn=1);
+
+-- Each target revision owns its direct evidence. Undo selects the old set by
+-- revision. A later branch inherits from that exact head, never from max(revision).
+CREATE TABLE note_publications (
+    note_id INTEGER NOT NULL,
+    revision INTEGER NOT NULL,
+    source_id INTEGER NOT NULL,
+    source_revision INTEGER NOT NULL,
+    source_slot INTEGER NOT NULL REFERENCES note_spaces(slot),
+    publisher_uid INTEGER NOT NULL,
+    attached_revision INTEGER NOT NULL CHECK(attached_revision<=revision),
+    derived INTEGER NOT NULL DEFAULT 0 CHECK(derived IN (0,1)),
+    PRIMARY KEY(note_id,revision,source_id,source_revision),
+    FOREIGN KEY(note_id,revision) REFERENCES note_revisions(note_id,revision),
+    FOREIGN KEY(note_id,attached_revision) REFERENCES note_revisions(note_id,revision),
+    FOREIGN KEY(source_id,source_revision) REFERENCES note_revisions(note_id,revision)
+) WITHOUT ROWID;
+CREATE INDEX published_sources ON note_publications(source_id,source_revision);
 
 -- Keep the existing UID-scoped legacy keys and migration markers untouched.
 -- Versioned keys are unique across all principals and methods in this store.

@@ -2,6 +2,7 @@
 
 mod lifecycle;
 mod limits;
+mod publication;
 mod spaces;
 
 use std::{
@@ -80,7 +81,9 @@ impl Fixture {
                 CLOSE,
                 NOTE_LIST,
                 SEARCH,
-                BRIEF
+                BRIEF,
+                PUBLISH,
+                WITHDRAW
             ])
         );
         assert_eq!(f.caps["limits"]["max_items"], 20);

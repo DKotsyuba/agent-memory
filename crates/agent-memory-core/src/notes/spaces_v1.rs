@@ -4,6 +4,8 @@
 mod catalog;
 mod cursor;
 mod input;
+mod provenance;
+mod publication;
 pub(super) mod sections;
 #[cfg(test)]
 mod tests;
@@ -30,6 +32,8 @@ const CLOSE: &str = "memory_v1_space_close";
 const NOTE_LIST: &str = "memory_v1_note_list";
 const SEARCH: &str = "memory_v1_search";
 const BRIEF: &str = "memory_v1_brief";
+const PUBLISH: &str = "memory_v1_note_publish";
+const WITHDRAW: &str = "memory_v1_note_withdraw";
 const FINGERPRINT_VERSION: i64 = 1;
 const MAX_NOTE_BYTES: usize = 240 * 1024;
 
@@ -102,7 +106,7 @@ enum Data {
         api_version: u8,
         store_id: String,
         general_space_id: String,
-        methods: [&'static str; 10],
+        methods: [&'static str; 12],
         can_manage_spaces: bool,
         open_spaces_remaining: i64,
         limits: Bounds,
@@ -111,7 +115,8 @@ enum Data {
         space_id: String,
         note_id: String,
         revision: i64,
-        current_state: State,
+        current_state: &'static str,
+        published_from: Vec<Value>,
         category: String,
         title: String,
         body: String,
@@ -121,6 +126,7 @@ enum Data {
         items: Vec<ItemResult>,
     },
     Space(catalog::Space),
+    Publication(publication::Receipt),
     Sections(Value),
     Catalog {
         items: Vec<catalog::Space>,
@@ -329,6 +335,10 @@ fn run(
         Request::Get(args) => (&args.workspace, Some(&args.store_id)),
         Request::Batch(args) => (&args.workspace, Some(&args.store_id)),
         Request::List(args) => (&args.workspace, Some(&args.store_id)),
+        Request::Publication(args) => {
+            let (workspace, store) = args.authorize(can_manage_spaces)?;
+            (workspace, Some(store))
+        }
         Request::Sections(args) => (
             args["workspace"].as_str().ok_or_else(Failure::invalid)?,
             Some(args["store_id"].as_str().ok_or_else(Failure::invalid)?),
@@ -346,7 +356,10 @@ fn run(
     }
     let tx = if matches!(
         request,
-        Request::Batch(_) | Request::Control(_) | Request::Capabilities(_)
+        Request::Batch(_)
+            | Request::Control(_)
+            | Request::Capabilities(_)
+            | Request::Publication(_)
     ) {
         write::begin(conn)?
     } else {
@@ -375,15 +388,23 @@ fn run(
             false,
         ),
         Request::Get(args) => {
-            let slot = catalog::resolve(&tx, &args.space_id, args.include_closed)?;
+            let selected = catalog::point_slots(&tx, &args)?;
             let id = input::note_id(&args.note_id)?;
             Response::success(
-                point_data(&tx, &args.space_id, slot, id, args.revision, false)?,
+                point_data(
+                    &tx,
+                    &args.space_id,
+                    selected[0],
+                    id,
+                    args.revision,
+                    Some(&selected),
+                )?,
                 None,
                 false,
             )
         }
         Request::Batch(args) => apply(&tx, ctx, author, method, args)?,
+        Request::Publication(args) => args.apply(&tx, ctx, author, method)?,
         Request::Control(args) => catalog::manage(&tx, ctx, author, method, args)?,
         Request::List(args) => {
             Response::success(catalog::list(&tx, author.uid, ctx.now, args)?, None, false)
@@ -433,6 +454,8 @@ fn capabilities(
             NOTE_LIST,
             SEARCH,
             BRIEF,
+            PUBLISH,
+            WITHDRAW,
         ],
         can_manage_spaces,
         open_spaces_remaining,
@@ -450,20 +473,55 @@ fn capabilities(
 }
 
 /// Read the mutable head separately from the content saved at a revision.
-fn current(tx: &Connection, id: i64, slot: i64) -> Result<(String, i64, State), Failure> {
-    let (category, revision, state): (String, i64, String) = tx
+fn current(tx: &Connection, id: i64, slot: i64) -> Result<(String, i64, &'static str), Failure> {
+    let (category, revision, state, withdrawn): (String, i64, String, bool) = tx
         .query_row(
-            "SELECT category,revision,state FROM notes WHERE id=? AND space_slot=?",
+            "SELECT category,revision,state,withdrawn FROM notes WHERE id=? AND space_slot=?",
             [id, slot],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?
         .ok_or_else(|| Failure::new("not_found"))?;
     Ok((
         category,
         revision,
-        State::parse(&state).ok_or_else(|| Failure::new("not_found"))?,
+        if withdrawn {
+            "withdrawn"
+        } else {
+            State::parse(&state)
+                .ok_or_else(|| Failure::new("not_found"))?
+                .as_str()
+        },
     ))
+}
+
+/// Require a live head and exact retained history before updates, publication
+/// or withdrawal. A mutable row alone cannot substitute for an erased revision.
+fn live_pin(
+    tx: &Connection,
+    slot: i64,
+    reference: &str,
+    expected: i64,
+) -> Result<(i64, String), Failure> {
+    let id = input::note_id(reference)?;
+    let (category, revision, state) = current(tx, id, slot)?;
+    if !matches!(state, "active" | "unverified") {
+        return Err(Failure::new("not_found"));
+    }
+    if revision != expected {
+        let mut failure = Failure::new("revision_conflict");
+        failure.details.current_revision = Some(revision);
+        return Err(failure);
+    }
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM note_revisions WHERE note_id=? AND revision=?)",
+        [id, revision],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Err(Failure::new("revision_unavailable"));
+    }
+    Ok((id, category))
 }
 
 /// Required content of note_revisions.fields. Missing history must never be
@@ -474,15 +532,28 @@ struct RevisionFields {
     fields: Map<String, Value>,
 }
 
-/// Current and exact reads both return immutable revision data with today's
-/// lifecycle state. A staged write must fit even after the state changes.
+/// Show direct evidence only in the caller's validated selection. The boolean
+/// reports additional entries after collapsing hidden references into one stub.
+fn published_from(
+    conn: &Connection,
+    note_id: i64,
+    revision: i64,
+    selected: &[i64],
+    limit: usize,
+) -> Result<(Vec<Value>, bool), Failure> {
+    provenance::read(conn, note_id, revision, Some(selected), limit)
+}
+
+/// Current and exact reads return immutable revision data with today's lifecycle.
+/// With no selection, validate a staged write against all sources and the longest
+/// possible state so later reads need no truncation.
 fn point_data(
     tx: &Connection,
     space_id: &str,
     slot: i64,
     id: i64,
     requested: Option<i64>,
-    reserve_state: bool,
+    selected: Option<&[i64]>,
 ) -> Result<Data, Failure> {
     let (_, latest, current_state) = current(tx, id, slot)?;
     let revision = requested.unwrap_or(latest);
@@ -504,21 +575,29 @@ fn point_data(
     {
         fields.insert("parent".into(), Value::String(format!("note-{parent}")));
     }
+    let (published_from, truncated) = match selected {
+        Some(slots) => published_from(tx, id, revision, slots, provenance::MAX_SOURCES)?,
+        None => provenance::read(tx, id, revision, None, provenance::MAX_SOURCES)?,
+    };
+    if truncated {
+        return Err(Failure::new("quota_exceeded"));
+    }
     let data = Data::Note {
         space_id: space_id.to_owned(),
         note_id: format!("note-{id}"),
         revision,
         current_state,
+        published_from,
         category,
         title,
         body,
         fields,
     };
-    let reserve = if reserve_state {
+    let reserve = if selected.is_none() {
         State::Superseded
             .as_str()
             .len()
-            .saturating_sub(current_state.as_str().len())
+            .saturating_sub(current_state.len())
     } else {
         0
     };
@@ -680,7 +759,7 @@ fn apply(
             slot,
             outcome.id,
             Some(outcome.revision),
-            true,
+            None,
         )
         .map_err(|e| e.item(&key))?;
         changed |= !outcome.batch.is_empty();

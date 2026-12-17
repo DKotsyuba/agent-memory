@@ -61,6 +61,41 @@ pub(super) fn resolve(tx: &Connection, id: &str, include_closed: bool) -> Result
     Ok(space.slot)
 }
 
+/// Validate the full point selection before disclosing a closed space. The
+/// primary slot stays first and is the only one eligible for note lookup.
+pub(super) fn point_slots(tx: &Connection, args: &input::Get) -> Result<Vec<i64>, Failure> {
+    let mut slots = Vec::new();
+    let mut closed = false;
+    for id in std::iter::once(&args.space_id).chain(args.source_spaces.iter().flatten()) {
+        let space = by_id(tx, id)?.ok_or_else(|| Failure::new("invalid_selection"))?;
+        closed |= space.state == "closed";
+        slots.push(space.slot);
+    }
+    if closed && !args.include_closed {
+        return Err(Failure::new("space_closed"));
+    }
+    Ok(slots)
+}
+
+/// Validate both spaces together. The opt-in covers a closed source only.
+pub(super) fn publication_slots(
+    tx: &Connection,
+    source: &str,
+    target: &str,
+    include_closed: bool,
+) -> Result<(i64, i64), Failure> {
+    let invalid = || Failure::new("invalid_selection");
+    let from = by_id(tx, source)?.ok_or_else(invalid)?;
+    let to = by_id(tx, target)?.ok_or_else(invalid)?;
+    if to.state == "closed" || (from.state == "closed" && !include_closed) {
+        return Err(Failure::new("space_closed"));
+    }
+    if from.slot == to.slot || to.kind != "durable" {
+        return Err(invalid());
+    }
+    Ok((from.slot, to.slot))
+}
+
 /// General is always present and does not consume any managed capacity.
 pub(super) fn remaining(tx: &Connection) -> Result<i64, Failure> {
     let used: i64 = tx.query_row(
