@@ -72,23 +72,37 @@ pub(super) struct Evidence<'a> {
     live: Option<crate::notes::launch::Live>,
 }
 
+/// Open existing note evidence without the normal note reader's automatic
+/// schema upgrade. The caller decides whether unavailable notes are optional.
+pub(super) fn open_notes(workspace: &Workspace) -> anyhow::Result<Connection> {
+    let path = notes::path_for(&workspace.db);
+    store::private_file(&path)?;
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(Duration::from_millis(100))?;
+    Ok(conn)
+}
+
 impl<'a> Evidence<'a> {
+    /// Legacy checkpoint operations tolerate a missing notes store.
     pub(super) fn open(
         workspace: &'a Workspace,
         _workspaces: &[&'a Workspace],
         redactor: &'a Redactor,
     ) -> Self {
-        let notes_file = notes::path_for(&workspace.db);
-        // Read a known subset of the notes schema without triggering an upgrade.
-        let notes = store::private_file(&notes_file).ok().and_then(|()| {
-            let conn = Connection::open_with_flags(
-                notes_file,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-            )
-            .ok()?;
-            conn.busy_timeout(Duration::from_millis(100)).ok()?;
-            Some(conn)
-        });
+        Self::with_notes(workspace, _workspaces, redactor, open_notes(workspace).ok())
+    }
+
+    /// Use the caller's notes snapshot for exclusions and all references.
+    /// V1 passes the same connection on which it checked store identity.
+    pub(super) fn with_notes(
+        workspace: &'a Workspace,
+        _workspaces: &[&'a Workspace],
+        redactor: &'a Redactor,
+        notes: Option<Connection>,
+    ) -> Self {
         #[cfg(feature = "source-run")]
         let excluded = workspace
             .configured_run_exclusions()
@@ -223,7 +237,12 @@ fn note_evidence(
     id: i64,
     experiment: bool,
 ) -> Option<(Status, i64)> {
-    let tx = conn.unchecked_transaction().ok()?;
+    let snapshot = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()
+        .ok()?;
+    let tx = snapshot.as_deref().unwrap_or(conn);
     let version = tx
         .pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))
         .ok()?;
@@ -255,7 +274,7 @@ fn note_evidence(
         .ok()
         .flatten()?;
     if experiment && status == Status::Recorded {
-        status = dependency_status(notes::dependencies::warning_lines(&tx, id));
+        status = dependency_status(notes::dependencies::warning_lines(tx, id));
     }
     Some((status, revision))
 }

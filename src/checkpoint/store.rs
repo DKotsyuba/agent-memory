@@ -47,7 +47,23 @@ pub(super) struct Saved {
     pub(super) last_event_at_ms: Option<i64>,
 }
 
+/// A v1 save requires a previously provisioned file. Discovery by an owner
+/// and ordinary legacy writers may initialize the private AMCP schema.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Access {
+    Read,
+    ExistingWriter,
+    Create,
+}
+
+/// Preserve the legacy choice between a read-only open and a creating writer.
 pub(super) fn open(workspace: &Workspace, write: bool) -> Result<Option<Connection>> {
+    open_with(workspace, if write { Access::Create } else { Access::Read })
+}
+
+/// Verify that the configured state directory still denotes the registered
+/// directory before opening a checkpoint connection.
+pub(super) fn open_with(workspace: &Workspace, access: Access) -> Result<Option<Connection>> {
     let dir = workspace
         .db
         .parent()
@@ -62,11 +78,13 @@ pub(super) fn open(workspace: &Workspace, write: bool) -> Result<Option<Connecti
             && directory.ino() == workspace.state_metadata.ino(),
         "workspace checkpoint directory is not owner-controlled"
     );
-    open_at(&dir.join(super::STORE_FILES[0]), owner, write)
+    open_at(&dir.join(super::STORE_FILES[0]), owner, access)
 }
 
-fn open_at(path: &Path, owner: u32, write: bool) -> Result<Option<Connection>> {
-    if write {
+/// Open a private, unaliased file. Only a creating writer can initialize a
+/// pristine database or create a missing path.
+fn open_at(path: &Path, owner: u32, access: Access) -> Result<Option<Connection>> {
+    if access == Access::Create {
         match OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -80,21 +98,23 @@ fn open_at(path: &Path, owner: u32, write: bool) -> Result<Option<Connection>> {
     }
     let file = match fs::symlink_metadata(path) {
         Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound && !write => return Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound && access != Access::Create => {
+            return Ok(None);
+        }
         Err(err) => return Err(err.into()),
     };
     ensure!(
         file.is_file() && file.uid() == owner && file.nlink() == 1 && file.mode() & 0o077 == 0,
         "unsafe checkpoint store"
     );
-    let flags = if write {
+    let flags = if access != Access::Read {
         OpenFlags::SQLITE_OPEN_READ_WRITE
     } else {
         OpenFlags::SQLITE_OPEN_READ_ONLY
     };
     let mut conn = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     conn.busy_timeout(Duration::from_millis(250))?;
-    if write && schema(&conn)? == (0, 0) {
+    if access == Access::Create && schema(&conn)? == (0, 0) {
         let tx = begin(&mut conn)?;
         match schema(&tx)? {
             (0, 0) => {
@@ -265,8 +285,8 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("checkpoints.sqlite");
         let uid = rustix::process::geteuid().as_raw();
-        let mut a = open_at(&path, uid, true)?.context("missing checkpoint writer")?;
-        let mut b = open_at(&path, uid, true)?.context("missing checkpoint writer")?;
+        let mut a = open_at(&path, uid, Access::Create)?.context("missing checkpoint writer")?;
+        let mut b = open_at(&path, uid, Access::Create)?.context("missing checkpoint writer")?;
         let scope = Scope {
             workspace: "one",
             root: "/one",
@@ -307,7 +327,7 @@ mod tests {
         tx.commit()?;
         drop(a);
         drop(b);
-        let reader = open_at(&path, uid, false)?.context("missing checkpoint reader")?;
+        let reader = open_at(&path, uid, Access::Read)?.context("missing checkpoint reader")?;
         let saved = get(&reader, scope, "task")?.context("missing checkpoint")?;
         assert_eq!(saved.revision, 2);
         assert_eq!(saved.checkpoint.stage, "new stage");
@@ -320,7 +340,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("checkpoints.sqlite");
         let uid = rustix::process::geteuid().as_raw();
-        let mut conn = open_at(&path, uid, true)?.context("missing checkpoint writer")?;
+        let mut conn = open_at(&path, uid, Access::Create)?.context("missing checkpoint writer")?;
         let scope = Scope {
             workspace: "one",
             root: "/one",

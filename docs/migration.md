@@ -52,6 +52,38 @@ replacement is unsupported and can silently retain a stale generation.
 The offline core helper `spaces_v1::rotate_store_id` has no operator command.
 This rehearsal does not authorize production use.
 
+## Checkpoint backup and recovery rehearsal (unreleased)
+
+The private `checkpoints.sqlite` file holds both legacy checkpoints and
+the separate v1 heads, generation and save receipts. Owner discovery adds
+the v1 tables in one transaction. Reads never provision them. The file uses
+SQLite's rollback journal. Checkpoint and notes commits are independent.
+
+1. Stop all users and writers, including hooks. Record the canonical root,
+   workspace name, `store_id`, `checkpoint_store_id` and last acknowledged
+   task revisions. Back up both databases outside disposable index state.
+   Use verified SQLite backups or consistent offline file sets including
+   `checkpoints.sqlite-journal` if present and the notes WAL. Never discard a
+   hot journal. Preserve owner-only checkpoint permissions and independent
+   regular files.
+2. Verify recovery on private copies with the same registration. Check
+   SQLite integrity, both generations, legacy assignments and captures, and
+   v1 heads and receipts against the recorded boundary. Restore the entire
+   checkpoint store, including its receipts. Rebuilding the index cannot
+   recreate them. If continuity is uncertain, keep access stopped.
+3. If an authorized recovery accepts loss of checkpoint history, rotate
+   `checkpoint_v1_identity.checkpoint_store_id` before reopening. Verify
+   the original singleton, workspace and root, then assign a fresh
+   `'cp_' || lower(hex(randomblob(16)))` in one offline transaction and
+   verify exactly one row changed. No operator command performs this step.
+   Rotate a notes generation that lost history separately as described above.
+   Never relabel retained task heads or rewrite old fingerprints.
+4. Clients must rediscover both generations and reconcile ambiguous saves
+   and references before further writes. A retained task pinned to an old
+   notes generation returns `store_mismatch` even after rediscovery. Use
+   a fresh task key and an explicitly reviewed draft for a new assignment.
+   A raw file swap can reuse a stale identity and is unsupported.
+
 ## Move Markdown knowledge into notes
 
 Memory does not scan, classify or import Markdown on its own. Tracked

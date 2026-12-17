@@ -6,6 +6,7 @@ pub(crate) mod hook;
 #[cfg(feature = "source-run")]
 mod membership;
 mod store;
+pub(crate) mod v1;
 
 use std::fmt::Write as _;
 
@@ -26,9 +27,10 @@ const PERIOD_MS: i64 = 60_000;
 const SELF_EXECUTION: &str = "self";
 pub(crate) const STORE_FILES: &[&str] = &["checkpoints.sqlite", "checkpoints.sqlite-journal"];
 
+/// Resident authority and the kernel peer. Receipt identity uses the UID even
+/// on platforms where live worker verification is unavailable.
 pub(crate) struct Caller {
     is_owner: bool,
-    #[cfg(all(feature = "source-run", target_os = "linux"))]
     uid: u32,
     #[cfg(all(feature = "source-run", target_os = "linux"))]
     process: Option<crate::notes::launch::Process>,
@@ -39,7 +41,6 @@ impl Caller {
     pub(crate) fn new(peer: Peer, is_owner: bool) -> Self {
         Self {
             is_owner,
-            #[cfg(all(feature = "source-run", target_os = "linux"))]
             uid: peer.uid,
             #[cfg(all(feature = "source-run", target_os = "linux"))]
             process: peer
@@ -281,13 +282,19 @@ fn validate_task(task: &str, redactor: &redact::Redactor) -> Result<()> {
     Ok(())
 }
 
+/// Validate the legacy envelope and sanitize its authored content in place.
 fn validate(args: &mut CheckpointSaveArgs, redactor: &redact::Redactor) -> Result<()> {
     validate_task(&args.task, redactor)?;
     ensure!(
         args.expect_revision < i64::MAX as u64,
         "invalid checkpoint revision"
     );
-    let draft = &mut args.checkpoint;
+    validate_draft(&mut args.checkpoint, redactor)
+}
+
+/// Apply the same identifier, reference, size and redaction rules to every
+/// authored checkpoint and to saved v1 content before returning it.
+fn validate_draft(draft: &mut CheckpointDraft, redactor: &redact::Redactor) -> Result<()> {
     let text = |value: &mut String, bound| -> Result<()> {
         let stripped = value.trim();
         ensure!(
