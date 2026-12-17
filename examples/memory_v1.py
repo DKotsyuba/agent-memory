@@ -409,6 +409,27 @@ def withdrawal_receipt(reply, payload):
             "Unexpected withdrawal receipt")
 
 
+def check_publication_point(data, read, content, attachments):
+    """Check the exact target and its two fresh, directly attached source revisions."""
+    require(type(data.get("revision")) is int
+            and all(data.get(key) == read[key] for key in ("space_id", "note_id", "revision"))
+            and data.get("current_state") == "unverified"
+            and all(data.get(key) == value for key, value in content.items())
+            and data.get("fields") == {}, "Unexpected content or identity on the conclusion")
+    edges = data.get("published_from")
+    require(isinstance(edges, list) and len(edges) == 2, "Expected two direct publication edges")
+    pins = set()
+    for edge in edges:
+        require(isinstance(edge, dict) and isinstance(edge.get("space_id"), str)
+                and isinstance(edge.get("note_id"), str)
+                and type(edge.get("revision")) is int and type(edge.get("target_revision")) is int
+                and edge.get("needs_recheck") is False, "Invalid or stale publication edge")
+        pins.add((edge["space_id"], edge["note_id"], edge["revision"], edge["target_revision"]))
+    expected = {(source["space_id"], source["note_id"], source["expect_revision"], revision)
+                for source, revision in attachments}
+    require(len(pins) == 2 and pins == expected, "Unexpected publication pins or attachment revisions")
+
+
 def publication_smoke(connect, workspace, journal):
     """Publish an explicit synthetic conclusion and attach a second pinned source."""
     require(is_synthetic(workspace), "An explicit memory-v1-synthetic workspace is required")
@@ -450,13 +471,9 @@ def publication_smoke(connect, workspace, journal):
     with connect() as wire:
         session = Session(wire, workspace, needed={PREFIX + "note_get"})
         data = session.call("note_get", read)["data"]
-        visible = {(edge.get("space_id"), edge.get("note_id"), edge.get("revision"))
-                   for edge in data["published_from"]}
-        require(visible == {(source["space_id"], source["note_id"], source["expect_revision"])
-                            for source in (first, second)}
-                and data["current_state"] == "unverified"
-                and all(data.get(key) == value for key, value in content.items())
-                and data["fields"] == {}, "Unexpected content or provenance on the conclusion")
+        check_publication_point(data, read, content, (
+            (first, target["revision"]), (second, attached["revision"]),
+        ))
     return read, published["replayed"]
 
 

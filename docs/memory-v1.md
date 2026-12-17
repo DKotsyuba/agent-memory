@@ -198,9 +198,12 @@ work spaces and leaves their test tasks open.
 `content` in the same shape as a batch-add `note`. Send an
 `idempotency_key` for the whole operation. Only the supplied content is
 written. Source text, fields, links and attachments stay with the source.
-New conclusions default to `unverified`. Explicit `verified: true` requires
-the verified resident owner. Set `include_closed: true` to publish from
-a closed source space.
+New conclusions default to `unverified`. The verified resident owner is
+required for any publish request with `verified: true`, including a replay
+of that request. Lifecycle state `active` alone does not establish owner
+endorsement. Legacy General state changes and review operations retain their
+existing permission rules. Set `include_closed: true` to publish from a
+closed source space.
 
 The default `on_duplicate: "reject"` refuses equivalent duplicates. Use
 `create` to create a separate record. To attach evidence to existing equivalent
@@ -222,7 +225,14 @@ without discarding its historical revisions or releasing its reserved
 `current_state: "withdrawn"`. A retry on the original key returns that
 receipt. A fresh key cannot withdraw the same inactive head again. Historical
 readers should use the current lifecycle state to mark withdrawn results.
-Closed target spaces accept neither publication nor withdrawal.
+A task in a work space must be `done` or `cancelled` before withdrawal.
+An unfinished task returns `open_tasks` with `details.count: 1` and
+`retryable: false`, leaving the task live. After a definitive refusal with
+no commit, the same key can be used after correcting the revision pin. If
+the outcome is unknown, retry only the original arguments under that key.
+A legacy note whose point read returns `note_too_large` can still be
+withdrawn using its ID and current revision. Closed target spaces accept
+neither publication nor withdrawal.
 
 ### Reading evidence
 
@@ -231,7 +241,9 @@ revision has no direct sources. It can expose up to 32 direct edges. Each
 visible edge names `space_id`, `note_id`, exact source `revision`,
 attachment `target_revision`, and `needs_recheck`. The attachment revision
 allows applications to distinguish evidence attached to the displayed
-revision from evidence inherited from an earlier target revision. Each
+revision from evidence inherited from an earlier target revision. An explicit
+reject or triage of a source can set `needs_recheck: true` even if its
+revision number stays the same. Each
 unselected source is represented only by a deduplicated
 `{"outside_selection": true}` stub. Point reads accept 1–7 additional
 distinct `source_spaces` for evidence visibility. The primary `space_id`

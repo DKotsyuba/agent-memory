@@ -138,12 +138,13 @@ class Fixture:
 
 
 def refused(session, operation, args, *expected):
-    """Require a structured application refusal with an allowed code."""
+    """Return a structured application refusal with an allowed code."""
     try:
         session.call(operation, args)
     except ApplicationError as error:
         require(error.error["code"] in expected,
                 f"Expected {expected}, received {error.error['code']}")
+        return error.error
     else:
         raise ProtocolError(f"{operation} unexpectedly succeeded, expected {expected}")
 
@@ -620,6 +621,18 @@ def check_publication_lifecycle(fixture, candidate, read, discarded, journal):
                         "Explicitly selected sources were not visible")
         area, = session.call("space_list", dict(selection, kind="work"))["data"]["items"][:1]
         require(area["space_id"] == first, "Expected the original source work space first")
+        source_read = dict(selection, space_id=first, note_id=source["note_id"])
+        error = refused(session, "note_withdraw", dict(
+            source_read, expect_revision=source["expect_revision"], idempotency_key=str(uuid.uuid4()),
+        ), "open_tasks")
+        count = error["details"].get("count")
+        require(error["retryable"] is False and type(count) is int and count == 1,
+                "Unfinished task withdrawal did not report one open task")
+        live = session.call("note_get", source_read)["data"]
+        require(live["note_id"] == source["note_id"] and live["space_id"] == first
+                and live["revision"] == source["expect_revision"] and live["current_state"] == "active"
+                and live["fields"]["status"] == "open",
+                "Refused withdrawal changed the open source task")
 
     mutate(connect, WORKSPACE, store, first, "note_update_batch", {
         "key": "task", "note_id": source["note_id"], "expect_revision": source["expect_revision"],

@@ -12,7 +12,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 from memory_v1 import (
     MAX_FRAME, METHODS, PROTOCOL, JsonRpcError, ProtocolError, Stdio,
-    publication_receipt, receipt, smoke, withdrawal_receipt,
+    check_publication_point, publication_receipt, receipt, smoke, withdrawal_receipt,
 )
 from memory_v1_live import withdraw_publication
 
@@ -338,6 +338,32 @@ class SmokeTests(unittest.TestCase):
             )
         with self.assertRaisesRegex(ProtocolError, "Unexpected publication receipt"):
             publication_receipt({"data": dict(data, revision=3), "replayed": False}, existing)
+
+    def test_publication_point_rejects_mismatched_target_and_edges(self):
+        """Check exact target identity and two distinct, current source attachments."""
+        read = {"space_id": "sp_" + "3" * 32, "note_id": "note-3", "revision": 2}
+        content = {"category": "fact", "title": "Synthetic", "body": "Summary."}
+        sources = (
+            ({"space_id": SPACE, "note_id": "note-1", "expect_revision": 1}, 1),
+            ({"space_id": "sp_" + "4" * 32, "note_id": "note-2", "expect_revision": 1}, 2),
+        )
+        first, second = [
+            {"space_id": source["space_id"], "note_id": source["note_id"],
+             "revision": source["expect_revision"], "target_revision": target, "needs_recheck": False}
+            for source, target in sources
+        ]
+        data = dict(read, **content, fields={}, current_state="unverified",
+                    published_from=[first, second])
+        check_publication_point(data, read, content, sources)
+        for override in (
+            {"space_id": SPACE}, {"note_id": "note-4"}, {"revision": 3},
+            {"published_from": [dict(first, target_revision=2), second]},
+            {"published_from": [dict(first, needs_recheck=True), second]},
+            {"published_from": [first, first]},
+            {"published_from": [first, second, first]},
+        ):
+            with self.subTest(override=override), self.assertRaises(ProtocolError):
+                check_publication_point(dict(data, **override), read, content, sources)
 
     def test_withdrawal_journal_recovery(self):
         """Recover exactly the dispatched withdrawal from the fixture's write-only journal."""
