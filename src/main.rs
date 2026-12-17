@@ -734,6 +734,16 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
     {
         return resident::read(&cli, out);
     }
+    if matches!(
+        cli.command,
+        Operation::Notes { .. }
+            | Operation::Search { .. }
+            | Operation::Show { .. }
+            | Operation::Trace { .. }
+            | Operation::Pack { .. }
+    ) {
+        resident::verify_notes_workspace(&workspace)?;
+    }
     if matches!(cli.command, Operation::GraphStats) {
         let conn = store::readable(&workspace.db)?;
         let stats = graph::stats(&conn)?;

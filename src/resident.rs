@@ -17,7 +17,7 @@ use std::{
 };
 
 use agent_memory_core::{
-    graph,
+    graph, notes,
     query_cache::QueryCache,
     redact::Redactor,
     search::{Search, SharedVectors},
@@ -1039,6 +1039,11 @@ fn select<T>(entries: &[T], choice: &Selection, target: impl Fn(&T) -> &Target) 
     }
 }
 
+/// Check the notes binding of a discovered workspace before any resident lane uses it.
+pub(crate) fn verify_notes_workspace(workspace: &Workspace) -> Result<()> {
+    registration::verify_notes_workspace(&notes::path_for(&workspace.db), &workspace.name)
+}
+
 /// Load the statically configured workspaces; a private resident without any configured
 /// root or registration prefix serves the workspace around its working directory.
 fn targets(
@@ -1046,7 +1051,7 @@ fn targets(
     settings: &config::ResidentSettings,
     extra: &[PathBuf],
 ) -> Result<Vec<Arc<Target>>> {
-    let mut list = Vec::new();
+    let mut loaded = Vec::new();
     if settings.socket_gid.is_none()
         && (cli.root.is_some()
             || cli.index_dir.is_some()
@@ -1054,7 +1059,7 @@ fn targets(
                 && extra.is_empty()
                 && settings.register_roots.is_empty()))
     {
-        list.push(config::discover(
+        loaded.push(config::discover(
             cli.root.as_deref(),
             cli.index_dir.as_deref(),
             cli.workspace.as_deref(),
@@ -1066,6 +1071,17 @@ fn targets(
             workspace.root == path.canonicalize()?,
             "resident workspace entries must name exact project roots"
         );
+        loaded.push(workspace);
+    }
+    let mut list: Vec<Workspace> = Vec::new();
+    for workspace in loaded {
+        if let Err(error) = verify_notes_workspace(&workspace) {
+            eprintln!(
+                "workspace {} unavailable: {error:#}",
+                workspace.root.display()
+            );
+            continue;
+        }
         if list.iter().any(|entry| entry.root == workspace.root) {
             continue;
         }
@@ -1104,6 +1120,7 @@ fn registered_targets(
                 workspace.root == *root,
                 "registered root has no workspace state"
             );
+            verify_notes_workspace(&workspace)?;
             Ok(workspace)
         });
         let workspace = match loaded {
@@ -1344,6 +1361,7 @@ async fn fallback(
                 request.selection.workspace.as_deref(),
             )
             .context(ResidentError::Selection)?;
+            verify_notes_workspace(&workspace)?;
             Arc::new(Target::new(
                 workspace,
                 &settings,
@@ -2919,15 +2937,19 @@ impl Registrar {
                     .iter()
                     .any(|(other, other_root)| other == name && *other_root != root)
             };
-            if !exists {
-                let name = config::default_name(&root, args.name.as_deref())?;
-                ensure!(!conflict(&name), ResidentError::NameConflict);
-            }
+            let data = root.join(config::DIR);
+            let name = if exists && data.join(WORKSPACE_CONFIG).try_exists()? {
+                config::discover(Some(&root), Some(&data), args.name.as_deref())?.name
+            } else {
+                config::default_name(&root, args.name.as_deref())?
+            };
+            ensure!(!conflict(&name), ResidentError::NameConflict);
+            registration::verify_notes_workspace(&data.join("notes.sqlite"), &name)?;
             // A new registration starts lexical unless the client opted in; an existing
             // config keeps its recorded choice.
             let options = config::InitOptions {
                 name: args.name.as_deref(),
-                embeddings: init_embeddings(&root.join(config::DIR), args.embeddings),
+                embeddings: init_embeddings(&data, args.embeddings),
                 exclude: false,
             };
             let report =
@@ -2938,6 +2960,7 @@ impl Registrar {
                 workspace.root == root,
                 "registered root has no workspace state"
             );
+            verify_notes_workspace(&workspace)?;
             Ok(Prepared::Ready(Box::new((workspace, report))))
         })
         .await??;
@@ -4749,6 +4772,26 @@ mod tests {
             let response = page_data(raw_exchange(&policy, &served, &bad).await?)?;
             assert_eq!(response["error"]["code"], "invalid_arguments");
         }
+        for number in [
+            "18446744073709551616",
+            "18446744073709551617",
+            "-9223372036854775809",
+        ] {
+            let outer = json!({
+                "version":VERSION, "method":"spaces_v1", "selection":{"workspace":"demo"},
+                "arguments":{"operation":"memory_v1_note_update_batch", "arguments":{
+                    "workspace":"demo","store_id":"db_00000000000000000000000000000001",
+                    "space_id":"sp_00000000000000000000000000000001",
+                    "idempotency_key":"6bc4ff11-f395-424e-ae33-0932499c20f9",
+                    "items":[{"key":"1","note_id":"note-1","expect_revision":1,
+                              "fields":{"parameters":{"seed":"RAW_NUMBER"}}}]
+                }}
+            });
+            let wire = outer.to_string().replace(r#""RAW_NUMBER""#, number);
+            let refused = page_data(raw_exchange(&policy, &served, &wire).await?)?;
+            assert_eq!(refused["error"]["code"], "invalid_arguments", "{number}");
+            assert!(!path.exists());
+        }
         let mut spoofed = capability.clone();
         spoofed["arguments"]["arguments"]["author"] = json!({"uid":0});
         let response = page_data(raw_exchange(&policy, &served, &spoofed.to_string()).await?)?;
@@ -4790,6 +4833,28 @@ mod tests {
         assert!(note_id.starts_with("note-"));
         assert_eq!(item["revision"], 1);
 
+        let mut get = capability.clone();
+        get["arguments"] = json!({
+            "operation":"memory_v1_note_get",
+            "arguments":{
+                "workspace":"demo", "space_id":capabilities["general_space_id"],
+                "store_id":capabilities["store_id"], "note_id":note_id, "revision":1
+            }
+        });
+        let note = page_data(raw_exchange(&policy, &served, &get.to_string()).await?)?;
+        assert_eq!(note["ok"], true, "{note}");
+        assert_eq!(note["data"]["current_state"], "active");
+        get["arguments"]["arguments"]["store_id"] = json!("previous-store");
+        let refused = page_data(raw_exchange(&policy, &served, &get.to_string()).await?)?;
+        assert_eq!(refused["error"]["code"], "store_mismatch");
+        assert!(refused.get("data").is_none());
+        get["arguments"]["arguments"]
+            .as_object_mut()
+            .context("missing note_get arguments")?
+            .remove("store_id");
+        let refused = page_data(raw_exchange(&policy, &served, &get.to_string()).await?)?;
+        assert_eq!(refused["error"]["code"], "invalid_arguments");
+
         let ordinary =
             r#"{"version":1,"method":"note_list","selection":{"workspace":"demo"},"arguments":{}}"#;
         let ordinary_page = raw_exchange(&policy, &served, ordinary).await?;
@@ -4811,6 +4876,144 @@ mod tests {
             }}]}}"#;
         let selected = raw_exchange(&policy, &served, &batch.replace('\n', "")).await?;
         assert_eq!(selected.error.as_deref(), Some("invalid_space_selection"));
+        Ok(())
+    }
+
+    /// A retained bound store refuses registration under a different label before
+    /// writing the replacement config. Startup also skips a manually relabeled
+    /// workspace while continuing to serve unrelated and unbound workspaces.
+    #[tokio::test]
+    async fn spaces_v1_retained_notes_workspace_binding() -> Result<()> {
+        use clap::Parser;
+        use serde_json::json;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let project_root = root.join("project");
+        let healthy_root = root.join("healthy");
+        let original = listed_entry(&project_root, "original")?;
+        let healthy = listed_entry(&healthy_root, "healthy")?;
+        let workspace = &original.target.workspace;
+        let path = notes::path_for(&workspace.db);
+        {
+            let redactor = Redactor::with_key(None)?;
+            let limits = notes::Limits::default();
+            let mut store = notes::open_writable(&path)?;
+            let response = notes::spaces_v1::execute(
+                &mut store,
+                &notes::write::Context {
+                    redactor: &redactor,
+                    index: None,
+                    limits: &limits,
+                    now: notes::now_ms(),
+                    workspace: &workspace.name,
+                    batch: None,
+                },
+                &notes::Author {
+                    kind: "session".into(),
+                    ..notes::Author::default()
+                },
+                "memory_v1_capabilities",
+                json!({"workspace":"original"}),
+            );
+            ensure!(response.ok(), "{response:?}");
+        }
+        // An existing unbound store is accepted under the workspace's configured name.
+        drop(notes::open_writable(&notes::path_for(
+            &healthy.target.workspace.db,
+        ))?);
+        let settings = config::ResidentSettings {
+            register_roots: vec![root.clone()],
+            workspaces: vec![project_root.clone(), healthy_root.clone()],
+            ..config::ResidentSettings::default()
+        };
+        let cli = Cli::try_parse_from(["agent-memory", "serve"])?;
+        assert_eq!(targets(&cli, &settings, &[])?.len(), 2);
+        let owner_cli = |root: &Path, command: &[&str]| {
+            Cli::try_parse_from(
+                [
+                    std::ffi::OsStr::new("agent-memory"),
+                    std::ffi::OsStr::new("--root"),
+                    root.as_os_str(),
+                ]
+                .into_iter()
+                .chain(command.iter().map(std::ffi::OsStr::new)),
+            )
+        };
+        for root in [&project_root, &healthy_root] {
+            for command in [&["notes", "list"][..], &["brief"][..]] {
+                crate::run(owner_cli(root, command)?, &mut Vec::new())?;
+            }
+        }
+
+        let data = project_root.join(config::DIR);
+        remove_state(&data, false)?;
+        assert!(path.exists());
+        let uid = rustix::process::geteuid().as_raw();
+        let registrar = Registrar {
+            settings: settings.clone(),
+            service_config: None,
+            owner: uid,
+            registry: Some(Registry::new(root.join("registry"), uid)),
+            records: tokio::sync::Mutex::new(Vec::new()),
+            statics: BTreeSet::new(),
+            install: mpsc::channel(1).0,
+        };
+        let err = registrar
+            .register(
+                Peer {
+                    uid,
+                    gid: rustix::process::getegid().as_raw(),
+                    pid: None,
+                },
+                RegisterArgs {
+                    root: project_root.clone(),
+                    name: Some("renamed".into()),
+                    embeddings: Some(false),
+                },
+                &Served::default(),
+            )
+            .await
+            .err()
+            .context("renamed registration was accepted")?;
+        assert!(
+            matches!(
+                err.downcast_ref::<ResidentError>(),
+                Some(ResidentError::NotesWorkspaceMismatch)
+            ),
+            "{err:#}"
+        );
+        assert!(!data.join(WORKSPACE_CONFIG).exists());
+        registration::verify_notes_workspace(&path, "original")?;
+
+        listed_entry(&project_root, "renamed")?;
+        for command in [
+            &["notes", "list"][..],
+            &["notes", "undo", "j-1"][..],
+            &["brief"][..],
+        ] {
+            let error = crate::run(owner_cli(&project_root, command)?, &mut Vec::new())
+                .err()
+                .context("owner-local command accepted a mismatched notes store")?;
+            assert!(
+                matches!(
+                    error.downcast_ref::<ResidentError>(),
+                    Some(ResidentError::NotesWorkspaceMismatch)
+                ),
+                "{error:#}"
+            );
+        }
+        let loaded = targets(&cli, &settings, &[])?;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].workspace.name, "healthy");
+        let records = [project_root, healthy_root].map(|root| Registration {
+            root,
+            uid,
+            registered_at: 0,
+        });
+        let loaded = registered_targets(&settings, None, &records, &[]);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].workspace.name, "healthy");
         Ok(())
     }
 

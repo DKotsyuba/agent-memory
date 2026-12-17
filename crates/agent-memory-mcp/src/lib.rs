@@ -1188,6 +1188,8 @@ pub enum ResidentError {
     ServiceAccess,
     /// The project's .agent-memory belongs to another user and the service cannot use it.
     StateConflict,
+    /// The retained notes store is bound to another workspace label.
+    NotesWorkspaceMismatch,
     /// Another served workspace already uses this name.
     NameConflict,
     /// The root contains, or lies inside, another served workspace's root.
@@ -1239,6 +1241,7 @@ impl ResidentError {
             Self::RootDenied,
             Self::ServiceAccess,
             Self::StateConflict,
+            Self::NotesWorkspaceMismatch,
             Self::NameConflict,
             Self::RootOverlap,
             Self::NotRegistered,
@@ -1347,6 +1350,10 @@ impl ResidentError {
             Self::StateConflict => (
                 "state_conflict",
                 "The project's .agent-memory belongs to another user, so the service cannot use it. Remove it and register again.",
+            ),
+            Self::NotesWorkspaceMismatch => (
+                "notes_workspace_mismatch",
+                "The retained notes store belongs to a different workspace name.",
             ),
             Self::NameConflict => (
                 "name_conflict",
@@ -2536,7 +2543,8 @@ pub async fn serve_with_profile(
 
 /// Run MCP over stdio with the selected profile and optional read-only transcript tools.
 /// A supplied handler runs on Tokio's blocking pool and is exposed by the default profile.
-/// The v1 profile validates raw input before rmcp decodes its maps.
+/// The v1 profile validates raw input before rmcp decodes its maps. A request over
+/// 1 MiB including its terminating line feed closes the v1 input before dispatch.
 pub async fn serve_with_conversations(
     backend: Backend,
     cwd: PathBuf,
@@ -2692,9 +2700,35 @@ mod tests {
         let mut memory = memory_with_conversations(Profile::ApiV1, true, None);
         memory.backend = Arc::new(|request| {
             Box::pin(async move {
+                let compact = serde_json::to_vec(&request)?;
                 let Method::SpacesV1(call) = request.method else {
                     anyhow::bail!("wrong resident dispatch");
                 };
+                if call.operation == spaces_v1::Operation::NoteAddBatch {
+                    assert!(compact.len() < 100_000);
+                    agent_memory_core::notes::spaces_v1::validate_arguments(
+                        call.operation.name(),
+                        &call.arguments,
+                    )
+                    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                    let items = call.arguments["items"]
+                        .as_array()
+                        .context("missing batch items")?;
+                    assert_eq!(items.len(), 2);
+                    for item in items {
+                        let body = item["note"]["body"]
+                            .as_str()
+                            .context("missing document body")?;
+                        assert_eq!(body.chars().filter(|ch| *ch == '🦀').count(), 12_000);
+                    }
+                    return Ok(spaces_v1::page(json!({
+                        "ok":true,"replayed":false,
+                        "data":{"items":[
+                            {"key":"first","space_id":call.arguments["space_id"],"note_id":"note-1","revision":1,"deduplicated":false},
+                            {"key":"second","space_id":call.arguments["space_id"],"note_id":"note-2","revision":1,"deduplicated":false}
+                        ]}
+                    })));
+                }
                 assert_eq!(call.operation, spaces_v1::Operation::Capabilities);
                 assert_eq!(call.arguments, json!({"workspace":"demo"}));
                 Ok(spaces_v1::page(json!({
@@ -2705,7 +2739,8 @@ mod tests {
                         "methods":spaces_v1::Operation::ALL.map(|operation| operation.name()),
                         "can_manage_spaces":false,
                         "limits":{"max_items":20,"max_bytes":196608,"title_max_chars":120,
-                                  "body_max_bytes":4000,"document_body_max_bytes":65536,"field_max_bytes":512}
+                                  "body_max_bytes":4000,"document_body_max_bytes":65536,"field_max_bytes":512,
+                                  "max_note_bytes":245760}
                     }
                 })))
             })
@@ -2750,17 +2785,92 @@ mod tests {
 "#).await?;
         let rejected = receive(&mut responses).await?;
         assert_eq!(rejected["id"], 3);
-        assert_eq!(rejected["result"]["isError"], true);
+        let rejected: CallToolResult = serde_json::from_value(rejected["result"].clone())?;
+        assert_eq!(rejected.is_error, Some(true));
         assert_eq!(
-            rejected["result"]["structuredContent"],
-            spaces_v1::failure("invalid_arguments", false)
+            rejected.structured_content,
+            Some(spaces_v1::failure("invalid_arguments", false))
         );
         write.write_all(br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"memory_v1_capabilities","arguments":{"workspace":"demo"}}}
 "#).await?;
         let successful = receive(&mut responses).await?;
         assert_eq!(successful["id"], 4);
-        assert_eq!(successful["result"]["isError"], false);
-        assert_eq!(successful["result"]["structuredContent"]["ok"], true);
+        let successful: CallToolResult = serde_json::from_value(successful["result"].clone())?;
+        assert_eq!(successful.is_error, Some(false));
+        assert_eq!(
+            successful
+                .structured_content
+                .context("missing success data")?["ok"],
+            true
+        );
+
+        for (id, params) in [
+            (
+                "extra",
+                r#"{"name":"memory_v1_capabilities","arguments":{"workspace":"demo"},"space_id":"ignored"}"#,
+            ),
+            (
+                "array",
+                r#"{"name":"memory_v1_capabilities","arguments":[]}"#,
+            ),
+            (
+                "over-u64-a",
+                r#"{"name":"memory_v1_note_update_batch","arguments":{"workspace":"demo","items":[{"fields":{"parameters":{"seed":18446744073709551616}}}]}}"#,
+            ),
+            (
+                "over-u64-b",
+                r#"{"name":"memory_v1_note_update_batch","arguments":{"workspace":"demo","items":[{"fields":{"parameters":{"seed":18446744073709551617}}}]}}"#,
+            ),
+            (
+                "under-i64",
+                r#"{"name":"memory_v1_note_update_batch","arguments":{"workspace":"demo","items":[{"fields":{"parameters":{"seed":-9223372036854775809}}}]}}"#,
+            ),
+        ] {
+            let frame = format!(
+                r#"{{"jsonrpc":"2.0","id":"{id}","method":"tools/call","params":{params}}}"#
+            );
+            write.write_all(format!("{frame}\n").as_bytes()).await?;
+            let reply = receive(&mut responses).await?;
+            assert_eq!(reply["id"], id);
+            let result: CallToolResult = serde_json::from_value(reply["result"].clone())?;
+            assert_eq!(result.is_error, Some(true), "{id}");
+            assert_eq!(
+                result.structured_content,
+                Some(spaces_v1::failure("invalid_arguments", false)),
+                "{id}"
+            );
+        }
+
+        let emoji = "🦀".repeat(12_000);
+        let document = |key| {
+            json!({"key":key,"note":{
+                "category":"document","title":format!("Document {key}"),
+                "body":format!("# Document {key}\n\n{emoji}"),
+                "fields":{"doc_kind":"spec","summary":"A document for the wire fixture."}
+            }})
+        };
+        let mut frame = json!({
+            "jsonrpc":"2.0","id":"escaped-batch","method":"tools/call","params":{
+                "name":"memory_v1_note_add_batch",
+                "_meta":{"progressToken":"batch-progress","fixture.example/numbers":[123,3.25,2e3,i64::MIN,u64::MAX]},
+                "arguments":{
+                    "workspace":"demo","store_id":"db_00000000000000000000000000000001",
+                    "space_id":"sp_00000000000000000000000000000001",
+                    "idempotency_key":"6bc4ff11-f395-424e-ae33-0932499c20f9",
+                    "items":[document("first"),document("second")]
+                }
+            }
+        }).to_string().replace('🦀', r"\ud83e\udd80");
+        frame.push('\n');
+        assert!(frame.len() > 288_000);
+        write.write_all(frame.as_bytes()).await?;
+        let reply = receive(&mut responses).await?;
+        assert_eq!(reply["id"], "escaped-batch");
+        let result: CallToolResult = serde_json::from_value(reply["result"].clone())?;
+        assert_eq!(result.is_error, Some(false));
+        let data = result.structured_content.context("missing batch result")?;
+        assert_eq!(data["ok"], true);
+        assert_eq!(data["data"]["items"][1]["note_id"], "note-2");
         write.write_all(br#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"memory_note_add","arguments":{"workspace":"demo"}}}
 "#).await?;
         assert!(receive(&mut responses).await?["error"].is_object());

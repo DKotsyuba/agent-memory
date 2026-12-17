@@ -2,7 +2,7 @@
 
 use std::{fmt, sync::Arc};
 
-use rmcp::model::{CallToolResult, ContentBlock, ErrorData, Tool};
+use rmcp::model::{CallToolResult, ContentBlock, ErrorData, RequestId, Tool};
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, MapAccess, SeqAccess, Visitor},
@@ -11,6 +11,9 @@ use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::{Backend, Method, PACKAGE_VERSION, Page, Request, ResidentError, Selection, VERSION};
+
+/// Raw v1 stdio frame ceiling in bytes, including the line feed.
+const MAX_STDIO_FRAME: usize = 1024 * 1024;
 
 /// Public step-one methods carried by the private socket method `spaces_v1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -63,12 +66,14 @@ impl Operation {
             Capabilities => {
                 "Discover the selected workspace's v1 methods, store ID, general space ID and write limits."
             }
-            NoteGet => "Read a note by ID in one explicit space, optionally at an exact revision.",
+            NoteGet => {
+                "Read a note by ID in one store generation and space, optionally at an exact revision. Includes the note's current lifecycle state."
+            }
             NoteAddBatch => {
                 "Atomically add notes to one explicit space. Retry with the original operation key and arguments."
             }
             NoteUpdateBatch => {
-                "Atomically update notes in one explicit space using expected revisions. Omitted fields are preserved."
+                "Atomically update notes in one explicit space using expected revisions. Omitted fields are preserved. An unchanged note can return the same revision."
             }
         }
     }
@@ -85,8 +90,8 @@ impl Operation {
         match self {
             Capabilities => closed(json!({"workspace":workspace}), &["workspace"]),
             NoteGet => closed(
-                json!({"workspace":workspace, "space_id":nonempty, "note_id":note_id, "revision":revision}),
-                &["workspace", "space_id", "note_id"],
+                json!({"workspace":workspace, "store_id":nonempty, "space_id":nonempty, "note_id":note_id, "revision":revision}),
+                &["workspace", "store_id", "space_id", "note_id"],
             ),
             operation => {
                 let item = if operation == NoteAddBatch {
@@ -116,7 +121,7 @@ impl Operation {
                         "workspace":workspace, "space_id":nonempty, "store_id":nonempty,
                         "idempotency_key":{"type":"string","pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-4[0-9A-Fa-f]{3}-[89ABab][0-9A-Fa-f]{3}-[0-9A-Fa-f]{12}$"},
                         "items":{"type":"array","minItems":1,"maxItems":20,"items":item,
-                                 "description":"Unique item keys. At most 196608 encoded bytes for the items array."}
+                                 "description":"Unique item keys. At most 196608 bytes for the items array encoded as compact UTF-8 JSON."}
                     }),
                     &[
                         "workspace",
@@ -146,9 +151,13 @@ impl Operation {
                     "limits":object(
                         json!({
                             "max_items":count, "max_bytes":count, "title_max_chars":count,
-                            "body_max_bytes":count, "document_body_max_bytes":count, "field_max_bytes":count
+                            "body_max_bytes":count, "document_body_max_bytes":count, "field_max_bytes":count,
+                            "max_note_bytes":{
+                                "type":"integer","minimum":1,
+                                "description":"Maximum bytes of note_get.data encoded as compact UTF-8 JSON."
+                            }
                         }),
-                        &["max_items","max_bytes","title_max_chars","body_max_bytes","document_body_max_bytes","field_max_bytes"]
+                        &["max_items","max_bytes","title_max_chars","body_max_bytes","document_body_max_bytes","field_max_bytes","max_note_bytes"]
                     )
                 }),
                 &[
@@ -163,10 +172,18 @@ impl Operation {
             NoteGet => object(
                 json!({
                     "space_id":string, "note_id":note_id_schema(), "revision":revision_schema(),
+                    "current_state":{"type":"string","description":"Current lifecycle state, independent of the requested revision."},
                     "category":string, "title":string, "body":string, "fields":{"type":"object"}
                 }),
                 &[
-                    "space_id", "note_id", "revision", "category", "title", "body", "fields",
+                    "space_id",
+                    "note_id",
+                    "revision",
+                    "current_state",
+                    "category",
+                    "title",
+                    "body",
+                    "fields",
                 ],
             ),
             _ => object(
@@ -239,9 +256,10 @@ fn field_schema(kind: agent_memory_core::notes::FieldKind) -> Value {
     }
 }
 
-/// The add draft has a known category, so each branch sets its exact fields and requirements.
+/// The add draft sets exact fields for each offered category. Experiments require links
+/// that the v1 add contract does not accept.
 fn add_note_schema() -> Value {
-    use agent_memory_core::notes::CATEGORIES;
+    use agent_memory_core::notes::{CATEGORIES, experiment};
     let mut schema = closed(
         json!({
             "category":{"type":"string"},
@@ -255,6 +273,7 @@ fn add_note_schema() -> Value {
     schema["oneOf"] = Value::Array(
         CATEGORIES
             .iter()
+            .filter(|category| category.name != experiment::CATEGORY)
             .map(|category| {
                 let properties: Map<_, _> = category
                     .fields
@@ -428,23 +447,24 @@ pub(crate) async fn invoke(
     tool_result(operation, data)
 }
 
-/// Decode JSON without discarding repeated object members at any depth.
+/// Decode v1 JSON, rejecting duplicate members and numbers outside the v1 contract
+/// before either can affect routing or a write fingerprint.
 pub fn unique_json(bytes: &[u8]) -> serde_json::Result<Value> {
     serde_json::from_slice::<UniqueJson>(bytes).map(|item| item.0)
 }
 
-/// A JSON value whose deserializer rejects duplicate keys, including escaped equivalents.
+/// A JSON value checked for duplicate keys and numeric bounds at every depth.
 struct UniqueJson(Value);
 
 impl<'de> Deserialize<'de> for UniqueJson {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        /// Check object keys while reading every nested value.
+        /// Validate keys and number tokens while reading every nested value.
         struct Unique;
         impl<'de> Visitor<'de> for Unique {
             type Value = UniqueJson;
 
             fn expecting(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-                out.write_str("JSON without duplicate object keys")
+                out.write_str("v1 JSON with unique keys and supported numbers")
             }
 
             fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
@@ -460,7 +480,14 @@ impl<'de> Deserialize<'de> for UniqueJson {
             }
 
             fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
-                Ok(UniqueJson(value.into()))
+                // serde_json also visits out-of-range integer tokens as f64. Their
+                // rounded values cannot fall inside the v1 binary64 interval.
+                const LIMIT: f64 = 9_007_199_254_740_992.0;
+                if value.is_finite() && value.abs() < LIMIT {
+                    Ok(UniqueJson(value.into()))
+                } else {
+                    Err(E::custom("JSON number is outside the v1 range"))
+                }
             }
 
             fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
@@ -495,55 +522,53 @@ impl<'de> Deserialize<'de> for UniqueJson {
     }
 }
 
-/// Check stdio frames before rmcp converts tool arguments to a map. Duplicate-key tool
-/// requests are replaced with a correlated call that fails validation before dispatch.
-/// Other malformed frames go through rmcp's ordinary invalid-request response.
+/// Check bounded raw frames before rmcp converts tool arguments to a map. Duplicate
+/// keys and invalid v1 call params get a correlated refusal when the routing fields
+/// are unambiguous. A frame exceeding 1 MiB including LF closes this input without
+/// dispatching it or any following frames.
 pub(crate) async fn check_stdio(
     input: impl AsyncRead + Unpin,
     mut output: impl AsyncWrite + Unpin,
 ) -> std::io::Result<()> {
-    // The compact resident envelope also needs room for its method and selection.
-    let max = (crate::MAX_DOCUMENT_FRAME + 4096) as u64;
     let mut reader = BufReader::new(input);
     let mut frame = Vec::new();
     loop {
         frame.clear();
-        let bytes = (&mut reader)
-            .take(max)
+        (&mut reader)
+            .take(MAX_STDIO_FRAME as u64)
             .read_until(b'\n', &mut frame)
             .await?;
-        if bytes == 0 {
+        if frame.last() != Some(&b'\n') {
             return Ok(());
         }
-        if frame.last() != Some(&b'\n') {
-            output.write_all(b"{}\n").await?;
-            discard_stdio_line(&mut reader).await?;
-            continue;
-        }
-        if unique_json(&frame).is_ok() {
-            output.write_all(&frame).await?;
-        } else {
-            output.write_all(&invalid_stdio_call(&frame)).await?;
+        match unique_json(&frame) {
+            // rmcp accepts lines up to 16 MiB. Keep the validated raw frame and its
+            // ID intact. The resident exchange serializes the arguments compactly.
+            Ok(value) if !invalid_v1_params(&value) => output.write_all(&frame).await?,
+            _ => output.write_all(&invalid_stdio_call(&frame)).await?,
         }
     }
 }
 
-/// Consume the rest of an oversized line without accumulating it in memory.
-async fn discard_stdio_line(
-    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
-) -> std::io::Result<()> {
-    loop {
-        let bytes = reader.fill_buf().await?;
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let end = bytes.iter().position(|byte| *byte == b'\n');
-        let consumed = end.map_or(bytes.len(), |index| index + 1);
-        reader.consume(consumed);
-        if end.is_some() {
-            return Ok(());
-        }
+/// Check the raw params of an addressed v1 tool before rmcp drops unknown keys or
+/// rejects an incorrectly typed arguments value. Protocol metadata stays opaque.
+fn invalid_v1_params(frame: &Value) -> bool {
+    if frame.get("method").and_then(Value::as_str) != Some("tools/call") {
+        return false;
     }
+    let Some(params) = frame.get("params").and_then(Value::as_object) else {
+        return false;
+    };
+    params
+        .get("name")
+        .and_then(Value::as_str)
+        .and_then(Operation::from_name)
+        .is_some()
+        && params.iter().any(|(field, value)| match field.as_str() {
+            "name" => false,
+            "arguments" | "_meta" => !value.is_object(),
+            _ => true,
+        })
 }
 
 /// Retain only unambiguous routing fields from a rejected frame. This emits no original
@@ -553,7 +578,7 @@ fn invalid_stdio_call(frame: &[u8]) -> Vec<u8> {
     struct ToolFrame {
         jsonrpc: String,
         method: String,
-        id: Value,
+        id: RequestId,
         params: ToolName,
     }
     #[derive(Deserialize)]
@@ -565,7 +590,6 @@ fn invalid_stdio_call(frame: &[u8]) -> Vec<u8> {
         Ok(call)
             if call.jsonrpc == "2.0"
                 && call.method == "tools/call"
-                && (call.id.is_i64() || call.id.is_u64() || call.id.is_string())
                 && Operation::from_name(&call.params.name).is_some() =>
         {
             json!({"jsonrpc":"2.0","id":call.id,"method":"tools/call",
@@ -615,15 +639,102 @@ mod tests {
                 json!(["code", "retryable", "details"])
             );
         }
+        let limits = &Operation::Capabilities.output()["oneOf"][0]["properties"]["data"]["properties"]
+            ["limits"];
+        assert!(
+            limits["required"]
+                .as_array()
+                .context("missing limit requirements")?
+                .contains(&json!("max_note_bytes"))
+        );
+        assert_eq!(limits["properties"]["max_note_bytes"]["type"], "integer");
+        assert!(
+            tools[1].input_schema["required"]
+                .as_array()
+                .context("missing note_get requirements")?
+                .contains(&json!("store_id"))
+        );
+        let get_data = &Operation::NoteGet.output()["oneOf"][0]["properties"]["data"];
+        assert!(
+            get_data["required"]
+                .as_array()
+                .context("missing note data requirements")?
+                .contains(&json!("current_state"))
+        );
+        assert_eq!(get_data["properties"]["current_state"]["type"], "string");
         let add = &tools[2].input_schema["properties"]["items"]["items"];
         assert_eq!(add["properties"]["note"]["additionalProperties"], false);
         assert_eq!(add["properties"]["on_duplicate"]["default"], "reject");
+        let alternatives = add["properties"]["note"]["oneOf"]
+            .as_array()
+            .context("missing add categories")?;
+        assert!(
+            alternatives
+                .iter()
+                .any(|category| category["properties"]["category"]["const"] == "document")
+        );
+        assert!(
+            !alternatives
+                .iter()
+                .any(|category| category["properties"]["category"]["const"] == "experiment")
+        );
         let update = &tools[3].input_schema["properties"]["items"]["items"];
         assert_eq!(
             update["required"],
             json!(["key", "note_id", "expect_revision"])
         );
         assert!(update["properties"].get("note").is_none());
+        assert!(update["properties"]["fields"]["properties"]["parameters"].is_object());
+        Ok(())
+    }
+
+    /// The raw ceiling includes LF. A line one byte over closes the input without
+    /// forwarding or continuing to the next otherwise valid frame.
+    #[tokio::test]
+    async fn spaces_v1_stdio_frame_limit() -> Result<()> {
+        let wire = br#"{"jsonrpc":"2.0","id":"boundary","method":"tools/list"}"#;
+        let mut exact = wire.to_vec();
+        exact.resize(MAX_STDIO_FRAME - 1, b' ');
+        exact.push(b'\n');
+        let mut output = Vec::new();
+        check_stdio(exact.as_slice(), &mut output).await?;
+        assert_eq!(output, exact);
+
+        let mut oversized = exact.clone();
+        oversized.insert(MAX_STDIO_FRAME - 1, b' ');
+        oversized.extend_from_slice(&exact);
+        output.clear();
+        check_stdio(oversized.as_slice(), &mut output).await?;
+        assert!(output.is_empty());
+        Ok(())
+    }
+
+    /// The locked serde_json parser rounds integers above u64 when used without the
+    /// v1 visitor. The visitor rejects oversize integers and large binary64 values.
+    #[test]
+    fn spaces_v1_numeric_bounds() -> Result<()> {
+        let first = "18446744073709551616";
+        let second = "18446744073709551617";
+        let ordinary = |raw| serde_json::from_str::<Value>(raw);
+        assert_eq!(ordinary(first)?, ordinary(second)?);
+        for raw in [
+            first,
+            second,
+            "-9223372036854775809",
+            "9007199254740992.0",
+            "1e16",
+        ] {
+            assert!(unique_json(raw.as_bytes()).is_err(), "{raw}");
+        }
+        for raw in [
+            "-9223372036854775808",
+            "18446744073709551615",
+            "123",
+            "3.25",
+            "2e3",
+        ] {
+            assert_eq!(unique_json(raw.as_bytes())?, ordinary(raw)?, "{raw}");
+        }
         Ok(())
     }
 

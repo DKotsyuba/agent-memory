@@ -158,6 +158,7 @@ pub(crate) fn fetch(select: &Select, cwd: &Path, args: &BriefArgs) -> Result<Opt
     {
         return through_resident();
     }
+    resident::verify_notes_workspace(&workspace)?;
     // The read-only hook needs only the configured enable flag, never private write quotas.
     let (limits, _) = config::notes_limits_defaults(&workspace, select.service_config.as_deref())?;
     notes::brief_method(args, Some(&cwd), &workspace, limits.enabled).map(Some)
