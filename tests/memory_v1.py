@@ -59,6 +59,8 @@ def fake(state_file, mode):
             result = {"protocolVersion": "1900-01-01" if mode == "version" else PROTOCOL}
         elif method == "tools/list":
             names = ["note_add_batch"] if mode == "legacy" else sorted(METHODS)
+            if mode == "future-catalog":
+                names.append("memory_v1_future_operation")
             result = {"tools": [{"name": name} for name in names]}
         else:
             assert method == "tools/call"
@@ -69,7 +71,11 @@ def fake(state_file, mode):
             error = False
             if name == "memory_v1_capabilities":
                 data = {"api_version": 1, "store_id": state["store"], "general_space_id": SPACE,
-                        "methods": sorted(METHODS), "can_manage_spaces": False}
+                        "methods": sorted(METHODS), "can_manage_spaces": mode == "future-catalog"}
+                if mode == "future-catalog":
+                    data["methods"].append("memory_v1_future_operation")
+                if mode == "missing-capability":
+                    data["methods"].remove("memory_v1_note_add_batch")
                 limits = {"max_items": 20, "max_bytes": 196608, "title_max_chars": 256,
                           "body_max_bytes": 4000, "document_body_max_bytes": 65536,
                           "field_max_bytes": 1024, "max_note_bytes": 245760}
@@ -220,9 +226,19 @@ class SmokeTests(unittest.TestCase):
 
     def test_legacy_catalog(self):
         """Refuse a legacy catalog before any tool call."""
-        with self.assertRaisesRegex(ProtocolError, "Unexpected Step 1 tool catalog"):
+        with self.assertRaisesRegex(ProtocolError, "Required Memory tools missing from catalog"):
             self.run_smoke("legacy")
         self.assertFalse(self.state.exists())
+
+    def test_future_catalog(self):
+        """Discover the needed subset with an additional v1 name and management enabled."""
+        self.assertEqual(self.run_smoke("future-catalog"), ("note-1", False, False))
+
+    def test_missing_capability(self):
+        """Reject a required method missing from capabilities even if listed by MCP."""
+        with self.assertRaisesRegex(ProtocolError, "Unsupported Memory capabilities"):
+            self.run_smoke("missing-capability")
+        self.assertEqual(json.loads(self.state.read_text())["writes"], 0)
 
     def test_protocol_version(self):
         """Refuse an unsupported negotiated protocol before discovery."""

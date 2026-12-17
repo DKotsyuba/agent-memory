@@ -7,10 +7,14 @@ protocol version, Memory application contract version, binary version, and
 internal socket envelope version are independent. Confirm the methods you need
 in both discovery results before writing.
 
-Step 1 exposes four tools and accepts the discovered general space only. Every
-call requires an explicit `workspace`. Capabilities returns `api_version: 1`,
-an opaque `store_id`, an opaque `general_space_id`, the full names of the enabled
-`methods`, and `can_manage_spaces: false`. Read the advertised `limits` for
+Every call requires an explicit `workspace`. Except for capabilities, each
+call also requires that workspace's `store_id`. Capabilities returns
+`api_version: 1`, opaque `store_id` and `general_space_id` values, the full names
+of the enabled `methods`, and a Boolean `can_manage_spaces`. Require the
+methods your workflow uses and allow additional v1 methods. A Step 1 service
+supports capabilities, point reads and note batches in the general space.
+Step 2 adds six methods for space management and scoped retrieval. Read the
+advertised `limits` for
 `max_items`, `max_bytes`, `title_max_chars`, `body_max_bytes`,
 `document_body_max_bytes`, `field_max_bytes`, and `max_note_bytes`. Step 1 caps batches at 20
 items and 196,608 bytes of compact UTF-8 encoded items. The independent raw
@@ -36,7 +40,7 @@ integer metric values. A value of 9007199254740993 in a metric therefore
 returns `invalid_arguments` without changing the note or reserving the operation
 key. That integer remains exact in a parameter.
 
-## Step 1 examples
+## Point reads and batches
 
 Send the capabilities call through JSON-RPC as follows. The remaining examples
 show the tool's `arguments` and `structuredContent`.
@@ -113,6 +117,75 @@ retry and reconcile the committed revision with the saved intent. Do not
 generate a replacement key for the retry or automatically recompute the
 stored fingerprint.
 
+## Space selection and lifecycle
+
+A workspace has one general space. Resolve its ID through capabilities, or
+look up the reserved `general` key through `memory_v1_space_list`. Names are
+display labels. Every note belongs to one space for its lifetime. Selection
+controls context and does not grant confidentiality, Run authority or owner
+access. Legacy clients and the general index continue to see general notes.
+
+Only an authorized resident owner sees `can_manage_spaces: true`. Other
+applications use preprovisioned spaces. Step 2 capabilities report
+`limits.max_open_spaces: 1024` and `open_spaces_remaining`. The limit counts
+open non-general spaces. Closing a work space frees a slot, while its notes
+remain stored.
+
+- `memory_v1_space_create` takes `client_key`, `kind` (`work` or `durable`),
+  `name`, and an operation key in `idempotency_key`. Client keys use the same
+  grammar as batch item keys. A name has 1–120 Unicode scalars and no blank-only
+  or control content. The key `general` is reserved for catalog lookup.
+- `memory_v1_space_list` returns `items`, `next_cursor`, and `truncated` in
+  immutable creation order. It includes all states by default. Optional
+  filters are `client_key`, `kind`, and `state`. Set `limit` to 1–100
+  (default 20) and pass a returned `cursor` to continue.
+- `memory_v1_space_close` takes `space_id`, `expect_revision`, and
+  `idempotency_key`. Only work spaces close. Open tasks cause `open_tasks`
+  with `details.count`. A successful close is permanent.
+
+Create and close return `space_id`, `client_key`, `kind`, `name`, `state`,
+and `revision` in `data`. Replaying an original create returns its original
+receipt, even after closure. A fresh operation with the same client key,
+name and kind resolves the current space record, including closed state.
+Use `include_closed: true` to read a closed space. Writes to it return
+`space_closed`. A point read of an unknown space returns `invalid_selection`.
+A note ID in a different known space returns `not_found`.
+
+Batch writes select one space. Duplicate matching stays within that space.
+An `external_id` is unique across the workspace. Parent and replacement
+relationships stay in one space. Cross-space `mem:note-N` links embedded in
+Markdown are refused as unresolved. Plain reference metadata outside the
+selection may return an `outside_selection` stub.
+
+## Scoped retrieval and handoff
+
+`memory_v1_note_list`, `memory_v1_search`, and `memory_v1_brief` accept an
+ordered `spaces` array of 1–8 distinct IDs, optional `include_closed`, and
+`limit_per_space` from 1–50 (default 10). Invalid selections fail before
+returning results. Note lists can filter by `category`, `status`, and
+`label`. Search needs a nonblank `query` of up to 1,024 Unicode scalars and
+supports `mode: "lexical"`. Briefs budget across all sections with
+`budget_bytes` (default 32,768, maximum 131,072, minimum 1,024 per selected
+space). Search reads the notes store directly and returns `mode: "lexical"`
+and `lag: "current"` on each section.
+
+Each section in `data.sections` has `space_id`, `items`, `next_cursor`, and
+`truncated`. Each item carries its space and note IDs, revision, current
+state, category, title, fields, excerpt, and truncation flag. Use a point
+read for full content. To continue one section, send its `next_cursor` as
+`cursor` with that section's `space_id`, preserving the original order and
+filters. The response then includes only that section. Cursors are opaque,
+expire after one hour, and are checked against the caller, store, workspace,
+operation, and request. Expiration or stale ranked data returns
+`stale_cursor`. A malformed cursor or changed binding returns
+`invalid_arguments`.
+
+For a handoff, the application records the workspace, store generation,
+explicit selection, and intended task ID. A successor rediscovers the store
+and reads the selected task from its named space. The example prints this
+skeleton as JSON when run with `--spaces-smoke`. It creates two synthetic
+work spaces and leaves their test tasks open.
+
 ## Review decisions
 
 | ID | Contract |
@@ -122,8 +195,8 @@ stored fingerprint.
 | F3 | Fingerprint v1 freezes defaults, including `on_duplicate: "reject"`, omitted `fields` as an empty object, and default statuses of `open` for task and todo, `accepted` for decision, `should` for convention, and `draft` for document. Updates preserve omitted fields and permit explicit removal of optional fields. |
 | F4 | `store_id` identifies the mutable store generation. A stale read or write gets `store_mismatch`. Supported offline restore operations must rotate the generation before reopening writes. Raw database file replacement is unsupported. |
 | F5 | When scoped link output ships, plain links outside the selection expose only `outside_selection`. Parent and replacement links stay within one space. Publication provenance is separate. |
-| F6 | Future space quotas count open spaces only. The pilot uses preprovisioned spaces unless the application is authorized to manage them. |
-| F7 | The response union uses `ok`. Future sectioned search reports projection lag per section, continuation returns one section, and briefs share a total response budget. |
+| F6 | The space quota counts open non-general spaces. The pilot uses preprovisioned spaces unless the application is authorized to manage them. |
+| F7 | The response union uses `ok`. Sectioned search reports lag per section, continuation returns one section, and briefs share a total response budget. |
 | F8 | `--api-v1` discovers only v1 tools and has no legacy fallback. Legacy note paths retain general-space scope and reject new selection fields on the updated service. |
 
 An older MCP process may lack the flag or catalog. A newer MCP bridge connected
@@ -135,9 +208,9 @@ reuse the original intent and key. Stop if that confirmation fails. Calls
 that supply a `store_id` must use its canonical workspace name. A canonical
 workspace mismatch returns `store_mismatch`. The client does not automatically
 rename the workspace or rewrite a saved intent.
-Existing clients retain their legacy general-space operations. Space
-management, scoped list/search/brief, withdrawal, publication, checkpoint and
-handoff flows, and archive history operations are future work. The release plan
+Existing clients retain their legacy general-space operations. Publication
+and withdrawal are Step 3 work. Checkpoint and managed handoff flows and
+archive history operations remain future work. The release plan
 ships Steps 1–3 together after the migration and scope checks.
 
 ## Run the client
@@ -174,7 +247,7 @@ intent.
 
 To provision and clean up the resident automatically, run the integration fixture
 with a local candidate binary. Supply a pre-v1 binary, such as 0.8.57, to also
-check both old/new bridge and resident pairings.
+check both old/new bridge and resident pairings and v5-to-v6 migration.
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 python3 tests/memory_v1_live.py \

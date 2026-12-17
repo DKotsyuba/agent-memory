@@ -17,6 +17,9 @@ PREFIX = "memory_v1_"
 METHODS = {PREFIX + name for name in (
     "capabilities", "note_get", "note_add_batch", "note_update_batch",
 )}
+SPACE_METHODS = METHODS | {PREFIX + name for name in (
+    "space_create", "space_list", "space_close", "note_list", "search", "brief",
+)}
 PROTOCOL = "2025-11-25"
 MAX_FRAME = 1 << 20
 LIMIT_KEYS = (
@@ -152,8 +155,9 @@ def unique_object(pairs):
 class Session:
     """Discover the Step 1 catalog and use structured replies exclusively."""
 
-    def __init__(self, wire, workspace):
-        """Validate both protocol versions and capture the store and general space IDs."""
+    def __init__(self, wire, workspace, *, needed=METHODS):
+        """Require the requested full tool names in both discovery responses."""
+        needed = set(needed) | {PREFIX + "capabilities"}
         self.wire = wire
         initialized = wire.rpc("initialize", {
             "protocolVersion": PROTOCOL,
@@ -164,29 +168,34 @@ class Session:
         wire.rpc("notifications/initialized", {}, notify=True)
         catalog = wire.rpc("tools/list", {})
         tools = catalog.get("tools")
-        require(isinstance(tools, list) and len(tools) == len(METHODS)
+        require(isinstance(tools, list)
                 and all(isinstance(tool, dict) and isinstance(tool.get("name"), str)
                         for tool in tools)
-                and {tool["name"] for tool in tools} == METHODS
-                and not catalog.get("nextCursor"), "Unexpected Step 1 tool catalog")
+                and needed <= {tool["name"] for tool in tools},
+                "Required Memory tools missing from catalog")
+        self.methods = {tool["name"] for tool in tools}
         data = self.call("capabilities", {"workspace": workspace})["data"]
         require(type(data.get("api_version")) is int and data["api_version"] == 1
-                and data.get("can_manage_spaces") is False
+                and type(data.get("can_manage_spaces")) is bool
                 and isinstance(data.get("methods"), list)
-                and len(data["methods"]) == len(METHODS)
                 and all(isinstance(name, str) for name in data["methods"])
-                and set(data["methods"]) == METHODS, "Unsupported Memory capabilities")
+                and needed <= set(data["methods"]), "Unsupported Memory capabilities")
         for field in ("store_id", "general_space_id"):
             require(isinstance(data.get(field), str) and data[field], f"Missing {field}")
         limits = data.get("limits")
         require(isinstance(limits, dict) and all(
             type(limits.get(key)) is int and limits[key] >= 0 for key in LIMIT_KEYS
         ), "Malformed Memory capabilities limits")
+        self.methods.intersection_update(data["methods"])
+        self.can_manage_spaces = data["can_manage_spaces"]
+        self.limits = limits
+        self.open_spaces_remaining = data.get("open_spaces_remaining")
         self.store = data["store_id"]
         self.space = data["general_space_id"]
 
     def call(self, operation, arguments, validate=None):
         """Return the ok envelope or raise a typed application or protocol error."""
+        require(PREFIX + operation in self.methods, f"Memory operation unavailable: {operation}")
         result = self.wire.rpc("tools/call", {
             "name": PREFIX + operation, "arguments": arguments,
         })
@@ -227,11 +236,17 @@ def receipt(reply, item, space):
 
 
 def mutate(connect, workspace, store, space, operation, item, journal):
-    """Persist one intent before sending and retry it once after an uncertain reply."""
-    arguments = {
-        "workspace": workspace, "store_id": store, "space_id": space,
-        "idempotency_key": str(uuid.uuid4()), "items": [item],
-    }
+    """Commit a single note item and return its validated receipt and replay flag."""
+    reply = write_intent(
+        connect, workspace, store, operation, {"space_id": space, "items": [item]}, journal,
+        validate=lambda value: receipt(value, item, space),
+    )
+    return receipt(reply, item, space), reply["replayed"]
+
+
+def write_intent(connect, workspace, store, operation, payload, journal, *, validate):
+    """Persist one intent before sending and retry it once against the same store."""
+    arguments = dict(payload, workspace=workspace, store_id=store, idempotency_key=str(uuid.uuid4()))
     method = PREFIX + operation
     journal.write(json.dumps({"method": method, "arguments": arguments}) + "\n")
     journal.flush()
@@ -240,12 +255,12 @@ def mutate(connect, workspace, store, space, operation, item, journal):
     for attempt in range(2):
         try:
             with connect() as wire:
-                session = Session(wire, workspace)
-                require((session.store, session.space) == (store, space),
-                        "Store generation or general space changed")
+                session = Session(wire, workspace, needed={method})
+                require(session.store == store, "Store generation changed")
+                if operation in {"space_create", "space_close"}:
+                    require(session.can_manage_spaces, "Space management is unavailable")
                 attempted = True
-                reply = session.call(operation, arguments, lambda value: receipt(value, item, space))
-                return receipt(reply, item, space), reply["replayed"]
+                return session.call(operation, arguments, validate)
         except (ProtocolError, OSError, subprocess.SubprocessError, ApplicationError) as error:
             if not attempted or (attempt == 0 and isinstance(error, ApplicationError)):
                 raise
@@ -301,6 +316,62 @@ def smoke(connect, workspace, journal):
     return note_id, replayed, update_replayed
 
 
+def space_receipt(reply, *, expected):
+    """Validate a space mutation receipt against the supplied identity and state."""
+    data = reply["data"]
+    require(type(reply.get("replayed")) is bool and type(data.get("revision")) is int
+            and data["revision"] > 0 and isinstance(data.get("space_id"), str)
+            and data["space_id"] and all(data.get(key) == value for key, value in expected.items()),
+            "Unexpected space receipt")
+    return data
+
+
+def spaces_smoke(connect, workspace, journal):
+    """Create two synthetic work areas and verify a successor can resume a scoped task read."""
+    require(is_synthetic(workspace), "An explicit memory-v1-synthetic workspace is required")
+    needed = {PREFIX + name for name in ("space_create", "note_add_batch", "note_list", "note_get")}
+    with connect() as wire:
+        initial = Session(wire, workspace, needed=needed)
+    limit = initial.limits.get("max_open_spaces")
+    require(initial.can_manage_spaces and type(limit) is int and type(initial.open_spaces_remaining) is int
+            and 2 <= initial.open_spaces_remaining <= limit,
+            "The synthetic workspace needs management access and two open-space slots")
+    suffix = uuid.uuid4().hex
+    areas = []
+    notes = []
+    for label in ("source", "successor"):
+        specification = {"client_key": f"{label}-{suffix}", "name": f"Synthetic {label}",
+                         "kind": "work"}
+        expected = dict(specification, state="open")
+        created = write_intent(connect, workspace, initial.store, "space_create", specification,
+                               journal, validate=lambda value: space_receipt(value, expected=expected))
+        area = space_receipt(created, expected=expected)
+        item = {"key": "task", "note": {
+            "category": "task", "title": f"Scoped {label} {suffix}",
+            "body": "Review the synthetic evidence.", "fields": {"status": "open"},
+        }}
+        note, _ = mutate(connect, workspace, initial.store, area["space_id"], "note_add_batch",
+                         item, journal)
+        areas.append(area)
+        notes.append(note)
+    source, successor = [area["space_id"] for area in areas]
+    require(len({source, successor, initial.space}) == 3, "Work areas are not distinct")
+    selection = {"workspace": workspace, "store_id": initial.store}
+    handoff = dict(selection, spaces=[successor], note_id=notes[1]["note_id"])
+    with connect() as wire:
+        session = Session(wire, workspace, needed={PREFIX + "note_list", PREFIX + "note_get"})
+        require(session.store == handoff["store_id"], "Store changed during handoff")
+        sections = session.call("note_list", dict(selection, spaces=handoff["spaces"]))["data"]["sections"]
+        require([section["space_id"] for section in sections] == [successor]
+                and [item["note_id"] for item in sections[0]["items"]] == [handoff["note_id"]],
+                "Handoff listed unexpected notes")
+        point = session.call("note_get", dict(selection, space_id=successor,
+                                               note_id=handoff["note_id"]))["data"]
+        require(point["space_id"] == successor and point["note_id"] == handoff["note_id"]
+                and point["current_state"] == "active", "Handoff task is unavailable")
+    return areas, notes, handoff
+
+
 def is_synthetic(workspace):
     """Recognize the explicit workspace names reserved for the smoke example."""
     return re.fullmatch(r"memory-v1-synthetic(?:-[a-z0-9-]+)?", workspace) is not None
@@ -312,6 +383,8 @@ def main():
     parser.add_argument("--memory", required=True, type=Path)
     parser.add_argument("--fixture", required=True, type=Path)
     parser.add_argument("--synthetic-workspace", required=True)
+    parser.add_argument("--spaces-smoke", action="store_true",
+                        help="exercise two work areas in an owner-managed synthetic fixture")
     args = parser.parse_args()
     try:
         require(is_synthetic(args.synthetic_workspace), "Use a memory-v1-synthetic workspace")
@@ -327,6 +400,10 @@ def main():
                    "mcp", "--socket", str(socket), "--structured", "--api-v1"]
         journal_path = fixture / f"memory-v1-intents-{uuid.uuid4()}.jsonl"
         with journal_path.open("x", encoding="utf-8") as journal:
+            if args.spaces_smoke:
+                _, _, handoff = spaces_smoke(lambda: Stdio(command, 5), args.synthetic_workspace, journal)
+                print(json.dumps(handoff))
+                return
             note_id, add_replayed, update_replayed = smoke(
                 lambda: Stdio(command, 5), args.synthetic_workspace, journal,
             )

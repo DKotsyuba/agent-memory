@@ -17,8 +17,8 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 from memory_v1 import (
-    ApplicationError, JsonRpcError, LIMIT_KEYS, METHODS, PROTOCOL, ProtocolError, Session, Stdio,
-    receipt, require, smoke,
+    ApplicationError, JsonRpcError, LIMIT_KEYS, PROTOCOL, ProtocolError, Session, Stdio,
+    SPACE_METHODS, mutate, receipt, require, smoke, space_receipt, spaces_smoke, write_intent,
 )
 
 
@@ -127,7 +127,7 @@ class Fixture:
         """Read the exact live-note count using the legacy MCP catalog."""
         with self.mcp(binary, v1=False) as wire:
             catalog = initialize_legacy(wire)
-            require("memory_note_list" in catalog and METHODS.isdisjoint(catalog),
+            require("memory_note_list" in catalog and not any(name.startswith("memory_v1_") for name in catalog),
                     "Unexpected legacy tool catalog")
             reply = tool(wire, "memory_note_list", {"limit": 1})
             data = reply.get("structuredContent")
@@ -150,6 +150,9 @@ def refused(session, operation, args, *expected):
 def check_catalog(wire):
     """Check declared input closure and the key success and refusal shapes used by the fixture."""
     catalog = wire.rpc("tools/list", {})
+    require(len(catalog["tools"]) == len(SPACE_METHODS) and not catalog.get("nextCursor")
+            and {spec["name"] for spec in catalog["tools"]} == SPACE_METHODS,
+            "Unexpected Step 2 tool catalog")
     for tool_spec in catalog["tools"]:
         name = tool_spec["name"]
         input_schema = tool_spec["inputSchema"]
@@ -168,8 +171,11 @@ def check_catalog(wire):
         fields = data["properties"]
         if name == "memory_v1_capabilities":
             limits = fields["limits"]
-            require(set(LIMIT_KEYS) <= set(limits["required"])
-                    and all(limits["properties"][key]["type"] == "integer" for key in LIMIT_KEYS),
+            keys = (*LIMIT_KEYS, "max_open_spaces")
+            require(set(keys) <= set(limits["required"])
+                    and all(limits["properties"][key]["type"] == "integer" for key in keys)
+                    and "open_spaces_remaining" in data["required"]
+                    and fields["open_spaces_remaining"]["type"] == "integer",
                     "Capabilities limits schema differs from the client contract")
         elif name == "memory_v1_note_get":
             require("store_id" in input_schema["required"]
@@ -177,7 +183,7 @@ def check_catalog(wire):
                     and fields["current_state"]["type"] == "string"
                     and fields["revision"]["type"] == "integer"
                     and fields["fields"]["type"] == "object", "Invalid point-read schema")
-        else:
+        elif name in {"memory_v1_note_add_batch", "memory_v1_note_update_batch"}:
             item = input_schema["properties"]["items"]["items"]
             nested_key = "note" if name == "memory_v1_note_add_batch" else "fields"
             require(item["additionalProperties"] is False
@@ -241,7 +247,7 @@ def check_candidate(fixture, candidate):
             point_read, store_id="db_" + "0" * 32, revision=update["items"][0]["expect_revision"],
         ), "store_mismatch")
         refused(session, "note_get", dict(point_read, store_id=session.store, space_id=wrong_space),
-                "not_found")
+                "invalid_selection")
         revision = update["items"][0]["expect_revision"] + 1
         no_op = dict(update["items"][0], expect_revision=revision)
         result = session.call("note_update_batch", dict(
@@ -357,6 +363,160 @@ def check_legacy_selection(fixture, candidate, wrong_space):
     require(fixture.legacy_total(candidate) == before + 1, "Legacy control did not add one note")
 
 
+def check_legacy_scope(fixture, candidate, note_id, marker):
+    """Prove legacy list, point read, update and forget leave scoped notes alone."""
+    require(fixture.legacy_total(candidate) == 1, "Legacy list counted a work-area note")
+    with fixture.mcp(candidate, v1=False) as wire:
+        catalog = initialize_legacy(wire)
+        reply = tool(wire, "memory_note_list", {"limit": 20})
+        require(not reply.get("isError") and marker not in json.dumps(reply),
+                "Legacy list revealed the work marker")
+        for operation, args in (
+            ("memory_show", {"reference": note_id}),
+            ("memory_note_update", {"id": note_id, "body": "Unexpected legacy update."}),
+            ("memory_note_forget", {"id": note_id, "reason": "Synthetic scope check"}),
+        ):
+            require(operation in catalog, f"Missing legacy control {operation}")
+            reply = tool(wire, operation, args)
+            require(reply.get("isError") is True and marker not in json.dumps(reply),
+                    f"Legacy {operation} exposed or mutated a work-area note")
+
+
+def check_sections(session, selection, a, b, note_a, note_b, extra, general_note):
+    """Exercise ordered selection, lexical modes, isolation and continuation."""
+    for operation, options in (("note_list", {}), ("search", {"query": "scoped"}),
+                               ("brief", {"budget_bytes": 4096})):
+        arguments = dict(selection, spaces=[b, a], limit_per_space=10, **options)
+        sections = session.call(operation, arguments)["data"]["sections"]
+        require([section["space_id"] for section in sections] == [b, a],
+                f"{operation} changed section order")
+        require("Scoped work marker" not in json.dumps(sections[0])
+                and "Scoped source" not in json.dumps(sections[0])
+                and "Scoped successor" not in json.dumps(sections[1])
+                and "Scoped general marker" not in json.dumps(sections),
+                f"{operation} leaked an unselected marker")
+        for section, expected in zip(sections, ({note_b}, {note_a, extra})):
+            require({item["note_id"] for item in section["items"]} == expected
+                    and all(item["space_id"] == section["space_id"] for item in section["items"])
+                    and general_note not in {item["note_id"] for item in section["items"]},
+                    f"{operation} crossed a space boundary")
+            if operation == "search":
+                require(section["mode"] == "lexical" and section["lag"] == "current",
+                        "Unexpected scoped search mode or freshness")
+    args = dict(selection, spaces=[a, b], limit_per_space=1)
+    first, other = session.call("note_list", args)["data"]["sections"]
+    cursor = first["next_cursor"]
+    require(isinstance(cursor, str) and cursor and first["truncated"] is True
+            and other["next_cursor"] is None, "Missing section continuation")
+    rest, = session.call("note_list", dict(args, space_id=a, cursor=cursor))["data"]["sections"]
+    require(rest["space_id"] == a and rest["next_cursor"] is None
+            and {item["note_id"] for page in (first, rest) for item in page["items"]} == {note_a, extra},
+            "Continuation skipped, repeated or crossed a section")
+    refused(session, "note_list", dict(args, spaces=[b, a], space_id=a, cursor=cursor),
+            "invalid_arguments")
+    refused(session, "brief", dict(selection, spaces=[a, b], budget_bytes=1024),
+            "invalid_arguments")
+
+
+def check_spaces(fixture, candidate):
+    """Use a fresh store to test scoped handoff, replay, selection and closing."""
+    def connect():
+        """Open a candidate MCP process against the independent spaces fixture."""
+        return fixture.mcp(candidate)
+
+    with (fixture.base / "spaces-intents.jsonl").open("x+", encoding="utf-8") as journal:
+        areas, notes, handoff = spaces_smoke(connect, WORKSPACE, journal)
+        a, b = [area["space_id"] for area in areas]
+        note_a, note_b = [note["note_id"] for note in notes]
+        selection = {key: handoff[key] for key in ("workspace", "store_id")}
+        store = selection["store_id"]
+        with connect() as wire:
+            owner = Session(wire, WORKSPACE, needed=SPACE_METHODS)
+            remaining = owner.open_spaces_remaining
+            require(owner.can_manage_spaces and owner.methods == SPACE_METHODS
+                    and remaining == owner.limits["max_open_spaces"] - 2,
+                    "Unexpected fixture owner capabilities")
+            general = owner.space
+
+        def add(space, marker):
+            """Add one marker fact to its explicit space."""
+            item = {"key": "marker", "note": {
+                "category": "fact", "title": marker, "body": marker,
+            }}
+            note, _ = mutate(connect, WORKSPACE, store, space, "note_add_batch", item, journal)
+            return note["note_id"]
+
+        marker = "Scoped work marker"
+        extra = add(a, marker)
+        general_note = add(general, "Scoped general marker")
+        check_legacy_scope(fixture, candidate, extra, marker)
+
+        journal.seek(0)
+        intents = [json.loads(line) for line in journal]
+        journal.seek(0, os.SEEK_END)
+        original = intents[0]["arguments"]
+        target = dict(selection, space_id=a, note_id=note_a)
+        close = {"space_id": a, "expect_revision": areas[0]["revision"]}
+        with connect() as wire:
+            session = Session(wire, WORKSPACE, needed=SPACE_METHODS)
+            require(session.call("note_get", target)["data"]["revision"] == notes[0]["revision"],
+                    "Source task changed after handoff")
+            point = session.call("note_get", dict(target, note_id=extra))["data"]
+            require(point["body"] == marker and point["current_state"] == "active",
+                    "Legacy controls changed a scoped marker")
+            check_sections(session, selection, a, b, note_a, note_b, extra, general_note)
+            refused(session, "note_get", dict(target, space_id=b), "not_found")
+            point_args = dict(selection, spaces=[a, "sp_" + "0" * 32])
+            refused(session, "note_list", point_args, "invalid_selection")
+            for invalid in ({}, {"spaces": []}, {"spaces": [a, a]}):
+                refused(session, "note_list", dict(selection, **invalid), "invalid_arguments")
+            listed = session.call("space_list", dict(selection, client_key=areas[0]["client_key"]))
+            require(listed["data"]["items"] == [areas[0]], "Space lookup did not recover its ID")
+            general_entry, = session.call("space_list", dict(selection, client_key="general"))["data"]["items"]
+            require(general_entry["space_id"] == general and general_entry["name"] == "General",
+                    "General catalog entry differs from capabilities")
+            refused(session, "space_create",
+                    dict(original, client_key="general", idempotency_key=str(uuid.uuid4())),
+                    "invalid_arguments")
+            refused(session, "space_close", dict(
+                selection, space_id=general, expect_revision=general_entry["revision"],
+                idempotency_key=str(uuid.uuid4()),
+            ), "forbidden")
+            forbidden_close = dict(selection, **close, idempotency_key=str(uuid.uuid4()))
+            try:
+                session.call("space_close", forbidden_close)
+            except ApplicationError as error:
+                require(error.error["code"] == "open_tasks"
+                        and type(error.error["details"].get("count")) is int
+                        and error.error["details"]["count"] == 1, "Wrong open-task close refusal")
+            else:
+                raise ProtocolError("Closed a space with an open task")
+
+        mutate(connect, WORKSPACE, store, a, "note_update_batch", {
+            "key": "task", "note_id": note_a, "expect_revision": notes[0]["revision"],
+            "fields": {"status": "done"},
+        }, journal)
+        expected = {"space_id": a, "state": "closed"}
+        write_intent(connect, WORKSPACE, store, "space_close", close, journal,
+                     validate=lambda value: space_receipt(value, expected=expected))
+        with connect() as wire:
+            session = Session(wire, WORKSPACE, needed=SPACE_METHODS)
+            require(session.open_spaces_remaining == remaining + 1, "Close did not free a slot")
+            replay = session.call("space_create", original)
+            require(replay.get("replayed") is True and replay["data"] == areas[0],
+                    "Original create receipt changed after close")
+            existing = session.call("space_create", dict(original, idempotency_key=str(uuid.uuid4())))
+            require(existing.get("replayed") is False
+                    and space_receipt(existing, expected=expected)["revision"] > close["expect_revision"],
+                    "Fresh create by client key did not resolve the closed space")
+            refused(session, "note_get", target, "space_closed")
+            require(session.call("note_get", dict(target, include_closed=True))["data"]["note_id"] == note_a,
+                    "Explicit closed-space read failed")
+            add_args = dict(intents[1]["arguments"], idempotency_key=str(uuid.uuid4()))
+            refused(session, "note_add_batch", add_args, "space_closed")
+            refused(session, "note_list", dict(selection, spaces=[b, a]), "space_closed")
+
+
 def check_old_bridge(fixture, old):
     """Show that an old bridge retains the legacy general-space path on the candidate."""
     before = fixture.legacy_total(old)
@@ -368,6 +528,45 @@ def check_old_bridge(fixture, old):
         require(not reply.get("isError") and isinstance(reply.get("structuredContent"), dict),
                 "Old bridge could not write through the candidate resident")
     require(fixture.legacy_total(old) == before + 1, "Old bridge write was not visible")
+
+
+def check_migration(fixture, candidate, old):
+    """Seed with 0.8.57 and check the candidate's migration without reopening it on old."""
+    title = "Synthetic pre-v1 migration note"
+    body = "Preserve the migrated revision."
+    with fixture.resident(old):
+        with fixture.mcp(old, v1=False) as wire:
+            initialize_legacy(wire)
+            added = tool(wire, "memory_note_add", {
+                "category": "fact", "title": title, "body": "Original synthetic content.",
+            })
+            added_data = added.get("structuredContent", {})
+            require(not added.get("isError") and type(added_data.get("id")) is int,
+                    "Old resident failed to seed migration note")
+            note_id = f"note-{added_data['id']}"
+            updated = tool(wire, "memory_note_update", {"id": note_id, "body": body})
+            revision = updated.get("structuredContent", {}).get("revision")
+            require(not updated.get("isError") and type(revision) is int and revision > 1,
+                    "Old resident failed to create a second revision")
+
+    with fixture.resident(candidate, register=False):
+        with fixture.mcp(candidate) as wire:
+            session = Session(wire, WORKSPACE, needed=SPACE_METHODS)
+            selection = {"workspace": WORKSPACE, "store_id": session.store}
+            point = session.call("note_get", dict(selection, space_id=session.space,
+                                                   note_id=note_id))["data"]
+            require(point["note_id"] == note_id and point["revision"] == revision
+                    and point["space_id"] == session.space and point["title"] == title
+                    and point["body"] == body, "Migration did not preserve the old general note")
+        with (fixture.base / "migration-intents.jsonl").open("x", encoding="utf-8") as journal:
+            spaces_smoke(lambda: fixture.mcp(candidate), WORKSPACE, journal)
+        with fixture.mcp(candidate, v1=False) as wire:
+            initialize_legacy(wire)
+            result = tool(wire, "memory_note_list", {"limit": 20})
+            data = result.get("structuredContent", {})
+            require(not result.get("isError") and data.get("total") == 1
+                    and [item["id"] for item in data["items"]] == [note_id],
+                    "Legacy list did not retain only the migrated general note")
 
 
 def check_old_resident(fixture, candidate, old, session):
@@ -437,10 +636,14 @@ def main():
                         check_old_bridge(fixture, old)
                         session = Session(bridge.enter_context(fixture.mcp(candidate)), WORKSPACE)
                 check_lost_replies(Fixture(root / "r"), candidate)
+                spaces = Fixture(root / "s")
+                with spaces.resident(candidate):
+                    check_spaces(spaces, candidate)
                 if old:
                     replacement = Fixture(root / "o", endpoint=fixture.socket)
                     with replacement.resident(old):
                         check_old_resident(replacement, candidate, old, session)
+                    check_migration(Fixture(root / "m"), candidate, old)
     except (ApplicationError, KeyError, OSError, ProtocolError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Memory v1 live fixture failed: {error}\n")
     print("Memory v1 candidate checks passed"
