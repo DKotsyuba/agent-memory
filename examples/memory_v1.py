@@ -20,6 +20,9 @@ METHODS = {PREFIX + name for name in (
 SPACE_METHODS = METHODS | {PREFIX + name for name in (
     "space_create", "space_list", "space_close", "note_list", "search", "brief",
 )}
+PUBLICATION_METHODS = SPACE_METHODS | {PREFIX + name for name in (
+    "note_publish", "note_withdraw",
+)}
 PROTOCOL = "2025-11-25"
 MAX_FRAME = 1 << 20
 LIMIT_KEYS = (
@@ -213,6 +216,8 @@ class Session:
         if operation == "note_get":
             require(isinstance(reply["data"].get("current_state"), str),
                     "Point read has no current lifecycle state")
+            require(isinstance(reply["data"].get("published_from"), list),
+                    "Point read has no publication provenance array")
         if validate is not None:
             validate(reply)
         return reply
@@ -372,6 +377,78 @@ def spaces_smoke(connect, workspace, journal):
     return areas, notes, handoff
 
 
+def publication_receipt(reply, payload):
+    """Check that the receipt names the requested target and only the immediate source."""
+    data = reply["data"]
+    source = payload["source"]
+    immediate = {key: source[key] for key in ("space_id", "note_id")}
+    immediate["revision"] = source["expect_revision"]
+    require(type(reply.get("replayed")) is bool and type(data.get("deduplicated")) is bool
+            and data.get("space_id") == payload["target_space_id"]
+            and isinstance(data.get("note_id"), str)
+            and re.fullmatch(r"note-[1-9][0-9]{0,17}", data["note_id"])
+            and type(data.get("revision")) is int and data["revision"] > 0
+            and data.get("published_from") == [immediate], "Unexpected publication receipt")
+    if "target_note_id" in payload:
+        require(data["note_id"] == payload["target_note_id"]
+                and data["revision"] >= payload["expect_target_revision"],
+                "Unexpected publication target")
+
+
+def withdrawal_receipt(reply, payload):
+    """Check the target identity and withdrawn state in a write acknowledgement."""
+    data = reply["data"]
+    require(type(reply.get("replayed")) is bool and data.get("current_state") == "withdrawn"
+            and data.get("space_id") == payload["space_id"]
+            and data.get("note_id") == payload["note_id"]
+            and type(data.get("revision")) is int and data["revision"] >= payload["expect_revision"],
+            "Unexpected withdrawal receipt")
+
+
+def publication_smoke(connect, workspace, journal):
+    """Publish an explicit synthetic conclusion and attach a second pinned source."""
+    require(is_synthetic(workspace), "An explicit memory-v1-synthetic workspace is required")
+    with connect() as wire:
+        initial = Session(wire, workspace, needed={PREFIX + "note_publish"})
+    areas, notes, handoff = spaces_smoke(connect, workspace, journal)
+    require(initial.store == handoff["store_id"], "Store changed before publication")
+    content = {"category": "fact", "title": f"Synthetic conclusion {uuid.uuid4().hex}",
+               "body": "The synthetic checks agreed."}
+    first, second = [
+        {"space_id": note["space_id"], "note_id": note["note_id"],
+         "expect_revision": note["revision"]} for note in notes
+    ]
+    payload = {"source": first, "target_space_id": initial.space, "content": content,
+               "on_duplicate": "create"}
+    published = write_intent(
+        connect, workspace, initial.store, "note_publish", payload, journal,
+        validate=lambda reply: publication_receipt(reply, payload),
+    )
+    target = published["data"]
+    payload = dict(payload, source=second, on_duplicate="return_existing",
+                   target_note_id=target["note_id"], expect_target_revision=target["revision"])
+    attached = write_intent(
+        connect, workspace, initial.store, "note_publish", payload, journal,
+        validate=lambda reply: publication_receipt(reply, payload),
+    )["data"]
+    require(attached["revision"] == target["revision"] + 1 and attached["deduplicated"] is True,
+            "Attaching a second source did not advance the target revision")
+    read = {"workspace": workspace, "store_id": initial.store, "space_id": initial.space,
+            "note_id": target["note_id"], "revision": attached["revision"],
+            "source_spaces": [area["space_id"] for area in areas]}
+    with connect() as wire:
+        session = Session(wire, workspace, needed={PREFIX + "note_get"})
+        data = session.call("note_get", read)["data"]
+        visible = {(edge.get("space_id"), edge.get("note_id"), edge.get("revision"))
+                   for edge in data["published_from"]}
+        require(visible == {(source["space_id"], source["note_id"], source["expect_revision"])
+                            for source in (first, second)}
+                and data["current_state"] == "unverified"
+                and all(data.get(key) == value for key, value in content.items())
+                and data["fields"] == {}, "Unexpected content or provenance on the conclusion")
+    return read, published["replayed"]
+
+
 def is_synthetic(workspace):
     """Recognize the explicit workspace names reserved for the smoke example."""
     return re.fullmatch(r"memory-v1-synthetic(?:-[a-z0-9-]+)?", workspace) is not None
@@ -383,7 +460,10 @@ def main():
     parser.add_argument("--memory", required=True, type=Path)
     parser.add_argument("--fixture", required=True, type=Path)
     parser.add_argument("--synthetic-workspace", required=True)
-    parser.add_argument("--spaces-smoke", action="store_true",
+    scenario = parser.add_mutually_exclusive_group()
+    scenario.add_argument("--publication-smoke", action="store_true",
+                          help="publish a synthetic conclusion with two pinned sources")
+    scenario.add_argument("--spaces-smoke", action="store_true",
                         help="exercise two work areas in an owner-managed synthetic fixture")
     args = parser.parse_args()
     try:
@@ -400,6 +480,10 @@ def main():
                    "mcp", "--socket", str(socket), "--structured", "--api-v1"]
         journal_path = fixture / f"memory-v1-intents-{uuid.uuid4()}.jsonl"
         with journal_path.open("x", encoding="utf-8") as journal:
+            if args.publication_smoke:
+                read, _ = publication_smoke(lambda: Stdio(command, 5), args.synthetic_workspace, journal)
+                print(json.dumps(read))
+                return
             if args.spaces_smoke:
                 _, _, handoff = spaces_smoke(lambda: Stdio(command, 5), args.synthetic_workspace, journal)
                 print(json.dumps(handoff))

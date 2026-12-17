@@ -18,7 +18,8 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 from memory_v1 import (
     ApplicationError, JsonRpcError, LIMIT_KEYS, PROTOCOL, ProtocolError, Session, Stdio,
-    SPACE_METHODS, mutate, receipt, require, smoke, space_receipt, spaces_smoke, write_intent,
+    PUBLICATION_METHODS, SPACE_METHODS, mutate, publication_receipt, publication_smoke,
+    receipt, require, smoke, space_receipt, spaces_smoke, withdrawal_receipt, write_intent,
 )
 
 
@@ -150,9 +151,9 @@ def refused(session, operation, args, *expected):
 def check_catalog(wire):
     """Check declared input closure and the key success and refusal shapes used by the fixture."""
     catalog = wire.rpc("tools/list", {})
-    require(len(catalog["tools"]) == len(SPACE_METHODS) and not catalog.get("nextCursor")
-            and {spec["name"] for spec in catalog["tools"]} == SPACE_METHODS,
-            "Unexpected Step 2 tool catalog")
+    require(len(catalog["tools"]) == len(PUBLICATION_METHODS) and not catalog.get("nextCursor")
+            and {spec["name"] for spec in catalog["tools"]} == PUBLICATION_METHODS,
+            "Unexpected publication tool catalog")
     for tool_spec in catalog["tools"]:
         name = tool_spec["name"]
         input_schema = tool_spec["inputSchema"]
@@ -181,7 +182,7 @@ def check_catalog(wire):
                     "Capabilities limits schema differs from the client contract")
         elif name == "memory_v1_note_get":
             require("store_id" in input_schema["required"]
-                    and {"note_id", "revision", "current_state", "fields"} <= set(data["required"])
+                    and {"note_id", "revision", "current_state", "fields", "published_from"} <= set(data["required"])
                     and fields["current_state"]["type"] == "string"
                     and fields["revision"]["type"] == "integer"
                     and fields["fields"]["type"] == "object", "Invalid point-read schema")
@@ -435,7 +436,7 @@ def check_spaces(fixture, candidate):
         with connect() as wire:
             owner = Session(wire, WORKSPACE, needed=SPACE_METHODS)
             remaining = owner.open_spaces_remaining
-            require(owner.can_manage_spaces and owner.methods == SPACE_METHODS
+            require(owner.can_manage_spaces and owner.methods == PUBLICATION_METHODS
                     and type(owner.limits["max_open_spaces"]) is int
                     and owner.limits["max_open_spaces"] == 1024
                     and remaining == owner.limits["max_open_spaces"] - 2,
@@ -520,6 +521,132 @@ def check_spaces(fixture, candidate):
             add_args = dict(intents[1]["arguments"], idempotency_key=str(uuid.uuid4()))
             refused(session, "note_add_batch", add_args, "space_closed")
             refused(session, "note_list", dict(selection, spaces=[b, a]), "space_closed")
+
+
+def check_publication(fixture, candidate):
+    """Simulate a lost publish reply and exercise direct provenance and target withdrawal."""
+    discarded = {}
+
+    @contextmanager
+    def connect():
+        """Discard the first committed publish reply and validate the cross-process replay."""
+        with fixture.mcp(candidate) as wire:
+            rpc = wire.rpc
+
+            def intercept(method, params, *, notify=False):
+                """Drop the application-visible reply only after receiving real success."""
+                result = rpc(method, params, notify=notify)
+                if method != "tools/call" or params.get("name") != "memory_v1_note_publish":
+                    return result
+                args = params["arguments"]
+                reply = result.get("structuredContent", {})
+                if not discarded and reply.get("ok") is True:
+                    publication_receipt(reply, args)
+                    require(reply["replayed"] is False, "Expected a new publication")
+                    discarded.update(args=args, data=reply["data"], child=wire.process)
+                    raise ProtocolError("Simulated loss of committed publication reply")
+                if discarded and not discarded.get("recovered"):
+                    require(discarded["args"] == args and discarded["child"] is not wire.process
+                            and discarded["child"].poll() is not None, "Publication retry changed intent or child")
+                    publication_receipt(reply, args)
+                    require(reply["replayed"] is True and reply["data"] == discarded["data"],
+                            "Publication retry did not return the original receipt")
+                    discarded["recovered"] = True
+                return result
+
+            wire.rpc = intercept
+            yield wire
+
+    with (fixture.base / "publish-intents.jsonl").open("x", encoding="utf-8") as journal:
+        read, replayed = publication_smoke(connect, WORKSPACE, journal)
+        require(replayed and discarded.get("recovered"), "Publication reply loss was not recovered")
+        check_publication_lifecycle(fixture, candidate, read, discarded, journal)
+
+
+def check_publication_lifecycle(fixture, candidate, read, discarded, journal):
+    """Check selected visibility, frozen receipt, and live head after retiring a publication."""
+    def connect():
+        """Use a fresh candidate MCP process for each mutation attempt."""
+        return fixture.mcp(candidate)
+
+    store = read["store_id"]
+    selection = {"workspace": WORKSPACE, "store_id": store}
+    source = discarded["args"]["source"]
+    first = source["space_id"]
+    target = read["space_id"]
+    with connect() as wire:
+        session = Session(wire, WORKSPACE, needed=PUBLICATION_METHODS)
+        original_revision = discarded["data"]["revision"]
+        original = session.call("note_get", dict(read, revision=original_revision))["data"]
+        pin, = original["published_from"]
+        require(pin["space_id"] == first and pin["note_id"] == source["note_id"]
+                and pin["revision"] == source["expect_revision"]
+                and pin["target_revision"] == original_revision,
+                "A later attachment appeared in the original target revision")
+        hidden_args = {key: value for key, value in read.items() if key != "source_spaces"}
+        hidden = session.call("note_get", hidden_args)["data"]
+        require(hidden["published_from"] == [{"outside_selection": True}],
+                "Point read exposed an unselected source")
+        for spaces in ([target], [target, *read["source_spaces"]]):
+            sections = session.call("note_list", dict(selection, spaces=spaces))["data"]["sections"]
+            item, = sections[0]["items"]
+            visible = item["published_from"]
+            require(item["note_id"] == read["note_id"] and item["published_from_truncated"] is False,
+                    "Unexpected publication section item")
+            if len(spaces) == 1:
+                require(visible == [{"outside_selection": True}], "Section leaked a source identity")
+            else:
+                require({edge["space_id"] for edge in visible} == set(read["source_spaces"])
+                        and all(edge["needs_recheck"] is False for edge in visible),
+                        "Explicitly selected sources were not visible")
+        area, = session.call("space_list", dict(selection, kind="work"))["data"]["items"][:1]
+        require(area["space_id"] == first, "Expected the original source work space first")
+
+    mutate(connect, WORKSPACE, store, first, "note_update_batch", {
+        "key": "task", "note_id": source["note_id"], "expect_revision": source["expect_revision"],
+        "fields": {"status": "done"},
+    }, journal)
+    write_intent(connect, WORKSPACE, store, "space_close", {
+        "space_id": first, "expect_revision": area["revision"],
+    }, journal, validate=lambda value: space_receipt(value, expected={"space_id": first, "state": "closed"}))
+    with connect() as wire:
+        session = Session(wire, WORKSPACE, needed=PUBLICATION_METHODS)
+        refused(session, "note_publish",
+                dict(discarded["args"], idempotency_key=str(uuid.uuid4())), "space_closed")
+        refused(session, "note_publish", dict(
+            discarded["args"], idempotency_key=str(uuid.uuid4()), include_closed=True,
+        ), "revision_conflict")
+        retry = session.call("note_publish", discarded["args"])
+        require(retry.get("replayed") is True and retry["data"] == discarded["data"],
+                "Closed and edited source invalidated its historical receipt")
+        visible = session.call("note_get", dict(read, include_closed=True))["data"]["published_from"]
+        changed, = [edge for edge in visible if edge.get("space_id") == first]
+        require(changed["revision"] == source["expect_revision"] and changed["needs_recheck"] is True
+                and changed["target_revision"] == discarded["data"]["revision"],
+                "Source drift did not retain and flag its original pinned edge")
+
+    withdraw = {"space_id": target, "note_id": read["note_id"], "expect_revision": read["revision"]}
+    retired = write_intent(connect, WORKSPACE, store, "note_withdraw", withdraw, journal,
+                           validate=lambda value: withdrawal_receipt(value, withdraw))
+    journal.seek(0)
+    withdrawal_args = json.loads(list(journal)[-1])["arguments"]
+    with connect() as wire:
+        session = Session(wire, WORKSPACE, needed=PUBLICATION_METHODS)
+        replay = session.call("note_publish", discarded["args"])
+        require(replay.get("replayed") is True and replay["data"] == discarded["data"],
+                "Replay changed a withdrawn publication receipt")
+        repeat = session.call("note_withdraw", withdrawal_args)
+        require(repeat.get("replayed") is True and repeat["data"] == retired["data"],
+                "Withdrawal retry did not return its historical receipt")
+        refused(session, "note_withdraw", dict(
+            withdrawal_args, idempotency_key=str(uuid.uuid4()),
+            expect_revision=retired["data"]["revision"],
+        ), "not_found")
+        historical = session.call("note_get", dict(read, include_closed=True))["data"]
+        require(historical["revision"] == read["revision"] and historical["current_state"] == "withdrawn",
+                "Historical point read presented a withdrawn publication as live")
+        section, = session.call("note_list", dict(selection, spaces=[target]))["data"]["sections"]
+        require(not section["items"], "Withdrawal or replay left a live conclusion")
 
 
 def check_old_bridge(fixture, old):
@@ -644,6 +771,9 @@ def main():
                 spaces = Fixture(root / "s")
                 with spaces.resident(candidate):
                     check_spaces(spaces, candidate)
+                publication = Fixture(root / "p")
+                with publication.resident(candidate):
+                    check_publication(publication, candidate)
                 if old:
                     replacement = Fixture(root / "o", endpoint=fixture.socket)
                     with replacement.resident(old):

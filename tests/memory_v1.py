@@ -11,7 +11,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 from memory_v1 import (
-    MAX_FRAME, METHODS, PROTOCOL, JsonRpcError, ProtocolError, Stdio, receipt, smoke,
+    MAX_FRAME, METHODS, PROTOCOL, JsonRpcError, ProtocolError, Stdio,
+    publication_receipt, receipt, smoke,
 )
 
 
@@ -86,7 +87,9 @@ def fake(state_file, mode):
                 reply = {"ok": True, "data": data}
             elif name == "memory_v1_note_get":
                 assert args["store_id"] == state["store"] and args["space_id"] == SPACE
-                data = dict(state["notes"][args["note_id"]])
+                data = dict(state["notes"][args["note_id"]], published_from=[])
+                if mode == "missing-provenance":
+                    del data["published_from"]
                 if mode != "missing-state":
                     data["current_state"] = "forgotten" if mode == "withdrawn" else "active"
                 reply = {"ok": True, "data": data}
@@ -282,6 +285,25 @@ class SmokeTests(unittest.TestCase):
         """Require current lifecycle state on the point read."""
         with self.assertRaisesRegex(ProtocolError, "no current lifecycle state"):
             self.run_smoke("missing-state")
+
+    def test_publication_receipt_contains_only_supplied_source(self):
+        """Require one exact immediate source in a publication acknowledgement."""
+        source = {"space_id": SPACE, "note_id": "note-1", "expect_revision": 1}
+        payload = {"source": source, "target_space_id": "sp_" + "3" * 32}
+        edge = {"space_id": SPACE, "note_id": "note-1", "revision": 1}
+        reply = {"replayed": True, "data": {
+            "space_id": payload["target_space_id"], "note_id": "note-2",
+            "revision": 2, "deduplicated": True, "published_from": [edge],
+        }}
+        publication_receipt(reply, payload)
+        reply["data"]["published_from"].append(dict(edge, revision=2))
+        with self.assertRaisesRegex(ProtocolError, "Unexpected publication receipt"):
+            publication_receipt(reply, payload)
+
+    def test_missing_provenance(self):
+        """Refuse a point read that omits its direct provenance array."""
+        with self.assertRaisesRegex(ProtocolError, "no publication provenance array"):
+            self.run_smoke("missing-provenance")
 
     def test_withdrawn_note_is_not_active(self):
         """A withdrawn note fails the synthetic smoke even if its fields match."""

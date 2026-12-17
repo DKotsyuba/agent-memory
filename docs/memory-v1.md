@@ -188,6 +188,67 @@ and reads the selected task from its named space. The example prints this
 skeleton as JSON when run with `--spaces-smoke`. It creates two synthetic
 work spaces and leaves their test tasks open.
 
+## Publication and withdrawal
+
+`memory_v1_note_publish` creates a separately identified conclusion. Supply
+`source: {space_id, note_id, expect_revision}` for a live exact head,
+`target_space_id` for a different open durable or General space, and
+`content` in the same shape as a batch-add `note`. Send an
+`idempotency_key` for the whole operation. Only the supplied content is
+written. Source text, fields, links and attachments stay with the source.
+New conclusions default to `unverified`. Explicit `verified: true` requires
+the verified resident owner. Set `include_closed: true` to publish from
+a closed source space.
+
+The default `on_duplicate: "reject"` refuses equivalent duplicates. Use
+`create` to create a separate record. To attach evidence to existing equivalent
+content and state, use `return_existing` with `target_note_id` and
+`expect_target_revision`. The latter two arguments are required only for
+`return_existing` and forbidden otherwise. A new source attachment advances
+the target revision. Attaching the same pinned source again is a no-op.
+The receipt returns `space_id`, `note_id`, `revision`, `deduplicated`,
+and `published_from` containing only the supplied immediate source and its
+revision. A replay returns that same receipt even if the source is later
+edited or closed, or the target is withdrawn. Legacy merge does not transfer
+evidence between records.
+
+`memory_v1_note_withdraw` takes `space_id`, `note_id`, `expect_revision`,
+and `idempotency_key`. It withdraws the live head from scoped retrieval
+without discarding its historical revisions or releasing its reserved
+`external_id`. The receipt gives the record ID, space ID, revision, and
+`current_state: "withdrawn"`. A retry on the original key returns that
+receipt. A fresh key cannot withdraw the same inactive head again. Historical
+readers should use the current lifecycle state to mark withdrawn results.
+Closed target spaces accept neither publication nor withdrawal.
+
+### Reading evidence
+
+A point read always returns `published_from`, which is empty if the requested
+revision has no direct sources. It can expose up to 32 direct edges. Each
+visible edge names `space_id`, `note_id`, exact source `revision`,
+attachment `target_revision`, and `needs_recheck`. The attachment revision
+allows applications to distinguish evidence attached to the displayed
+revision from evidence inherited from an earlier target revision. Each
+unselected source is represented only by a deduplicated
+`{"outside_selection": true}` stub. Point reads accept 1–7 additional
+distinct `source_spaces` for evidence visibility. The primary `space_id`
+still selects the note. Use `include_closed: true` when explicitly reading
+closed spaces.
+
+List, search and brief use the entire ordered space selection, including on
+continuation. Their item provenance arrays contain at most two entries and
+always include a `published_from_truncated` indicator on the item. Obtain a
+point read before treating a section result as complete.
+
+To inspect a visible chain, follow each source with a point read pinned to the
+edge's exact revision, same store generation and explicit source selection.
+Check the returned identity and revision before traversing further. Track
+visited triples of space ID, note ID and revision. Collapse repeated roots
+and avoid counting intermediate copies as independent evidence. A hidden or
+truncated edge, unavailable revision, or edge marked `needs_recheck` leaves
+that branch incomplete until resolved. Never count incomplete roots as
+corroboration.
+
 ## Review decisions
 
 | ID | Contract |
@@ -218,9 +279,8 @@ reuse the original intent and key. Stop if that confirmation fails. Calls
 that supply a `store_id` must use its canonical workspace name. A canonical
 workspace mismatch returns `store_mismatch`. The client does not automatically
 rename the workspace or rewrite a saved intent.
-Existing clients retain their legacy general-space operations. Publication
-and withdrawal are Step 3 work. Checkpoint and managed handoff flows and
-archive history operations remain future work. The combined release follows
+Existing clients retain their legacy general-space operations. Checkpoint,
+managed handoff and archive history operations remain future work. The combined release follows
 the migration and scope checks.
 
 ## Run the client
@@ -253,7 +313,8 @@ add, update, conflict, and point read. It uses five-second message deadlines and
 a 1 MiB JSON line limit. After an interrupted write it reconnects once and
 checks the store and space before resending. If recovery is unresolved, retain
 the journal for the original intent. Starting the smoke again creates a new
-intent.
+intent. Add `--publication-smoke` to create a synthetic conclusion with two pinned sources and print the
+point-read arguments for its combined evidence.
 
 To provision and clean up the resident automatically, run the integration fixture
 with a local candidate binary. Supply the released 0.8.57 binary to also
