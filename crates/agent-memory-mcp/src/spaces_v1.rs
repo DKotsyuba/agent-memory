@@ -15,6 +15,8 @@ use crate::{
     VERSION,
 };
 
+mod checkpoints;
+
 /// Raw v1 stdio frame ceiling in bytes, including the line feed.
 const MAX_STDIO_FRAME: usize = 1024 * 1024;
 
@@ -57,13 +59,19 @@ pub enum Operation {
     /// Withdraw a live note by expected revision while preserving history.
     #[serde(rename = "memory_v1_note_withdraw")]
     NoteWithdraw,
+    /// Restore the authorized task checkpoint and reconcile current evidence.
+    #[serde(rename = "memory_v1_checkpoint_get")]
+    CheckpointGet,
+    /// Atomically save a task checkpoint with an immutable retry receipt.
+    #[serde(rename = "memory_v1_checkpoint_save")]
+    CheckpointSave,
 }
 
 use Operation::*;
 
 impl Operation {
-    /// Tools available in the v1 profile, in catalog order.
-    pub const ALL: [Self; 12] = [
+    /// Tools in the default notes capability scope, in catalog order.
+    pub const NOTES: [Self; 12] = [
         Capabilities,
         NoteGet,
         NoteAddBatch,
@@ -77,6 +85,14 @@ impl Operation {
         NotePublish,
         NoteWithdraw,
     ];
+
+    /// Tools in the checkpoint capability scope.
+    pub const CHECKPOINTS: [Self; 2] = [CheckpointGet, CheckpointSave];
+
+    /// Schemas listed by the v1 profile. Scope-specific capabilities report availability.
+    pub fn catalog() -> impl Iterator<Item = Self> {
+        Self::NOTES.into_iter().chain(Self::CHECKPOINTS)
+    }
 
     /// The public name, also used by the storage contract.
     pub const fn name(self) -> &'static str {
@@ -93,6 +109,8 @@ impl Operation {
             Brief => "memory_v1_brief",
             NotePublish => "memory_v1_note_publish",
             NoteWithdraw => "memory_v1_note_withdraw",
+            CheckpointGet => "memory_v1_checkpoint_get",
+            CheckpointSave => "memory_v1_checkpoint_save",
         }
     }
 
@@ -100,7 +118,13 @@ impl Operation {
     pub const fn writes(self) -> bool {
         matches!(
             self,
-            NoteAddBatch | NoteUpdateBatch | SpaceCreate | SpaceClose | NotePublish | NoteWithdraw
+            NoteAddBatch
+                | NoteUpdateBatch
+                | SpaceCreate
+                | SpaceClose
+                | NotePublish
+                | NoteWithdraw
+                | CheckpointSave
         )
     }
 
@@ -111,16 +135,14 @@ impl Operation {
 
     /// Find a v1 operation by its public name.
     pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|operation| operation.name() == name)
+        Self::catalog().find(|operation| operation.name() == name)
     }
 
     /// State what the tool returns and the selection it applies.
     fn description(self) -> &'static str {
         match self {
             Capabilities => {
-                "Discover the selected workspace's v1 methods, store ID, general space ID and write limits."
+                "Discover the selected workspace's notes methods by default. Choose checkpoints with the notes store ID to discover checkpoint availability and permissions."
             }
             NoteGet => {
                 "Read a note by ID in one store generation and space, optionally at an exact revision. Includes its current lifecycle state. Select additional spaces to see their direct provenance."
@@ -155,6 +177,12 @@ impl Operation {
             NoteWithdraw => {
                 "Withdraw a live note from recommendations using its expected revision. History is preserved."
             }
+            CheckpointGet => {
+                "Restore one authorized task checkpoint without changes and reconcile its current evidence. Discover the checkpoints scope first."
+            }
+            CheckpointSave => {
+                "Save the full draft of an authorized task using the expected revision. Only the checkpoint owner can create a task. Retry with the original operation key and arguments."
+            }
         }
     }
 
@@ -167,7 +195,7 @@ impl Operation {
             "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-4[0-9A-Fa-f]{3}-[89ABab][0-9A-Fa-f]{3}-[0-9A-Fa-f]{12}$"
         });
         let (mut properties, mut required) = match self {
-            Capabilities => (json!({}), vec![]),
+            Capabilities => (checkpoints::capability_input(), vec![]),
             NoteGet => (
                 json!({"space_id":nonempty, "note_id":note_id_schema(), "revision":revision_schema(),
                        "include_closed":include_closed_schema(),
@@ -263,16 +291,26 @@ impl Operation {
                 vec!["space_id", "note_id", "expect_revision", "idempotency_key"],
             ),
             NoteList | Search | Brief => self.section_input(),
+            CheckpointGet | CheckpointSave => checkpoints::input(self, idempotency_key),
         };
         properties["workspace"] = json!({
             "type":"string","pattern":"^[A-Za-z0-9._-]+$","not":{"enum":[".",".."]}
         });
         required.insert(0, "workspace");
         if self != Capabilities {
-            properties["store_id"] = nonempty;
+            if !matches!(self, CheckpointGet | CheckpointSave) {
+                properties["store_id"] = nonempty;
+            }
             required.insert(1, "store_id");
         }
         let mut schema = closed(properties, &required);
+        if self == Capabilities {
+            schema["if"] = json!({
+                "required":["scope"],"properties":{"scope":{"const":"checkpoints"}}
+            });
+            schema["then"] = json!({"required":["store_id"]});
+            schema["else"] = json!({"not":{"required":["store_id"]}});
+        }
         if matches!(self, NoteList | Search | Brief) {
             schema["dependentRequired"] = json!({"cursor":["space_id"],"space_id":["cursor"]});
         }
@@ -331,13 +369,14 @@ impl Operation {
         let string = json!({"type":"string"});
         let count = json!({"type":"integer","minimum":0});
         let data = match self {
-            Capabilities => object(
+            Capabilities => json!({"oneOf":[object(
                 json!({
                     "api_version":{"const":1},
+                    "scope":{"const":"notes"},
                     "store_id":{"type":"string","pattern":"^db_[0-9a-f]{32}$"},
                     "general_space_id":{"type":"string","pattern":"^sp_[0-9a-f]{32}$"},
                     "methods":{"type":"array","uniqueItems":true,
-                               "items":{"enum":Self::ALL.map(Self::name)}},
+                               "items":{"enum":Self::NOTES.map(Self::name)}},
                     "can_manage_spaces":{"type":"boolean"},
                     "open_spaces_remaining":{"type":"integer","minimum":0,"maximum":1024},
                     "limits":object(
@@ -362,7 +401,7 @@ impl Operation {
                     "open_spaces_remaining",
                     "limits",
                 ],
-            ),
+            ), checkpoints::capabilities()]}),
             NoteGet => object(
                 json!({
                     "space_id":string, "note_id":note_id_schema(), "revision":revision_schema(),
@@ -431,6 +470,7 @@ impl Operation {
                 }),
                 &["space_id", "note_id", "revision", "current_state"],
             ),
+            CheckpointGet | CheckpointSave => checkpoints::data(self),
         };
         let success = if self.writes() {
             object(
@@ -646,8 +686,7 @@ fn patch_schema() -> Value {
 
 /// Publish the supported methods and their input and structured result schemas.
 pub(crate) fn tools() -> Vec<Tool> {
-    Operation::ALL
-        .into_iter()
+    Operation::catalog()
         .map(|operation| {
             let mut tool = Tool::new(
                 operation.name(),
@@ -677,6 +716,18 @@ impl Call {
             .get("workspace")
             .and_then(Value::as_str)
             .filter(|workspace| agent_memory_core::reference::valid_repo(workspace))
+    }
+
+    /// Checkpoint operations and their explicit discovery use separate authority.
+    pub fn is_checkpoint(&self) -> bool {
+        matches!(self.operation, CheckpointGet | CheckpointSave)
+            || self.operation == Capabilities
+                && self.arguments.get("scope").and_then(Value::as_str) == Some("checkpoints")
+    }
+
+    /// Validate checkpoint wire shape before routing to the checkpoint store.
+    pub fn valid_checkpoint_arguments(&self) -> bool {
+        self.is_checkpoint() && checkpoints::valid_arguments(self)
     }
 }
 
@@ -737,6 +788,9 @@ pub(crate) async fn invoke(
     let Some(workspace) = call.workspace() else {
         return tool_result(operation, failure("invalid_arguments", false));
     };
+    if call.is_checkpoint() && !call.valid_checkpoint_arguments() {
+        return tool_result(operation, failure("invalid_arguments", false));
+    }
     if matches!(operation, NoteAddBatch | NoteUpdateBatch)
         && let Some(items) = call.arguments.get("items")
         && compact_len(items)? > agent_memory_core::notes::batch::MAX_BYTES
@@ -967,10 +1021,12 @@ mod tests {
                 "memory_v1_search",
                 "memory_v1_brief",
                 "memory_v1_note_publish",
-                "memory_v1_note_withdraw"
+                "memory_v1_note_withdraw",
+                "memory_v1_checkpoint_get",
+                "memory_v1_checkpoint_save"
             ]
         );
-        for (tool, operation) in tools.iter().zip(Operation::ALL) {
+        for (tool, operation) in tools.iter().zip(Operation::catalog()) {
             let input = &tool.input_schema;
             assert_eq!(input["additionalProperties"], false);
             let required = input["required"]
@@ -995,8 +1051,8 @@ mod tests {
                 json!(["code", "retryable", "details"])
             );
         }
-        let limits = &Operation::Capabilities.output()["oneOf"][0]["properties"]["data"]["properties"]
-            ["limits"];
+        let caps_data = &Capabilities.output()["oneOf"][0]["properties"]["data"]["oneOf"][0];
+        let limits = &caps_data["properties"]["limits"];
         assert!(
             limits["required"]
                 .as_array()
@@ -1008,7 +1064,6 @@ mod tests {
             limits["properties"]["max_open_spaces"],
             json!({"type":"integer","const":1024})
         );
-        let caps_data = &Operation::Capabilities.output()["oneOf"][0]["properties"]["data"];
         assert_eq!(
             caps_data["properties"]["can_manage_spaces"]["type"],
             "boolean"
@@ -1083,6 +1138,79 @@ mod tests {
         assert!(update["properties"].get("note").is_none());
         assert!(update["properties"]["fields"]["properties"]["parameters"].is_object());
         Ok(())
+    }
+
+    /// Schema discovery lists checkpoint tools separately and gives get and save
+    /// distinct results without exposing legacy lifecycle records.
+    #[test]
+    fn spaces_v1_checkpoint_schemas() {
+        assert_eq!(
+            Capabilities.input()["then"]["required"],
+            json!(["store_id"])
+        );
+        let output = Capabilities.output();
+        let scopes = &output["oneOf"][0]["properties"]["data"]["oneOf"];
+        assert_eq!(
+            scopes[0]["properties"]["methods"]["items"]["enum"],
+            json!(Operation::NOTES.map(Operation::name))
+        );
+        assert_eq!(
+            scopes[1]["properties"]["methods"]["items"]["enum"],
+            json!(Operation::CHECKPOINTS.map(Operation::name))
+        );
+        assert_eq!(
+            scopes[1]["properties"]["can_manage_checkpoints"]["type"],
+            "boolean"
+        );
+
+        assert_eq!(
+            CheckpointGet.input()["required"],
+            json!(["workspace", "store_id", "checkpoint_store_id", "task"])
+        );
+        let get = CheckpointGet.output();
+        let data = &get["oneOf"][0]["properties"]["data"];
+        assert_eq!(
+            data["required"],
+            json!(["task", "revision", "saved", "current"])
+        );
+        assert!(
+            data["properties"]["saved"]["properties"]
+                .get("last_capture")
+                .is_none()
+        );
+        assert_eq!(
+            data["properties"]["current"]["required"],
+            json!(["checked_at_ms", "runs", "experiments", "links"])
+        );
+        assert_eq!(
+            CheckpointSave.input()["required"],
+            json!([
+                "workspace",
+                "store_id",
+                "checkpoint_store_id",
+                "task",
+                "expect_revision",
+                "idempotency_key",
+                "draft"
+            ])
+        );
+        let save = CheckpointSave.input();
+        let draft = &save["properties"]["draft"];
+        assert_eq!(draft["additionalProperties"], false);
+        assert_eq!(draft["properties"]["runs"]["default"], json!([]));
+        assert_eq!(
+            draft["properties"]["runs"]["items"]["properties"]["review_required"]["default"],
+            false
+        );
+        let save = CheckpointSave.output();
+        assert_eq!(
+            save["oneOf"][0]["required"],
+            json!(["ok", "data", "replayed"])
+        );
+        assert_eq!(
+            save["oneOf"][0]["properties"]["data"]["required"],
+            json!(["task", "revision"])
+        );
     }
 
     /// Pin publication's exact source, duplicate policy and bounded scoped provenance.

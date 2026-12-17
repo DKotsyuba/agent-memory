@@ -6,7 +6,7 @@ pub mod spaces_v1;
 
 pub use checkpoint::{
     CheckpointDraft, CheckpointEvent, CheckpointGetArgs, CheckpointLink, CheckpointLinkKind,
-    CheckpointRun, CheckpointSaveArgs,
+    CheckpointRun, CheckpointSaveArgs, has_v1_checkpoint_fields,
 };
 
 use agent_memory_core::duplicates::Mode as DuplicateMode;
@@ -2397,6 +2397,16 @@ impl ServerHandler for Memory {
                 None,
             ));
         }
+        if matches!(
+            request.name.as_ref(),
+            "memory_checkpoint_get" | "memory_checkpoint_save"
+        ) && has_v1_checkpoint_fields(&value)
+        {
+            return Err(ErrorData::invalid_params(
+                "Checkpoint generations require the memory v1 integration tools.",
+                None,
+            ));
+        }
         if note_tool && let Some(map) = value.as_object_mut() {
             // Attribution comes from the front end only.
             map.remove("author");
@@ -2812,6 +2822,30 @@ mod tests {
                 "Space selection requires the memory v1 integration tools."
             );
         }
+        for (id, name, arguments) in [
+            (
+                100,
+                "memory_checkpoint_get",
+                json!({"task":"handoff","checkpoint_store_id":"cp_fixture"}),
+            ),
+            (
+                101,
+                "memory_checkpoint_save",
+                json!({"task":"handoff","store_id":"db_fixture","expect_revision":0}),
+            ),
+        ] {
+            let wire = json!({
+                "jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}
+            });
+            client.write_all(format!("{wire}\n").as_bytes()).await?;
+            let reply = read_reply(&mut client).await?;
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["error"]["code"], -32602);
+            assert_eq!(
+                reply["error"]["message"],
+                "Checkpoint generations require the memory v1 integration tools."
+            );
+        }
         drop(client);
         session.await??;
         Ok(())
@@ -2830,6 +2864,29 @@ mod tests {
                 let Method::SpacesV1(call) = request.method else {
                     anyhow::bail!("wrong resident dispatch");
                 };
+                if call.is_checkpoint() {
+                    use spaces_v1::Operation;
+                    assert!(call.valid_checkpoint_arguments());
+                    assert_eq!(request.selection.workspace.as_deref(), Some("demo"));
+                    return Ok(spaces_v1::page(match call.operation {
+                        Operation::Capabilities => spaces_v1::failure("result_unavailable", false),
+                        Operation::CheckpointGet => {
+                            assert_eq!(call.arguments["execution"], "self");
+                            json!({"ok":true,"data":{"task":"handoff","revision":2,
+                                "saved":{"goal":"Review the evidence","stage":"Verify",
+                                         "assignee":"ag-fixture","runs":[],"experiments":[],"links":[],"remaining_checks":[]},
+                                "current":{"checked_at_ms":42,"runs":[],"experiments":[],"links":[]}
+                            }})
+                        }
+                        Operation::CheckpointSave => {
+                            assert!(call.arguments.get("execution").is_none());
+                            assert_eq!(call.arguments["expect_revision"], 0);
+                            assert_eq!(call.arguments["draft"]["assignee"], "ag-fixture");
+                            json!({"ok":true,"replayed":false,"data":{"task":"handoff","revision":1}})
+                        }
+                        _ => unreachable!("wrong checkpoint method"),
+                    }));
+                }
                 if call.operation == spaces_v1::Operation::SpaceCreate {
                     assert_eq!(request.selection.workspace.as_deref(), Some("demo"));
                     assert_eq!(call.arguments["client_key"], "fixture");
@@ -2895,7 +2952,7 @@ mod tests {
                         "api_version":1,
                         "store_id":"db_00000000000000000000000000000001",
                         "general_space_id":"sp_00000000000000000000000000000001",
-                        "methods":spaces_v1::Operation::ALL.map(|operation| operation.name()),
+                        "methods":spaces_v1::Operation::NOTES.map(|operation| operation.name()),
                         "can_manage_spaces":false,"open_spaces_remaining":1024,
                         "limits":{"max_items":20,"max_bytes":196608,"title_max_chars":120,
                                   "body_max_bytes":4000,"document_body_max_bytes":65536,"field_max_bytes":512,
@@ -2938,8 +2995,94 @@ mod tests {
                 .as_array()
                 .context("missing tools")?
                 .len(),
-            spaces_v1::Operation::ALL.len()
+            spaces_v1::Operation::catalog().count()
         );
+        let cp_args = json!({
+            "workspace":"demo","store_id":"db_00000000000000000000000000000001",
+            "checkpoint_store_id":"cp_00000000000000000000000000000002","task":"handoff"
+        });
+        let mut read_checkpoint = cp_args.clone();
+        read_checkpoint["execution"] = json!("self");
+        let mut save_checkpoint = cp_args;
+        save_checkpoint["expect_revision"] = json!(0);
+        save_checkpoint["idempotency_key"] = json!("20000000-0000-4000-8000-000000000004");
+        save_checkpoint["draft"] =
+            json!({"goal":"Review the evidence","stage":"Verify","assignee":"ag-fixture"});
+        for (id, name, arguments, error) in [
+            (
+                "checkpoint-catalog",
+                "memory_v1_capabilities",
+                json!({
+                    "workspace":"demo","scope":"checkpoints","store_id":read_checkpoint["store_id"]
+                }),
+                Some("result_unavailable"),
+            ),
+            (
+                "checkpoint-get",
+                "memory_v1_checkpoint_get",
+                read_checkpoint,
+                None,
+            ),
+            (
+                "checkpoint-save",
+                "memory_v1_checkpoint_save",
+                save_checkpoint.clone(),
+                None,
+            ),
+            (
+                "checkpoint-unknown",
+                "memory_v1_checkpoint_save",
+                {
+                    let mut invalid = save_checkpoint.clone();
+                    invalid["draft"]["task"] = json!("other");
+                    invalid
+                },
+                Some("invalid_arguments"),
+            ),
+            (
+                "checkpoint-null",
+                "memory_v1_checkpoint_save",
+                {
+                    let mut invalid = save_checkpoint.clone();
+                    invalid["execution"] = Value::Null;
+                    invalid
+                },
+                Some("invalid_arguments"),
+            ),
+            (
+                "checkpoint-positional",
+                "memory_v1_checkpoint_save",
+                {
+                    save_checkpoint["draft"]["runs"] = json!([["ag-fixture", false]]);
+                    save_checkpoint
+                },
+                Some("invalid_arguments"),
+            ),
+        ] {
+            let frame = json!({
+                "jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}
+            });
+            write.write_all(format!("{frame}\n").as_bytes()).await?;
+            let response = receive(&mut responses).await?;
+            assert_eq!(response["id"], id);
+            let result: CallToolResult = serde_json::from_value(response["result"].clone())?;
+            let data = result
+                .structured_content
+                .context("missing checkpoint result")?;
+            if let Some(error) = error {
+                assert_eq!(result.is_error, Some(true));
+                assert_eq!(data, spaces_v1::failure(error, false));
+            } else {
+                assert_eq!(result.is_error, Some(false));
+                assert_eq!(data["data"]["task"], "handoff");
+                if name == "memory_v1_checkpoint_get" {
+                    assert_eq!(data["data"]["current"]["checked_at_ms"], 42);
+                    assert!(data.get("replayed").is_none());
+                } else {
+                    assert_eq!(data["replayed"], false);
+                }
+            }
+        }
         write.write_all(br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_v1_capabilities","arguments":{"workspace":"other","workspace":"demo"}}}
 "#).await?;
         let rejected = receive(&mut responses).await?;
@@ -3033,6 +3176,10 @@ mod tests {
             (
                 "duplicate-publication-source",
                 r#"{"name":"memory_v1_note_publish","arguments":{"workspace":"demo","source":{"space_id":"work","note_id":"note-1","note_id":"note-2","expect_revision":1}}}"#,
+            ),
+            (
+                "duplicate-checkpoint-assignee",
+                r#"{"name":"memory_v1_checkpoint_save","arguments":{"workspace":"demo","draft":{"assignee":"ag-one","assignee":"ag-two"}}}"#,
             ),
             (
                 "over-u64-a",

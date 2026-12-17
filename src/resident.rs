@@ -3305,7 +3305,7 @@ async fn handle(
     };
     let frame = agent_memory_mcp::read_frame(&mut stream).await?;
     if spaces_v1::is_request(&frame)? {
-        let page = spaces_v1::dispatch(&frame, served, peer, uid == access.owner).await?;
+        let page = spaces_v1::dispatch(&frame, served, peer, access).await?;
         return reply(
             &mut stream,
             Some(page),
@@ -4846,6 +4846,243 @@ mod tests {
         Ok(())
     }
 
+    /// Checkpoint discovery provisions only under checkpoint-owner authority.
+    /// Kernel peer admission and notes-space ownership don't grant that authority.
+    #[tokio::test]
+    async fn spaces_v1_checkpoint_scope_and_ingress() -> Result<()> {
+        use agent_memory_mcp::spaces_v1::{Operation, failure};
+        use serde_json::{Value, json};
+
+        let uid = rustix::process::geteuid().as_raw();
+        let other_uid = if uid == 42 { 43 } else { 42 };
+        let private = Ingress {
+            owner: uid,
+            allowed_uids: BTreeSet::new(),
+            check_uid: None,
+            checkpoint_owner: None,
+        };
+        let shared = Ingress {
+            owner: uid,
+            allowed_uids: BTreeSet::from([other_uid]),
+            check_uid: None,
+            checkpoint_owner: None,
+        };
+        let checkpoint_owner = Ingress {
+            owner: other_uid,
+            allowed_uids: BTreeSet::from([uid]),
+            check_uid: None,
+            checkpoint_owner: Some(uid),
+        };
+        let temp = tempfile::tempdir()?;
+        let served = Served::default();
+        let entry = listed_entry(&temp.path().join("demo"), "demo")?;
+        let checkpoint_path = entry
+            .target
+            .workspace
+            .db
+            .with_file_name(crate::checkpoint::STORE_FILES[0]);
+        let notes_path = notes::path_for(&entry.target.workspace.db);
+        served.insert(entry);
+
+        let wire = |operation: Operation, arguments: &Value| {
+            json!({
+                "version":VERSION,"method":"spaces_v1","selection":{"workspace":arguments["workspace"]},
+                "arguments":{"operation":operation.name(),"arguments":arguments}
+            })
+            .to_string()
+        };
+        let call =
+            async |policy: &Ingress, operation: Operation, arguments: &Value| -> Result<Value> {
+                let response = raw_exchange(policy, &served, &wire(operation, arguments)).await?;
+                ensure!(response.error.is_none(), "{:?}", response.error);
+                response
+                    .result
+                    .context("missing result")?
+                    .page
+                    .data
+                    .context("missing data")
+            };
+        let caps = json!({"workspace":"demo"});
+        let notes_caps = call(&shared, Operation::Capabilities, &caps).await?;
+        assert_eq!(notes_caps["ok"], true);
+        assert_eq!(notes_caps["data"]["can_manage_spaces"], true);
+        assert_eq!(
+            notes_caps["data"]["methods"],
+            json!(Operation::NOTES.map(Operation::name))
+        );
+        assert_eq!(
+            call(
+                &shared,
+                Operation::Capabilities,
+                &json!({"workspace":"demo","scope":"notes"})
+            )
+            .await?,
+            notes_caps
+        );
+        assert_eq!(
+            call(
+                &shared,
+                Operation::Capabilities,
+                &json!({"workspace":"demo","scope":"archive"})
+            )
+            .await?,
+            failure("unsupported_feature", false)
+        );
+        let store_id = &notes_caps["data"]["store_id"];
+        let scoped = json!({"workspace":"demo","scope":"checkpoints","store_id":store_id});
+        let mut get = json!({
+            "workspace":"demo","store_id":store_id,"task":"handoff",
+            "checkpoint_store_id":"cp_00000000000000000000000000000001"
+        });
+        for field in ["checkpoint_store_id", "store_id", "task"] {
+            let mut invalid = get.clone();
+            invalid
+                .as_object_mut()
+                .context("missing arguments")?
+                .remove(field);
+            assert_eq!(
+                call(&private, Operation::CheckpointGet, &invalid).await?,
+                failure("invalid_arguments", false)
+            );
+        }
+        for (field, value) in [
+            ("execution", Value::Null),
+            ("execution", json!("other")),
+            ("owner", json!(true)),
+        ] {
+            let mut invalid = get.clone();
+            invalid[field] = value;
+            assert_eq!(
+                call(&private, Operation::CheckpointGet, &invalid).await?,
+                failure("invalid_arguments", false)
+            );
+        }
+        let mut save = get.clone();
+        save["expect_revision"] = json!(0);
+        save["idempotency_key"] = json!("c8a4044b-94ca-4b13-8326-d67dd4e8688b");
+        save["draft"] = json!({"goal":"Verify evidence","stage":"Review","assignee":"ag-fixture",
+                               "links":[["note","note-1"]]});
+        assert_eq!(
+            call(&private, Operation::CheckpointSave, &save).await?,
+            failure("invalid_arguments", false)
+        );
+        let duplicated = wire(Operation::CheckpointGet, &get)
+            .replace(r#""task":"handoff""#, r#""task":"handoff","task":"other""#);
+        let positional = json!({
+            "version":VERSION,"method":"spaces_v1","selection":{"workspace":"demo"},
+            "arguments":[Operation::CheckpointGet.name(),get]
+        });
+        for invalid in [duplicated, positional.to_string()] {
+            let response = raw_exchange(&private, &served, &invalid).await?;
+            assert_eq!(
+                response
+                    .result
+                    .context("missing shape rejection")?
+                    .page
+                    .data,
+                Some(failure("invalid_arguments", false))
+            );
+        }
+        let legacy = json!({
+            "version":VERSION,"method":"checkpoint_get","selection":{"workspace":"demo"},
+            "arguments":{"task":"handoff","checkpoint_store_id":get["checkpoint_store_id"]}
+        });
+        assert_eq!(
+            raw_exchange(&private, &served, &legacy.to_string())
+                .await?
+                .error
+                .as_deref(),
+            Some("invalid_space_selection")
+        );
+
+        assert_eq!(
+            call(&private, Operation::CheckpointGet, &get).await?["error"]["code"],
+            "result_unavailable"
+        );
+        assert_eq!(
+            call(&shared, Operation::CheckpointGet, &get).await?,
+            failure("forbidden", false)
+        );
+        assert_eq!(
+            call(&shared, Operation::Capabilities, &scoped).await?,
+            failure("forbidden", false)
+        );
+        assert!(!checkpoint_path.exists());
+        assert!(notes_path.exists());
+
+        let checkpoint_caps = call(&checkpoint_owner, Operation::Capabilities, &scoped).await?;
+        assert_eq!(checkpoint_caps["ok"], true, "{checkpoint_caps}");
+        let data = &checkpoint_caps["data"];
+        assert_eq!(data["scope"], "checkpoints");
+        assert_eq!(data["store_id"], *store_id);
+        assert_eq!(
+            data["methods"],
+            json!(Operation::CHECKPOINTS.map(Operation::name))
+        );
+        assert_eq!(data["can_manage_checkpoints"], true);
+        let generation = data["checkpoint_store_id"]
+            .as_str()
+            .context("missing checkpoint generation")?;
+        assert_eq!(generation.len(), 35);
+        assert!(generation.strip_prefix("cp_").is_some_and(|suffix| {
+            suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        }));
+        let prior = fs::read(&checkpoint_path)?;
+
+        let other_generation = if generation == get["checkpoint_store_id"] {
+            "cp_00000000000000000000000000000002"
+        } else {
+            "cp_00000000000000000000000000000001"
+        };
+        get["checkpoint_store_id"] = other_generation.into();
+        assert_eq!(
+            call(&checkpoint_owner, Operation::CheckpointGet, &get).await?["error"]["code"],
+            "store_mismatch"
+        );
+        get["checkpoint_store_id"] = generation.into();
+        assert_eq!(
+            call(&checkpoint_owner, Operation::CheckpointGet, &get).await?["error"]["code"],
+            "not_found"
+        );
+        let peer_caps = call(&shared, Operation::Capabilities, &scoped).await?;
+        assert_eq!(peer_caps["data"]["checkpoint_store_id"], generation);
+        assert_eq!(peer_caps["data"]["can_manage_checkpoints"], false);
+        get["execution"] = json!("self");
+        assert_eq!(
+            call(&shared, Operation::CheckpointGet, &get).await?,
+            failure("forbidden", false)
+        );
+        assert_eq!(fs::read(&checkpoint_path)?, prior);
+        assert_eq!(
+            call(&shared, Operation::Capabilities, &caps).await?,
+            notes_caps
+        );
+
+        let state_dir = serde_json::to_string(&temp.path().join("disabled-state"))?;
+        let settings = temp.path().join("disabled.toml");
+        fs::write(
+            &settings,
+            format!("[service]\nstate_dir = {state_dir}\n[notes]\nenabled = false\n"),
+        )?;
+        let disabled = test_entry(&temp.path().join("disabled"), "disabled", Some(settings))?;
+        let disabled_checkpoints = disabled
+            .target
+            .workspace
+            .db
+            .with_file_name(crate::checkpoint::STORE_FILES[0]);
+        served.insert(disabled);
+        let mut disabled_scope = scoped;
+        disabled_scope["workspace"] = json!("disabled");
+        assert_eq!(
+            call(&checkpoint_owner, Operation::Capabilities, &disabled_scope).await?,
+            failure("forbidden", false)
+        );
+        assert!(!disabled_checkpoints.exists());
+        Ok(())
+    }
+
     /// The public ingress resolves one workspace, rejects forged identity and selection before
     /// opening its store, then preserves both structured v1 results and ordinary legacy reads.
     #[tokio::test]
@@ -4933,7 +5170,7 @@ mod tests {
         assert_eq!(capabilities["can_manage_spaces"], false);
         assert_eq!(
             capabilities["methods"],
-            json!(agent_memory_mcp::spaces_v1::Operation::ALL.map(|operation| operation.name()))
+            json!(agent_memory_mcp::spaces_v1::Operation::NOTES.map(|operation| operation.name()))
         );
 
         let mut add = capability.clone();
