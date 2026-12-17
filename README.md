@@ -74,6 +74,9 @@ provides workspace review workflows for resident-backed projects.
 ## Documentation
 
 - [Documentation map](docs/index.md)
+- [Memory v1 integration guide](docs/memory-v1.md)
+- [Memory v1 wire reference](docs/memory-v1-reference.md)
+- [Memory v1 with TypeScript](docs/memory-v1-typescript.md)
 - [Workspace setup and indexing](docs/workspaces.md)
 - [Resident setup and MCP](docs/resident.md)
 - [Index upgrades and moving Markdown into notes](docs/migration.md)

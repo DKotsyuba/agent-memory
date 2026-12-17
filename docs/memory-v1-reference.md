@@ -1,0 +1,507 @@
+# Memory v1 wire reference
+
+Use the MCP stdio profile `agent-memory mcp --structured --api-v1` with
+a configured resident. A client can use any language that supports MCP
+stdio and the JSON number ranges below. See the [integration guide](memory-v1.md),
+[TypeScript guide](memory-v1-typescript.md), and [resident setup](resident.md).
+
+## Discovery and envelopes
+
+Negotiate MCP with `initialize`, send `notifications/initialized`, call
+`tools/list`, then call `memory_v1_capabilities` for the workspace. The
+running bridge advertises `inputSchema` for arguments and `outputSchema`
+for the structured tool payload. Capabilities describes the workspace's
+contract version, store generation, limits, and management permission.
+Check that the methods you need appear in both results. The service also
+checks rules that depend on redaction, stored data, quotas, or caller
+identity. MCP's negotiated protocol version, the Memory API version, and
+the binary version are independent.
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_v1_capabilities","arguments":{"workspace":"demo"}}}
+```
+
+Correlate replies by JSON-RPC `id`. Read `result.structuredContent`;
+`result.content` includes a text block with the same JSON payload.
+The payload is a discriminated union:
+
+| Case | Required fields |
+| --- | --- |
+| Read success | `ok: true`, `data: object` |
+| Write success | `ok: true`, `data: object`, `replayed: boolean` |
+| Application refusal | `ok: false`, `error: {code: string, retryable: boolean, details: object}`. MCP `result.isError` is true. |
+
+Accept additional optional response fields. The six write methods are
+space create and close, both note batches, publish, and withdraw.
+A JSON-RPC error, disconnect, timeout, or malformed result after sending a
+write can leave its outcome unknown. A bridge that receives no usable
+resident reply can return a correlated JSON-RPC `-32603`. See
+[write recovery](#write-recovery) and the [integration guide](memory-v1.md)
+for compatibility across bridge and resident versions.
+
+## Common arguments and types
+
+Unless specified, each input row below lists only fields in addition to
+these common arguments. Response fields listed for each shape are required.
+
+| Name | Wire type and constraints |
+| --- | --- |
+| `workspace` | Required for every method. Use the canonical workspace name, with one or more characters from `A–Z a–z 0–9 . _ -` and excluding `.` and `..`. |
+| `store_id` | Required for every method except capabilities. Use that workspace's current opaque generation string from discovery, shaped as `db_` plus 32 lowercase hex digits. |
+| Space ID | Nonempty string. Use the opaque catalog ID, shaped as `sp_` plus 32 lowercase hex digits. Names and client keys serve different fields. |
+| Note ID | String matching `^note-[1-9][0-9]{0,17}$`. |
+| Revision | JSON integer from 1 through 9223372036854775807. Round-trip the exact token when pinning a revision. |
+| `idempotency_key` | Required for writes. UUIDv4 string in hyphenated RFC variant form. Hex case is normalized to lowercase. |
+| `key`, `client_key` | 1–64 ASCII characters from `A–Z a–z 0–9 . _ : -`. These identifiers and operation keys must pass the service's redaction checks. |
+| `include_closed` | Boolean, defaults to false where offered. |
+
+Send input objects with unique keys and only the documented fields at each
+level. Omit unused optionals. A note patch can use null to clear an optional
+category field. Free-form experiment parameter values can also contain JSON
+null. All lengths in bytes refer to UTF-8. Character limits count Unicode
+scalars.
+
+The raw JSON-RPC frame, including its terminating LF, may be at most 1 MiB.
+An oversized frame closes stdio before dispatch. The bridge also rejects a
+compact request that exceeds the resident frame limit of 262,144 bytes
+including LF. Batch and point-read limits apply independently.
+
+### Numeric precision
+
+Wire integer tokens are accepted in the signed or unsigned 64-bit range
+(`-9223372036854775808` through `18446744073709551615`, subject to each field's
+own bounds). Decimal and exponent tokens must parse to finite binary64 with
+absolute value less than `2^53`. Experiment parameters retain accepted
+64-bit integers exactly. Experiment metric values are stored as binary64,
+so the same strict magnitude limit applies to integer metric tokens.
+For example, the integer `9007199254740993` is valid in a parameter and
+invalid as a metric value. Use a lossless parser and serializer for full
+integer range support in runtimes with binary64 numbers. Quoting an integer
+changes its wire type.
+
+## Capabilities
+
+`memory_v1_capabilities` requires only `workspace`. Its `data` contains:
+
+| Field | Type and meaning |
+| --- | --- |
+| `api_version` | Integer literal `1`. |
+| `store_id`, `general_space_id` | Opaque store generation and General space IDs. |
+| `methods` | Array of unique full tool names. This catalog includes the twelve methods documented here for all admitted callers. |
+| `can_manage_spaces` | Boolean. True for an authenticated resident owner. |
+| `open_spaces_remaining` | Integer 0–1024. Counts remaining open non-General slots. |
+| `limits` | Object with the required integer fields below. |
+
+| Limit | Current value or configuration default |
+| --- | --- |
+| `max_items` | 20 items per batch. |
+| `max_bytes` | 196,608 bytes for the compact JSON `items` array. |
+| `max_note_bytes` | 245,760 bytes for compact `memory_v1_note_get.data`. |
+| `max_open_spaces` | 1024 open non-General spaces. |
+| `title_max_chars` | 120 Unicode scalars by default. |
+| `body_max_bytes` | 4000 bytes by default for ordinary bodies. |
+| `document_body_max_bytes` | 65,536 bytes by default for document bodies. |
+| `field_max_bytes` | 1000 bytes by default for a text field or compact experiment object field. |
+
+```json
+{"ok":true,"data":{"api_version":1,"store_id":"db_00000000000000000000000000000007","general_space_id":"sp_00000000000000000000000000000003","methods":["memory_v1_capabilities","memory_v1_note_get","memory_v1_note_add_batch","memory_v1_note_update_batch","memory_v1_space_create","memory_v1_space_list","memory_v1_space_close","memory_v1_note_list","memory_v1_search","memory_v1_brief","memory_v1_note_publish","memory_v1_note_withdraw"],"can_manage_spaces":false,"open_spaces_remaining":1023,"limits":{"max_items":20,"max_bytes":196608,"max_note_bytes":245760,"max_open_spaces":1024,"title_max_chars":120,"body_max_bytes":4000,"document_body_max_bytes":65536,"field_max_bytes":1000}}}
+```
+
+Use the returned limits. An admitted caller uses preprovisioned spaces when
+`can_manage_spaces` is false. Create, close, and publication with
+`verified: true` require the resident owner on both initial calls and
+replays. The resident authenticates the local peer. A space selection
+scopes context within the workspace. [Resident setup and MCP](resident.md)
+
+## Space catalog
+
+| Method | Required | Optional and defaults | `data` |
+| --- | --- | --- | --- |
+| `memory_v1_space_create` | `client_key`, `kind`, `name`, `idempotency_key` | None | Space |
+| `memory_v1_space_list` | None beyond common arguments | `client_key`, `kind`, `state` filter only when present. `limit` integer 1–100, default 20. `cursor` continues a page. | `{items: Space[], next_cursor: string or null, truncated: boolean}` |
+| `memory_v1_space_close` | `space_id`, `expect_revision`, `idempotency_key` | None | Space |
+
+Catalog pagination follows the [shared cursor rules](#scoped-retrieval).
+A Space has `space_id`, `client_key`, `name` (strings), `kind`
+(`work` or `durable`), `state` (`open` or `closed`), and `revision`
+(positive integer). A create name must have 1–120 scalars, contain
+non-whitespace, contain no control characters, and pass redaction checks.
+The reserved `general` key identifies the built-in durable space and is
+valid for catalog lookup. A fresh create with an existing key and identical
+kind and name returns the current Space, including closed state. A different
+kind or name yields `client_key_conflict`. Replaying an original create
+returns the original snapshot.
+
+Only work spaces can close. The exact catalog revision is required.
+Unfinished live tasks block closure, including tasks in backlog or with
+missing status. Closing frees one open-space slot and preserves the
+space's notes and key. Closing an already closed work space with its current
+revision returns its existing Space. Closure is permanent. Read closed
+spaces with `include_closed: true` wherever the method offers it.
+
+For example, an owner can create a work space with these arguments:
+
+```json
+{"workspace":"demo","store_id":"db_00000000000000000000000000000007","client_key":"release-review","kind":"work","name":"Release review","idempotency_key":"b3d81ab3-6dd1-4124-b033-fe0e98715676"}
+```
+
+When the space's tasks are finished, use the actual Space ID and revision
+to close it:
+
+```json
+{"workspace":"demo","store_id":"db_00000000000000000000000000000007","space_id":"sp_00000000000000000000000000000004","expect_revision":1,"idempotency_key":"1fb13cab-b9f4-4a2d-b74a-1b7eb8c31304"}
+```
+
+The catalog orders results by creation and includes open and closed spaces
+by default. A scan captures a creation ceiling on its first page and applies
+filters to each page's current view. Continue with the same filters and
+limit. A new scan picks up newer spaces. Look up General using
+`memory_v1_space_list`:
+
+```json
+{"workspace":"demo","store_id":"db_00000000000000000000000000000007","client_key":"general"}
+```
+
+```json
+{"ok":true,"data":{"items":[{"space_id":"sp_00000000000000000000000000000003","client_key":"general","kind":"durable","name":"General","state":"open","revision":1}],"next_cursor":null,"truncated":false}}
+```
+
+## Point reads and batches
+
+| Method | Required | Optional and defaults | `data` |
+| --- | --- | --- | --- |
+| `memory_v1_note_get` | `space_id`, `note_id` | `revision` defaults to the current revision. `include_closed` defaults to false. `source_spaces` is an array of 1–7 distinct additional Space IDs, excluding the primary space. Omission selects only the primary space. | Note |
+| `memory_v1_note_add_batch` | `space_id`, `idempotency_key`, `items` | None at top level | `{items: BatchItemReceipt[]}` |
+| `memory_v1_note_update_batch` | `space_id`, `idempotency_key`, `items` | None at top level | `{items: BatchItemReceipt[]}` |
+
+A Note has `space_id`, `note_id`, `revision`, `current_state: string`,
+`category: string`, `title: string`, `body: string`, `fields: object`,
+and `published_from` (array of [provenance entries](#publication-and-withdrawal)).
+The primary `space_id` selects the note. Additional spaces only expand the
+visibility of direct provenance. Validate all selected spaces, including
+closed sources, by using their catalog IDs and the appropriate
+`include_closed` flag. The note must belong to the primary space.
+An exact read returns retained revision content and today's lifecycle state
+(`active`, `unverified`, `superseded`, `forgotten`, or `withdrawn`).
+History that cannot be read yields `revision_unavailable`; a missing or
+wrong-space note yields `not_found`. A point read exceeding
+`max_note_bytes` returns `note_too_large`.
+
+Both batches execute in array order with 1–20 items, unique per-batch
+`key` strings, and one open target space. The compact UTF-8 array may
+occupy up to 196,608 bytes. The entire batch and its receipt commit
+atomically. Each BatchItemReceipt has `key: string`, `space_id`,
+`note_id`, `revision`, and `deduplicated: boolean`, in input order.
+
+| Item | Required | Optional and defaults |
+| --- | --- | --- |
+| Add | `key`, `note` (draft) | `on_duplicate`: `reject` (default), `create`, or `return_existing`. |
+| Update | `key`, `note_id`, `expect_revision`, and at least one of `title`, `body`, `fields` | The other patch fields, whose omission preserves their current values. |
+
+New batch additions start `active`. Add's `reject` refuses a live match of the category and normalized title
+and body in the target space. `create` writes an independent record
+subject to tracker ID uniqueness and other constraints. `return_existing`
+returns a single equivalent match as `deduplicated: true`, refuses an
+ambiguous or materially different match, and creates a record when there is
+no match. Equivalence includes prepared content, lifecycle state, category
+fields, tracker ID, and other stored metadata such as labels and links.
+
+Update needs a live head and each target ID must occur at most once.
+`fields` patches individual fields of the stored category. Removing an
+optional field uses null. Any supplied object-valued field replaces that
+field wholesale. Category and tracker ID are outside the patch shape.
+Update receipts carry `deduplicated: false`. An unchanged head can retain
+its revision. A changed head can skip revision numbers after undo has
+restored earlier content. Adds, patches, and publications are checked
+against the full point-read size bound before commit, allowing room for all
+direct evidence, the longest lifecycle spelling, and a 19-digit revision.
+
+```json
+{"workspace":"demo","store_id":"db_00000000000000000000000000000007","space_id":"sp_00000000000000000000000000000003","idempotency_key":"6bc4ff11-f395-424e-ae33-0932499c20f9","items":[{"key":"task-1","note":{"category":"task","title":"Review release notes","body":"Compare the draft to the current behavior.","fields":{"priority":"p1"}}}]}
+```
+
+```json
+{"ok":true,"data":{"items":[{"key":"task-1","space_id":"sp_00000000000000000000000000000003","note_id":"note-42","revision":1,"deduplicated":false}]},"replayed":false}
+```
+
+```json
+{"workspace":"demo","store_id":"db_00000000000000000000000000000007","space_id":"sp_00000000000000000000000000000003","idempotency_key":"932cda75-4767-4895-8ac4-f069ce98da1f","items":[{"key":"task-1","note_id":"note-42","expect_revision":1,"fields":{"status":"in_progress","priority":null}}]}
+```
+
+```json
+{"workspace":"demo","store_id":"db_00000000000000000000000000000007","space_id":"sp_00000000000000000000000000000003","note_id":"note-42","revision":1}
+```
+
+```json
+{"ok":true,"data":{"space_id":"sp_00000000000000000000000000000003","note_id":"note-42","revision":1,"current_state":"active","category":"task","title":"Review release notes","body":"Compare the draft to the current behavior.","fields":{"status":"open","priority":"p1"},"published_from":[]}}
+```
+
+### Draft and category fields
+
+A draft has required `category`, `title`, and `body` strings, optional
+`fields` (object, defaults to empty before category defaults), and
+optional `external_id` (tracker ID, 1–64 bytes without whitespace or
+control characters, subject to redaction checks). Tracker IDs are unique
+across the workspace among live and withdrawn records. Titles collapse
+whitespace; bodies and text fields are trimmed. Use nonblank values and
+the discovery limits, which apply to normalized, redacted text. A draft can
+contain only the category fields below. Enum spellings are exact and
+case-sensitive. All fields are optional except those listed as required.
+Defaults apply to add and publish.
+
+| Category | Text fields | Other field types and defaults | Required fields |
+| --- | --- | --- | --- |
+| `fact` | `source_hint` | — | — |
+| `decision` | `decided_at`, `rationale`, `alternatives` | `status`: `accepted` (default), `rejected`, `proposed`. `decided_by`: `owner`, `orchestrator`, `agent`. | — |
+| `convention` | — | `strength`: `must`, `should` (default). | — |
+| `gotcha` | `symptom`, `trigger`, `workaround` | `severity`: `low`, `med`, `high`. | — |
+| `howto` | `command`, `verified_at`, `verified_by`, `prereqs` | — | — |
+| `todo` | — | `status`: `open` (default), `done`. | — |
+| `task` | `assignee` | `status`: `backlog`, `open` (default), `in_progress`, `blocked`, `done`, `cancelled`. `priority`: `p0`, `p1`, `p2`, `p3`. `parent`: note ID of an existing task in this space, subject to cycle checks. | — |
+| `document` | `summary` (max 300 scalars) | `doc_kind`: `plan`, `research`, `analysis`, `review`, `spec`. `status`: `draft` (default), `current`, `superseded`. | `doc_kind`, `summary` |
+
+Document bodies are Markdown with validated `mem:` links. Note links
+in those bodies resolve in the same space. Invalid links return
+`invalid_arguments` through v1. The draft shape excludes explicit
+labels, links, authorship, and a lifecycle override. See
+[Documents](notes.md#documents) for body references and derived links.
+
+Existing `experiment` notes can be read and patched. Their required
+text fields are `subject`, `hypothesis`, `code_version`, `dataset_id`,
+`dataset_version`, `period_start`, `period_end`, `methodology`,
+`limitations`, and `verdict`. Optional text fields are `market_regime`
+and `cost_model`. Required object fields are `parameters` (arbitrary
+JSON object, use `{}` for no parameters) and `metrics` (nonempty map
+from safe names to `{value: number, unit: string, source: string,
+cost_basis?: "before_costs" or "after_costs"}`). A metric source must match a
+retained `run`, `report`, or `source` link. When supplied, use one of the
+listed strings for `cost_basis`; the metric decoder also accepts null as
+absent. An `after_costs` metric requires an explicit `cost_model` including
+fees. Identity fields `subject`, `code_version`, `dataset_id`,
+`dataset_version`, and `market_regime` use single-line identifiers up to
+128 bytes and the configured field bound. Code and dataset versions must
+identify immutable inputs. The increasing UTC interval uses matching
+precision at both endpoints (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`).
+Creation through add or publish is unavailable because experiments require
+evidence links. [Experiment notes and handoff](notes.md#experiment-conflicts-and-handoff)
+
+## Scoped retrieval
+
+All three methods require `spaces`, an ordered array of 1–8 distinct
+Space IDs. They accept `include_closed` (false by default),
+`limit_per_space` (integer 1–50, default 10), and the continuation pair
+`cursor: string` and `space_id` (one member of `spaces`). Supply both
+continuation fields or omit both. Validation covers the full space selection
+before any section is returned.
+
+| Method | Additional required | Other optional fields and defaults | Order inside a section |
+| --- | --- | --- | --- |
+| `memory_v1_note_list` | None | `category` filter (a category from the draft table or `experiment`), `status` and `label` filters (nonblank strings, max 64 scalars each). Omission applies no filter. Status is trimmed; label is trimmed and ASCII-lowercased. | Note creation order, bounded by the initial creation ceiling. Filters apply to each page's current view. |
+| `memory_v1_search` | `query`: nonblank string, max 1024 scalars | `mode`: only `lexical`, the default | Lexical relevance (FTS5 BM25), then ascending note ID. |
+| `memory_v1_brief` | None | `budget_bytes`: integer, default 32,768, max 131,072, min 1024 times the length of `spaces`. | Most recently updated first, then descending note ID. |
+
+All three return `data: {sections: Section[]}`. The first page has one
+section per space, in request order, including empty sections.
+Continuation returns only the named section. All include live notes
+(`active` and `unverified`). A Section has `space_id`,
+`items: SectionItem[]`, `next_cursor: string or null`, and
+`truncated: boolean`. A search Section also has `mode: "lexical"`
+and `lag: "current"` because it reads the notes store directly.
+
+A SectionItem has `space_id`, `note_id`, `revision`,
+`current_state: string`, `category: string`, `title: string`,
+`fields: object`, `excerpt: string`, `truncated: boolean`,
+`published_from` (array of up to two provenance entries), and
+`published_from_truncated: boolean`. A typed parent or note-valued
+metric source outside the selection or missing from the store is
+represented by `{"outside_selection":true}`. Item `truncated` indicates
+clipped text or omitted fields. The provenance flag tracks clipped
+provenance separately. Use point reads for complete content.
+
+Each method divides its compact items byte budget evenly across the original
+selection, including during continuation. List and search use 131,072 bytes.
+The budget covers section item arrays and excludes the enclosing result
+metadata. Page `truncated: true` means more items exist and
+`next_cursor` carries a continuation. A null cursor marks exhaustion.
+The cursor is an opaque string of up to 2048 bytes, bound to the workspace,
+store generation, local UID, method, and request filters and limits.
+For section reads, preserve the entire ordered selection and send its
+continuation token with the corresponding `space_id`. Each token expires
+one hour after issue. Ranked search or brief data can become stale before
+expiry. Restart the scan on `stale_cursor`. A malformed cursor or changed
+binding yields `invalid_arguments` when the request otherwise passes
+selection and store checks.
+
+List in-progress tasks with `memory_v1_note_list`:
+
+```json
+{"workspace":"demo","store_id":"db_00000000000000000000000000000007","spaces":["sp_00000000000000000000000000000003"],"category":"task","status":"in_progress"}
+```
+
+Read a short two-space brief with `memory_v1_brief`:
+
+```json
+{"workspace":"demo","store_id":"db_00000000000000000000000000000007","spaces":["sp_00000000000000000000000000000003","sp_00000000000000000000000000000004"],"budget_bytes":4096}
+```
+
+Search General with `memory_v1_search`:
+
+```json
+{"workspace":"demo","store_id":"db_00000000000000000000000000000007","spaces":["sp_00000000000000000000000000000003"],"query":"release notes","limit_per_space":5}
+```
+
+```json
+{"ok":true,"data":{"sections":[{"space_id":"sp_00000000000000000000000000000003","items":[{"space_id":"sp_00000000000000000000000000000003","note_id":"note-42","revision":2,"current_state":"active","category":"task","title":"Review release notes","fields":{"status":"in_progress"},"excerpt":"Compare the draft to the current behavior.","truncated":false,"published_from":[],"published_from_truncated":false}],"next_cursor":null,"truncated":false,"mode":"lexical","lag":"current"}]}}
+```
+
+## Publication and withdrawal
+
+| Method | Required | Optional and defaults | `data` |
+| --- | --- | --- | --- |
+| `memory_v1_note_publish` | `source: {space_id, note_id, expect_revision}`, `target_space_id`, `content` (draft), `idempotency_key` | `include_closed` (false), `verified` (boolean, false), `on_duplicate` (`reject`, default, `create`, or `return_existing`). With `return_existing`, require `target_note_id` and `expect_target_revision`. Omit both target pins for other policies. | `{space_id, note_id, revision, deduplicated: boolean, published_from: [{space_id, note_id, revision}]}` |
+| `memory_v1_note_withdraw` | `space_id`, `note_id`, `expect_revision`, `idempotency_key` | None | `{space_id, note_id, revision, current_state: "withdrawn"}` |
+
+Publish pins an exact live source head and writes the supplied draft in a
+different open durable space, including General. `include_closed: true`
+allows a closed source space. A new publication defaults to `unverified`.
+`verified: true` requires the authenticated owner and selects `active`.
+An `active` lifecycle value alone does not establish owner verification.
+The target stores the supplied content and a pinned source edge. The source
+keeps its text, category fields, labels, links, and attachments.
+
+With `reject` or `create`, publication follows the corresponding add
+policy. The pinned `return_existing` policy requires the nominated
+target's exact live head and a unique equivalent match in the target space,
+including lifecycle state. A new direct attachment advances the target
+revision. Attaching the same exact pin again leaves the revision unchanged.
+`deduplicated` is true in both reuse cases. A target revision can retain
+up to 32 direct attachments. The publish receipt always names just the
+one supplied immediate source and its revision.
+
+```json
+{"workspace":"demo","store_id":"db_00000000000000000000000000000007","source":{"space_id":"sp_00000000000000000000000000000004","note_id":"note-51","expect_revision":1},"target_space_id":"sp_00000000000000000000000000000003","content":{"category":"fact","title":"Release notes reviewed","body":"The draft matches the checked behavior."},"idempotency_key":"196ffced-6e62-4320-96db-e2bef2676db9"}
+```
+
+```json
+{"ok":true,"data":{"space_id":"sp_00000000000000000000000000000003","note_id":"note-52","revision":1,"deduplicated":false,"published_from":[{"space_id":"sp_00000000000000000000000000000004","note_id":"note-51","revision":1}]},"replayed":false}
+```
+
+Withdraw checks the exact live head in an open space, advances its revision,
+and excludes it from retrieval. Earlier revisions remain readable with
+`current_state: "withdrawn"`. A work-space task must be `done` or
+`cancelled` first. A fresh key cannot withdraw an already inactive head.
+Withdrawal is available for an oversized legacy note with a known current
+revision. Withdrawn records retain workspace capacity and tracker ID
+reservations until authorized disposal. For General undo and the legacy
+forget distinction, see [Withdrawal and storage capacity](notes.md#withdrawal-and-storage-capacity).
+
+```json
+{"workspace":"demo","store_id":"db_00000000000000000000000000000007","space_id":"sp_00000000000000000000000000000003","note_id":"note-52","expect_revision":1,"idempotency_key":"d46adfbf-a208-420f-9a9a-ea0ed7c69d8e"}
+```
+
+```json
+{"ok":true,"data":{"space_id":"sp_00000000000000000000000000000003","note_id":"note-52","revision":2,"current_state":"withdrawn"},"replayed":false}
+```
+
+### Reading multi-hop provenance
+
+The `published_from` in a point or section read is an array of direct
+entries for the displayed revision. It is empty when there are no edges.
+A visible entry has `space_id`, `note_id`, `revision` (exact source
+pin), `target_revision` (revision that attached this pin), and
+`needs_recheck: boolean`. When the displayed revision differs from
+`target_revision`, the displayed revision inherited the edge. Edges
+from unselected spaces collapse to one trailing
+`{"outside_selection":true}` stub when room permits. Point reads return
+up to 32 entries. Section items return up to two and indicate truncation
+with `published_from_truncated`.
+
+`needs_recheck` can reflect a changed head, missing revision, inactive
+source, explicit review or triage of the same head, or a stale ancestor.
+To inspect a visible edge, point-read its exact note and revision using its
+space as the primary `space_id`, the same workspace and store generation,
+and explicit additional `source_spaces` as needed. Check returned
+identity and revision, then repeat for each visible edge. Track visited
+triples of space, note, and revision so an ancestral pin shared by
+multiple paths counts once. Treat hidden, truncated, unavailable or
+flagged branches as incomplete evidence until resolved. Intermediate
+publications that share a root do not provide independent corroboration.
+
+## Errors and write recovery
+
+Application failures use stable codes and safe details. They carry
+neither submitted note content nor storage diagnostics. Details can
+include `item_key: string` for a validated failing batch key,
+`current_revision` for a conflict, `note_id` for a permitted duplicate
+within the selected space, or `count: integer` for unfinished tasks.
+Details may be empty.
+
+```json
+{"ok":false,"error":{"code":"revision_conflict","retryable":false,"details":{"item_key":"task-1","current_revision":2}}}
+```
+
+| Code | Meaning and recovery |
+| --- | --- |
+| `invalid_arguments` | Shape, range, category validation, reference validation, or cursor binding failure. Correct the request after a definitive refusal. |
+| `invalid_selection` | Workspace or space selection could not be resolved or is invalid for this operation. Rediscover and choose explicitly. |
+| `store_mismatch` | Wrong store generation or canonical workspace binding. Stop recovery and reconcile with the original store. |
+| `forbidden` | Local peer, owner authorization, policy, or lifecycle operation disallows this call. |
+| `space_closed` | A selected space is closed and this call requires it open. Read with `include_closed` where allowed. |
+| `not_found` | Note is absent in the primary space, or the operation requires a live head and the note is inactive. |
+| `revision_unavailable` | Exact revision data is unavailable. A write pin requires retained evidence at the pinned head. |
+| `revision_conflict` | An expected note or space revision differs from the current revision. Read current state before creating a new intent. |
+| `duplicate` | Duplicate policy refused to create or reuse a record. Inspect the selected record if an ID is supplied. |
+| `external_id_conflict` | Workspace tracker ID is already reserved. Details omit holders in other spaces. |
+| `client_key_conflict` | The catalog key already has a different kind or name. |
+| `open_tasks` | Unfinished work-space tasks block closure or withdrawal. The response includes `details.count`. |
+| `note_too_large` | Content or the full point payload exceeds a size bound. |
+| `quota_exceeded` | A workspace, rate, open-space, or evidence attachment limit was reached. The response includes no reset timestamp. |
+| `stale_cursor` | Authenticated continuation expired or ranked data changed. Start over from the first page. |
+| `idempotency_mismatch` | The original caller's key is bound to another method or normalized intent. Reconcile against the original request. |
+| `result_unavailable` | The receipt cannot be used, for example when it belongs to another UID or its fingerprint or result format cannot be recovered. Stop automatic recovery. |
+| `busy`, `unavailable` | Contention or temporary service failure. Use a bounded retry with backoff and the same write intent. |
+| `unsupported_feature` | An incompatible method or resident contract reached the service. Check discovery and version pairing. A tool name absent from the bridge catalog can instead fail at the MCP layer. |
+
+Only `busy` and `unavailable` have `retryable: true`. For an interrupted
+or malformed write reply, reconnect as the same local UID and confirm the
+original canonical workspace, store generation, and required API method.
+
+### Write recovery
+
+Persist the full method, arguments, and UUIDv4 before sending a write.
+The key is unique across v1 mutations in a store, including across UIDs.
+Replay the original method and arguments, including the same idempotency
+key and generation. A matching replay returns the original `data` with
+`replayed: true`, even after subsequent edits, space closure, or note
+withdrawal. Check current state via a read. If recovery remains
+unresolved, retain the saved intent and stop sending new writes for it.
+Generation rotation is part of supported offline restore. See
+[Store upgrade and migration](migration.md).
+
+The service fingerprints normalized requests using frozen v1 defaults,
+with order preserved for arrays. The client can save and replay the
+original wire arguments without computing this fingerprint. A definitive
+refusal rolls back the attempted write and creates no new receipt.
+An existing key remains reserved if replay returns `idempotency_mismatch`
+or `result_unavailable`. Older decoders could round numeric literals
+differently and cause a fingerprint mismatch across upgrades. Reconcile
+the existing intent and revision before attempting any new write.
+
+### Quotas and lifecycle
+
+Metered changes use the resident's per-actor rolling hourly add and
+mutation limits, workspace rolling daily add limit, and workspace
+capacity. Default limits are 20 adds and 60 mutations per actor per hour,
+300 adds per workspace per day, and 5000 capacity-counted notes. Changed
+batch items consume quota for their journaled changes. An entirely
+unchanged batch, space management request, or unchanged publication
+attachment uses one mutation unit for its fresh receipt when metered.
+Receipt replay uses no additional quota. A refused batch leaves both
+notes and quota unchanged. For migration mode and usage reporting, see
+[Bulk writes](notes.md#bulk-writes-migration-mode).
+
+Space closure releases open-space quota while preserving notes and their
+capacity usage. A note keeps its space and ID across revisions. Legacy
+note interfaces and the General index remain General-scoped. Scoped
+retrieval keeps withdrawn notes out of recommendations, and exact
+reads preserve their current withdrawal state. [Notes lifecycle](notes.md#withdrawal-and-storage-capacity)
