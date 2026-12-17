@@ -411,7 +411,7 @@ fn offending(error: anyhow::Error, link: &MdLink, target: &str) -> anyhow::Error
     }
 }
 
-/// Resolve one `mem:` target, restricting note and heading lookups to the writing space.
+/// Resolve one normalized `mem:` target. Only the space-scoped branch can emit note links.
 fn mention(
     ctx: &Context<'_>,
     tx: &Connection,
@@ -474,7 +474,10 @@ fn mention(
         });
     }
     let mut row = write::resolve_target(ctx, tx, written)?;
-    if matches!(row.target_type, TargetType::Symbol | TargetType::PathGlob) {
+    if matches!(
+        row.target_type,
+        TargetType::Note | TargetType::Symbol | TargetType::PathGlob
+    ) {
         return Err(NoteError::invalid("body", format!("not a mem: target; {FORMS}")).into());
     }
     row.kind = MENTIONS.into();
@@ -511,22 +514,25 @@ pub(crate) fn derive_links_in(
     for link in links(body) {
         let target = link.target.trim();
         if let Some(written) = target.strip_prefix("mem:") {
-            let written = crate::reference::normalize_copy(written.trim()).into_owned();
+            // Copied references can contain whitespace inside the brackets.
+            let normalized = crate::reference::normalize_copy(written);
+            let written = normalized.trim();
             if out
                 .iter()
-                .any(|row| row.kind == MENTIONS && row.label.as_deref() == Some(&written))
+                .any(|row| row.kind == MENTIONS && row.label.as_deref() == Some(written))
             {
                 continue;
             }
             let kept = previous.iter().find(|row| {
                 row.kind == MENTIONS
                     && row.target_type != TargetType::Note
-                    && row.label.as_deref() == Some(written.as_str())
+                    && row.label.as_deref() == Some(written)
             });
             let row = match kept {
                 Some(row) => row.clone(),
-                None => mention(ctx, tx, own, &written, slot)
-                    .map_err(|e| offending(e, &link, target))?,
+                None => {
+                    mention(ctx, tx, own, written, slot).map_err(|e| offending(e, &link, target))?
+                }
             };
             out.push(row);
         } else if web(target) {
@@ -1269,4 +1275,121 @@ pub fn revision(conn: &Connection, id: i64, revision: i64) -> Result<DocumentRev
         fields: stored.get("fields").cloned().unwrap_or(Value::Null),
         labels: stored.get("labels").cloned().unwrap_or(Value::Null),
     })
+}
+
+/// Copied note references must use the writing space on both add and patch.
+/// A refused operation leaves its key free for the corrected local link.
+#[test]
+fn copied_mentions_stay_in_the_writing_space() -> Result<()> {
+    use crate::notes::{self, Author, Limits, spaces_v1};
+    use anyhow::Context as _;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir()?;
+    let mut db = notes::open_writable(&dir.path().join("notes.sqlite"))?;
+    let ctx = Context {
+        redactor: &crate::redact::Redactor::with_key(None)?,
+        limits: &Limits::default(),
+        index: None,
+        now: notes::now_ms(),
+        workspace: "demo",
+        batch: None,
+    };
+    let call = |db: &mut Connection, method: &str, args: Value| {
+        json!(spaces_v1::execute_with_access(
+            db,
+            &ctx,
+            &Author::cli(123),
+            true,
+            method,
+            args
+        ))
+    };
+    let caps = call(
+        &mut db,
+        "memory_v1_capabilities",
+        json!({"workspace":"demo"}),
+    );
+    let store = &caps["data"]["store_id"];
+    let space = call(
+        &mut db,
+        "memory_v1_space_create",
+        json!({
+            "workspace":"demo", "store_id":store, "client_key":"drafts",
+            "kind":"work", "name":"Drafts", "idempotency_key":"00000000-0000-4000-8000-000000000001"
+        }),
+    );
+    let work = &space["data"]["space_id"];
+    let batch = |slot: &Value, key: u32, item: Value| {
+        json!({
+            "workspace":"demo", "store_id":store, "space_id":slot,
+            "idempotency_key":format!("00000000-0000-4000-8000-{key:012}"), "items":[item]
+        })
+    };
+    let add = "memory_v1_note_add_batch";
+    let patch = "memory_v1_note_update_batch";
+    for (id, slot) in [(1, &caps["data"]["general_space_id"]), (2, work)] {
+        let task =
+            json!({"key":"task","note":{"category":"task","title":"Task","body":"Evidence"}});
+        let result = call(&mut db, add, batch(slot, id + 1, task));
+        assert_eq!(result["data"]["items"][0]["note_id"], format!("note-{id}"));
+    }
+
+    let document = |body: &str| {
+        batch(
+            work,
+            4,
+            json!({"key":"d","note":{
+                "category":"document","title":"Plan","body":body,
+                "fields":{"doc_kind":"plan","summary":"Task links"}
+            }}),
+        )
+    };
+    let update = |body: &str| {
+        batch(
+            work,
+            5,
+            json!({
+                "key":"d","note_id":"note-3","expect_revision":1,"body":body
+            }),
+        )
+    };
+    for (method, invalid, valid, revision) in [
+        (
+            add,
+            document("[copy](<mem:⟨ note-1⟩>)"),
+            document("[copy](<mem:⟨ note-2⟩>)"),
+            1,
+        ),
+        (
+            patch,
+            update("[copy](<mem:⟨ note-1⟩>)"),
+            update("See [copy](<mem:⟨ note-2 ⟩>)"),
+            2,
+        ),
+    ] {
+        let refused = call(&mut db, method, invalid.clone());
+        assert_eq!(refused["error"]["code"], "invalid_arguments", "{refused}");
+        let dirty: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM note_links WHERE target='note-1')
+                 OR EXISTS(SELECT 1 FROM note_write_receipts WHERE request_key=?)",
+            [invalid["idempotency_key"]
+                .as_str()
+                .context("missing request key")?],
+            |row| row.get(0),
+        )?;
+        assert!(!dirty);
+        let accepted = call(&mut db, method, valid);
+        assert_eq!(
+            accepted["data"]["items"][0]["revision"], revision,
+            "{accepted}"
+        );
+        let link: (String, String) = db.query_row(
+            "SELECT target,label FROM note_links WHERE note_id=3 AND kind='mentions'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(link, ("note-2".into(), "note-2".into()));
+    }
+    Ok(())
 }

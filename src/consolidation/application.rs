@@ -916,13 +916,36 @@ fn applied_from(
     Ok(Applied { batch, notes })
 }
 
+/// Only a live general note can satisfy a new claim. Check project-wide
+/// uniqueness without reading the conflicting note's ID, title or body.
+fn general_claim_exists(db: &Connection, workspace: &str, claim: &str) -> Result<bool> {
+    let general: Option<bool> = db
+        .query_row(
+            "SELECT space_slot=1 FROM notes
+             WHERE workspace=? AND external_id=? COLLATE NOCASE
+               AND state IN ('active','unverified')",
+            params![workspace, claim],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match general {
+        None => Ok(false),
+        Some(true) => Ok(true),
+        Some(false) => Err(NoteError {
+            field: Some("external_id".into()),
+            ..NoteError::conflict("promotion external_id is already in use")
+        }
+        .into()),
+    }
+}
+
 /// Apply exactly once on the notes service. The marker commits with the journal.
 ///
 /// Lost acknowledgements must retry the exact request. An existing marker returns
 /// its original note versions and batch even when later edits changed the notes.
-/// A claim already recorded by an earlier application or live general note
-/// gets an empty application. A tracker ID held outside general is a conflict
-/// and leaves the reservation without a notes receipt for manual review.
+/// Previously applied claims stay recorded even if the tracker ID changes
+/// hands. Only a new claim can hit an external ID conflict, leaving its
+/// reservation without a notes receipt for manual review.
 fn apply_notes(
     db: &mut Connection,
     scope: &Scope,
@@ -963,25 +986,7 @@ fn apply_notes(
                 [&claim_key],
                 |row| row.get(0),
             )?;
-            // Uniqueness spans the project. Only a general note can satisfy
-            // this promotion. Never load a foreign ID, title or body here.
-            let general: Option<bool> = tx
-                .query_row(
-                    "SELECT space_slot=1 FROM notes
-                     WHERE workspace=? AND external_id=? COLLATE NOCASE
-                       AND state IN ('active','unverified')",
-                    params![ctx.workspace, claim],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if general == Some(false) {
-                return Err(NoteError {
-                    field: Some("external_id".into()),
-                    ..NoteError::conflict("promotion external_id is already in use")
-                }
-                .into());
-            }
-            if recorded || general == Some(true) {
+            if recorded || general_claim_exists(&tx, ctx.workspace, claim)? {
                 let skipped = Applied {
                     batch: None,
                     notes: Vec::new(),
@@ -1627,7 +1632,8 @@ mod tests {
         let request = reserve(&mut archive, scope, &cycle, visible, &proposals)?;
         let failure = writer
             .apply(&mut db, &request, &cycle, &expected)
-            .expect_err("foreign claim");
+            .err()
+            .context("foreign claim was accepted")?;
         let conflict = failure
             .downcast_ref::<NoteError>()
             .context("typed conflict")?;
@@ -1655,7 +1661,8 @@ mod tests {
         Ok(())
     }
 
-    /// A later cycle repeating an applied claim keeps the owner's deletion of its note.
+    /// A recorded claim stays skipped after the owner removes its note and
+    /// a work space reuses its external ID.
     #[test]
     fn repeated_claim_is_recorded_without_recreating_a_removed_note() -> Result<()> {
         let writer = Writer::new()?;
@@ -1678,6 +1685,14 @@ mod tests {
         )?;
         tx.commit()?;
 
+        crate::notes::add_work_drafts(
+            &mut db,
+            &writer.context(),
+            &writer.author,
+            json!([{"key":"reused","note":{"category":"fact","title":"Work draft",
+                "body":"Reused tracker","external_id":expected[0].external_id}}]),
+        )?;
+        let before = journal_count(&db)?;
         let later = event("later-event", 40);
         visible.push(later.clone());
         let (second, repeated) =
@@ -1686,7 +1701,7 @@ mod tests {
         let req = reserve(&mut archive, scope, &second, &visible, &repeated)?;
         let skipped = writer.apply(&mut db, &req, &second, &expected)?;
         assert!(skipped.applied().skipped());
-        assert_eq!(journal_count(&db)?, 2);
+        assert_eq!(journal_count(&db)?, before);
         assert_eq!(
             write::snapshot(&db, note)?
                 .context("missing fixture note")?

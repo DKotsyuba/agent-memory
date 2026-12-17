@@ -125,6 +125,35 @@ impl Usage {
 mod tests {
     use super::*;
 
+    /// Seed the general note referenced by journal fixtures. The exempt CLI
+    /// write creates a valid history without adding a metered event.
+    fn journal_store(path: &Path) -> Result<Connection> {
+        let mut db = notes::open_writable(path)?;
+        let tx = notes::write::begin(&mut db)?;
+        let ctx = notes::write::Context {
+            redactor: &agent_memory_core::redact::Redactor::with_key(None)?,
+            limits: &notes::Limits::default(),
+            index: None,
+            now: DAY_MS,
+            workspace: "demo",
+            batch: None,
+        };
+        let note = notes::write::add(
+            &tx,
+            &ctx,
+            &notes::Author::cli(123),
+            &notes::write::Draft {
+                category: "fact".into(),
+                title: "Quota fixture".into(),
+                body: "Journal target".into(),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(note.id, 1);
+        tx.commit()?;
+        Ok(db)
+    }
+
     /// A workspace without a notes store reports empty counters and creates no file.
     #[test]
     fn missing_store_is_empty() -> Result<()> {
@@ -152,7 +181,7 @@ mod tests {
     fn quota_counts_require_a_matching_migration_plan_receipt() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("notes.sqlite");
-        let conn = notes::open_writable(&path)?;
+        let conn = journal_store(&path)?;
         let now = 2 * DAY_MS;
         let fingerprint = [1_u8; 32];
         let other_fingerprint = [2_u8; 32];
@@ -210,7 +239,7 @@ mod tests {
     fn receipt_display_matches_enforcement_at_the_window_boundary() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("notes.sqlite");
-        let conn = notes::open_writable(&path)?;
+        let conn = journal_store(&path)?;
         let now = 2 * DAY_MS;
         let author = notes::Author {
             kind: "session".into(),
@@ -247,7 +276,7 @@ mod tests {
     fn migration_mode_batches_are_not_metered() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("notes.sqlite");
-        let conn = notes::open_writable(&path)?;
+        let conn = journal_store(&path)?;
         let now = 2 * DAY_MS;
         for batch in ["b-default", "b-mode"] {
             conn.execute(

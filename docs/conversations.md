@@ -297,10 +297,14 @@ One launch then runs as follows.
   `backlog`, `open`, `decision`, `convention`, `conflict`, `supersession` and
   completion claims stay in the archive preview for manual review. Nothing
   here changes task status or an accepted decision.
-- **Failure.** Archive completion and draft writes are replayed from the same
-  sealed answer for 30 minutes, then the job fails and the archived review
-  remains. A launch the resident never saw admitted is never retried that
-  day. An agent with no successful sealed summary completes nothing.
+- **Failure.** If another space holds the external ID for a new draft,
+  the job fails immediately. The archived review remains available for
+  manual correction. Previously applied claims stay recorded even if
+  another space later reuses the ID. For other archive completion or
+  draft write failures, the resident retries from the same sealed answer
+  for up to 30 minutes before failing the job. A launch the resident never
+  saw admitted is never retried that day. An agent with no successful
+  sealed summary completes nothing.
 
 ### Scoped credit policy
 
