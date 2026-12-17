@@ -2216,24 +2216,14 @@ fn read_worker(
                             .ok()
                             .flatten();
                     }
-                    let stamp = notes
-                        .as_ref()
-                        .map(agent_memory_core::notes::read::stamp)
-                        .transpose()?
-                        .unwrap_or(0);
-                    // Fresh-lane results and note pages change with every note mutation.
-                    let key = page_key(&request)?.map(|key| -> [u8; 32] {
-                        let mut hasher = Sha256::new();
-                        hasher.update(key);
-                        hasher.update(stamp.to_le_bytes());
-                        hasher.finalize().into()
-                    });
+                    let is_search = matches!(request.method, Method::Search(_));
+                    let request_key = page_key(&request)?;
+                    let key = notes_page_key(request_key, notes.as_ref(), is_search)?;
                     if let Some(key) = key
                         && let Some(page) = pages.get(generation, key)
                     {
                         return Ok(page);
                     }
-                    let is_search = matches!(request.method, Method::Search(_));
                     let redactor = match &context {
                         Some((_, redactor)) => redactor,
                         None => STATUS_REDACTOR
@@ -2261,9 +2251,15 @@ fn read_worker(
                         request,
                         (&state, scheduler.as_ref()),
                     )?;
+                    // Recheck the initial key after rendering. A render that started
+                    // with a fresh overlay has no key even if marking finished during it.
                     if let Some(key) = key
                         && (!is_search
                             || search.as_ref().is_some_and(|session| !session.degraded()))
+                        && matches!(
+                            notes_page_key(request_key, notes.as_ref(), is_search),
+                            Ok(Some(current)) if current == key
+                        )
                     {
                         pages.put(generation, key, &page);
                     }
@@ -3587,6 +3583,38 @@ fn page_key(request: &Request) -> Result<Option<[u8; 32]>> {
     }
     let bytes = serde_json::to_vec(&(&request.method, &request.cursor))?;
     Ok(Some(Sha256::digest(bytes).into()))
+}
+
+/// Bind evidence pages to the notes mutation stamp. Search with a fresh overlay
+/// bypasses the cache because projection can replace it without changing the stamp.
+fn notes_page_key(
+    request_key: Option<[u8; 32]>,
+    notes: Option<&rusqlite::Connection>,
+    is_search: bool,
+) -> Result<Option<[u8; 32]>> {
+    let Some(request_key) = request_key else {
+        return Ok(None);
+    };
+    let stamp = match notes {
+        Some(notes) if is_search => {
+            let (stamp, dirty): (i64, bool) = notes
+                .prepare_cached(
+                    "SELECT COALESCE((SELECT value FROM note_counter WHERE id=1),0),
+                            EXISTS(SELECT 1 FROM notes WHERE space_slot=1 AND projected_seq<seq)",
+                )?
+                .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            if dirty {
+                return Ok(None);
+            }
+            stamp
+        }
+        Some(notes) => agent_memory_core::notes::read::stamp(notes)?,
+        None => 0,
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(request_key);
+    hasher.update(stamp.to_le_bytes());
+    Ok(Some(hasher.finalize().into()))
 }
 
 struct ReadInputs<'a, 'b> {
@@ -4931,7 +4959,7 @@ mod tests {
         Ok(())
     }
 
-    /// Legacy evidence must stay in General on both a cache miss and a real cache hit.
+    /// Legacy reads stay in General on cache hits and while a projection is pending.
     /// Batch show keeps its uncached pinned read and refuses a guessed work note ID.
     #[tokio::test]
     async fn legacy_space_scope_survives_page_cache_hit() -> Result<()> {
@@ -4953,57 +4981,57 @@ mod tests {
             batch: None,
         };
         let author = notes::Author::cli(uid);
-        let (general_id, work_id) = {
-            let mut store = notes::open_writable(&notes::path_for(&workspace.db))?;
-            let mut execute = |method, arguments| -> Result<Value> {
-                let response = json!(notes::spaces_v1::execute_with_access(
-                    &mut store, &context, &author, true, method, arguments,
-                ));
-                ensure!(response["ok"] == true, "{response}");
-                Ok(response["data"].clone())
-            };
-            let caps = execute("memory_v1_capabilities", json!({"workspace":"demo"}))?;
-            let work = execute(
-                "memory_v1_space_create",
+        let notes_path = notes::path_for(&workspace.db);
+        let mut notes_conn = notes::open_writable(&notes_path)?;
+        let execute = |conn: &mut rusqlite::Connection, method, arguments| -> Result<Value> {
+            let response = json!(notes::spaces_v1::execute_with_access(
+                conn, &context, &author, true, method, arguments,
+            ));
+            ensure!(response["ok"] == true, "{response}");
+            Ok(response["data"].clone())
+        };
+        let caps = execute(
+            &mut notes_conn,
+            "memory_v1_capabilities",
+            json!({"workspace":"demo"}),
+        )?;
+        let work = execute(
+            &mut notes_conn,
+            "memory_v1_space_create",
+            json!({
+                "workspace":"demo","store_id":caps["store_id"],
+                "kind":"work","client_key":"work","name":"Work",
+                "idempotency_key":"30000000-0000-4000-8000-000000000001"
+            }),
+        )?;
+        let add = |conn: &mut rusqlite::Connection,
+                   title: &str,
+                   space_id: &Value,
+                   suffix: u8|
+         -> Result<String> {
+            let response = execute(
+                conn,
+                "memory_v1_note_add_batch",
                 json!({
-                    "workspace":"demo","store_id":caps["store_id"],
-                    "kind":"work","client_key":"work","name":"Work",
-                    "idempotency_key":"30000000-0000-4000-8000-000000000001"
+                    "workspace":"demo","store_id":caps["store_id"],"space_id":space_id,
+                    "idempotency_key":format!("30000000-0000-4000-8000-{suffix:012}"),
+                    "items":[{"key":"1","note":{
+                        "category":"fact","title":title,"body":format!("cacheproof {title}")
+                    }}]
                 }),
             )?;
-            let mut add = |title: &str,
-                           body: &str,
-                           space_id: &Value,
-                           suffix: u8|
-             -> Result<String> {
-                let response = execute(
-                    "memory_v1_note_add_batch",
-                    json!({
-                        "workspace":"demo","store_id":caps["store_id"],"space_id":space_id,
-                        "idempotency_key":format!("30000000-0000-4000-8000-{suffix:012}"),
-                        "items":[{"key":"1","note":{"category":"fact","title":title,"body":body}}]
-                    }),
-                )?;
-                Ok(response["items"][0]["note_id"]
-                    .as_str()
-                    .context("missing note ID")?
-                    .into())
-            };
-            (
-                add(
-                    "GeneralCacheMarker",
-                    "cacheproof GeneralCacheMarker",
-                    &caps["general_space_id"],
-                    2,
-                )?,
-                add(
-                    "WorkCacheMarker",
-                    "cacheproof WorkCacheMarker",
-                    &work["space_id"],
-                    3,
-                )?,
-            )
+            Ok(response["items"][0]["note_id"]
+                .as_str()
+                .context("missing note ID")?
+                .into())
         };
+        let general_id = add(
+            &mut notes_conn,
+            "GeneralCacheMarker",
+            &caps["general_space_id"],
+            2,
+        )?;
+        let work_id = add(&mut notes_conn, "WorkCacheMarker", &work["space_id"], 3)?;
         let (embedding, _) = target.context(false)?;
         build::build(
             workspace,
@@ -5061,12 +5089,27 @@ mod tests {
             Ok(response.result.context("missing evidence page")?.page)
         };
         const CACHE_MARKER: &str = "\n[cache fixture]";
+        let mark_cached = |cold: &Page, count: usize| -> Result<()> {
+            let (generation, key) = {
+                let state = pages
+                    .0
+                    .read()
+                    .map_err(|_| anyhow::anyhow!("cache fixture poisoned"))?;
+                assert_eq!(state.entries.len(), count, "cold page was not retained");
+                state.entries.back().context("missing cold cache entry")?.0
+            };
+            // Mark only the stored response, so a warm render cannot masquerade as a hit.
+            let mut marked = pages
+                .get(generation, key)
+                .context("missing cold cache entry")?;
+            assert_eq!(marked.text, cold.text);
+            marked.text.push_str(CACHE_MARKER);
+            pages.clear();
+            pages.put(generation, key, &marked);
+            Ok(())
+        };
+        let query = json!({"query":"cacheproof"});
         for (method, arguments, positive) in [
-            (
-                "search",
-                json!({"query":"cacheproof"}),
-                "GeneralCacheMarker",
-            ),
             (
                 "pack",
                 json!({"refs":[general_id],"query":"cacheproof"}),
@@ -5078,31 +5121,13 @@ mod tests {
                 json!({"reference":general_id}),
                 general_id.as_str(),
             ),
+            ("search", query.clone(), "GeneralCacheMarker"),
         ] {
             pages.clear();
             let cold = page(read(method, &arguments).await?)?;
             assert!(cold.text.contains(positive), "{method}: {}", cold.text);
             assert!(!cold.text.contains("WorkCacheMarker") && !cold.text.contains(&work_id));
-            let (generation, key) = {
-                let state = pages
-                    .0
-                    .read()
-                    .map_err(|_| anyhow::anyhow!("cache fixture poisoned"))?;
-                assert_eq!(
-                    state.entries.len(),
-                    1,
-                    "{method} did not retain the cold page"
-                );
-                state.entries[0].0
-            };
-            // Mark only the stored response, so a warm render cannot masquerade as a hit.
-            let mut marked = pages
-                .get(generation, key)
-                .context("missing cold cache entry")?;
-            assert_eq!(marked.text, cold.text);
-            marked.text.push_str(CACHE_MARKER);
-            pages.clear();
-            pages.put(generation, key, &marked);
+            mark_cached(&cold, 1)?;
             let warm = page(read(method, &arguments).await?)?;
             assert_eq!(
                 warm.text.strip_suffix(CACHE_MARKER),
@@ -5129,6 +5154,89 @@ mod tests {
         assert_eq!(hidden_pack.error.as_deref(), Some("invalid_references"));
         let hidden_trace = read("trace", &json!({"reference":work_id})).await?;
         assert_eq!(hidden_trace.error.as_deref(), Some("invalid_reference"));
+
+        let fresh_general = add(
+            &mut notes_conn,
+            "FreshGeneralMarker",
+            &caps["general_space_id"],
+            4,
+        )?;
+        let fresh_work = add(&mut notes_conn, "FreshWorkMarker", &work["space_id"], 5)?;
+        let assert_fresh_scope = |page: &Page| {
+            assert!(page.text.contains("FreshGeneralMarker"), "{}", page.text);
+            for private in ["WorkCacheMarker", "FreshWorkMarker", &work_id, &fresh_work] {
+                assert!(!page.text.contains(private), "{}", page.text);
+            }
+        };
+        let indexed = store::readable(&workspace.db)?;
+        assert!(store::by_ref(&indexed, &fresh_general)?.is_none());
+        assert!(store::by_ref(&indexed, &fresh_work)?.is_none());
+        let generation = |index: &rusqlite::Connection| -> Result<String> {
+            store::meta(index, "generation")?.context("missing index generation")
+        };
+        let old_generation = generation(&indexed)?;
+        drop(indexed);
+        let cache_len = || -> Result<usize> {
+            Ok(pages
+                .0
+                .read()
+                .map_err(|_| anyhow::anyhow!("cache fixture poisoned"))?
+                .entries
+                .len())
+        };
+        assert_eq!(cache_len()?, 1, "expected the marked pre-write search page");
+        for _ in 0..2 {
+            let fresh = page(read("search", &query).await?)?;
+            assert_fresh_scope(&fresh);
+            assert!(!fresh.text.contains(CACHE_MARKER));
+            assert_eq!(cache_len()?, 1, "fresh search populated the page cache");
+        }
+
+        // Hold the notes writer slot while the real projector publishes the index. The
+        // new generation is visible to the resident before the projector can mark notes.
+        let mut projection_index = store::writable(&workspace.db)?;
+        let projection_notes = notes::open_writable(&notes_path)?;
+        projection_notes.busy_timeout(Duration::from_secs(10))?;
+        let stamp = notes::read::stamp(&notes_conn)?;
+        let lock = notes::write::begin(&mut notes_conn)?;
+        let projection = tokio::task::spawn_blocking(move || {
+            notes::project::fast_path(&mut projection_index, &projection_notes, None)
+        });
+        let between = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let index = store::readable(&workspace.db)?;
+                if generation(&index)? != old_generation {
+                    assert!(store::by_ref(&index, &fresh_general)?.is_some());
+                    assert!(store::by_ref(&index, &fresh_work)?.is_none());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                !projection.is_finished(),
+                "projector already marked the notes"
+            );
+            let in_flight = page(read("search", &query).await?)?;
+            assert_fresh_scope(&in_flight);
+            assert_eq!(cache_len()?, 1, "search cached the unmarked generation");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        drop(lock);
+        assert_eq!(projection.await??.projected, 1);
+        between.context("projection did not reach the mark boundary")??;
+        assert_eq!(notes::read::stamp(&notes_conn)?, stamp);
+
+        let projected = page(read("search", &query).await?)?;
+        assert_fresh_scope(&projected);
+        assert!(!projected.text.contains(CACHE_MARKER));
+        mark_cached(&projected, 2)?;
+        let cached = page(read("search", &query).await?)?;
+        assert_fresh_scope(&cached);
+        assert_eq!(
+            cached.text.strip_suffix(CACHE_MARKER),
+            Some(projected.text.as_str())
+        );
 
         drop(served);
         while let Some(worker) = workers.join_next().await {
