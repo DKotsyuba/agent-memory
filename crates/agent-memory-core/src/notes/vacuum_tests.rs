@@ -354,6 +354,7 @@ fn scripted_vacuum_within_budget_and_one_undo() -> Result<()> {
                     confirmed,
                     &Change {
                         body: Some("rewritten".into()),
+                        expect_revision: Some(1),
                         reason: Some("tighter".into()),
                         ..Change::default()
                     },
@@ -423,8 +424,9 @@ fn scripted_vacuum_within_budget_and_one_undo() -> Result<()> {
         .failure();
     assert_eq!(code(&error), "note_forbidden");
     // 5. Budget: 4 actions used of 6; two more pass, the seventh is refused.
+    let mut revision = current.revision;
     for _ in 0..2 {
-        fx.vacuum(
+        let updated = fx.vacuum(
             &batch,
             NOW + MINUTE,
             Action::Update(current.id),
@@ -436,12 +438,14 @@ fn scripted_vacuum_within_budget_and_one_undo() -> Result<()> {
                     current.id,
                     &Change {
                         add_labels: vec!["socket".into()],
+                        expect_revision: Some(revision),
                         reason: Some("label".into()),
                         ..Change::default()
                     },
                 )
             },
         )?;
+        revision = updated.revision;
     }
     let error = fx
         .vacuum(

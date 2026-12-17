@@ -227,17 +227,25 @@ pub fn execute(
 /// Read the canonical name chosen by the first successful v1 call, if any.
 fn bound_workspace(conn: &Connection) -> rusqlite::Result<Option<String>> {
     conn.query_row(
-        "SELECT value FROM note_meta WHERE key='spaces_workspace'",
+        "SELECT value FROM main.note_meta WHERE key='spaces_workspace'",
         [],
         |r| r.get(0),
     )
     .optional()
 }
 
-/// Refuse a different workspace on a bound store without writing or adopting it.
-/// Legacy-only stores remain unbound. Call inside the operation's transaction
-/// when a concurrent first v1 call can establish the binding.
+/// Verify identity and binding in one read snapshot without creating or migrating
+/// a store. Accept a pristine file or unbound legacy store. Reuse an existing
+/// transaction so a writer checks the same binding it will mutate under.
 pub fn verify_workspace_binding(conn: &Connection, workspace: &str) -> Result<()> {
+    let snapshot = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    let conn = snapshot.as_deref().unwrap_or(conn);
+    if super::db::schema_version(conn)? == 0 {
+        return Ok(());
+    }
     if bound_workspace(conn)?.is_some_and(|name| name != workspace) {
         return Err(NoteError::forbidden("notes store belongs to a different workspace").into());
     }

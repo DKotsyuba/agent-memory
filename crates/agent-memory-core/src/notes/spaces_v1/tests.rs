@@ -717,6 +717,105 @@ fn concurrent_requests_execute_once_or_report_busy() -> Result<()> {
     Ok(())
 }
 
+/// Admission of a zero-byte private file and a rolled-back first migration must
+/// neither create schema nor take ownership of an enclosing transaction.
+#[test]
+fn workspace_guard_accepts_only_pristine_uninitialized_stores() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("notes.sqlite");
+    let file = tempfile::NamedTempFile::new_in(dir.path())?;
+    file.persist(&path)?;
+    let read = || Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY);
+    let mut pristine = read()?;
+    verify_workspace_binding(&pristine, "demo")?;
+    assert!(pristine.is_autocommit());
+    let tx = pristine.transaction()?;
+    verify_workspace_binding(&tx, "demo")?;
+    assert!(!tx.is_autocommit());
+    tx.commit()?;
+    drop(pristine);
+    assert_eq!(std::fs::metadata(&path)?.len(), 0);
+
+    let mut db = Connection::open(&path)?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    let tx = db.transaction()?;
+    tx.execute_batch(include_str!("../schema.sql"))?;
+    assert!(verify_workspace_binding(&tx, "demo").is_err());
+    assert!(!tx.is_autocommit());
+    tx.rollback()?;
+    drop(db);
+    let rolled_back = read()?;
+    verify_workspace_binding(&rolled_back, "demo")?;
+    assert_eq!(
+        rolled_back.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row
+            .get::<_, i64>(0))?,
+        0
+    );
+    drop(rolled_back);
+    let migrated = notes::open_writable(&path)?;
+    verify_workspace_binding(&migrated, "demo")?;
+    assert_eq!(
+        migrated.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))?,
+        notes::SCHEMA_VERSION
+    );
+    Ok(())
+}
+
+/// A lookalike metadata table or a malformed header must not admit another database.
+#[test]
+fn workspace_guard_rejects_foreign_and_malformed_stores() -> Result<()> {
+    for (app, version) in [
+        (0, 0),
+        (0, 1),
+        (123, notes::SCHEMA_VERSION),
+        (1095585364, 0),
+        (1095585364, notes::SCHEMA_VERSION),
+        (1095585364, notes::SCHEMA_VERSION + 1),
+    ] {
+        let db = Connection::open_in_memory()?;
+        db.execute_batch("CREATE TABLE note_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL)")?;
+        db.pragma_update(None, "application_id", app)?;
+        db.pragma_update(None, "user_version", version)?;
+        assert!(verify_workspace_binding(&db, "demo").is_err());
+        assert!(db.is_autocommit());
+    }
+    let db = Connection::open_in_memory()?;
+    db.pragma_update(None, "application_id", 1095585364)?;
+    db.pragma_update(None, "user_version", notes::SCHEMA_VERSION)?;
+    assert!(verify_workspace_binding(&db, "demo").is_err());
+    Ok(())
+}
+
+/// A caller-owned snapshot remains pinned even if another connection binds
+/// the workspace. A subsequent standalone verification must see that binding.
+#[test]
+fn workspace_guard_reuses_the_current_read_snapshot() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let path = f.dir.path().join("unbound.sqlite");
+    f.db = notes::open_writable(&path)?;
+    let mut reader =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tx = reader.transaction()?;
+    verify_workspace_binding(&tx, "other")?;
+    assert_eq!(
+        f.call(CAPABILITIES, json!({"workspace":"demo"}))["ok"],
+        true
+    );
+    verify_workspace_binding(&tx, "other")?;
+    tx.commit()?;
+    let err = verify_workspace_binding(&reader, "other")
+        .err()
+        .context("missing binding refusal")?;
+    assert_eq!(
+        err.downcast_ref::<NoteError>()
+            .context("binding refusal")?
+            .code,
+        "note_forbidden"
+    );
+    verify_workspace_binding(&reader, "demo")?;
+    Ok(())
+}
+
 /// Create a pre-upgrade store without depending on the new insert or migration path.
 fn legacy_store(path: &std::path::Path) -> Result<(write::Snapshot, String)> {
     let mut db = Connection::open(path)?;

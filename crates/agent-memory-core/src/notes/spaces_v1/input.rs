@@ -146,20 +146,26 @@ fn uuid_v4(value: &str) -> bool {
         })
 }
 
-/// Retain exact i64/u64 values. The default JSON decoder may represent out-of-range
+/// Bound values that will be stored as binary64, including integer metric tokens.
+fn valid_binary64(value: &Value) -> bool {
+    value
+        .as_f64()
+        .is_some_and(|n| n.is_finite() && n.abs() < 9_007_199_254_740_992.0)
+}
+
+/// Retain exact i64/u64 parameters. The JSON decoder may represent out-of-range
 /// integer tokens as f64, which must not collapse distinct writes onto one fingerprint.
 fn valid_numbers(value: &Value) -> bool {
     match value {
-        Value::Number(number) if number.is_f64() => number
-            .as_f64()
-            .is_some_and(|n| n.is_finite() && n.abs() < 9_007_199_254_740_992.0),
+        Value::Number(number) if number.is_f64() => valid_binary64(value),
         Value::Object(object) => object.values().all(valid_numbers),
         Value::Array(values) => values.iter().all(valid_numbers),
         _ => true,
     }
 }
 
-/// Check field types and nested numbers against v1. Updates narrow to the target category under lock.
+/// Check v1 field types before hashing. Metrics pass through f64 in the writer,
+/// while parameters retain exact integer tokens. Updates narrow to the target category under lock.
 fn fields_valid(
     category: Option<&notes::Category>,
     fields: &Map<String, Value>,
@@ -175,6 +181,13 @@ fn fields_valid(
                     FieldKind::Text => value.as_str().is_some_and(|text| !text.trim().is_empty()),
                     FieldKind::Choice(choices) => {
                         value.as_str().is_some_and(|text| choices.contains(&text))
+                    }
+                    FieldKind::Object if key == "metrics" => {
+                        value.as_object().is_some_and(|metrics| {
+                            metrics
+                                .values()
+                                .all(|metric| metric.get("value").is_some_and(valid_binary64))
+                        })
                     }
                     FieldKind::Object => value.is_object() && valid_numbers(value),
                     FieldKind::NoteRef(_) => {

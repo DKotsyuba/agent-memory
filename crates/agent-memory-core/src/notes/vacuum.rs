@@ -30,7 +30,15 @@ pub const NOTICE_WINDOW: i64 = 24 * HOUR;
 /// Queue growth that justifies a notice inside the window.
 pub const NOTICE_GROWTH: i64 = 10;
 
-/// id, category, title, state, created, updated, stale reason, confirmed, similar partner, independent.
+/// SQL for the identity guard shared by planning and mutation checks. The
+/// candidate is aliased as n. A live independent twin protects the legacy ID too.
+const PROTECTED_IDENTITY: &str = "n.independent OR EXISTS (
+    SELECT 1 FROM notes twin
+    WHERE twin.space_slot=n.space_slot AND twin.text_digest=n.text_digest
+      AND twin.state IN ('active','unverified') AND twin.independent=1
+)";
+
+/// id, category, title, state, created, updated, stale reason, confirmed, similar partner, forget candidate.
 type WorkRow = (
     i64,
     String,
@@ -163,7 +171,7 @@ fn open_batch(conn: &Connection) -> Result<Option<(String, i64)>> {
 }
 
 /// Collect stale, similar, new and changed notes and eligible old records.
-/// Independent notes cannot be merge partners or age-based forget candidates.
+/// Never schedule age-based forgetting of an independent ID or its protected twin.
 pub fn work(conn: &Connection, settings: &VacuumSettings, now: i64) -> Result<Vec<WorkItem>> {
     let since = last_vacuum(conn)?;
     let cap = usize::try_from(settings.max_actions)?
@@ -171,17 +179,22 @@ pub fn work(conn: &Connection, settings: &VacuumSettings, now: i64) -> Result<Ve
         .max(1);
     let forget_before = now - i64::from(settings.forget_after_days) * DAY;
     let rows: Vec<WorkRow> = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT n.id,n.category,n.title,n.state,n.created_at,n.updated_at,n.stale_reason,
                     n.confirmed_at IS NOT NULL,
                     (SELECT CASE WHEN s.a=n.id THEN s.b ELSE s.a END FROM note_similar s
                       JOIN notes o ON o.id=CASE WHEN s.a=n.id THEN s.b ELSE s.a END
                       WHERE n.independent=0 AND o.independent=0 AND (s.a=n.id OR s.b=n.id)
                         AND s.seen_at>?1 AND o.state IN ('active','unverified')
-                      ORDER BY s.score DESC LIMIT 1), n.independent
+                      ORDER BY s.score DESC LIMIT 1),
+                    CASE WHEN n.updated_at<?2 AND n.confirmed_at IS NULL
+                         AND (n.state='superseded' OR (n.state IN ('active','unverified')
+                              AND n.category='todo' AND EXISTS (
+                                  SELECT 1 FROM note_todo WHERE note_id=n.id AND status='done')))
+                         THEN NOT ({PROTECTED_IDENTITY}) ELSE 0 END
              FROM notes n ORDER BY n.id",
-        )?
-        .query_map([since], |r| {
+        ))?
+        .query_map([since, forget_before], |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
@@ -196,13 +209,19 @@ pub fn work(conn: &Connection, settings: &VacuumSettings, now: i64) -> Result<Ve
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let done_todos: std::collections::BTreeSet<i64> = conn
-        .prepare("SELECT note_id FROM note_todo WHERE status='done'")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
     let mut buckets: [Vec<WorkItem>; 5] = Default::default();
-    for (id, category, title, state, created, updated, stale, confirmed, similar, independent) in
-        rows
+    for (
+        id,
+        category,
+        title,
+        state,
+        created,
+        updated,
+        stale,
+        confirmed,
+        similar,
+        forget_candidate,
+    ) in rows
     {
         let live = state == "active" || state == "unverified";
         let mut why = Vec::new();
@@ -232,15 +251,9 @@ pub fn work(conn: &Connection, settings: &VacuumSettings, now: i64) -> Result<Ve
                     why.push("changed".to_owned());
                     bucket = bucket.min(3);
                 }
-                if !independent
-                    && category == "todo"
-                    && done_todos.contains(&id)
-                    && updated < forget_before
-                {
-                    why.push("forget-candidate".to_owned());
-                }
             }
-        } else if !independent && state == "superseded" && updated < forget_before {
+        }
+        if forget_candidate {
             why.push("forget-candidate".to_owned());
         }
         if why.is_empty() {
@@ -477,18 +490,18 @@ pub enum Action<'a> {
     },
 }
 
-/// Confirmed notes may only be re-anchored. Vacuum cannot replace independent IDs, and
+/// Confirmed notes may only be re-anchored. Vacuum cannot replace independent IDs
+/// or their legacy twins. Recheck protection here even for a previously planned action.
 /// `forget` needs an exact duplicate, an old superseded note, an old done todo, or an
 /// unverified note rejected by an owner review.
 pub fn check(conn: &Connection, admitted: &Admitted, action: Action<'_>, now: i64) -> Result<()> {
     let protect = |id: i64| -> Result<()> {
         let (confirmed, protected_identity) = conn
             .query_row(
-                "SELECT confirmed_at IS NOT NULL, independent OR EXISTS (
-                    SELECT 1 FROM notes twin
-                    WHERE twin.space_slot=n.space_slot AND twin.text_digest=n.text_digest
-                      AND twin.state IN ('active','unverified') AND twin.independent=1
-                 ) FROM notes n WHERE n.id=?",
+                &format!(
+                    "SELECT n.confirmed_at IS NOT NULL, ({PROTECTED_IDENTITY})
+                          FROM notes n WHERE n.id=?"
+                ),
                 [id],
                 |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
             )

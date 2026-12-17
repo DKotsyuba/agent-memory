@@ -1917,8 +1917,8 @@ pub(crate) fn live(tx: &Connection, id: i64, action: &str) -> Result<Snapshot> {
     Ok(snap)
 }
 
-/// Refine one ID. Vacuum rewrites of independent records must pin the revision
-/// that was read. Ordinary legacy callers can still omit the revision.
+/// Refine one ID. Vacuum rewrites must pin the revision that was read, regardless
+/// of how the note was created. Ordinary legacy callers may omit the revision.
 pub fn update(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -1929,7 +1929,8 @@ pub fn update(
     update_as(tx, ctx, author, id, change, "update")
 }
 
-/// Update within the bound workspace, optionally journaled as reanchor, unstale or fix.
+/// Check the vacuum revision under the writer lock before staging any update,
+/// including internal changes journaled as reanchor, unstale or fix.
 pub(crate) fn update_as(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -1943,16 +1944,10 @@ pub(crate) fn update_as(
     }
     super::spaces_v1::verify_workspace_binding(tx, ctx.workspace)?;
     let before = live(tx, id, "update")?;
-    if op == "update"
-        && author.kind == "vacuum"
-        && change.expect_revision.is_none()
-        && tx.query_row("SELECT independent FROM notes WHERE id=?", [id], |r| {
-            r.get::<_, bool>(0)
-        })?
-    {
+    if author.kind == "vacuum" && change.expect_revision.is_none() {
         return Err(NoteError::invalid(
             "expect_revision",
-            "read the independent note and supply its revision before a vacuum update",
+            "read the note and supply its revision before a vacuum update",
         )
         .into());
     }

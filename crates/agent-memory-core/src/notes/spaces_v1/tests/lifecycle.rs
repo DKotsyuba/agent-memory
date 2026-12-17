@@ -93,10 +93,8 @@ fn superseded_document_has_one_revision_payload_and_a_separate_state() -> Result
     Ok(())
 }
 
-/// A v1 add cannot supply links. Existing linked evidence remains patchable.
-/// Replaying a nested map ignores property order but preserves the order of its arrays.
-#[test]
-fn experiments_require_legacy_creation_but_retain_patch_support() -> Result<()> {
+/// Seed an experiment with a legacy evidence link after verifying the v1 add refusal.
+fn legacy_experiment() -> Result<Fixture> {
     let mut f = Fixture::new()?;
     let fields = json!({
         "subject":"fixture","hypothesis":"A changes B","code_version":"v1","dataset_id":"sample",
@@ -139,6 +137,14 @@ fn experiments_require_legacy_creation_but_retain_patch_support() -> Result<()> 
     )?;
     tx.commit()?;
     assert_eq!(f.head(2, 1, "active")["data"]["category"], "experiment");
+    Ok(f)
+}
+
+/// A v1 add cannot supply links. Existing linked evidence remains patchable.
+/// Replaying a nested map ignores property order but preserves the order of its arrays.
+#[test]
+fn experiments_require_legacy_creation_but_retain_patch_support() -> Result<()> {
+    let mut f = legacy_experiment()?;
     let update = f.batch(
         2,
         json!([{"key":"e","note_id":"note-2","expect_revision":1,
@@ -165,13 +171,129 @@ fn experiments_require_legacy_creation_but_retain_patch_support() -> Result<()> 
     Ok(())
 }
 
-/// The vacuum must read again after a concurrent edit. Missing and stale revisions
-/// roll back the attempt, including its action budget, while legacy owners retain
-/// the ability to edit by ID without supplying a revision.
+/// Metrics use binary64 even for integer tokens. Refusal leaves the key free.
+/// Accepted boundary integers and a fractional value must survive the database
+/// JSON round trip alongside exact u64 parameters.
 #[test]
-fn vacuum_rewrites_pin_the_independent_revision() -> Result<()> {
+fn metric_patches_reject_unsafe_integers_but_parameters_remain_exact() -> Result<()> {
+    let mut f = legacy_experiment()?;
+    let before = f.head(2, 1, "active");
+    let counts = f.counts()?;
+    let mut args = f.batch(
+        2,
+        json!([{"key":"e","note_id":"note-2","expect_revision":1,
+        "fields":{"metrics":{"result":{"value":1,"unit":"count","source":"note-1"}},
+                  "parameters":{"seed":u64::MAX}}}]),
+    );
+    let bound = 1_i64 << 53;
+    for value in [bound, bound + 1, -bound, -bound - 1, i64::MAX, i64::MIN] {
+        args["items"][0]["fields"]["metrics"]["result"]["value"] = json!(value);
+        assert!(validate_arguments(UPDATE, &args).is_err());
+        assert_eq!(
+            f.call(UPDATE, args.clone()),
+            json!({"ok":false,"error":{
+            "code":"invalid_arguments","retryable":false,"details":{"item_key":"e"}}})
+        );
+        assert_eq!(f.counts()?, counts);
+        assert_eq!(f.head(2, 1, "active"), before);
+    }
+    let fraction = 123.456_789_012_345_67_f64;
+    args["items"][0]["fields"]["metrics"] = json!({
+        "positive":{"value":bound-1,"unit":"count","source":"note-1"},
+        "negative":{"value":1-bound,"unit":"count","source":"note-1"},
+        "fraction":{"value":fraction,"unit":"count","source":"note-1"}
+    });
+    assert_eq!(f.call(UPDATE, args.clone())["replayed"], false);
+    assert_eq!(f.call(UPDATE, args)["replayed"], true);
+    let updated = f.head(2, 2, "active");
+    let metrics = &updated["data"]["fields"]["metrics"];
+    let observed = ["positive", "negative", "fraction"].map(|name| metrics[name]["value"].as_f64());
+    assert_eq!(
+        observed,
+        [
+            Some(9_007_199_254_740_991.0),
+            Some(-9_007_199_254_740_991.0),
+            Some(fraction)
+        ]
+    );
+    assert_eq!(updated["data"]["fields"]["parameters"]["seed"], u64::MAX);
+    Ok(())
+}
+
+/// Simulate the former decoder rounding 123.45678901234567 up by one ULP.
+/// A retry with the corrected value must neither overwrite nor bypass that receipt.
+#[test]
+fn legacy_decimal_receipt_conflicts_without_reexecution() -> Result<()> {
+    let mut f = legacy_experiment()?;
+    let ctx = context(&f.redactor, &f.limits);
+    let submit = |tx: &Transaction<'_>, value: f64| {
+        let change = Change {
+            expect_revision: Some(1),
+            fields: Some(serde_json::from_value(json!({"metrics":{
+                "result":{"value":value,"unit":"count","source":"note-1"}
+            }}))?),
+            ..Default::default()
+        };
+        let item = batch::Item {
+            key: "e".into(),
+            mutation: batch::Mutation::Update(2, change),
+        };
+        batch::apply(tx, &ctx, &f.author, "legacy-decimal", false, vec![item])
+    };
+    let previous = 123.456_789_012_345_68;
+    let corrected = 123.456_789_012_345_67;
+    let tx = write::begin(&mut f.db)?;
+    let receipt = submit(&tx, previous)?;
+    assert!(!receipt.replayed);
+    tx.commit()?;
+    let changes = f.db.total_changes();
+    let tx = write::begin(&mut f.db)?;
+    let error = submit(&tx, corrected)
+        .err()
+        .context("unexpected legacy replay")?;
+    let refusal = error
+        .downcast_ref::<NoteError>()
+        .context("legacy conflict")?;
+    assert_eq!(refusal.code, "note_conflict");
+    assert!(refusal.reason.contains("idempotency key"));
+    tx.rollback()?;
+    let tx = write::begin(&mut f.db)?;
+    let replay = submit(&tx, previous)?;
+    assert!(replay.replayed);
+    assert_eq!(json!(replay.items), json!(receipt.items));
+    assert_eq!(replay.batch, receipt.batch);
+    tx.commit()?;
+    assert_eq!(f.db.total_changes(), changes);
+    assert_eq!(f.counts()?, [2, 3, 3, 3, 1, 2]);
+    Ok(())
+}
+
+/// Vacuum must re-read after a concurrent edit regardless of which API created
+/// the task. Ordinary legacy callers retain revision-optional updates.
+#[test]
+fn vacuum_rewrites_pin_legacy_and_independent_revisions() -> Result<()> {
     let mut f = Fixture::new()?;
     assert_eq!(f.call(ADD, f.batch(1, json!([task()])))["ok"], true);
+    check_vacuum_rewrite(f)?;
+    let mut legacy = Fixture::new()?;
+    let tx = write::begin(&mut legacy.db)?;
+    write::add(
+        &tx,
+        &context(&legacy.redactor, &legacy.limits),
+        &legacy.author,
+        &Draft {
+            category: "task".into(),
+            title: "Legacy task".into(),
+            body: "Prior wording".into(),
+            ..Default::default()
+        },
+    )?;
+    tx.commit()?;
+    check_vacuum_rewrite(legacy)
+}
+
+/// Missing and stale revision refusals roll back the mutation and action budget.
+fn check_vacuum_rewrite(mut f: Fixture) -> Result<()> {
     let plan = vacuum::plan(&f.db, &f.limits.vacuum, ("demo", "/demo"), NOW, true, true)?;
     assert!(plan.brief.contains("expect_revision"));
     let batch = plan.batch_id.context("forced vacuum batch")?;
@@ -248,8 +370,8 @@ fn vacuum_rewrites_pin_the_independent_revision() -> Result<()> {
     Ok(())
 }
 
-/// Old independent todos and superseded IDs must not trigger perpetual vacuum
-/// work or displace legitimate legacy forget candidates from a limited work list.
+/// Neither independent IDs nor their protected legacy twins may trigger
+/// perpetual vacuum work or displace an eligible legacy forget candidate.
 #[test]
 fn vacuum_filters_ineligible_forget_reasons_before_min_work() -> Result<()> {
     let mut f = Fixture::new()?;
@@ -285,7 +407,48 @@ fn vacuum_filters_ineligible_forget_reasons_before_min_work() -> Result<()> {
             ..Default::default()
         },
     )?;
+    let twin = write::add(
+        &tx,
+        &ctx,
+        &f.author,
+        &Draft {
+            category: "todo".into(),
+            title: "Twin".into(),
+            body: "Finished work".into(),
+            fields: serde_json::from_value(json!({"status":"done"}))?,
+            ..Default::default()
+        },
+    )?;
+    let retired = write::add(
+        &tx,
+        &ctx,
+        &f.author,
+        &Draft {
+            category: "task".into(),
+            title: "Retired".into(),
+            body: "Old work".into(),
+            ..Default::default()
+        },
+    )?;
+    write::supersede(
+        &tx,
+        &ctx,
+        &f.author,
+        retired.id,
+        &Draft {
+            category: "task".into(),
+            title: "Successor".into(),
+            body: "Revised work".into(),
+            ..Default::default()
+        },
+        None,
+    )?;
     tx.commit()?;
+    let twins = f.batch(2, json!([
+        {"key":"twin","on_duplicate":"create","note":{"category":"todo","title":"Twin","body":"Finished work"}},
+        {"key":"retired","on_duplicate":"create","note":{"category":"task","title":"Retired","body":"Old work"}}
+    ]));
+    assert_eq!(f.call(ADD, twins)["ok"], true);
     let mut settings = f.limits.vacuum.clone();
     settings.min_work = 2;
     let initial = vacuum::plan(&f.db, &settings, ("demo", "/demo"), NOW + 1, true, true)?;
@@ -303,6 +466,26 @@ fn vacuum_filters_ineligible_forget_reasons_before_min_work() -> Result<()> {
         None,
     )?;
     let now = NOW + 40 * 86_400_000;
+    let admitted = vacuum::Admitted {
+        batch: "test".into(),
+        actions: 1,
+        max_actions: 3,
+        forget_after_days: 30,
+    };
+    for id in [twin.id, retired.id] {
+        assert!(
+            vacuum::check(
+                &f.db,
+                &admitted,
+                Action::Triage {
+                    id,
+                    action: "forget"
+                },
+                now
+            )
+            .is_err()
+        );
+    }
     let later = vacuum::plan(&f.db, &settings, ("demo", "/demo"), now, false, false)?;
     assert!(!later.due);
     assert_eq!(later.work.len(), 1);

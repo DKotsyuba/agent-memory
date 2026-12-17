@@ -213,8 +213,8 @@ fn broken(link: &write::LinkRow) -> bool {
         )
 }
 
-/// Triage one note in the bound workspace. `link` names the link to replace (default: the first broken anchor)
-/// and `reference` the current ref for `reanchor`.
+/// Triage a note in the bound workspace. Anchor edits pin the revision read in
+/// this transaction. `link` selects the anchor and `reference` supplies its new ref.
 pub fn triage(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -254,6 +254,7 @@ pub fn triage(
                 })?,
             };
             let change = Change {
+                expect_revision: Some(before.revision),
                 remove_links: vec![old.target.clone()],
                 add_links: vec![LinkInput {
                     kind: old.kind.clone(),
@@ -319,6 +320,7 @@ pub fn triage(
                 .into());
             }
             let change = Change {
+                expect_revision: Some(before.revision),
                 add_links: add,
                 reason: Some(why),
                 ..Change::default()

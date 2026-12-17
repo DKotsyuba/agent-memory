@@ -172,7 +172,30 @@ fn backup_before_upgrade(source: &Connection, path: &Path, version: i32) -> Resu
     Ok(())
 }
 
-/// Open an existing store read-only. Returns `None` when no note was ever written.
+/// Read both header values and schema presence together. Version zero denotes
+/// only a pristine database, including a rolled-back first migration. Every
+/// supported version must provide the original note and metadata columns.
+pub(super) fn schema_version(conn: &Connection) -> Result<i32> {
+    let (identity, version, empty): (i32, i32, bool) = conn
+        .prepare_cached(
+            "SELECT application_id,user_version,NOT EXISTS(SELECT 1 FROM main.sqlite_schema)
+             FROM pragma_application_id(),pragma_user_version()",
+        )?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    match (identity, version, empty) {
+        (0, 0, true) => Ok(0),
+        (APPLICATION_ID, 1..=VERSION, false) => {
+            conn.prepare_cached(
+                "SELECT n.id,n.workspace,n.revision,m.key,m.value
+                 FROM main.notes n,main.note_meta m LIMIT 0",
+            )?;
+            Ok(version)
+        }
+        _ => bail!("notes store schema is unsupported (version {version})"),
+    }
+}
+
+/// Open an existing store read-only. A missing or pristine store returns `None`.
 ///
 /// A store of an older schema version is first upgraded in place through a short writable
 /// open, because the readers select columns added by later versions (`external_id`, v3;
@@ -192,16 +215,11 @@ pub fn open_readable(path: &Path) -> Result<Option<Connection>> {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         conn.busy_timeout(Duration::from_secs(5))?;
-        let identity: i32 = conn.pragma_query_value(None, "application_id", |row| row.get(0))?;
-        let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        if identity == 0 && version == 0 {
+        let version = schema_version(&conn)?;
+        if version == 0 {
             // Created but not yet migrated by a concurrent writer.
             return Ok(None);
         }
-        ensure!(
-            identity == APPLICATION_ID && (1..=VERSION).contains(&version),
-            "notes store schema is unsupported (version {version})"
-        );
         if version == VERSION || upgraded {
             return Ok(Some(conn));
         }
@@ -211,22 +229,15 @@ pub fn open_readable(path: &Path) -> Result<Option<Connection>> {
     }
 }
 
-/// Upgrade under the writer lock, backing up an existing store before any schema change.
+/// Initialize only pristine files and back up older supported stores under the writer lock.
 fn migrate(conn: &mut Connection, path: &Path) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let identity: i32 = tx.pragma_query_value(None, "application_id", |row| row.get(0))?;
-    let version: i32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    match (identity, version) {
-        (0, 0) => {
-            let objects: i64 =
-                tx.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))?;
-            ensure!(objects == 0, "database belongs to another application");
-            tx.execute_batch(include_str!("schema.sql"))?;
-            tx.pragma_update(None, "application_id", APPLICATION_ID)?;
-        }
-        (APPLICATION_ID, version @ 1..VERSION) => backup_before_upgrade(&tx, path, version)?,
-        (APPLICATION_ID, VERSION) => {}
-        _ => bail!("database is not an agent-memory notes store with a supported version"),
+    let version = schema_version(&tx)?;
+    if version == 0 {
+        tx.execute_batch(include_str!("schema.sql"))?;
+        tx.pragma_update(None, "application_id", APPLICATION_ID)?;
+    } else if version < VERSION {
+        backup_before_upgrade(&tx, path, version)?;
     }
     if version < 2 {
         tx.execute_batch(include_str!("v2.sql"))?;

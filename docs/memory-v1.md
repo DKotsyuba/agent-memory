@@ -28,9 +28,13 @@ carry `error` with `code`, `retryable`, and `details`, and set the MCP result's
 `isError` to true. A lost or malformed reply after sending a mutation leaves its
 outcome uncertain. Ignore new optional response fields. Requests are strict at
 every level, including unknown fields and duplicate JSON keys. JSON integer
-tokens are accepted exactly within the signed or unsigned 64-bit range.
-Decimal and exponent literals use finite binary64 values with magnitude below
-2^53. Out-of-range numbers are refused.
+tokens must fit the signed or unsigned 64-bit range. Experiment parameters
+preserve these integers exactly. Decimal and exponent literals must be finite
+binary64 values with magnitude below 2^53. Experiment patches store every
+`fields.metrics.<name>.value` as binary64, so that bound applies even to
+integer metric values. A value of 9007199254740993 in a metric therefore
+returns `invalid_arguments` without changing the note or reserving the operation
+key. That integer remains exact in a parameter.
 
 ## Step 1 examples
 
@@ -100,6 +104,14 @@ even after the note advances. Treat the receipt as evidence of the original
 write and use a point read for current state. Stop recovery if the store changes
 or the result cannot be recovered. A confirmed conflict calls for a fresh read
 and an explicit new intent before any further edit.
+
+**Retries across a decoder upgrade.** Older versions could round a decimal or
+exponent literal differently before computing the receipt fingerprint. A retry
+of the same JSON can then return `note_conflict` on a legacy batch or
+`idempotency_mismatch` on v1. The original key remains reserved. Stop the
+retry and reconcile the committed revision with the saved intent. Do not
+generate a replacement key for the retry or automatically recompute the
+stored fingerprint.
 
 ## Review decisions
 
