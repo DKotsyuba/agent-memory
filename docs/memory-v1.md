@@ -133,3 +133,18 @@ a 1 MiB JSON line limit. After an interrupted write it reconnects once and
 checks the store and space before resending. If recovery is unresolved, retain
 the journal for the original intent. Starting the smoke again creates a new
 intent.
+
+To provision and clean up the resident automatically, run the integration fixture
+with a local candidate binary. Supply a pre-v1 binary, such as 0.8.57, to also
+check both old/new bridge and resident pairings.
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 tests/memory_v1_live.py \
+    --memory "$MEMORY" --old-memory "$OLD_MEMORY"
+```
+
+Omit `--old-memory` for candidate-only checks. The runner needs Linux, Git,
+and an owned writable `TMPDIR` short enough for the Unix socket path. It
+registers a fresh synthetic Git project, uses the example's smoke flow, checks
+replayed receipts and rejected writes, and stops its fixture residents before
+removing their temporary state.
