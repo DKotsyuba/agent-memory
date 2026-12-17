@@ -719,11 +719,14 @@ fn history(conn: &Connection, snap: &super::write::Snapshot, out: &mut String) -
     if !older.is_empty() {
         let _ = writeln!(out, "Supersedes {}", older.join(", "));
     }
+    // Similarity rows outlive withdrawal for undo. Fill the three suggestion
+    // slots from live heads only, leaving authored links and history intact.
     let similar: Vec<(i64, f64)> = conn
         .prepare_cached(
             "SELECT n.id,s.score FROM note_similar s
              JOIN notes n ON n.id=CASE WHEN s.a=?1 THEN s.b ELSE s.a END
              WHERE (s.a=?1 OR s.b=?1) AND n.space_slot=1
+               AND n.state IN ('active','unverified')
              ORDER BY score DESC LIMIT 3",
         )?
         .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -967,11 +970,11 @@ pub fn fresh(conn: &Connection, expression: &str) -> Result<Fresh> {
     Ok(out)
 }
 
-/// Check a final search or footer candidate against the notes store. A
-/// section shares its note's lifecycle. Search may rank unverified notes,
-/// while the footer needs an active note. Without a readable store, keep
-/// unrelated evidence and omit note recommendations.
-pub(crate) fn recommendable(
+/// Check a projected reference against General before ranking, recommending
+/// or packing it. Sections share their note's lifecycle. Search and navigation
+/// allow unverified notes, while the footer needs an active note. Without a
+/// readable store, keep unrelated evidence and omit note recommendations.
+pub fn recommendable(
     notes: Option<&Connection>,
     reference: &str,
     include_unverified: bool,
@@ -1011,6 +1014,87 @@ pub fn exists(conn: &Connection, id: i64) -> Result<bool> {
         [id],
         |r| r.get(0),
     )?)
+}
+
+/// Similarity is an automatic suggestion. The author's link to the same
+/// note and its history remain readable through withdrawal and undo.
+#[test]
+fn similar_fills_live_slots_through_withdrawal_and_undo() -> Result<()> {
+    use crate::notes::{self, Author, Limits, project, spaces_v1, write};
+
+    let dir = tempfile::tempdir()?;
+    let mut index = crate::store::writable(&dir.path().join("index.sqlite"))?;
+    let mut db = notes::open_writable(&dir.path().join("notes.sqlite"))?;
+    let ctx = write::Context {
+        redactor: &crate::redact::Redactor::with_key(None)?,
+        limits: &Limits::default(),
+        index: None,
+        now: notes::now_ms(),
+        workspace: "demo",
+        batch: None,
+    };
+    let author = Author::cli(123);
+    let tx = write::begin(&mut db)?;
+    for title in ["Boundary", "North", "South", "West", "Boundary check"] {
+        let mut draft = write::Draft {
+            category: "fact".into(),
+            title: title.into(),
+            body: "Each refresh holds one immediate write transaction across the entire build including embedding and indexing.".into(),
+            ..Default::default()
+        };
+        if title == "Boundary check" {
+            draft.links.push(write::LinkInput {
+                kind: "see".into(),
+                target: "note-1".into(),
+            });
+        }
+        write::add(&tx, &ctx, &author, &draft)?;
+    }
+    tx.commit()?;
+    project::fast_path(&mut index, &db, None)?;
+    let check = |db: &Connection, live| -> Result<()> {
+        let shown = show(db, 5, None)?;
+        assert!(shown.contains("see note-1"), "{shown}");
+        let similar = shown
+            .lines()
+            .find(|line| line.starts_with("Similar:"))
+            .unwrap_or("");
+        assert_eq!(similar.matches("note-").count(), 3, "{shown}");
+        assert_eq!(similar.contains("note-1 "), live, "{shown}");
+        Ok(())
+    };
+    check(&db, true)?;
+    let caps = json!(spaces_v1::execute(
+        &mut db,
+        &ctx,
+        &author,
+        "memory_v1_capabilities",
+        json!({"workspace":"demo"})
+    ));
+    let withdrawal = spaces_v1::execute(
+        &mut db,
+        &ctx,
+        &author,
+        "memory_v1_note_withdraw",
+        json!({"workspace":"demo","store_id":caps["data"]["store_id"],
+            "space_id":caps["data"]["general_space_id"],"note_id":"note-1","expect_revision":1,
+            "idempotency_key":"00000000-0000-4000-8000-000000000001"}),
+    );
+    assert!(withdrawal.ok(), "{withdrawal:?}");
+    check(&db, false)?;
+    project::fast_path(&mut index, &db, None)?;
+    check(&db, false)?;
+    assert!(show(&db, 1, None)?.contains("withdraw"));
+    let tx = write::begin(&mut db)?;
+    let batch = tx.query_row(
+        "SELECT batch_id FROM note_journal WHERE op='withdraw'",
+        [],
+        |r| r.get(0),
+    )?;
+    let undo = write::undo(&tx, &author, &write::UndoTarget::Batch(batch), ctx.now)?;
+    assert_eq!(undo.restored, [1]);
+    tx.commit()?;
+    check(&db, true)
 }
 
 /// A projection committed during dirty-ID selection must not remove the

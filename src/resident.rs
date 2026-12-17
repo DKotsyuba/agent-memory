@@ -3862,6 +3862,7 @@ fn render<'a>(
                 k as usize,
                 args.graph.unwrap_or(true),
                 scope,
+                &|reference| notes::read::recommendable(backend.notes, reference, true),
             )?;
             result.annotate_dependencies(backend.notes)?;
             if search.degraded() {
@@ -4026,6 +4027,7 @@ fn render<'a>(
             let explicit = refs.len();
             let query = redactor.text(&args.query);
             let refs = crate::pack_sources(conn, refs, &query, true)?;
+            crate::check_pack_notes(backend.notes, &refs).context(ResidentError::References)?;
             let sources =
                 crate::evidence_sources_cached(workspace, conn, redactor, &refs, backend.blobs)
                     .context(ResidentError::References)?;
@@ -5009,6 +5011,165 @@ mod tests {
         let selected = raw_exchange(&policy, &served, &batch.replace('\n', "")).await?;
         assert_eq!(selected.error.as_deref(), Some("invalid_space_selection"));
         Ok(())
+    }
+
+    /// File navigation and evidence packs can see an old projection after
+    /// withdrawal. Direct note and section reads still serve the history.
+    #[test]
+    fn withdrawn_document_leaves_navigation_and_packs_before_projection() -> Result<()> {
+        use notes::write;
+        use rusqlite::{Connection, params};
+        use serde_json::json;
+
+        let temp = tempfile::tempdir()?;
+        let entry = listed_entry(&temp.path().join("demo"), "demo")?;
+        let workspace = &entry.target.workspace;
+        let redactor = Redactor::with_key(None)?;
+        let mut index = store::writable(&workspace.db)?;
+        let rev = "0123456789012345678901234567890123456789";
+        let file = format!("demo@{rev}:src/lib.rs");
+        let tx = index.transaction()?;
+        agent_memory_core::refresh::stage_sources(
+            &tx,
+            &[agent_memory_core::source::SnapshotFile {
+                repo: "demo".into(),
+                rev: rev.into(),
+                path: "src/lib.rs".into(),
+                kind: agent_memory_core::classify::FileKind::Code,
+                body: "pub fn survivor() {}".into(),
+            }],
+            &redactor,
+        )?;
+        tx.execute(
+            "INSERT INTO nodes(ref,kind,repo,rev,path,title)
+             VALUES(?,'file','demo',?,'src/lib.rs','Library')",
+            params![file, rev],
+        )?;
+        tx.commit()?;
+        let mut db = notes::open_writable(&notes::path_for(&workspace.db))?;
+        let author = notes::Author::cli(123);
+        let ctx = write::Context {
+            redactor: &redactor,
+            index: None,
+            limits: &notes::Limits::default(),
+            now: notes::now_ms(),
+            workspace: &workspace.name,
+            batch: None,
+        };
+        let drafts = crate::notes::add_work_drafts(
+            &mut db,
+            &ctx,
+            &author,
+            json!([{"key":"d","note":{"category":"fact","title":"Draft","body":"Scratch evidence."}}]),
+        )?;
+        let work: String = db.query_row(
+            "SELECT space_id FROM note_spaces WHERE client_key='scratch'",
+            [],
+            |r| r.get(0),
+        )?;
+        let caps = json!(notes::spaces_v1::execute(
+            &mut db,
+            &ctx,
+            &author,
+            "memory_v1_capabilities",
+            json!({"workspace":"demo"})
+        ));
+        let publish = notes::spaces_v1::execute(
+            &mut db,
+            &write::Context {
+                index: Some(&index),
+                ..ctx
+            },
+            &author,
+            "memory_v1_note_publish",
+            json!({"workspace":"demo","store_id":caps["data"]["store_id"],
+                "source":{"space_id":work,"note_id":format!("note-{}",drafts[0]),"expect_revision":1},
+                "target_space_id":caps["data"]["general_space_id"],
+                "content":{"category":"document","title":"Release notes",
+                    "body":format!("# Details\nSectionmarker [library](mem:{file})"),
+                    "fields":{"doc_kind":"plan","summary":"Summarymarker"}},
+                "idempotency_key":"00000000-0000-4000-8000-000000000003"}),
+        );
+        assert!(publish.ok(), "{publish:?}");
+        let note = json!(publish)["data"]["note_id"]
+            .as_str()
+            .context("missing note")?
+            .to_owned();
+        let section = format!("{note}#details");
+        notes::project::fast_path(&mut index, &db, None)?;
+
+        let check = |index: &Connection, db: &Connection, live: bool| -> Result<()> {
+            let read = |method| {
+                render(
+                    &entry.target,
+                    index,
+                    &redactor,
+                    ReadInputs {
+                        client: None,
+                        cache: None,
+                        vectors: None,
+                        blobs: &mut crate::SourceCache::default(),
+                        notes: Some(db),
+                    },
+                    &mut None,
+                    Request {
+                        version: VERSION,
+                        selection: Selection {
+                            workspace: Some("demo".into()),
+                            cwd: None,
+                        },
+                        client: None,
+                        cursor: None,
+                        method,
+                    },
+                    ("fixture", None),
+                )
+            };
+            let show = |reference: &str, links| -> Result<String> {
+                Ok(read(Method::Show(serde_json::from_value(
+                    json!({"reference":reference,"links":links}),
+                )?))?
+                .text)
+            };
+            for listed in [false, true] {
+                let page = show(&file, listed)?;
+                assert!(page.contains("survivor"), "{page}");
+                assert_eq!(page.contains(&note), live, "{page}");
+            }
+            for (reference, marker) in [(&note, "Summarymarker"), (&section, "Sectionmarker")] {
+                assert!(show(reference, false)?.contains(marker));
+                let pack = read(Method::Pack(serde_json::from_value(json!({
+                    "refs":[reference],"query":marker
+                }))?));
+                if live {
+                    let page = pack?;
+                    assert!(page.text.contains(marker), "{}", page.text);
+                } else {
+                    let err = pack.err().context("packed inactive note")?;
+                    assert!(matches!(
+                        err.downcast_ref::<ResidentError>(),
+                        Some(ResidentError::References)
+                    ));
+                }
+            }
+            Ok(())
+        };
+        check(&index, &db, true)?;
+        let withdrawal = notes::spaces_v1::execute(
+            &mut db,
+            &ctx,
+            &author,
+            "memory_v1_note_withdraw",
+            json!({"workspace":"demo","store_id":caps["data"]["store_id"],
+                "space_id":caps["data"]["general_space_id"],"note_id":note,"expect_revision":1,
+                "idempotency_key":"00000000-0000-4000-8000-000000000004"}),
+        );
+        assert!(withdrawal.ok(), "{withdrawal:?}");
+        assert!(store::by_ref(&index, &section)?.is_some());
+        check(&index, &db, false)?;
+        notes::project::fast_path(&mut index, &db, None)?;
+        assert!(store::by_ref(&index, &section)?.is_none());
+        check(&index, &db, false)
     }
 
     /// Legacy reads stay in General on cache hits and while a projection is pending.

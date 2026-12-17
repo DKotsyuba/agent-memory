@@ -877,13 +877,24 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             let note_store = agent_memory_core::notes::open_readable(
                 &agent_memory_core::notes::path_for(&workspace.db),
             )?;
+            let allow_note = |reference: &str| {
+                agent_memory_core::notes::read::recommendable(note_store.as_ref(), reference, true)
+            };
             if stdin {
                 for line in io::stdin().lock().lines() {
                     let line = line?;
                     if line.trim().is_empty() {
                         continue;
                     }
-                    let mut result = run_query(&mut search, &line, limit as usize, !no_graph)?;
+                    let mut result = run_faceted_query(
+                        &mut search,
+                        &line,
+                        &[],
+                        limit as usize,
+                        !no_graph,
+                        None,
+                        &allow_note,
+                    )?;
                     result.annotate_dependencies(note_store.as_ref())?;
                     json_line(out, &result)?;
                     out.flush()?;
@@ -904,6 +915,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                     limit as usize,
                     !no_graph,
                     None,
+                    &allow_note,
                 )?;
                 result.annotate_dependencies(note_store.as_ref())?;
                 if evidence {
@@ -1065,6 +1077,16 @@ enum LinkMode {
     Listed,
 }
 
+/// The private store belongs to the same workspace as this index, even
+/// when a copied reference came from another workspace.
+fn index_notes(index: &rusqlite::Connection) -> Result<Option<rusqlite::Connection>> {
+    let path = index
+        .path()
+        .filter(|path| !path.is_empty())
+        .context("index path unknown")?;
+    agent_memory_core::notes::open_readable(&agent_memory_core::notes::path_for(Path::new(path)))
+}
+
 fn render_show(
     out: &mut impl Write,
     index: Option<&rusqlite::Connection>,
@@ -1094,14 +1116,7 @@ fn render_show(
         agent_memory_core::notes::parse_ref(reference).or(section.as_ref().map(|(id, _)| *id))
     {
         let conn = index.context("index unavailable")?;
-        let path = conn
-            .path()
-            .filter(|path| !path.is_empty())
-            .context("index path unknown")?;
-        let notes = agent_memory_core::notes::open_readable(&agent_memory_core::notes::path_for(
-            Path::new(path),
-        ))?
-        .with_context(|| format!("unknown note {reference}"))?;
+        let notes = index_notes(conn)?.with_context(|| format!("unknown note {reference}"))?;
         let text = match &section {
             Some((_, slug)) => agent_memory_core::notes::document::show_section(&notes, id, slug)?,
             None => agent_memory_core::notes::read::show(&notes, id, Some(&labels))?,
@@ -1194,6 +1209,19 @@ fn render_show(
                 .as_ref()
                 .map(|(repo, rev, path)| (*repo, rev.as_str(), *path)),
         )?;
+        // Reverse edges can outlive a withdrawal until the next projection.
+        // Keep the file and other links available if its notes store is offline.
+        if links
+            .links
+            .iter()
+            .any(|link| link.kind.starts_with("note:"))
+        {
+            let notes = index_notes(conn).ok().flatten();
+            links.links.retain(|link| {
+                agent_memory_core::notes::read::recommendable(notes.as_ref(), &link.reference, true)
+                    .unwrap_or(false)
+            });
+        }
         if mode == LinkMode::Compact || (compact && mode == LinkMode::Verbose) {
             return presentation::show_navigation(out, &labels, links.links, links.unresolved);
         }
@@ -1278,7 +1306,7 @@ fn run_query(
     limit: usize,
     expand: bool,
 ) -> Result<QueryResult> {
-    run_faceted_query(search, query, &[], limit, expand, None)
+    run_faceted_query(search, query, &[], limit, expand, None, &|_| Ok(true))
 }
 
 /// Time faceted seeds and optional graph expansion with a shared location preference.
@@ -1289,10 +1317,11 @@ fn run_faceted_query(
     limit: usize,
     expand: bool,
     scope: Option<&agent_memory_core::scope::Scope>,
+    allow_note: &dyn Fn(&str) -> Result<bool>,
 ) -> Result<QueryResult> {
     let started = Instant::now();
     let search::FacetedHits { mut hits, facets } =
-        search.query_scoped(query, facets, limit, expand, scope)?;
+        search.query_scoped_filtered(query, facets, limit, expand, scope, allow_note)?;
     let mut related = if expand {
         search.related_scoped(query, &hits, limit.min(10), scope)?
     } else {
@@ -1414,6 +1443,18 @@ fn load_sources(
         .collect())
 }
 
+/// A pack loads projected bodies, unlike an explicit historical note show.
+/// Reject an inactive note just as if projection had already removed it.
+fn check_pack_notes(notes: Option<&rusqlite::Connection>, references: &[String]) -> Result<()> {
+    for reference in references {
+        ensure!(
+            agent_memory_core::notes::read::recommendable(notes, reference, true)?,
+            "evidence ref is not indexed"
+        );
+    }
+    Ok(())
+}
+
 /// Load committed or archived text for a pack ref without reading a worktree file.
 fn evidence_sources(
     workspace: &config::Workspace,
@@ -1421,6 +1462,9 @@ fn evidence_sources(
     redactor: &Redactor,
     references: &[String],
 ) -> Result<Vec<graph::EvidenceSource>> {
+    if references.iter().any(|r| r.starts_with("note-")) {
+        check_pack_notes(index_notes(conn)?.as_ref(), references)?;
+    }
     evidence_sources_cached(
         workspace,
         conn,
