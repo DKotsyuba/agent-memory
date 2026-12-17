@@ -10,7 +10,10 @@ use serde::{
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::{Backend, Method, PACKAGE_VERSION, Page, Request, ResidentError, Selection, VERSION};
+use crate::{
+    Backend, MAX_DOCUMENT_FRAME, Method, PACKAGE_VERSION, Page, Request, ResidentError, Selection,
+    VERSION,
+};
 
 /// Raw v1 stdio frame ceiling in bytes, including the line feed.
 const MAX_STDIO_FRAME: usize = 1024 * 1024;
@@ -406,7 +409,8 @@ pub fn page(data: Value) -> Page {
     }
 }
 
-/// Call only the authenticated v1 resident backend. Transport failures preserve uncertainty.
+/// Send a size-checked request only to the authenticated v1 resident backend.
+/// A size refusal is conclusive before dispatch. Later transport failures preserve uncertainty.
 pub(crate) async fn invoke(
     backend: &Backend,
     operation: Operation,
@@ -419,7 +423,13 @@ pub(crate) async fn invoke(
     let Some(workspace) = call.workspace() else {
         return tool_result(operation, failure("invalid_arguments", false));
     };
-    let result = backend(Request {
+    if operation.writes()
+        && let Some(items) = call.arguments.get("items")
+        && compact_len(items)? > agent_memory_core::notes::batch::MAX_BYTES
+    {
+        return tool_result(operation, failure("invalid_arguments", false));
+    }
+    let request = Request {
         version: VERSION,
         selection: Selection {
             workspace: Some(workspace.to_owned()),
@@ -428,9 +438,12 @@ pub(crate) async fn invoke(
         cursor: None,
         client: Some(PACKAGE_VERSION.into()),
         method: Method::SpacesV1(call),
-    })
-    .await;
-    let data = match result {
+    };
+    // The resident serializes the same Request and appends a newline.
+    if compact_len(&request)? >= MAX_DOCUMENT_FRAME {
+        return tool_result(operation, failure("invalid_arguments", false));
+    }
+    let data = match backend(request).await {
         Ok(page) => page.data.unwrap_or(Value::Null),
         Err(error) => match error.downcast_ref::<ResidentError>() {
             Some(ResidentError::Unauthorized) => failure("forbidden", false),
@@ -445,6 +458,13 @@ pub(crate) async fn invoke(
         },
     };
     tool_result(operation, data)
+}
+
+/// Count the bytes in the same compact UTF-8 JSON sent to the resident.
+fn compact_len(value: &impl Serialize) -> Result<usize, ErrorData> {
+    serde_json::to_vec(value)
+        .map(|wire| wire.len())
+        .map_err(|_| ErrorData::internal_error("Could not encode v1 request.", None))
 }
 
 /// Decode v1 JSON, rejecting duplicate members and numbers outside the v1 contract
@@ -544,15 +564,15 @@ pub(crate) async fn check_stdio(
         match unique_json(&frame) {
             // rmcp accepts lines up to 16 MiB. Keep the validated raw frame and its
             // ID intact. The resident exchange serializes the arguments compactly.
-            Ok(value) if !invalid_v1_params(&value) => output.write_all(&frame).await?,
+            Ok(value) if !invalid_v1_call(&value) => output.write_all(&frame).await?,
             _ => output.write_all(&invalid_stdio_call(&frame)).await?,
         }
     }
 }
 
-/// Check the raw params of an addressed v1 tool before rmcp drops unknown keys or
-/// rejects an incorrectly typed arguments value. Protocol metadata stays opaque.
-fn invalid_v1_params(frame: &Value) -> bool {
+/// Check the raw envelope and params of an addressed v1 tool before rmcp drops
+/// unknown keys or rejects incorrectly typed arguments. Protocol metadata stays opaque.
+fn invalid_v1_call(frame: &Value) -> bool {
     if frame.get("method").and_then(Value::as_str) != Some("tools/call") {
         return false;
     }
@@ -564,11 +584,15 @@ fn invalid_v1_params(frame: &Value) -> bool {
         .and_then(Value::as_str)
         .and_then(Operation::from_name)
         .is_some()
-        && params.iter().any(|(field, value)| match field.as_str() {
+        && (frame.as_object().is_some_and(|envelope| {
+            envelope
+                .keys()
+                .any(|key| !matches!(key.as_str(), "jsonrpc" | "method" | "params" | "id"))
+        }) || params.iter().any(|(field, value)| match field.as_str() {
             "name" => false,
             "arguments" | "_meta" => !value.is_object(),
             _ => true,
-        })
+        }))
 }
 
 /// Retain only unambiguous routing fields from a rejected frame. This emits no original

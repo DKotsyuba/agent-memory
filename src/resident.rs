@@ -4879,6 +4879,113 @@ mod tests {
         Ok(())
     }
 
+    /// Startup admits private pristine notes stores left by a failed first open.
+    /// Capabilities subsequently initializes and binds both stores through the resident.
+    #[tokio::test]
+    async fn spaces_v1_startup_recovers_pristine_notes() -> Result<()> {
+        use clap::Parser;
+        use serde_json::json;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let entries = [
+            listed_entry(&root.join("empty"), "empty")?,
+            listed_entry(&root.join("rolled-back"), "rolled-back")?,
+        ];
+        let settings = config::ResidentSettings {
+            workspaces: entries
+                .iter()
+                .map(|entry| entry.target.workspace.root.clone())
+                .collect(),
+            ..Default::default()
+        };
+        let mut lengths = Vec::new();
+        for entry in &entries {
+            let workspace = &entry.target.workspace;
+            let path = notes::path_for(&workspace.db);
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)?;
+            if workspace.name == "rolled-back" {
+                let mut db = rusqlite::Connection::open(&path)?;
+                // Materialize a SQLite header before simulating a rolled-back migration.
+                db.execute_batch("PRAGMA user_version=1; PRAGMA user_version=0;")?;
+                let tx = db.transaction()?;
+                tx.execute_batch(
+                    "CREATE TABLE note_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                     PRAGMA application_id=123;
+                     PRAGMA user_version=1;",
+                )?;
+                tx.rollback()?;
+                assert_eq!(
+                    db.pragma_query_value(None, "application_id", |row| row.get::<_, i64>(0))?,
+                    0
+                );
+                assert_eq!(
+                    db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+                    0
+                );
+                assert_eq!(
+                    db.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row
+                        .get::<_, i64>(0))?,
+                    0
+                );
+            }
+            lengths.push(path.metadata()?.len());
+        }
+        assert_eq!(lengths[0], 0);
+        assert!(lengths[1] > 0);
+        let cli = Cli::try_parse_from(["agent-memory", "serve"])?;
+        let loaded = targets(&cli, &settings, &[])?;
+        assert_eq!(
+            loaded
+                .iter()
+                .map(|entry| entry.workspace.name.as_str())
+                .collect::<Vec<_>>(),
+            ["empty", "rolled-back"]
+        );
+
+        let served = Served::default();
+        for (entry, length) in entries.into_iter().zip(lengths) {
+            assert_eq!(
+                notes::path_for(&entry.target.workspace.db)
+                    .metadata()?
+                    .len(),
+                length
+            );
+            served.insert(entry);
+        }
+        let policy = Ingress {
+            owner: rustix::process::geteuid().as_raw(),
+            allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
+            check_uid: None,
+        };
+        for workspace in ["empty", "rolled-back"] {
+            let wire = json!({
+                "version":VERSION, "method":"spaces_v1", "selection":{"workspace":workspace},
+                "arguments":{"operation":"memory_v1_capabilities", "arguments":{"workspace":workspace}}
+            });
+            let response = raw_exchange(&policy, &served, &wire.to_string()).await?;
+            assert!(response.error.is_none());
+            let data = response
+                .result
+                .context("missing result")?
+                .page
+                .data
+                .context("missing data")?;
+            assert_eq!(data["ok"], true, "{data}");
+            assert!(
+                data["data"]["store_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("db_"))
+            );
+        }
+        Ok(())
+    }
+
     /// A retained bound store refuses registration under a different label before
     /// writing the replacement config. Startup also skips a manually relabeled
     /// workspace while continuing to serve unrelated and unbound workspaces.

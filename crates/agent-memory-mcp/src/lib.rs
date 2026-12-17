@@ -2841,6 +2841,89 @@ mod tests {
             );
         }
 
+        let extras = json!({
+            "jsonrpc":"2.0","id":"extraneous-root","method":"tools/call",
+            "space_id":"ignored",
+            "params":{"name":"memory_v1_capabilities","arguments":{"workspace":"demo"}}
+        });
+        write.write_all(format!("{extras}\n").as_bytes()).await?;
+        let reply = receive(&mut responses).await?;
+        assert_eq!(reply["id"], "extraneous-root");
+        let result: CallToolResult = serde_json::from_value(reply["result"].clone())?;
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            result.structured_content,
+            Some(spaces_v1::failure("invalid_arguments", false))
+        );
+
+        let ascii = "a".repeat(60 * 1024);
+        for (id, count, fits_socket) in [
+            ("batch-only-limit", 4, true),
+            ("batch-and-socket-limit", 5, false),
+        ] {
+            let items: Vec<_> = (0..count)
+                .map(|key| {
+                    json!({"key":format!("doc-{key}"),"note":{
+                        "category":"document","title":format!("Document {key}"),
+                        "body":ascii,"fields":{"doc_kind":"spec","summary":"ASCII document."}
+                    }})
+                })
+                .collect();
+            let arguments = json!({
+                "workspace":"demo","store_id":"db_00000000000000000000000000000001",
+                "space_id":"sp_00000000000000000000000000000001",
+                "idempotency_key":"6bc4ff11-f395-424e-ae33-0932499c20f9","items":items
+            });
+            let request = Request {
+                version: VERSION,
+                selection: Selection {
+                    workspace: Some("demo".into()),
+                    cwd: None,
+                },
+                cursor: None,
+                client: Some(PACKAGE_VERSION.into()),
+                method: Method::SpacesV1(spaces_v1::Call {
+                    operation: spaces_v1::Operation::NoteAddBatch,
+                    arguments: arguments.clone(),
+                }),
+            };
+            assert!(serde_json::to_vec(&items)?.len() > agent_memory_core::notes::batch::MAX_BYTES);
+            assert_eq!(
+                serde_json::to_vec(&request)?.len() < MAX_DOCUMENT_FRAME,
+                fits_socket
+            );
+            let wire = json!({
+                "jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":"memory_v1_note_add_batch","arguments":arguments}
+            });
+            let wire = format!("{wire}\n");
+            assert!(wire.len() <= 1024 * 1024);
+            write.write_all(wire.as_bytes()).await?;
+            let reply = receive(&mut responses).await?;
+            assert_eq!(reply["id"], id);
+            let result: CallToolResult = serde_json::from_value(reply["result"].clone())?;
+            assert_eq!(result.is_error, Some(true));
+            assert_eq!(
+                result.structured_content,
+                Some(spaces_v1::failure("invalid_arguments", false))
+            );
+        }
+
+        // A non-batch request can also exceed the socket limit through its envelope.
+        let frame = json!({
+            "jsonrpc":"2.0","id":"oversized-envelope","method":"tools/call",
+            "params":{"name":"memory_v1_capabilities","arguments":{"workspace":"a".repeat(MAX_DOCUMENT_FRAME)}}
+        });
+        write.write_all(format!("{frame}\n").as_bytes()).await?;
+        let reply = receive(&mut responses).await?;
+        assert_eq!(reply["id"], "oversized-envelope");
+        let result: CallToolResult = serde_json::from_value(reply["result"].clone())?;
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            result.structured_content,
+            Some(spaces_v1::failure("invalid_arguments", false))
+        );
+
         let emoji = "🦀".repeat(12_000);
         let document = |key| {
             json!({"key":key,"note":{
