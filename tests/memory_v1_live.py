@@ -174,6 +174,8 @@ def check_catalog(wire):
             keys = (*LIMIT_KEYS, "max_open_spaces")
             require(set(keys) <= set(limits["required"])
                     and all(limits["properties"][key]["type"] == "integer" for key in keys)
+                    and type(limits["properties"]["max_open_spaces"]["const"]) is int
+                    and limits["properties"]["max_open_spaces"]["const"] == 1024
                     and "open_spaces_remaining" in data["required"]
                     and fields["open_spaces_remaining"]["type"] == "integer",
                     "Capabilities limits schema differs from the client contract")
@@ -434,6 +436,8 @@ def check_spaces(fixture, candidate):
             owner = Session(wire, WORKSPACE, needed=SPACE_METHODS)
             remaining = owner.open_spaces_remaining
             require(owner.can_manage_spaces and owner.methods == SPACE_METHODS
+                    and type(owner.limits["max_open_spaces"]) is int
+                    and owner.limits["max_open_spaces"] == 1024
                     and remaining == owner.limits["max_open_spaces"] - 2,
                     "Unexpected fixture owner capabilities")
             general = owner.space
@@ -468,8 +472,9 @@ def check_spaces(fixture, candidate):
             refused(session, "note_get", dict(target, space_id=b), "not_found")
             point_args = dict(selection, spaces=[a, "sp_" + "0" * 32])
             refused(session, "note_list", point_args, "invalid_selection")
-            for invalid in ({}, {"spaces": []}, {"spaces": [a, a]}):
-                refused(session, "note_list", dict(selection, **invalid), "invalid_arguments")
+            refused(session, "note_list", selection, "invalid_arguments")
+            for invalid in ([], [a, a]):
+                refused(session, "note_list", dict(selection, spaces=invalid), "invalid_selection")
             listed = session.call("space_list", dict(selection, client_key=areas[0]["client_key"]))
             require(listed["data"]["items"] == [areas[0]], "Space lookup did not recover its ID")
             general_entry, = session.call("space_list", dict(selection, client_key="general"))["data"]["items"]

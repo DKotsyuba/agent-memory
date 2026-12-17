@@ -11,10 +11,10 @@ Every call requires an explicit `workspace`. Except for capabilities, each
 call also requires that workspace's `store_id`. Capabilities returns
 `api_version: 1`, opaque `store_id` and `general_space_id` values, the full names
 of the enabled `methods`, and a Boolean `can_manage_spaces`. Require the
-methods your workflow uses and allow additional v1 methods. A Step 1 service
-supports capabilities, point reads and note batches in the general space.
-Step 2 adds six methods for space management and scoped retrieval. Read the
-advertised `limits` for
+methods your workflow uses and allow additional v1 methods. The general-space
+operations are capabilities, point reads, and note batches. The space API adds
+six methods for space management and scoped retrieval. Read the advertised
+`limits` for
 `max_items`, `max_bytes`, `title_max_chars`, `body_max_bytes`,
 `document_body_max_bytes`, `field_max_bytes`, and `max_note_bytes`. Step 1 caps batches at 20
 items and 196,608 bytes of compact UTF-8 encoded items. The independent raw
@@ -163,8 +163,10 @@ selection may return an `outside_selection` stub.
 ordered `spaces` array of 1–8 distinct IDs, optional `include_closed`, and
 `limit_per_space` from 1–50 (default 10). Invalid selections fail before
 returning results. Note lists can filter by `category`, `status`, and
-`label`. Search needs a nonblank `query` of up to 1,024 Unicode scalars and
-supports `mode: "lexical"`. Briefs budget across all sections with
+`label`. A missing `spaces` field returns `invalid_arguments`. Empty,
+duplicate, or unknown selections return `invalid_selection`. Search needs a
+nonblank `query` of up to 1,024 Unicode scalars and supports `mode: "lexical"`.
+Briefs budget across all sections with
 `budget_bytes` (default 32,768, maximum 131,072, minimum 1,024 per selected
 space). Search reads the notes store directly and returns `mode: "lexical"`
 and `lag: "current"` on each section.
@@ -199,7 +201,15 @@ work spaces and leaves their test tasks open.
 | F7 | The response union uses `ok`. Sectioned search reports lag per section, continuation returns one section, and briefs share a total response budget. |
 | F8 | `--api-v1` discovers only v1 tools and has no legacy fallback. Legacy note paths retain general-space scope and reject new selection fields on the updated service. |
 
-An older MCP process may lack the flag or catalog. A newer MCP bridge connected
+## Release compatibility
+
+The supported matrix covers released 0.8.57 and the combined Steps 1–3
+release. This includes migration of a 0.8.57 notes store to the combined
+release. Intermediate bridge or service builds and intermediate v6 stores
+are outside this matrix. Confirm capabilities and the required method subset
+even on supported versions.
+
+A 0.8.57 MCP process lacks the v1 flag and catalog. A newer MCP bridge connected
 to a 0.8.57 resident receives no resident reply for v1 methods. The bridge
 returns a correlated JSON-RPC `-32603` error, including when the resident is
 replaced after discovery. A mutation that returns this protocol error has an
@@ -210,8 +220,8 @@ workspace mismatch returns `store_mismatch`. The client does not automatically
 rename the workspace or rewrite a saved intent.
 Existing clients retain their legacy general-space operations. Publication
 and withdrawal are Step 3 work. Checkpoint and managed handoff flows and
-archive history operations remain future work. The release plan
-ships Steps 1–3 together after the migration and scope checks.
+archive history operations remain future work. The combined release follows
+the migration and scope checks.
 
 ## Run the client
 
@@ -246,7 +256,7 @@ the journal for the original intent. Starting the smoke again creates a new
 intent.
 
 To provision and clean up the resident automatically, run the integration fixture
-with a local candidate binary. Supply a pre-v1 binary, such as 0.8.57, to also
+with a local candidate binary. Supply the released 0.8.57 binary to also
 check both old/new bridge and resident pairings and v5-to-v6 migration.
 
 ```sh
