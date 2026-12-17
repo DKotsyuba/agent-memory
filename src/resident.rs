@@ -1324,6 +1324,44 @@ fn unreachable_notice(socket: &Path) -> String {
     )
 }
 
+/// Run a read on pinned evidence. Search pins the notes view with a real SELECT
+/// before pinning the index. Retry if an index commit crossed that acquisition,
+/// including when the notes store first appeared. Once pinned, the pair stays
+/// coherent even if projection marks notes while the response renders.
+fn read_snapshot<T>(
+    index: &rusqlite::Connection,
+    notes: &mut Option<rusqlite::Connection>,
+    notes_path: &Path,
+    is_search: bool,
+    read: impl FnOnce(&rusqlite::Connection, Option<&rusqlite::Connection>, i64) -> Result<T>,
+) -> Result<T> {
+    let data_version = |conn: &rusqlite::Connection| {
+        conn.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))
+    };
+    for _ in 0..3 {
+        let before = is_search.then(|| data_version(index)).transpose()?;
+        // The notes store appears with the first note. Check again on each attempt.
+        if notes.is_none() {
+            *notes = notes::open_readable(notes_path).ok().flatten();
+        }
+        let notes_tx = notes
+            .as_ref()
+            .filter(|_| is_search)
+            .map(rusqlite::Connection::unchecked_transaction)
+            .transpose()?;
+        if let Some(tx) = &notes_tx {
+            notes::read::stamp(tx)?;
+        }
+        let index_tx = index.unchecked_transaction()?;
+        let current = data_version(&index_tx)?;
+        if before.is_some_and(|version| version != current) {
+            continue;
+        }
+        return read(&index_tx, notes_tx.as_deref().or(notes.as_ref()), current);
+    }
+    Err(ResidentError::Busy.into())
+}
+
 /// Answer a read in-process from the owner's index, as the resident would.
 async fn fallback(
     cli: &Arc<Cli>,
@@ -1370,29 +1408,30 @@ async fn fallback(
         };
         let (embedding, redactor) = target.context(false)?;
         let conn = store::readable(&target.workspace.db).context(ResidentError::NotReady)?;
-        let tx = conn.unchecked_transaction()?;
         let client = registry::embedder(&embedding.provider, &redactor, target.bm25);
-        let mut search = None;
-        let notes = agent_memory_core::notes::open_readable(&agent_memory_core::notes::path_for(
-            &target.workspace.db,
-        ))
-        .ok()
-        .flatten();
-        render(
-            &target,
-            &tx,
-            &redactor,
-            ReadInputs {
-                client: client.as_deref(),
-                cache: None,
-                vectors: None,
-                blobs: &mut crate::SourceCache::default(),
-                notes: notes.as_ref(),
+        read_snapshot(
+            &conn,
+            &mut None,
+            &notes::path_for(&target.workspace.db),
+            matches!(request.method, Method::Search(_)),
+            |index, notes, _| {
+                render(
+                    &target,
+                    index,
+                    &redactor,
+                    ReadInputs {
+                        client: client.as_deref(),
+                        cache: None,
+                        vectors: None,
+                        blobs: &mut crate::SourceCache::default(),
+                        notes,
+                    },
+                    &mut None,
+                    request,
+                    // No scheduler runs in-process: the vacuum status is unavailable.
+                    ("in-process read-only", None),
+                )
             },
-            &mut search,
-            request,
-            // No scheduler runs in-process: the vacuum status is unavailable.
-            ("in-process read-only", None),
         )
     })
     .await?
@@ -2168,94 +2207,95 @@ fn read_worker(
                 let state = refresh.report();
                 let scheduler = refresh.vacuum_snapshot();
                 let page = (|| {
-                    let tx = conn.unchecked_transaction()?;
-                    // Reading the publication identity pins the SQLite snapshot used below.
-                    let version_key = tx
-                        .prepare_cached(
-                            "SELECT key,value FROM metadata WHERE key='generation'
-                         UNION ALL SELECT key,value FROM metadata WHERE key='last_build' LIMIT 1",
-                        )?
-                        .query_row([], |row| {
-                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                        })
-                        .optional()?;
-                    // A schema without any published build, e.g. after a failed first build.
-                    if version_key.is_none() && !matches!(request.method, Method::Status) {
-                        bail!(if refresh.building() {
-                            ResidentError::Building
-                        } else {
-                            ResidentError::NotReady
-                        });
-                    }
-                    let publication = version_key.as_ref().map(|(_, value)| value.as_str());
-                    let key_generation =
-                        Sha256::digest(publication.unwrap_or("").as_bytes()).into();
-                    let current =
-                        tx.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?;
-                    if version != Some(current) || generation != key_generation {
-                        search = None;
-                        if version.is_some() && generation == key_generation {
-                            pages.clear();
-                        }
-                        version = Some(current);
-                        generation = key_generation;
-                    }
-                    // Across connections a durable generation and notes stamp identify pages.
-                    // A legacy last_build value cannot replace the old connection's data_version.
-                    if keep_warm
-                        && std::mem::take(&mut reopened)
-                        && !version_key
-                            .as_ref()
-                            .is_some_and(|(key, _)| key == "generation")
-                    {
-                        pages.clear();
-                    }
-                    // The notes store appears with the first note; open it lazily.
-                    if notes.is_none() {
-                        notes = agent_memory_core::notes::open_readable(&notes_path)
-                            .ok()
-                            .flatten();
-                    }
                     let is_search = matches!(request.method, Method::Search(_));
                     let request_key = page_key(&request)?;
-                    let key = notes_page_key(request_key, notes.as_ref(), is_search)?;
-                    if let Some(key) = key
-                        && let Some(page) = pages.get(generation, key)
-                    {
-                        return Ok(page);
-                    }
-                    let redactor = match &context {
-                        Some((_, redactor)) => redactor,
-                        None => STATUS_REDACTOR
-                            .as_ref()
-                            .map_err(|error| anyhow::anyhow!("{error:#}"))?,
-                    };
-                    let (client, cache) = if is_search {
-                        let (client, cache) = &*hybrid;
-                        (client.as_deref(), cache.as_ref())
-                    } else {
-                        (None, None)
-                    };
-                    let page = render(
-                        target,
+                    let (page, insert_key) = read_snapshot(
                         &conn,
-                        redactor,
-                        ReadInputs {
-                            client,
-                            cache,
-                            vectors: Some(vectors),
-                            blobs: &mut blobs,
-                            notes: notes.as_ref(),
+                        &mut notes,
+                        &notes_path,
+                        is_search,
+                        |tx, note_view, current| {
+                            let version_key = tx
+                                .prepare_cached(
+                                    "SELECT key,value FROM metadata WHERE key='generation'
+                         UNION ALL SELECT key,value FROM metadata WHERE key='last_build' LIMIT 1",
+                                )?
+                                .query_row([], |row| {
+                                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                                })
+                                .optional()?;
+                            // A schema without any published build, e.g. after a failed first build.
+                            if version_key.is_none() && !matches!(request.method, Method::Status) {
+                                bail!(if refresh.building() {
+                                    ResidentError::Building
+                                } else {
+                                    ResidentError::NotReady
+                                });
+                            }
+                            let publication = version_key.as_ref().map(|(_, value)| value.as_str());
+                            let key_generation =
+                                Sha256::digest(publication.unwrap_or("").as_bytes()).into();
+                            if version != Some(current) || generation != key_generation {
+                                search = None;
+                                if version.is_some() && generation == key_generation {
+                                    pages.clear();
+                                }
+                                version = Some(current);
+                                generation = key_generation;
+                            }
+                            // Across connections a durable generation and notes stamp identify pages.
+                            // A legacy last_build value cannot replace the old connection's data_version.
+                            if keep_warm
+                                && std::mem::take(&mut reopened)
+                                && !version_key
+                                    .as_ref()
+                                    .is_some_and(|(key, _)| key == "generation")
+                            {
+                                pages.clear();
+                            }
+                            let key = notes_page_key(request_key, note_view, is_search)?;
+                            if let Some(key) = key
+                                && let Some(page) = pages.get(generation, key)
+                            {
+                                return Ok((page, None));
+                            }
+                            let redactor = match &context {
+                                Some((_, redactor)) => redactor,
+                                None => STATUS_REDACTOR
+                                    .as_ref()
+                                    .map_err(|error| anyhow::anyhow!("{error:#}"))?,
+                            };
+                            let (client, cache) = if is_search {
+                                let (client, cache) = &*hybrid;
+                                (client.as_deref(), cache.as_ref())
+                            } else {
+                                (None, None)
+                            };
+                            let page = render(
+                                target,
+                                &conn,
+                                redactor,
+                                ReadInputs {
+                                    client,
+                                    cache,
+                                    vectors: Some(vectors),
+                                    blobs: &mut blobs,
+                                    notes: note_view,
+                                },
+                                &mut search,
+                                request,
+                                (&state, scheduler.as_ref()),
+                            )?;
+                            let insert_key = key.filter(|_| {
+                                !is_search
+                                    || search.as_ref().is_some_and(|session| !session.degraded())
+                            });
+                            Ok((page, insert_key))
                         },
-                        &mut search,
-                        request,
-                        (&state, scheduler.as_ref()),
                     )?;
                     // Recheck the initial key after rendering. A render that started
                     // with a fresh overlay has no key even if marking finished during it.
-                    if let Some(key) = key
-                        && (!is_search
-                            || search.as_ref().is_some_and(|session| !session.degraded()))
+                    if let Some(key) = insert_key
                         && matches!(
                             notes_page_key(request_key, notes.as_ref(), is_search),
                             Ok(Some(current)) if current == key
@@ -5237,6 +5277,73 @@ mod tests {
             cached.text.strip_suffix(CACHE_MARKER),
             Some(projected.text.as_str())
         );
+
+        // Complete publication and marking after this reader pins the old index.
+        // Its notes snapshot must still supply the new note and hide the forgotten one.
+        let crossed = add(
+            &mut notes_conn,
+            "CrossedProjectionMarker",
+            &caps["general_space_id"],
+            6,
+        )?;
+        let forgotten = notes::parse_ref(&general_id).context("invalid fixture note ID")?;
+        let forget = notes::write::begin(&mut notes_conn)?;
+        notes::write::forget(&forget, &context, &author, forgotten, "fixture forget")?;
+        forget.commit()?;
+        let index = store::readable(&workspace.db)?;
+        let mut pinned_notes = notes::open_readable(&notes_path)?;
+        let mut projection_index = store::writable(&workspace.db)?;
+        let projection_notes = notes::open_writable(&notes_path)?;
+        let crossed_page = read_snapshot(
+            &index,
+            &mut pinned_notes,
+            &notes_path,
+            true,
+            |tx, note_view, _| {
+                let report =
+                    notes::project::fast_path(&mut projection_index, &projection_notes, None)?;
+                assert_eq!(report.projected, 1);
+                assert!(store::by_ref(&projection_index, &crossed)?.is_some());
+                assert!(store::by_ref(tx, &crossed)?.is_none());
+                assert!(store::by_ref(&projection_index, &general_id)?.is_none());
+                assert!(store::by_ref(tx, &general_id)?.is_some());
+                render(
+                    &target,
+                    tx,
+                    &redactor,
+                    ReadInputs {
+                        client: None,
+                        cache: None,
+                        vectors: None,
+                        blobs: &mut crate::SourceCache::default(),
+                        notes: note_view,
+                    },
+                    &mut None,
+                    Request {
+                        version: VERSION,
+                        selection: Selection {
+                            workspace: Some("demo".into()),
+                            cwd: None,
+                        },
+                        client: None,
+                        cursor: None,
+                        method: Method::Search(serde_json::from_value(query.clone())?),
+                    },
+                    ("fixture", None),
+                )
+            },
+        )?;
+        assert!(
+            crossed_page.text.contains("CrossedProjectionMarker"),
+            "{}",
+            crossed_page.text
+        );
+        assert!(
+            !crossed_page.text.contains("GeneralCacheMarker"),
+            "{}",
+            crossed_page.text
+        );
+        assert_fresh_scope(&crossed_page);
 
         drop(served);
         while let Some(worker) = workers.join_next().await {
