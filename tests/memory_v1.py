@@ -1,0 +1,197 @@
+#!/usr/bin/env python3
+"""Offline stdlib tests with a deterministic synthetic MCP subprocess."""
+
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
+from memory_v1 import MAX_FRAME, METHODS, PROTOCOL, ProtocolError, Stdio, smoke
+
+
+WORKSPACE = "memory-v1-synthetic"
+STORE = "db_" + "1" * 32
+SPACE = "sp_" + "2" * 32
+
+
+def fake(state_file, mode):
+    """Serve the smoke transcript and persist receipts across process boundaries."""
+    state = json.loads(state_file.read_text()) if state_file.exists() else {
+        "calls": [], "receipts": {}, "notes": {}, "writes": 0, "store": STORE,
+    }
+    for line in sys.stdin:
+        request = json.loads(line)
+        method = request["method"]
+        if method == "notifications/initialized":
+            continue
+        if method == "initialize":
+            if mode == "timeout":
+                time.sleep(10)
+            if mode == "oversize":
+                print(" " * MAX_FRAME, flush=True)
+                return
+            result = {"protocolVersion": "1900-01-01" if mode == "version" else PROTOCOL}
+        elif method == "tools/list":
+            names = ["note_add_batch"] if mode == "legacy" else sorted(METHODS)
+            result = {"tools": [{"name": name} for name in names]}
+        else:
+            assert method == "tools/call"
+            name = request["params"]["name"]
+            args = request["params"]["arguments"]
+            assert name in METHODS and args["workspace"] == WORKSPACE
+            state["calls"].append([name, args])
+            error = False
+            if name == "memory_v1_capabilities":
+                data = {"api_version": 1, "store_id": state["store"], "general_space_id": SPACE,
+                        "methods": sorted(METHODS), "can_manage_spaces": False}
+                reply = {"ok": True, "data": data}
+            elif name == "memory_v1_note_get":
+                assert args["space_id"] == SPACE
+                reply = {"ok": True, "data": state["notes"][args["note_id"]]}
+            else:
+                assert args["store_id"] == state["store"] and args["space_id"] == SPACE
+                key = args["idempotency_key"]
+                item, = args["items"]
+                if key in state["receipts"]:
+                    intent, reply = state["receipts"][key]
+                    assert [name, args] == intent
+                    reply = dict(reply, replayed=True)
+                else:
+                    if name == "memory_v1_note_update_batch":
+                        note = state["notes"][item["note_id"]]
+                        if item["expect_revision"] != note["revision"]:
+                            error = True
+                            reply = {"ok": False, "error": {
+                                "code": "revision_conflict", "retryable": False,
+                                "details": {"item_key": item["key"],
+                                            "current_revision": note["revision"]},
+                            }}
+                        else:
+                            note["revision"] += 1
+                            note["fields"].update(item["fields"])
+                    else:
+                        assert item["on_duplicate"] == "create"
+                        note_id = f"note-{len(state['notes']) + 1}"
+                        note = dict(item["note"], space_id=SPACE, note_id=note_id, revision=1)
+                        state["notes"][note_id] = note
+                    if not error:
+                        state["writes"] += 1
+                        receipt = {field: note[field] for field in ("space_id", "note_id", "revision")}
+                        receipt.update(key=item["key"], deduplicated=False)
+                        reply = {"ok": True, "data": {"items": [receipt]}, "replayed": False}
+                        state["receipts"][key] = [[name, args], reply]
+                        lose_add = mode in {"lost", "changed", "malformed"} and state["writes"] == 1
+                        lose_update = mode == "lost-update" and state["writes"] == 2
+                        if lose_add or lose_update:
+                            if mode == "changed":
+                                state["store"] = "db_" + "3" * 32
+                            state_file.write_text(json.dumps(state))
+                            if mode == "malformed":
+                                print(json.dumps({
+                                    "jsonrpc": "2.0", "id": request["id"], "result": {},
+                                }), flush=True)
+                            return
+            state_file.write_text(json.dumps(state))
+            result = {"structuredContent": reply, "isError": error}
+        print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+
+
+class SmokeTests(unittest.TestCase):
+    """Verify client behavior through real pipes, including interrupted writes."""
+
+    def setUp(self):
+        """Allocate disposable state and intent files under the assigned temp directory."""
+        fixture = tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"])
+        self.addCleanup(fixture.cleanup)
+        self.root = Path(fixture.name)
+        self.state = self.root / "state.json"
+
+    def run_smoke(self, mode, workspace=WORKSPACE, timeout=3):
+        """Drive the production client against a selected fake behavior."""
+        command = [sys.executable, __file__, "--fake", str(self.state), mode]
+        with (self.root / "intents.jsonl").open("x", encoding="utf-8") as journal:
+            return smoke(lambda: Stdio(command, timeout), workspace, journal)
+
+    def test_success_and_stale_conflict(self):
+        """One add and one update persist despite a fresh stale-revision request."""
+        self.assertEqual(self.run_smoke("normal"), ("note-1", False, False))
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["writes"], 2)
+        self.assertEqual(len(state["notes"]), 1)
+        self.assertEqual(len(state["receipts"]), 2)
+
+    def check_replay(self, mode):
+        """Assert the interrupted add used identical arguments and one stored write."""
+        self.assertEqual(self.run_smoke(mode), ("note-1", True, False))
+        state = json.loads(self.state.read_text())
+        adds = [args for name, args in state["calls"] if name == "memory_v1_note_add_batch"]
+        self.assertEqual(len(adds), 2)
+        self.assertEqual(adds[0], adds[1])
+        intent = json.loads((self.root / "intents.jsonl").read_text().splitlines()[0])
+        self.assertEqual(intent["arguments"], adds[0])
+        self.assertEqual(state["writes"], 2)
+
+    def test_lost_reply(self):
+        """Recover from EOF after the add was recorded."""
+        self.check_replay("lost")
+
+    def test_lost_update_reply(self):
+        """Replay the committed update before its original revision is checked again."""
+        self.assertEqual(self.run_smoke("lost-update"), ("note-1", False, True))
+        state = json.loads(self.state.read_text())
+        updates = [args for name, args in state["calls"] if name == "memory_v1_note_update_batch"]
+        self.assertEqual(len(updates), 3)
+        self.assertEqual(updates[0], updates[1])
+        self.assertNotEqual(updates[1]["idempotency_key"], updates[2]["idempotency_key"])
+        self.assertEqual(state["writes"], 2)
+
+    def test_malformed_reply(self):
+        """Recover when the peer sends a reply with no structured payload."""
+        self.check_replay("malformed")
+
+    def test_store_change(self):
+        """Stop after renewed discovery finds a different store generation."""
+        with self.assertRaisesRegex(ProtocolError, "Write outcome unresolved"):
+            self.run_smoke("changed")
+        state = json.loads(self.state.read_text())
+        self.assertEqual(state["writes"], 1)
+        self.assertEqual(sum(name == "memory_v1_note_add_batch" for name, _ in state["calls"]), 1)
+
+    def test_legacy_catalog(self):
+        """Refuse a legacy catalog before any tool call."""
+        with self.assertRaisesRegex(ProtocolError, "Unexpected Step 1 tool catalog"):
+            self.run_smoke("legacy")
+        self.assertFalse(self.state.exists())
+
+    def test_protocol_version(self):
+        """Refuse an unsupported negotiated protocol before discovery."""
+        with self.assertRaisesRegex(ProtocolError, "Unsupported MCP version"):
+            self.run_smoke("version")
+        self.assertFalse(self.state.exists())
+
+    def test_timeout(self):
+        """Bound a silent peer and reap its child."""
+        with self.assertRaisesRegex(ProtocolError, "MCP message timed out"):
+            self.run_smoke("timeout", timeout=0.25)
+
+    def test_oversized_frame(self):
+        """Reject an oversized line before buffering its complete contents."""
+        with self.assertRaisesRegex(ProtocolError, "MCP reply exceeds frame limit"):
+            self.run_smoke("oversize")
+
+    def test_synthetic_workspace_required(self):
+        """Reject a workspace outside the reserved synthetic namespace."""
+        with self.assertRaisesRegex(ProtocolError, "explicit memory-v1-synthetic"):
+            self.run_smoke("normal", workspace="production")
+        self.assertFalse(self.state.exists())
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--fake":
+        fake(Path(sys.argv[2]), sys.argv[3])
+    else:
+        unittest.main()
