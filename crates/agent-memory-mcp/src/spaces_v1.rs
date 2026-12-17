@@ -1,4 +1,4 @@
-//! Step-one structured integration catalog and its private resident request.
+//! Structured integration catalog and its private resident request.
 
 use std::{fmt, sync::Arc};
 
@@ -18,7 +18,7 @@ use crate::{
 /// Raw v1 stdio frame ceiling in bytes, including the line feed.
 const MAX_STDIO_FRAME: usize = 1024 * 1024;
 
-/// Public step-one methods carried by the private socket method `spaces_v1`.
+/// Public methods carried by the private socket method `spaces_v1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum Operation {
     /// Discover a workspace's store and available methods.
@@ -33,13 +33,42 @@ pub enum Operation {
     /// Atomically patch notes by expected revision.
     #[serde(rename = "memory_v1_note_update_batch")]
     NoteUpdateBatch,
+    /// Create a space or resolve an existing client key.
+    #[serde(rename = "memory_v1_space_create")]
+    SpaceCreate,
+    /// List matching spaces in creation order.
+    #[serde(rename = "memory_v1_space_list")]
+    SpaceList,
+    /// Close a work space by expected revision.
+    #[serde(rename = "memory_v1_space_close")]
+    SpaceClose,
+    /// List notes by explicitly selected space.
+    #[serde(rename = "memory_v1_note_list")]
+    NoteList,
+    /// Search selected spaces in the notes store.
+    #[serde(rename = "memory_v1_search")]
+    Search,
+    /// Read bounded sections of notes from the selected spaces.
+    #[serde(rename = "memory_v1_brief")]
+    Brief,
 }
 
 use Operation::*;
 
 impl Operation {
-    /// Tools available in the step-one profile, in catalog order.
-    pub const ALL: [Self; 4] = [Capabilities, NoteGet, NoteAddBatch, NoteUpdateBatch];
+    /// Tools available in the v1 profile, in catalog order.
+    pub const ALL: [Self; 10] = [
+        Capabilities,
+        NoteGet,
+        NoteAddBatch,
+        NoteUpdateBatch,
+        SpaceCreate,
+        SpaceList,
+        SpaceClose,
+        NoteList,
+        Search,
+        Brief,
+    ];
 
     /// The public name, also used by the storage contract.
     pub const fn name(self) -> &'static str {
@@ -48,15 +77,29 @@ impl Operation {
             NoteGet => "memory_v1_note_get",
             NoteAddBatch => "memory_v1_note_add_batch",
             NoteUpdateBatch => "memory_v1_note_update_batch",
+            SpaceCreate => "memory_v1_space_create",
+            SpaceList => "memory_v1_space_list",
+            SpaceClose => "memory_v1_space_close",
+            NoteList => "memory_v1_note_list",
+            Search => "memory_v1_search",
+            Brief => "memory_v1_brief",
         }
     }
 
     /// Whether a successful result carries a mutation receipt.
     pub const fn writes(self) -> bool {
-        matches!(self, NoteAddBatch | NoteUpdateBatch)
+        matches!(
+            self,
+            NoteAddBatch | NoteUpdateBatch | SpaceCreate | SpaceClose
+        )
     }
 
-    /// Find a step-one operation by its public name.
+    /// Whether this operation requires resident-owner space management permission.
+    pub const fn manages_spaces(self) -> bool {
+        matches!(self, SpaceCreate | SpaceClose)
+    }
+
+    /// Find a v1 operation by its public name.
     pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
@@ -78,26 +121,44 @@ impl Operation {
             NoteUpdateBatch => {
                 "Atomically update notes in one explicit space using expected revisions. Omitted fields are preserved. An unchanged note can return the same revision."
             }
+            SpaceCreate => {
+                "Create a durable or work space as the resident owner. Resolve a lost space ID by client key."
+            }
+            SpaceList => {
+                "List spaces in creation order. Continue with the same filters and the returned cursor."
+            }
+            SpaceClose => {
+                "Close a work space as the resident owner once it has no unfinished tasks."
+            }
+            NoteList => {
+                "List notes in explicit spaces. Continue one section with its space ID, cursor and original selection and filters."
+            }
+            Search => {
+                "Search notes lexically in explicit spaces. Each section reports its mode and freshness."
+            }
+            Brief => {
+                "Read a brief from explicit spaces under a shared byte budget. Each section has its own continuation."
+            }
         }
     }
 
-    /// The public inputs, including the closed object shapes used at each level.
+    /// Describe the strict input object, including store and section selection.
     fn input(self) -> Value {
-        let nonempty = json!({"type": "string", "minLength": 1});
-        let workspace = json!({
-            "type":"string", "pattern":"^[A-Za-z0-9._-]+$", "not":{"enum":[".",".."]}
-        });
-        let note_id = note_id_schema();
-        let revision = revision_schema();
+        let nonempty = json!({"type":"string","minLength":1});
         let key = json!({"type":"string","pattern":"^[A-Za-z0-9._:-]{1,64}$"});
-        match self {
-            Capabilities => closed(json!({"workspace":workspace}), &["workspace"]),
-            NoteGet => closed(
-                json!({"workspace":workspace, "store_id":nonempty, "space_id":nonempty, "note_id":note_id, "revision":revision}),
-                &["workspace", "store_id", "space_id", "note_id"],
+        let idempotency_key = json!({
+            "type":"string",
+            "pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-4[0-9A-Fa-f]{3}-[89ABab][0-9A-Fa-f]{3}-[0-9A-Fa-f]{12}$"
+        });
+        let (mut properties, mut required) = match self {
+            Capabilities => (json!({}), vec![]),
+            NoteGet => (
+                json!({"space_id":nonempty, "note_id":note_id_schema(), "revision":revision_schema(),
+                       "include_closed":include_closed_schema()}),
+                vec!["space_id", "note_id"],
             ),
-            operation => {
-                let item = if operation == NoteAddBatch {
+            NoteAddBatch | NoteUpdateBatch => {
+                let item = if self == NoteAddBatch {
                     closed(
                         json!({
                             "key":key,
@@ -109,7 +170,7 @@ impl Operation {
                 } else {
                     let mut item = closed(
                         json!({
-                            "key":key, "note_id":note_id, "expect_revision":revision,
+                            "key":key, "note_id":note_id_schema(), "expect_revision":revision_schema(),
                             "title":nonempty, "body":nonempty, "fields":patch_schema()
                         }),
                         &["key", "note_id", "expect_revision"],
@@ -119,23 +180,97 @@ impl Operation {
                     ]);
                     item
                 };
-                closed(
+                (
                     json!({
-                        "workspace":workspace, "space_id":nonempty, "store_id":nonempty,
-                        "idempotency_key":{"type":"string","pattern":"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-4[0-9A-Fa-f]{3}-[89ABab][0-9A-Fa-f]{3}-[0-9A-Fa-f]{12}$"},
+                        "space_id":nonempty, "idempotency_key":idempotency_key,
                         "items":{"type":"array","minItems":1,"maxItems":20,"items":item,
                                  "description":"Unique item keys. At most 196608 bytes for the items array encoded as compact UTF-8 JSON."}
                     }),
-                    &[
-                        "workspace",
-                        "space_id",
-                        "store_id",
-                        "idempotency_key",
-                        "items",
-                    ],
+                    vec!["space_id", "idempotency_key", "items"],
                 )
             }
+            SpaceCreate => {
+                let mut create_key = key;
+                create_key["not"] = json!({"const":"general"});
+                (
+                    json!({
+                        "client_key":create_key, "kind":{"enum":["durable","work"]},
+                        "name":{"type":"string","minLength":1,"maxLength":120,"pattern":r"\S",
+                                "not":{"pattern":r"[\x00-\x1f\x7f-\x9f]"}},
+                        "idempotency_key":idempotency_key
+                    }),
+                    vec!["client_key", "kind", "name", "idempotency_key"],
+                )
+            }
+            SpaceList => (
+                json!({
+                    "client_key":key,"kind":{"enum":["durable","work"]},
+                    "state":{"enum":["open","closed"]},
+                    "limit":{"type":"integer","minimum":1,"maximum":100,"default":20},
+                    "cursor":cursor_schema()
+                }),
+                vec![],
+            ),
+            SpaceClose => (
+                json!({
+                    "space_id":nonempty,"expect_revision":revision_schema(),
+                    "idempotency_key":idempotency_key
+                }),
+                vec!["space_id", "expect_revision", "idempotency_key"],
+            ),
+            NoteList | Search | Brief => self.section_input(),
+        };
+        properties["workspace"] = json!({
+            "type":"string","pattern":"^[A-Za-z0-9._-]+$","not":{"enum":[".",".."]}
+        });
+        required.insert(0, "workspace");
+        if self != Capabilities {
+            properties["store_id"] = nonempty;
+            required.insert(1, "store_id");
         }
+        let mut schema = closed(properties, &required);
+        if matches!(self, NoteList | Search | Brief) {
+            schema["dependentRequired"] = json!({"cursor":["space_id"],"space_id":["cursor"]});
+        }
+        schema
+    }
+
+    /// The ordered selection and a continuation pair shared by the three section reads.
+    fn section_input(self) -> (Value, Vec<&'static str>) {
+        let mut properties = json!({
+            "spaces":{"type":"array","minItems":1,"maxItems":8,"uniqueItems":true,
+                      "items":{"type":"string","minLength":1}},
+            "include_closed":include_closed_schema(),
+            "limit_per_space":{"type":"integer","minimum":1,"maximum":50,"default":10},
+            "cursor":cursor_schema(),
+            "space_id":{"type":"string","minLength":1,"description":"Selected space to continue."}
+        });
+        let mut required = vec!["spaces"];
+        match self {
+            NoteList => {
+                let categories: Vec<_> = agent_memory_core::notes::CATEGORIES
+                    .iter()
+                    .map(|category| category.name)
+                    .collect();
+                properties["category"] = json!({"enum":categories});
+                properties["status"] = json!({"type":"string","minLength":1,"maxLength":64});
+                properties["label"] = properties["status"].clone();
+            }
+            Search => {
+                properties["query"] =
+                    json!({"type":"string","minLength":1,"maxLength":1024,"pattern":r"\S"});
+                properties["mode"] = json!({"const":"lexical","default":"lexical"});
+                required.push("query");
+            }
+            Brief => {
+                properties["budget_bytes"] = json!({
+                    "type":"integer","minimum":1024,"maximum":131072,"default":32768,
+                    "description":"Total compact UTF-8 budget for the items, with at least 1024 bytes per selected space."
+                });
+            }
+            _ => unreachable!("section arguments are only defined for section operations"),
+        }
+        (properties, required)
     }
 
     /// The response union discriminated by `ok`. Responses may gain optional fields.
@@ -150,17 +285,19 @@ impl Operation {
                     "general_space_id":{"type":"string","pattern":"^sp_[0-9a-f]{32}$"},
                     "methods":{"type":"array","uniqueItems":true,
                                "items":{"enum":Self::ALL.map(Self::name)}},
-                    "can_manage_spaces":{"const":false},
+                    "can_manage_spaces":{"type":"boolean"},
+                    "open_spaces_remaining":{"type":"integer","minimum":0,"maximum":1024},
                     "limits":object(
                         json!({
                             "max_items":count, "max_bytes":count, "title_max_chars":count,
                             "body_max_bytes":count, "document_body_max_bytes":count, "field_max_bytes":count,
+                            "max_open_spaces":{"const":1024},
                             "max_note_bytes":{
                                 "type":"integer","minimum":1,
                                 "description":"Maximum bytes of note_get.data encoded as compact UTF-8 JSON."
                             }
                         }),
-                        &["max_items","max_bytes","title_max_chars","body_max_bytes","document_body_max_bytes","field_max_bytes","max_note_bytes"]
+                        &["max_items","max_bytes","title_max_chars","body_max_bytes","document_body_max_bytes","field_max_bytes","max_note_bytes","max_open_spaces"]
                     )
                 }),
                 &[
@@ -169,6 +306,7 @@ impl Operation {
                     "general_space_id",
                     "methods",
                     "can_manage_spaces",
+                    "open_spaces_remaining",
                     "limits",
                 ],
             ),
@@ -189,7 +327,23 @@ impl Operation {
                     "fields",
                 ],
             ),
-            _ => object(
+            SpaceCreate | SpaceClose => space_schema(),
+            SpaceList => object(
+                json!({
+                    "items":{"type":"array","items":space_schema()},
+                    "next_cursor":{"type":["string","null"]},
+                    "truncated":{"type":"boolean"}
+                }),
+                &["items", "next_cursor", "truncated"],
+            ),
+            NoteList | Search | Brief => object(
+                json!({
+                    "sections":{"type":"array","minItems":1,"maxItems":8,
+                                "items":section_schema(self == Search)}
+                }),
+                &["sections"],
+            ),
+            NoteAddBatch | NoteUpdateBatch => object(
                 json!({
                     "items":{"type":"array","minItems":1,"items":object(
                         json!({
@@ -215,7 +369,8 @@ impl Operation {
                 json!({
                     "code":string, "retryable":{"type":"boolean"},
                     "details":{"type":"object","properties":{
-                        "item_key":string, "current_revision":revision_schema(), "note_id":note_id_schema()
+                        "item_key":string, "current_revision":revision_schema(), "note_id":note_id_schema(),
+                        "count":count
                     }}
                 }),
                 &["code","retryable","details"]
@@ -236,6 +391,59 @@ fn closed(properties: Value, required: &[&str]) -> Value {
     let mut schema = object(properties, required);
     schema["additionalProperties"] = false.into();
     schema
+}
+
+/// Closed spaces are selected only by explicit opt-in.
+fn include_closed_schema() -> Value {
+    json!({"type":"boolean","default":false})
+}
+
+/// Opaque short-lived continuation token supplied by the resident.
+fn cursor_schema() -> Value {
+    json!({"type":"string","minLength":1,"maxLength":2048,"pattern":r"^[\x00-\x7f]+$"})
+}
+
+/// The catalog and mutation receipts carry the same space representation.
+fn space_schema() -> Value {
+    object(
+        json!({
+            "space_id":{"type":"string"}, "client_key":{"type":"string"}, "name":{"type":"string"},
+            "kind":{"enum":["durable","work"]}, "state":{"enum":["open","closed"]},
+            "revision":revision_schema()
+        }),
+        &[
+            "space_id",
+            "client_key",
+            "name",
+            "kind",
+            "state",
+            "revision",
+        ],
+    )
+}
+
+/// Each section carries independent pagination, and search adds its mode and freshness.
+fn section_schema(search: bool) -> Value {
+    let mut properties = json!({
+        "space_id":{"type":"string"},
+        "items":{"type":"array","items":object(
+            json!({
+                "space_id":{"type":"string"}, "note_id":note_id_schema(), "revision":revision_schema(),
+                "current_state":{"type":"string"}, "category":{"type":"string"}, "title":{"type":"string"},
+                "fields":{"type":"object"}, "excerpt":{"type":"string"}, "truncated":{"type":"boolean"}
+            }),
+            &["space_id","note_id","revision","current_state","category","title","fields","excerpt","truncated"],
+        )},
+        "next_cursor":{"type":["string","null"]},
+        "truncated":{"type":"boolean"}
+    });
+    let mut required = vec!["space_id", "items", "next_cursor", "truncated"];
+    if search {
+        properties["mode"] = json!({"const":"lexical"});
+        properties["lag"] = json!({"const":"current"});
+        required.extend(["mode", "lag"]);
+    }
+    object(properties, &required)
 }
 
 /// Note IDs preserve the legacy stable textual form.
@@ -330,7 +538,7 @@ fn patch_schema() -> Value {
     closed(Value::Object(properties), &[])
 }
 
-/// Publish the four supported methods and their input and structured result schemas.
+/// Publish the supported methods and their input and structured result schemas.
 pub(crate) fn tools() -> Vec<Tool> {
     Operation::ALL
         .into_iter()
@@ -423,7 +631,7 @@ pub(crate) async fn invoke(
     let Some(workspace) = call.workspace() else {
         return tool_result(operation, failure("invalid_arguments", false));
     };
-    if operation.writes()
+    if matches!(operation, NoteAddBatch | NoteUpdateBatch)
         && let Some(items) = call.arguments.get("items")
         && compact_len(items)? > agent_memory_core::notes::batch::MAX_BYTES
     {
@@ -632,7 +840,7 @@ mod tests {
     use anyhow::{Context, Result};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Pin the step-one catalog and the success/error result discriminants.
+    /// Pin the catalog, store requirements and success/error result discriminants.
     #[test]
     fn spaces_v1_schemas() -> Result<()> {
         let tools = tools();
@@ -645,12 +853,28 @@ mod tests {
                 "memory_v1_capabilities",
                 "memory_v1_note_get",
                 "memory_v1_note_add_batch",
-                "memory_v1_note_update_batch"
+                "memory_v1_note_update_batch",
+                "memory_v1_space_create",
+                "memory_v1_space_list",
+                "memory_v1_space_close",
+                "memory_v1_note_list",
+                "memory_v1_search",
+                "memory_v1_brief"
             ]
         );
-        for tool in &tools {
+        for (tool, operation) in tools.iter().zip(Operation::ALL) {
             let input = &tool.input_schema;
             assert_eq!(input["additionalProperties"], false);
+            let required = input["required"]
+                .as_array()
+                .context("missing input requirements")?;
+            assert!(required.contains(&json!("workspace")));
+            assert_eq!(
+                required.contains(&json!("store_id")),
+                operation != Capabilities
+            );
+            assert!(crate::Profile::ApiV1.offers(&tool.name));
+            assert!(!crate::Profile::Default.offers(&tool.name));
             let output = tool
                 .output_schema
                 .as_ref()
@@ -672,6 +896,44 @@ mod tests {
                 .contains(&json!("max_note_bytes"))
         );
         assert_eq!(limits["properties"]["max_note_bytes"]["type"], "integer");
+        assert_eq!(limits["properties"]["max_open_spaces"]["const"], 1024);
+        let caps_data = &Operation::Capabilities.output()["oneOf"][0]["properties"]["data"];
+        assert_eq!(
+            caps_data["properties"]["can_manage_spaces"]["type"],
+            "boolean"
+        );
+        assert!(
+            caps_data["required"]
+                .as_array()
+                .context("missing capability requirements")?
+                .contains(&json!("open_spaces_remaining"))
+        );
+        assert_eq!(
+            Operation::NoteGet.input()["properties"]["include_closed"]["default"],
+            false
+        );
+        assert_eq!(
+            Operation::SpaceList.input()["properties"]["limit"]["maximum"],
+            100
+        );
+        for operation in [NoteList, Search, Brief] {
+            let input = operation.input();
+            assert_eq!(input["properties"]["spaces"]["uniqueItems"], true);
+            assert_eq!(input["properties"]["spaces"]["maxItems"], 8);
+            assert_eq!(input["dependentRequired"]["cursor"], json!(["space_id"]));
+            assert_eq!(input["dependentRequired"]["space_id"], json!(["cursor"]));
+            let out = operation.output();
+            let section = &out["oneOf"][0]["properties"]["data"]["properties"]["sections"]["items"];
+            assert_eq!(
+                section["properties"].get("mode").is_some(),
+                operation == Search
+            );
+            assert_eq!(
+                section["properties"]["next_cursor"]["type"],
+                json!(["string", "null"])
+            );
+        }
+
         assert!(
             tools[1].input_schema["required"]
                 .as_array()

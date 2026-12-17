@@ -80,8 +80,13 @@ fn decode(frame: &[u8]) -> Option<(u32, Selection, api::Call)> {
 }
 
 /// Resolve the exact served project and use the resident's note policy for every call,
-/// including a replay. Invalid routes and unauthorized UIDs have no storage side effects.
-pub(super) async fn dispatch(frame: &[u8], served: &Served, peer: Peer) -> Result<Page> {
+/// including a replay. Management access comes from the authenticated resident ingress.
+pub(super) async fn dispatch(
+    frame: &[u8],
+    served: &Served,
+    peer: Peer,
+    can_manage_spaces: bool,
+) -> Result<Page> {
     let Some((version, selection, call)) = decode(frame) else {
         return Ok(api::page(api::failure("invalid_arguments", false)));
     };
@@ -91,11 +96,16 @@ pub(super) async fn dispatch(frame: &[u8], served: &Served, peer: Peer) -> Resul
     let Ok(entry) = served.select(&selection) else {
         return Ok(api::page(api::failure("invalid_selection", false)));
     };
-    answer(entry, peer.uid, call).await
+    answer(entry, peer.uid, can_manage_spaces, call).await
 }
 
 /// Invoke the storage adapter on a bounded blocking lane and wake projection after changes.
-async fn answer(entry: Arc<Resident>, uid: u32, call: api::Call) -> Result<Page> {
+async fn answer(
+    entry: Arc<Resident>,
+    uid: u32,
+    can_manage_spaces: bool,
+    call: api::Call,
+) -> Result<Page> {
     static LANES: Semaphore = Semaphore::const_new(4);
     let Ok(permit) = LANES.try_acquire() else {
         return Ok(api::page(api::failure("busy", true)));
@@ -104,7 +114,7 @@ async fn answer(entry: Arc<Resident>, uid: u32, call: api::Call) -> Result<Page>
         let entry = Arc::clone(&entry);
         move || {
             let _permit = permit;
-            execute(&entry, uid, call)
+            execute(&entry, uid, can_manage_spaces, call)
         }
     })
     .await??;
@@ -115,13 +125,18 @@ async fn answer(entry: Arc<Resident>, uid: u32, call: api::Call) -> Result<Page>
 }
 
 /// Apply the configured note policy and request validation before the writer may open or
-/// migrate the store. Only socket credentials supply the actor. Integration calls are metered.
-fn execute(entry: &Resident, uid: u32, call: api::Call) -> Result<(Page, bool)> {
+/// migrate the store. Socket credentials supply the metered actor and management access.
+fn execute(
+    entry: &Resident,
+    uid: u32,
+    can_manage_spaces: bool,
+    call: api::Call,
+) -> Result<(Page, bool)> {
     let target = &entry.target;
     let workspace = &target.workspace;
     let policy = || config::notes_limits(workspace, target.service_config.as_deref());
     let refused = || (api::page(api::failure("forbidden", false)), false);
-    if !policy()?.enabled {
+    if !policy()?.enabled || call.operation.manages_spaces() && !can_manage_spaces {
         return Ok(refused());
     }
     let method = call.operation.name();
@@ -151,10 +166,11 @@ fn execute(entry: &Resident, uid: u32, call: api::Call) -> Result<(Page, bool)> 
                 workspace: &workspace.name,
                 batch: None,
             };
-            Ok(notes::spaces_v1::execute(
+            Ok(notes::spaces_v1::execute_with_access(
                 conn,
                 &context,
                 &author,
+                can_manage_spaces,
                 method,
                 call.arguments,
             ))

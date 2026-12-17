@@ -2704,6 +2704,20 @@ mod tests {
                 let Method::SpacesV1(call) = request.method else {
                     anyhow::bail!("wrong resident dispatch");
                 };
+                if call.operation == spaces_v1::Operation::SpaceCreate {
+                    assert_eq!(request.selection.workspace.as_deref(), Some("demo"));
+                    assert_eq!(call.arguments["client_key"], "fixture");
+                    assert_eq!(call.arguments["kind"], "work");
+                    assert_eq!(
+                        call.arguments["store_id"],
+                        "db_00000000000000000000000000000001"
+                    );
+                    return Ok(spaces_v1::page(json!({
+                        "ok":true,"replayed":false,
+                        "data":{"space_id":"sp_00000000000000000000000000000002",
+                                "client_key":"fixture","kind":"work","name":"Fixture","state":"open","revision":1}
+                    })));
+                }
                 if call.operation == spaces_v1::Operation::NoteAddBatch {
                     assert!(compact.len() < 100_000);
                     agent_memory_core::notes::spaces_v1::validate_arguments(
@@ -2737,10 +2751,10 @@ mod tests {
                         "store_id":"db_00000000000000000000000000000001",
                         "general_space_id":"sp_00000000000000000000000000000001",
                         "methods":spaces_v1::Operation::ALL.map(|operation| operation.name()),
-                        "can_manage_spaces":false,
+                        "can_manage_spaces":false,"open_spaces_remaining":1024,
                         "limits":{"max_items":20,"max_bytes":196608,"title_max_chars":120,
                                   "body_max_bytes":4000,"document_body_max_bytes":65536,"field_max_bytes":512,
-                                  "max_note_bytes":245760}
+                                  "max_note_bytes":245760,"max_open_spaces":1024}
                     }
                 })))
             })
@@ -2779,7 +2793,7 @@ mod tests {
                 .as_array()
                 .context("missing tools")?
                 .len(),
-            4
+            spaces_v1::Operation::ALL.len()
         );
         write.write_all(br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_v1_capabilities","arguments":{"workspace":"other","workspace":"demo"}}}
 "#).await?;
@@ -2803,6 +2817,23 @@ mod tests {
                 .context("missing success data")?["ok"],
             true
         );
+
+        let create = json!({
+            "jsonrpc":"2.0","id":"space-create","method":"tools/call",
+            "params":{"name":"memory_v1_space_create","arguments":{
+                "workspace":"demo","store_id":"db_00000000000000000000000000000001",
+                "client_key":"fixture","kind":"work","name":"Fixture",
+                "idempotency_key":"20000000-0000-4000-8000-000000000001"
+            }}
+        });
+        write.write_all(format!("{create}\n").as_bytes()).await?;
+        let response = receive(&mut responses).await?;
+        assert_eq!(response["id"], "space-create");
+        let result: CallToolResult = serde_json::from_value(response["result"].clone())?;
+        assert_eq!(result.is_error, Some(false));
+        let created = result.structured_content.context("missing space receipt")?;
+        assert_eq!(created["replayed"], false);
+        assert_eq!(created["data"]["state"], "open");
 
         for (id, params) in [
             (

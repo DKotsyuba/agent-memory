@@ -2394,9 +2394,10 @@ fn project_notes(target: &Target) -> Result<bool> {
             return Ok(true);
         }
     }
+    // Opening the writer applies any pending notes schema migration before querying the slot.
     let notes_conn = notes::open_writable(&path)?;
     let dirty: bool = notes_conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM notes WHERE projected_seq<seq)",
+        "SELECT EXISTS(SELECT 1 FROM notes WHERE space_slot=1 AND projected_seq<seq)",
         [],
         |row| row.get(0),
     )?;
@@ -3268,7 +3269,7 @@ async fn handle(
     };
     let frame = agent_memory_mcp::read_frame(&mut stream).await?;
     if spaces_v1::is_request(&frame)? {
-        let page = spaces_v1::dispatch(&frame, served, peer).await?;
+        let page = spaces_v1::dispatch(&frame, served, peer, uid == access.owner).await?;
         return reply(
             &mut stream,
             Some(page),
@@ -4844,6 +4845,12 @@ mod tests {
         let note = page_data(raw_exchange(&policy, &served, &get.to_string()).await?)?;
         assert_eq!(note["ok"], true, "{note}");
         assert_eq!(note["data"]["current_state"], "active");
+        let mut unknown_space = get.clone();
+        unknown_space["arguments"]["arguments"]["space_id"] =
+            json!("sp_00000000000000000000000000000000");
+        let refused = page_data(raw_exchange(&policy, &served, &unknown_space.to_string()).await?)?;
+        assert_eq!(refused["error"]["code"], "invalid_selection");
+        assert!(refused.get("data").is_none());
         get["arguments"]["arguments"]["store_id"] = json!("previous-store");
         let refused = page_data(raw_exchange(&policy, &served, &get.to_string()).await?)?;
         assert_eq!(refused["error"]["code"], "store_mismatch");
@@ -4876,6 +4883,263 @@ mod tests {
             }}]}}"#;
         let selected = raw_exchange(&policy, &served, &batch.replace('\n', "")).await?;
         assert_eq!(selected.error.as_deref(), Some("invalid_space_selection"));
+        Ok(())
+    }
+
+    /// Only the socket owner manages spaces. Fresh and reused writer connections
+    /// return the same explicitly selected markers, and legacy reads stay in general.
+    #[tokio::test]
+    async fn spaces_v1_owner_and_scoped_reads() -> Result<()> {
+        use serde_json::{Value, json};
+
+        let uid = rustix::process::geteuid().as_raw();
+        let other_uid = if uid == 42 { 43 } else { 42 };
+        let owner = Ingress {
+            owner: uid,
+            allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
+            check_uid: None,
+        };
+        let delegated = Ingress {
+            owner: other_uid,
+            allowed_uids: BTreeSet::from([uid]),
+            checkpoint_owner: Some(uid),
+            check_uid: Some(uid),
+        };
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("demo");
+        let served = Served::default();
+        served.insert(listed_entry(&root, "demo")?);
+        let call = async |served: &Served,
+                          policy: &Ingress,
+                          operation: &str,
+                          mut arguments: Value|
+               -> Result<Value> {
+            arguments["workspace"] = json!("demo");
+            let wire = json!({
+                "version":VERSION, "method":"spaces_v1", "selection":{"workspace":"demo"},
+                "arguments":{"operation":format!("memory_v1_{operation}"),"arguments":arguments}
+            });
+            let response = raw_exchange(policy, served, &wire.to_string()).await?;
+            ensure!(response.error.is_none(), "{:?}", response.error);
+            response
+                .result
+                .context("missing result")?
+                .page
+                .data
+                .context("missing data")
+        };
+        let success = |mut reply: Value| -> Result<Value> {
+            ensure!(reply["ok"] == true, "{reply}");
+            Ok(reply["data"].take())
+        };
+        let caps = success(call(&served, &owner, "capabilities", json!({})).await?)?;
+        assert_eq!(caps["can_manage_spaces"], true);
+        assert_eq!(caps["limits"]["max_open_spaces"], 1024);
+        assert_eq!(caps["open_spaces_remaining"], 1024);
+        let peer_caps = success(call(&served, &delegated, "capabilities", json!({})).await?)?;
+        assert_eq!(peer_caps["can_manage_spaces"], false);
+        assert_eq!(peer_caps["methods"], caps["methods"]);
+        let forged = call(
+            &served,
+            &delegated,
+            "capabilities",
+            json!({"can_manage_spaces":true,"uid":other_uid}),
+        )
+        .await?;
+        assert_eq!(forged["error"]["code"], "invalid_arguments");
+        let store_id = &caps["store_id"];
+        let general = &caps["general_space_id"];
+        let create = |key: &str, kind: &str, sequence: u32| {
+            json!({
+                "store_id":store_id,"client_key":key,"kind":kind,"name":key,
+                "idempotency_key":format!("00000000-0000-4000-8000-{sequence:012}")
+            })
+        };
+        let first = create("first", "work", 1);
+        let denied = call(&served, &delegated, "space_create", first.clone()).await?;
+        assert_eq!(denied["error"]["code"], "forbidden");
+        let a = success(call(&served, &owner, "space_create", first.clone()).await?)?;
+        let b = success(
+            call(
+                &served,
+                &owner,
+                "space_create",
+                create("second", "durable", 2),
+            )
+            .await?,
+        )?;
+        let a_id = &a["space_id"];
+        let b_id = &b["space_id"];
+
+        let catalog = success(
+            call(
+                &served,
+                &delegated,
+                "space_list",
+                json!({
+                    "store_id":store_id,"client_key":"first"
+                }),
+            )
+            .await?,
+        )?;
+        assert_eq!(catalog["items"], json!([a]));
+        for (index, (space, marker)) in [
+            (general, "GeneralMarker"),
+            (a_id, "FirstMarker"),
+            (b_id, "SecondMarker"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let item = json!({
+                "store_id":store_id,"space_id":space,
+                "idempotency_key":format!("10000000-0000-4000-8000-{index:012}"),
+                "items":[{"key":"1","note":{"category":"fact","title":marker,"body":format!("sharedtoken {marker}")}}]
+            });
+            success(call(&served, &delegated, "note_add_batch", item).await?)?;
+        }
+
+        // Recreate the target to drop its cached notes connection before the first read.
+        let cold = Served::default();
+        cold.insert(listed_entry(&root, "demo")?);
+        let mut first_note = Value::Null;
+        for operation in ["note_list", "search", "brief"] {
+            let args = |spaces| {
+                let mut args = json!({"store_id":store_id,"spaces":spaces});
+                if operation == "search" {
+                    args["query"] = json!("sharedtoken");
+                }
+                args
+            };
+            for _ in 0..2 {
+                let result =
+                    success(call(&cold, &delegated, operation, args(json!([a_id]))).await?)?;
+                let sections = result["sections"].as_array().context("missing sections")?;
+                assert_eq!(sections.len(), 1);
+                assert_eq!(sections[0]["space_id"], *a_id);
+                assert_eq!(sections[0]["items"][0]["title"], "FirstMarker");
+                let text = result.to_string();
+                assert!(!text.contains("SecondMarker") && !text.contains("GeneralMarker"));
+                if operation == "search" {
+                    assert_eq!(sections[0]["mode"], "lexical");
+                    assert_eq!(sections[0]["lag"], "current");
+                }
+                first_note = sections[0]["items"][0]["note_id"].clone();
+            }
+            let both =
+                success(call(&cold, &delegated, operation, args(json!([b_id, a_id]))).await?)?;
+            assert_eq!(both["sections"][0]["space_id"], *b_id);
+            assert_eq!(both["sections"][0]["items"][0]["title"], "SecondMarker");
+            assert_eq!(both["sections"][1]["space_id"], *a_id);
+            let invalid = call(
+                &cold,
+                &delegated,
+                operation,
+                args(json!([a_id, "sp_00000000000000000000000000000000"])),
+            )
+            .await?;
+            assert_eq!(invalid["error"]["code"], "invalid_selection");
+            assert!(invalid.get("data").is_none());
+        }
+        let wrong_note = call(
+            &cold,
+            &delegated,
+            "note_get",
+            json!({
+                "store_id":store_id,"space_id":b_id,"note_id":first_note
+            }),
+        )
+        .await?;
+        assert_eq!(wrong_note["error"]["code"], "not_found");
+
+        let legacy = raw_exchange(
+            &delegated,
+            &cold,
+            r#"{"version":1,"method":"note_list","selection":{"workspace":"demo"},"arguments":{}}"#,
+        )
+        .await?
+        .result
+        .context("missing legacy list")?
+        .page
+        .text;
+        assert!(legacy.contains("GeneralMarker"));
+        assert!(!legacy.contains("FirstMarker") && !legacy.contains("SecondMarker"));
+        let legacy_write = json!({
+            "version":VERSION,"method":"note_update","selection":{"workspace":"demo"},
+            "arguments":{"id":first_note,"title":"Escaped legacy update"}
+        });
+        let response = raw_exchange(&delegated, &cold, &legacy_write.to_string()).await?;
+        let rejected = response
+            .result
+            .context("missing legacy refusal")?
+            .page
+            .data
+            .context("missing legacy error")?;
+        assert_eq!(rejected["error"]["code"], "note_not_found");
+
+        let extra = json!({
+            "store_id":store_id,"space_id":a_id,
+            "idempotency_key":"10000000-0000-4000-8000-000000000010",
+            "items":[{"key":"1","note":{"category":"fact","title":"LaterMarker","body":"One more note."}}]
+        });
+        success(call(&cold, &delegated, "note_add_batch", extra).await?)?;
+        let mut selection = json!({"store_id":store_id,"spaces":[b_id,a_id],"limit_per_space":1});
+        let initial = success(call(&cold, &delegated, "note_list", selection.clone()).await?)?;
+        let page = &initial["sections"][1];
+        assert_eq!(page["space_id"], *a_id);
+        assert!(page["next_cursor"].is_string());
+        selection["cursor"] = page["next_cursor"].clone();
+        selection["space_id"] = a_id.clone();
+        let continued = success(call(&cold, &delegated, "note_list", selection.clone()).await?)?;
+        let sections = continued["sections"]
+            .as_array()
+            .context("missing continuation section")?;
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0]["space_id"], *a_id);
+        assert_ne!(
+            sections[0]["items"][0]["note_id"],
+            page["items"][0]["note_id"]
+        );
+        assert!(sections[0]["next_cursor"].is_null());
+        selection["spaces"] = json!([a_id, b_id]);
+        let stale_selection = call(&cold, &delegated, "note_list", selection).await?;
+        assert_eq!(stale_selection["error"]["code"], "invalid_arguments");
+        assert!(stale_selection.get("data").is_none());
+        let insufficient_budget = call(
+            &cold,
+            &delegated,
+            "brief",
+            json!({
+                "store_id":store_id,"spaces":[a_id,b_id],"budget_bytes":1024
+            }),
+        )
+        .await?;
+        assert_eq!(insufficient_budget["error"]["code"], "invalid_arguments");
+
+        let close = json!({
+            "store_id":store_id,"space_id":a_id,"expect_revision":1,
+            "idempotency_key":"20000000-0000-4000-8000-000000000001"
+        });
+        let denied = call(&cold, &delegated, "space_close", close.clone()).await?;
+        assert_eq!(denied["error"]["code"], "forbidden");
+        let closed = success(call(&cold, &owner, "space_close", close).await?)?;
+        assert_eq!(closed["state"], "closed");
+        let replay = call(&cold, &owner, "space_create", first).await?;
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["data"]["state"], "open");
+        let resolved =
+            success(call(&cold, &owner, "space_create", create("first", "work", 3)).await?)?;
+        assert_eq!(resolved, closed);
+
+        let mut point = json!({"store_id":store_id,"space_id":a_id,"note_id":first_note});
+        let denied = call(&cold, &delegated, "note_get", point.clone()).await?;
+        assert_eq!(denied["error"]["code"], "space_closed");
+        point["include_closed"] = true.into();
+        let note = success(call(&cold, &delegated, "note_get", point).await?)?;
+        assert_eq!(note["title"], "FirstMarker");
+        assert_eq!(note["revision"], 1);
+        assert_eq!(note["space_id"], *a_id);
         Ok(())
     }
 
