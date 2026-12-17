@@ -51,7 +51,7 @@ pub(super) fn page(
     if after.is_some_and(|id| id <= 0) {
         return Err(Failure::invalid());
     }
-    let count = request.limit() + 1;
+    let count = i64::try_from(request.limit() + 1).map_err(|_| Failure::invalid())?;
     if method == LIST {
         let upper = match previous {
             Some(Position {
@@ -128,7 +128,7 @@ fn list(
     slot: i64,
     after: i64,
     upper: i64,
-    count: usize,
+    count: i64,
 ) -> Result<Vec<i64>, Failure> {
     let mut sql =
         format!("SELECT n.id FROM notes n WHERE n.space_slot=? AND n.id>? AND n.id<=? AND {LIVE}");
@@ -170,7 +170,7 @@ fn list(
         bind.push(status.trim().to_owned().into());
     }
     sql.push_str(" ORDER BY n.id LIMIT ?");
-    bind.push((count as i64).into());
+    bind.push(count.into());
     ids(conn, &sql, params_from_iter(bind))
 }
 
@@ -181,7 +181,7 @@ fn search(
     expression: &str,
     slot: i64,
     after: Option<i64>,
-    count: usize,
+    count: i64,
 ) -> Result<Vec<i64>, Failure> {
     if expression.is_empty() {
         return Ok(Vec::new());
@@ -215,7 +215,7 @@ fn brief(
     conn: &Connection,
     slot: i64,
     after: Option<i64>,
-    count: usize,
+    count: i64,
 ) -> Result<Vec<i64>, Failure> {
     let from = format!("FROM notes n WHERE n.space_slot=?1 AND {LIVE}");
     let order = "ORDER BY n.updated_at DESC,n.id DESC";

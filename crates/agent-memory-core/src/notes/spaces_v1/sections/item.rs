@@ -34,27 +34,27 @@ pub(super) fn load<'a>(
     slot: i64,
     id: i64,
 ) -> Result<Item<'a>, Failure> {
+    let title_chars = i64::try_from(TITLE_BYTES + 1).map_err(|_| Failure::new("unavailable"))?;
+    let excerpt_chars =
+        i64::try_from(EXCERPT_BYTES + 1).map_err(|_| Failure::new("unavailable"))?;
     let mut item = conn
         .prepare_cached(
             "SELECT revision,state,category,substr(title,1,?3),substr(body,1,?4)
              FROM notes WHERE space_slot=?1 AND id=?2",
         )?
-        .query_row(
-            params![slot, id, TITLE_BYTES + 1, EXCERPT_BYTES + 1],
-            |row| {
-                Ok(Item {
-                    space_id,
-                    note_id: format!("note-{id}"),
-                    revision: row.get(0)?,
-                    current_state: row.get(1)?,
-                    category: row.get(2)?,
-                    title: row.get(3)?,
-                    fields: Map::new(),
-                    excerpt: row.get(4)?,
-                    truncated: false,
-                })
-            },
-        )?;
+        .query_row(params![slot, id, title_chars, excerpt_chars], |row| {
+            Ok(Item {
+                space_id,
+                note_id: format!("note-{id}"),
+                revision: row.get(0)?,
+                current_state: row.get(1)?,
+                category: row.get(2)?,
+                title: row.get(3)?,
+                fields: Map::new(),
+                excerpt: row.get(4)?,
+                truncated: false,
+            })
+        })?;
     let text_clipped = clip(&mut item.title, TITLE_BYTES) | clip(&mut item.excerpt, EXCERPT_BYTES);
     // Measure with false, the longer of the two encoded boolean values.
     let mut bytes = encoded_len(&item)?;
