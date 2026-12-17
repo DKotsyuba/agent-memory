@@ -95,8 +95,11 @@ and an explicit new intent before any further edit.
 | F8 | `--api-v1` discovers only v1 tools and has no legacy fallback. Legacy note paths retain general-space scope and reject new selection fields on the updated service. |
 
 An older MCP process may lack the flag or catalog. A newer MCP bridge connected
-to an older resident fails capability discovery or the v1 call. A resident
-replacement after discovery can also cause refusal. Stop on those failures.
+to a 0.8.57 resident receives no resident reply for v1 methods. The bridge
+returns a correlated JSON-RPC `-32603` error, including when the resident is
+replaced after discovery. A mutation that returns this protocol error has an
+unknown outcome. Resume only after rediscovery confirms the same store and
+reuse the original intent and key. Stop if that confirmation fails.
 Existing clients retain their legacy general-space operations. Space
 management, scoped list/search/brief, withdrawal, publication, checkpoint and
 handoff flows, and archive history operations are future work. The release plan

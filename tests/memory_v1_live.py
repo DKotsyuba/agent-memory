@@ -17,7 +17,8 @@ import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 from memory_v1 import (
-    ApplicationError, METHODS, PROTOCOL, ProtocolError, Session, Stdio, require, smoke,
+    ApplicationError, JsonRpcError, METHODS, PROTOCOL, ProtocolError, Session, Stdio,
+    require, smoke,
 )
 
 
@@ -206,13 +207,11 @@ def check_legacy_selection(fixture, candidate, wrong_space):
     with fixture.mcp(candidate, v1=False) as wire:
         require(name in initialize_legacy(wire), "Legacy batch tool is missing")
         try:
-            reply = tool(wire, name, dict(payload, space_id=wrong_space))
-        except ProtocolError as error:
-            # Stdio reports JSON-RPC argument errors as an unexpected envelope.
-            require(str(error) == "MCP reply has an unexpected envelope or request ID",
-                    "Legacy selection check failed at transport level")
+            tool(wire, name, dict(payload, space_id=wrong_space))
+        except JsonRpcError as error:
+            require(error.code == -32602, f"Unexpected legacy selection error: {error.code}")
         else:
-            require(reply.get("isError") is True, "Legacy mutation accepted a v1 selection")
+            raise ProtocolError("Legacy batch did not reject the v1 selection as invalid params")
         require(fixture.legacy_total(candidate) == before, "Illegal legacy selection wrote a note")
         reply = tool(wire, name, payload)
         receipt = reply.get("structuredContent")
@@ -245,22 +244,23 @@ def check_old_resident(fixture, candidate, old, session):
     }
     before = fixture.legacy_total(old)
     require(before == 0, "Replacement must have a fresh note store")
-    refused(session, "note_add_batch", stale_add, "unsupported_feature")
+    try:
+        session.call("note_add_batch", stale_add)
+    except JsonRpcError as error:
+        require(error.code == -32603, f"Unexpected replacement write error: {error.code}")
+    else:
+        raise ProtocolError("Retained v1 session did not report an unknown write outcome")
     require(fixture.legacy_total(old) == before, "Scoped write fell back after resident replacement")
-    with fixture.mcp(old) as wire:
-        try:
-            Session(wire, WORKSPACE)
-        except ProtocolError as error:
-            require(str(error) in {"MCP child closed stdout", "MCP pipe or JSON decoding failed"},
-                    "Old bridge failed unexpectedly during v1 startup")
-        else:
-            raise ProtocolError("Old bridge exposed the v1 contract")
+    rejected = subprocess.run(
+        fixture.mcp(old).command, cwd=fixture.base, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+    )
+    require(rejected.returncode == 2, "Old bridge did not reject --api-v1 at CLI parsing")
     with fixture.mcp(candidate) as wire:
         try:
             Session(wire, WORKSPACE)
-        except ApplicationError as error:
-            require(error.error["code"] == "unsupported_feature",
-                    f"Unexpected old resident capabilities refusal: {error.error['code']}")
+        except JsonRpcError as error:
+            require(error.code == -32603, f"Unexpected replacement discovery error: {error.code}")
         else:
             raise ProtocolError("Candidate bridge discovered v1 on the old resident")
     require(fixture.legacy_total(old) == before, "Mixed-version discovery changed legacy notes")

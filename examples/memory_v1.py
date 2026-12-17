@@ -25,6 +25,15 @@ class ProtocolError(RuntimeError):
     """The transport or peer failed to provide a usable reply."""
 
 
+class JsonRpcError(ProtocolError):
+    """The peer returned a JSON-RPC error correlated to the outstanding request."""
+
+    def __init__(self, code):
+        """Keep the integer code and omit the peer's message from diagnostics."""
+        super().__init__(f"MCP JSON-RPC error {code}")
+        self.code = code
+
+
 class ApplicationError(RuntimeError):
     """Memory returned a structured refusal."""
 
@@ -115,9 +124,15 @@ class Stdio:
         except (OSError, ValueError, RecursionError) as error:
             raise ProtocolError("MCP pipe or JSON decoding failed") from error
         require(isinstance(reply, dict) and reply.get("jsonrpc") == "2.0"
-                and type(reply.get("id")) is int and reply["id"] == self.request_id
-                and "error" not in reply and isinstance(reply.get("result"), dict),
+                and type(reply.get("id")) is int and reply["id"] == self.request_id,
                 "MCP reply has an unexpected envelope or request ID")
+        if "error" in reply:
+            error = reply["error"]
+            require("result" not in reply and isinstance(error, dict)
+                    and type(error.get("code")) is int and isinstance(error.get("message"), str),
+                    "Malformed MCP JSON-RPC error")
+            raise JsonRpcError(error["code"])
+        require(isinstance(reply.get("result"), dict), "MCP reply has no result object")
         return reply["result"]
 
 

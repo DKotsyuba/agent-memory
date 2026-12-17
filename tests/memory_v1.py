@@ -10,7 +10,7 @@ import time
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
-from memory_v1 import MAX_FRAME, METHODS, PROTOCOL, ProtocolError, Stdio, smoke
+from memory_v1 import MAX_FRAME, METHODS, PROTOCOL, JsonRpcError, ProtocolError, Stdio, smoke
 
 
 WORKSPACE = "memory-v1-synthetic"
@@ -33,6 +33,19 @@ def fake(state_file, mode):
                 time.sleep(10)
             if mode == "oversize":
                 print(" " * MAX_FRAME, flush=True)
+                return
+            if mode.startswith("rpc-"):
+                reply = {
+                    "jsonrpc": "2.0", "id": request["id"],
+                    "error": {"code": -32603, "message": "Synthetic peer error"},
+                }
+                if mode == "rpc-mismatched":
+                    reply["id"] += 1
+                elif mode == "rpc-bool-code":
+                    reply["error"]["code"] = False
+                elif mode == "rpc-mixed":
+                    reply["result"] = {}
+                print(json.dumps(reply), flush=True)
                 return
             result = {"protocolVersion": "1900-01-01" if mode == "version" else PROTOCOL}
         elif method == "tools/list":
@@ -84,7 +97,8 @@ def fake(state_file, mode):
                         receipt.update(key=item["key"], deduplicated=False)
                         reply = {"ok": True, "data": {"items": [receipt]}, "replayed": False}
                         state["receipts"][key] = [[name, args], reply]
-                        lose_add = mode in {"lost", "changed", "malformed"} and state["writes"] == 1
+                        lose_add = (mode in {"lost", "changed", "malformed", "write-error"}
+                                    and state["writes"] == 1)
                         lose_update = mode == "lost-update" and state["writes"] == 2
                         if lose_add or lose_update:
                             if mode == "changed":
@@ -93,6 +107,11 @@ def fake(state_file, mode):
                             if mode == "malformed":
                                 print(json.dumps({
                                     "jsonrpc": "2.0", "id": request["id"], "result": {},
+                                }), flush=True)
+                            elif mode == "write-error":
+                                print(json.dumps({
+                                    "jsonrpc": "2.0", "id": request["id"],
+                                    "error": {"code": -32603, "message": "Synthetic write error"},
                                 }), flush=True)
                             return
             state_file.write_text(json.dumps(state))
@@ -152,6 +171,25 @@ class SmokeTests(unittest.TestCase):
     def test_malformed_reply(self):
         """Recover when the peer sends a reply with no structured payload."""
         self.check_replay("malformed")
+
+    def test_correlated_rpc_error(self):
+        """Keep the integer code of a matching JSON-RPC error."""
+        with self.assertRaises(JsonRpcError) as caught:
+            self.run_smoke("rpc-correlated")
+        self.assertEqual(caught.exception.code, -32603)
+
+    def test_invalid_rpc_errors(self):
+        """Reject errors with mismatched IDs or malformed envelopes."""
+        for mode in ("rpc-mismatched", "rpc-bool-code", "rpc-mixed"):
+            with self.subTest(mode=mode):
+                command = [sys.executable, __file__, "--fake", str(self.state), mode]
+                with Stdio(command, 3) as wire, self.assertRaises(ProtocolError) as caught:
+                    wire.rpc("initialize", {})
+                self.assertIs(type(caught.exception), ProtocolError)
+
+    def test_rpc_error_after_commit(self):
+        """Recover a committed write after a correlated internal error using the same key."""
+        self.check_replay("write-error")
 
     def test_store_change(self):
         """Stop after renewed discovery finds a different store generation."""
