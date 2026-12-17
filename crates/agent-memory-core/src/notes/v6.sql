@@ -19,3 +19,9 @@ ALTER TABLE note_write_receipts ADD COLUMN fingerprint_version INTEGER;
 ALTER TABLE note_write_receipts ADD COLUMN method TEXT;
 CREATE UNIQUE INDEX note_operation_key ON note_write_receipts(request_key)
     WHERE fingerprint_version IS NOT NULL;
+
+-- A metered all-unchanged v1 batch has one quota unit but no undoable journal.
+ALTER TABLE note_write_receipts ADD COLUMN mutation_actor TEXT;
+ALTER TABLE note_write_receipts ADD COLUMN mutation_at INTEGER;
+CREATE INDEX note_receipt_usage ON note_write_receipts(mutation_at, mutation_actor)
+    WHERE mutation_at IS NOT NULL;

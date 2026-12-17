@@ -15,7 +15,7 @@ use sha2::{Digest as _, Sha256};
 use super::{NoteError, VacuumSettings};
 
 /// Version of the generated brief; bump when its rules or format change.
-pub const BRIEF_VERSION: u32 = 1;
+pub const BRIEF_VERSION: u32 = 2;
 
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
@@ -30,7 +30,7 @@ pub const NOTICE_WINDOW: i64 = 24 * HOUR;
 /// Queue growth that justifies a notice inside the window.
 pub const NOTICE_GROWTH: i64 = 10;
 
-/// id, category, title, state, created, updated, stale reason, confirmed, similar partner.
+/// id, category, title, state, created, updated, stale reason, confirmed, similar partner, independent.
 type WorkRow = (
     i64,
     String,
@@ -41,6 +41,7 @@ type WorkRow = (
     Option<String>,
     bool,
     Option<i64>,
+    bool,
 );
 /// finished, undone by, actions, max actions, deadline, forget after days.
 type BatchRow = (Option<i64>, Option<String>, u32, u32, i64, u32);
@@ -162,7 +163,7 @@ fn open_batch(conn: &Connection) -> Result<Option<(String, i64)>> {
 }
 
 /// Collect stale, similar, new and changed notes and eligible old records.
-/// Independent notes are never suggested as merge partners.
+/// Independent notes cannot be merge partners or age-based forget candidates.
 pub fn work(conn: &Connection, settings: &VacuumSettings, now: i64) -> Result<Vec<WorkItem>> {
     let since = last_vacuum(conn)?;
     let cap = usize::try_from(settings.max_actions)?
@@ -177,7 +178,7 @@ pub fn work(conn: &Connection, settings: &VacuumSettings, now: i64) -> Result<Ve
                       JOIN notes o ON o.id=CASE WHEN s.a=n.id THEN s.b ELSE s.a END
                       WHERE n.independent=0 AND o.independent=0 AND (s.a=n.id OR s.b=n.id)
                         AND s.seen_at>?1 AND o.state IN ('active','unverified')
-                      ORDER BY s.score DESC LIMIT 1)
+                      ORDER BY s.score DESC LIMIT 1), n.independent
              FROM notes n ORDER BY n.id",
         )?
         .query_map([since], |r| {
@@ -191,6 +192,7 @@ pub fn work(conn: &Connection, settings: &VacuumSettings, now: i64) -> Result<Ve
                 r.get(6)?,
                 r.get(7)?,
                 r.get(8)?,
+                r.get(9)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -199,7 +201,9 @@ pub fn work(conn: &Connection, settings: &VacuumSettings, now: i64) -> Result<Ve
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     let mut buckets: [Vec<WorkItem>; 5] = Default::default();
-    for (id, category, title, state, created, updated, stale, confirmed, similar) in rows {
+    for (id, category, title, state, created, updated, stale, confirmed, similar, independent) in
+        rows
+    {
         let live = state == "active" || state == "unverified";
         let mut why = Vec::new();
         let mut detail = None;
@@ -228,11 +232,15 @@ pub fn work(conn: &Connection, settings: &VacuumSettings, now: i64) -> Result<Ve
                     why.push("changed".to_owned());
                     bucket = bucket.min(3);
                 }
-                if category == "todo" && done_todos.contains(&id) && updated < forget_before {
+                if !independent
+                    && category == "todo"
+                    && done_todos.contains(&id)
+                    && updated < forget_before
+                {
                     why.push("forget-candidate".to_owned());
                 }
             }
-        } else if state == "superseded" && updated < forget_before {
+        } else if !independent && state == "superseded" && updated < forget_before {
             why.push("forget-candidate".to_owned());
         }
         if why.is_empty() {
@@ -341,7 +349,7 @@ pub fn plan(
     Ok(plan)
 }
 
-/// The generated agent prompt: work list, rules and output format.
+/// Give the vacuum agent its work list and revision-safe update rules.
 fn brief(plan: &Plan, batch: &str) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -369,7 +377,8 @@ fn brief(plan: &Plan, batch: &str) -> String {
         "Near duplicates (why: similar): merge them into one tighter note with memory_note_merge (same category only; the survivor must be live).",
         "Stale notes: if the claim still holds, re-anchor with memory_note_triage action reanchor and the current ref; if the code change is irrelevant to the claim, action unstale.",
         "When the code contradicts a note, or its provenance is thin, use memory_note_triage action move_unverified with the reason. When in doubt, move to unverified with a reason.",
-        "Rewrite verbose notes with memory_note_update; use memory_note_supersede only when the claim itself changed.",
+        "For memory_note_update, pass the revision you read with memory_show as expect_revision. On conflict, read again and reassess before editing.",
+        "Rewrite verbose notes with memory_note_update. Use memory_note_supersede only when the claim itself changed. Never merge, supersede or forget independent records.",
         "Forget (memory_note_triage action forget) only exact duplicates, superseded notes and done todos listed as forget-candidate, or unverified notes an owner review rejected. Everything else goes to unverified.",
         "Notes confirmed by the owner can only be re-anchored; leave everything else about them alone.",
         "Close todos whose done_by commit is visible by setting status done with memory_note_update.",

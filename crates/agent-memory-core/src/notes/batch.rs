@@ -53,6 +53,26 @@ pub fn metered_journal_batch_sql() -> &'static str {
     SQL.as_str()
 }
 
+/// Metered quota events for enforcement and the settings reader. Only schema
+/// v6 records standalone receipt charges. Earlier readers need journal rows alone.
+pub fn metered_mutations_sql(version: i32) -> String {
+    let mut sql = String::from(
+        "SELECT b.actor_id,j.at,j.op FROM note_journal j JOIN note_batches b ON b.id=j.batch_id
+         WHERE b.actor_id NOT LIKE 'exempt:%'",
+    );
+    if version >= 5 {
+        sql.push_str(" AND ");
+        sql.push_str(metered_journal_batch_sql());
+    }
+    if version >= 6 {
+        sql.push_str(
+            " UNION ALL SELECT mutation_actor,mutation_at,'receipt' FROM note_write_receipts
+              WHERE mutation_at IS NOT NULL",
+        );
+    }
+    sql
+}
+
 /// Whether a write by `author` is an unmetered migration-mode write. Exempt authors are
 /// never metered, so their batches need no mark.
 pub fn unmetered(limits: &Limits, author: &Author) -> bool {
@@ -114,7 +134,7 @@ pub struct Receipt {
     pub replayed: bool,
 }
 
-/// Stage one batch inside the caller's immediate transaction. The caller must commit
+/// Stage a legacy batch only within the bound workspace. The caller must commit
 /// only on success and roll back previews. The ordinary writer sees earlier staged
 /// journal rows when checking quotas, so any quota or validation failure aborts all items.
 pub fn apply(
@@ -128,6 +148,7 @@ pub fn apply(
     if !ctx.limits.enabled {
         return Err(NoteError::disabled().into());
     }
+    super::spaces_v1::verify_workspace_binding(tx, ctx.workspace)?;
     if ctx.batch.is_some() {
         return Err(
             NoteError::forbidden("note batches cannot join an existing journal batch").into(),

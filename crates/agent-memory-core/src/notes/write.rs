@@ -1504,15 +1504,14 @@ pub struct HourlyUsage {
     oldest_add: Option<i64>,
 }
 
-/// Count an author's hourly journal usage and retain the oldest rows for reset hints.
+/// Count the author's journal and receipt charges, retaining timestamps for reset hints.
 pub fn hourly_usage(conn: &Connection, author: &Author, now: i64) -> Result<HourlyUsage> {
-    let metered = super::batch::metered_journal_batch_sql();
+    let events = super::batch::metered_mutations_sql(super::SCHEMA_VERSION);
     Ok(conn
         .prepare_cached(&format!(
-            "SELECT count(*), min(j.at), count(*) FILTER (WHERE j.op='add'),
-                min(j.at) FILTER (WHERE j.op='add')
-         FROM note_journal j JOIN note_batches b ON b.id=j.batch_id
-         WHERE b.actor_id=? AND j.at>=? AND {metered}"
+            "SELECT count(*), min(at), count(*) FILTER (WHERE op='add'),
+                min(at) FILTER (WHERE op='add')
+             FROM ({events}) WHERE actor_id=? AND at>=?"
         ))?
         .query_row(params![author.key(), now.saturating_sub(HOUR)], |r| {
             Ok(HourlyUsage {
@@ -1798,13 +1797,14 @@ fn new_snapshot(
     }
 }
 
-/// Legacy creation may merge into a unique live duplicate.
+/// Legacy creation may merge into a unique live duplicate in the bound workspace.
 pub fn add(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
     author: &Author,
     draft: &Draft,
 ) -> Result<Outcome> {
+    super::spaces_v1::verify_workspace_binding(tx, ctx.workspace)?;
     let prepared = prepare(ctx, tx, draft, true)?;
     let duplicate = duplicate_of(tx, prepared.category.name, &prepared.title, &prepared.body)?;
     check_external(tx, ctx, prepared.external_id.as_deref(), duplicate)?;
@@ -1917,7 +1917,8 @@ pub(crate) fn live(tx: &Connection, id: i64, action: &str) -> Result<Snapshot> {
     Ok(snap)
 }
 
-/// Refine one ID. Existing equal text must not prevent independent field patches.
+/// Refine one ID. Vacuum rewrites of independent records must pin the revision
+/// that was read. Ordinary legacy callers can still omit the revision.
 pub fn update(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -1928,7 +1929,7 @@ pub fn update(
     update_as(tx, ctx, author, id, change, "update")
 }
 
-/// [`update`] journaled under another operation name (`reanchor`, `unstale`, `fix`).
+/// Update within the bound workspace, optionally journaled as reanchor, unstale or fix.
 pub(crate) fn update_as(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -1940,7 +1941,21 @@ pub(crate) fn update_as(
     if !ctx.limits.enabled {
         return Err(NoteError::disabled().into());
     }
+    super::spaces_v1::verify_workspace_binding(tx, ctx.workspace)?;
     let before = live(tx, id, "update")?;
+    if op == "update"
+        && author.kind == "vacuum"
+        && change.expect_revision.is_none()
+        && tx.query_row("SELECT independent FROM notes WHERE id=?", [id], |r| {
+            r.get::<_, bool>(0)
+        })?
+    {
+        return Err(NoteError::invalid(
+            "expect_revision",
+            "read the independent note and supply its revision before a vacuum update",
+        )
+        .into());
+    }
     if let Some(expected) = change.expect_revision
         && expected != before.revision
     {
@@ -2184,7 +2199,7 @@ pub(crate) fn update_as(
     Ok(outcome("updated", &after, batch, redacted, ctx))
 }
 
-/// Record a changed claim: a new note replaces `id`, which becomes `superseded`.
+/// Replace a note in the bound workspace and mark the original ID superseded.
 pub fn supersede(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -2193,6 +2208,7 @@ pub fn supersede(
     draft: &Draft,
     reason: Option<&str>,
 ) -> Result<Outcome> {
+    super::spaces_v1::verify_workspace_binding(tx, ctx.workspace)?;
     let before = live(tx, id, "supersede")?;
     let mut draft = draft.clone();
     if draft.category.trim().is_empty() {
@@ -2265,7 +2281,7 @@ pub fn supersede(
     Ok(result)
 }
 
-/// Soft delete: the note leaves search and projection but stays in show and the journal.
+/// Soft-delete in the bound workspace, retaining show and journal access.
 pub fn forget(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -2273,6 +2289,7 @@ pub fn forget(
     id: i64,
     reason: &str,
 ) -> Result<Outcome> {
+    super::spaces_v1::verify_workspace_binding(tx, ctx.workspace)?;
     let mut ignored = 0;
     let reason = redact(ctx, crate::chunk::prefix(reason.trim(), 300), &mut ignored);
     if reason.is_empty() {
@@ -2300,7 +2317,8 @@ pub fn forget(
     Ok(outcome("forgotten", &after, batch, 0, ctx))
 }
 
-/// Revert a batch (newest entry first) or one journal entry. Entries whose note changed
+/// Revert a batch (newest entry first) or one journal entry. A snapshot cannot
+/// introduce a conflicting workspace label. Entries whose note changed
 /// afterwards are skipped and reported as conflicts. The undo is itself a batch.
 pub fn undo(
     tx: &Transaction<'_>,
@@ -2415,6 +2433,7 @@ pub fn undo(
                     gone
                 }
             };
+            super::spaces_v1::verify_workspace_binding(tx, &restored.workspace)?;
             tx.execute_batch("SAVEPOINT undo_entry")?;
             let applied = store(tx, &restored).and_then(|()| {
                 journal(

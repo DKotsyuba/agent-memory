@@ -27,11 +27,12 @@ struct Capabilities {
     workspace: String,
 }
 
-/// Exact read, with full general-space selection even when the revision is omitted.
+/// Reads always pin both the store generation and space, even for the current revision.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Get {
     pub workspace: String,
+    pub store_id: String,
     pub space_id: String,
     pub note_id: String,
     #[serde(default, deserialize_with = "present")]
@@ -145,7 +146,20 @@ fn uuid_v4(value: &str) -> bool {
         })
 }
 
-/// Check field types against the registry. Updates narrow to the target category under lock.
+/// Retain exact i64/u64 values. The default JSON decoder may represent out-of-range
+/// integer tokens as f64, which must not collapse distinct writes onto one fingerprint.
+fn valid_numbers(value: &Value) -> bool {
+    match value {
+        Value::Number(number) if number.is_f64() => number
+            .as_f64()
+            .is_some_and(|n| n.is_finite() && n.abs() < 9_007_199_254_740_992.0),
+        Value::Object(object) => object.values().all(valid_numbers),
+        Value::Array(values) => values.iter().all(valid_numbers),
+        _ => true,
+    }
+}
+
+/// Check field types and nested numbers against v1. Updates narrow to the target category under lock.
 fn fields_valid(
     category: Option<&notes::Category>,
     fields: &Map<String, Value>,
@@ -162,7 +176,7 @@ fn fields_valid(
                     FieldKind::Choice(choices) => {
                         value.as_str().is_some_and(|text| choices.contains(&text))
                     }
-                    FieldKind::Object => value.is_object(),
+                    FieldKind::Object => value.is_object() && valid_numbers(value),
                     FieldKind::NoteRef(_) => {
                         value.as_str().is_some_and(|text| note_id(text).is_ok())
                     }
@@ -176,7 +190,8 @@ fn fields_valid(
     })
 }
 
-/// Parse a single item without letting a deserialization error echo arbitrary input.
+/// Parse one item without echoing input. New experiments require evidence links
+/// that are absent from this API, but existing experiments can still be patched.
 fn parse_item(method: &str, value: Value, targets: &mut BTreeSet<String>) -> Result<Item, Failure> {
     if method == ADD {
         // Serde also accepts positional structs and externally tagged enum objects.
@@ -191,7 +206,8 @@ fn parse_item(method: &str, value: Value, targets: &mut BTreeSet<String>) -> Res
         let item: Add = serde_json::from_value(value).map_err(|_| Failure::invalid())?;
         let note = &item.note;
         let category = notes::category(&note.category).ok_or_else(Failure::invalid)?;
-        if note.title.trim().is_empty()
+        if category.name == notes::experiment::CATEGORY
+            || note.title.trim().is_empty()
             || note.body.trim().is_empty()
             || note
                 .external_id
@@ -245,7 +261,10 @@ pub(super) fn parse(method: &str, value: Value, redactor: &Redactor) -> Result<R
         GET => {
             let args: Get = serde_json::from_value(value).map_err(|_| Failure::invalid())?;
             note_id(&args.note_id)?;
-            if args.space_id.is_empty() || args.revision.is_some_and(|rev| rev <= 0) {
+            if args.store_id.is_empty()
+                || args.space_id.is_empty()
+                || args.revision.is_some_and(|rev| rev <= 0)
+            {
                 return Err(Failure::invalid());
             }
             Ok(Request::Get(args))
@@ -360,7 +379,7 @@ impl Item {
             }
             Self::Update(item) => {
                 let id = note_id(&item.note_id)?;
-                let (category, revision) = super::current(tx, id)?;
+                let (category, revision, _) = super::current(tx, id)?;
                 if revision != item.expect_revision {
                     let mut failure = Failure::new("revision_conflict");
                     failure.details.current_revision = Some(revision);

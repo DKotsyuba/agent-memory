@@ -27,7 +27,7 @@ fn reason(ctx: &Context<'_>, text: &str) -> Result<String> {
     Ok(text)
 }
 
-/// Merge near duplicates into `survivor`: the survivor gets a new revision with the given
+/// Merge within the bound workspace. The survivor gets a new revision with the given
 /// text and the union of labels and links; the others become superseded by it.
 #[allow(clippy::too_many_arguments)]
 pub fn merge(
@@ -39,6 +39,7 @@ pub fn merge(
     (title, body): (&str, &str),
     why: &str,
 ) -> Result<Outcome> {
+    super::spaces_v1::verify_workspace_binding(tx, ctx.workspace)?;
     let why = reason(ctx, why)?;
     let mut others: Vec<i64> = ids.iter().copied().filter(|id| *id != survivor).collect();
     others.sort_unstable();
@@ -212,7 +213,7 @@ fn broken(link: &write::LinkRow) -> bool {
         )
 }
 
-/// Triage one note. `link` names the link to replace (default: the first broken anchor)
+/// Triage one note in the bound workspace. `link` names the link to replace (default: the first broken anchor)
 /// and `reference` the current ref for `reanchor`.
 pub fn triage(
     tx: &Transaction<'_>,
@@ -223,6 +224,7 @@ pub fn triage(
     why: &str,
     (link, reference): (Option<&str>, Option<&str>),
 ) -> Result<Outcome> {
+    super::spaces_v1::verify_workspace_binding(tx, ctx.workspace)?;
     let why = reason(ctx, why)?;
     match action {
         Triage::MoveUnverified => move_unverified(tx, ctx, author, id, &why, "move_unverified"),
@@ -410,7 +412,7 @@ impl Review {
     }
 }
 
-/// Apply one review decision. `change` is used by `fix`.
+/// Apply one review decision in the bound workspace. `change` is used by `fix`.
 pub fn review(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -420,6 +422,7 @@ pub fn review(
     change: &Change,
     why: Option<&str>,
 ) -> Result<Outcome> {
+    super::spaces_v1::verify_workspace_binding(tx, ctx.workspace)?;
     match action {
         Review::Confirm => confirm(tx, ctx, author, id, why),
         Review::Fix => {

@@ -15,7 +15,9 @@ for an independently deployed conversation archive.
 ## Notes schema v6 rehearsal (unreleased)
 
 Use isolated copies only. Steps 1–3 of Memory Spaces share one migration.
-Even a read can upgrade a store. Never point an older binary at v6.
+Even a read can upgrade a store. Normal note opens in the previous release
+reject v6, but direct readers such as quota usage and checkpoint evidence can
+bypass that check. Stop every old process and keep older binaries away from v6.
 
 1. Stop all access, including background jobs. Record the last committed
    write and verify a restorable SQLite backup. An offline snapshot must
@@ -23,8 +25,9 @@ Even a read can upgrade a store. Never point an older binary at v6.
    can lose committed writes.
 2. Opening v5 creates a private `notes.sqlite.v5.bak` before migration.
    A retry reuses it only if its schema and rows match the current store.
-   SQLite header and page layout differences are harmless. On a stale
-   backup error, keep access stopped, verify the current store and WAL
+   Use an independent file. Symlinks and Unix hard links to the source are
+   refused. SQLite header and page layout differences are harmless. On a stale
+   or aliased backup error, keep access stopped, verify the current store and WAL
    against the recorded boundary, and preserve the old backup and any
    sidecars together under a separate private name. Reopen the current
    v5 store to create and verify a fresh backup.
@@ -34,6 +37,13 @@ Even a read can upgrade a store. Never point an older binary at v6.
    fix forward.** Stop writes on failure, preserve the current store and
    recover all later changes and receipts on a compatible schema. Stay
    read-only if continuity cannot be proven.
+
+The first successful v1 call binds the notes store to the registered workspace
+name. `unregister --delete-index` retains notes by default. Register the same
+root again under the **same name**. A different name or conflicting labels on
+legacy notes cause `store_mismatch`. Legacy-only stores stay unbound until v1
+use. Preserve a mixed store for offline reconciliation. No rename command or
+automatic relabeling is provided.
 
 An authorized restore with lost history requires explicit acceptance of the
 loss and a new `store_id` before writes resume. Clients must rediscover the

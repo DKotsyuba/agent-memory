@@ -19,7 +19,7 @@ pub(crate) fn read(workspace: &Workspace) -> Result<Value> {
         .context("read workspace note quota usage")
 }
 
-/// Open the store without the normal note reader's automatic upgrade of older schemas.
+/// Read supported store versions without upgrading, refusing unknown future layouts.
 fn read_path(path: &Path, now: i64) -> Result<Value> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Usage::default().json()),
@@ -40,8 +40,8 @@ fn read_path(path: &Path, now: i64) -> Result<Value> {
         return Ok(Usage::default().json());
     }
     ensure!(
-        identity == NOTES_APPLICATION_ID && version >= 1,
-        "database is not an agent-memory notes store"
+        identity == NOTES_APPLICATION_ID && (1..=notes::SCHEMA_VERSION).contains(&version),
+        "database is not a supported agent-memory notes store"
     );
     let usage = Usage::query(&tx, now, version)?;
     tx.commit()?;
@@ -60,31 +60,24 @@ struct Usage {
 }
 
 impl Usage {
-    /// Match the write quota's journal windows and count live and unverified states.
+    /// Match the write quota's journal and receipt windows and count live and unverified states.
     /// Confirmed migration batches count toward storage and use separate rate accounting.
     /// Hourly metrics can peak for different authors. Tied add counts use the earliest release.
     fn query(conn: &Connection, now: i64, version: i32) -> Result<Self> {
-        let metered = if version >= 5 {
-            notes::batch::metered_journal_batch_sql()
-        } else {
-            "1"
-        };
+        let events = notes::batch::metered_mutations_sql(version);
         Ok(conn.query_row(
             &format!(
-                "WITH hourly AS (
+                "WITH events AS NOT MATERIALIZED ({events}), hourly AS (
                  SELECT count(*) AS mutations,
-                        count(*) FILTER (WHERE j.op = 'add') AS adds,
-                        min(j.at) FILTER (WHERE j.op = 'add') AS oldest_add
-                 FROM note_journal j JOIN note_batches b ON b.id = j.batch_id
-                 WHERE j.at >= ?1 AND b.actor_id NOT LIKE 'exempt:%' AND {metered}
-                 GROUP BY b.actor_id
+                        count(*) FILTER (WHERE op = 'add') AS adds,
+                        min(at) FILTER (WHERE op = 'add') AS oldest_add
+                 FROM events WHERE at >= ?1 GROUP BY actor_id
              ), busiest_adds AS (
                  SELECT adds, oldest_add FROM hourly WHERE adds > 0
                  ORDER BY adds DESC, oldest_add ASC LIMIT 1
              ), daily AS (
-                 SELECT count(*) AS adds, min(j.at) AS oldest_add
-                 FROM note_journal j JOIN note_batches b ON b.id = j.batch_id
-                 WHERE j.at >= ?2 AND j.op = 'add' AND b.actor_id NOT LIKE 'exempt:%' AND {metered}
+                 SELECT count(*) AS adds, min(at) AS oldest_add
+                 FROM events WHERE at >= ?2 AND op = 'add'
              ), live AS (
                  SELECT count(*) AS total,
                         count(*) FILTER (WHERE state = 'unverified') AS unverified
@@ -211,6 +204,42 @@ mod tests {
         Ok(())
     }
 
+    /// Count a receipt with no journal once, sharing the enforcement window and author key.
+    #[test]
+    fn receipt_display_matches_enforcement_at_the_window_boundary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("notes.sqlite");
+        let conn = notes::open_writable(&path)?;
+        let now = 2 * DAY_MS;
+        let author = notes::Author {
+            kind: "session".into(),
+            uid: 123,
+            ..Default::default()
+        };
+        conn.execute(
+            "INSERT INTO note_batches(id,actor_kind,actor_id,kind,started_at) VALUES('b','session',?,'write',?)",
+            params![author.key(), now],
+        )?;
+        conn.execute(
+            "INSERT INTO note_journal(batch_id,at,op,note_id) VALUES('b',?,'add',1)",
+            [now],
+        )?;
+        conn.execute(
+            "INSERT INTO note_write_receipts(actor,request_key,fingerprint,receipt,fingerprint_version,method,mutation_actor,mutation_at)
+             VALUES('v1:123','retry',x'01','[]',1,'memory_v1_note_update_batch',?,?)",
+            params![author.key(), now - HOUR_MS],
+        )?;
+        for (at, mutations) in [(now, 2), (now + 1, 1)] {
+            let enforced = notes::write::hourly_usage(&conn, &author, at)?;
+            let displayed = read_path(&path, at)?;
+            assert_eq!(enforced.mutations, mutations);
+            assert_eq!(displayed["mutations_per_hour"], enforced.mutations);
+            assert_eq!(displayed["adds_per_hour"], 1);
+            assert_eq!(displayed["adds_per_day"], 1);
+        }
+        Ok(())
+    }
+
     /// A batch marked by the workspace's migration mode stays out of the rate windows but
     /// keeps its notes in the live count.
     #[test]
@@ -303,6 +332,19 @@ mod tests {
         );
         let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
         assert_eq!(version, 1);
+        for version in 2..=5 {
+            if version == 5 {
+                conn.execute_batch("CREATE TABLE note_write_receipts(actor TEXT, request_key TEXT, fingerprint BLOB, receipt TEXT)")?;
+            }
+            conn.pragma_update(None, "user_version", version)?;
+            assert_eq!(read_path(file.path(), now)?["mutations_per_hour"], 4);
+            assert_eq!(
+                conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?,
+                version
+            );
+        }
+        conn.pragma_update(None, "user_version", notes::SCHEMA_VERSION + 1)?;
+        assert!(read_path(file.path(), now).is_err());
         Ok(())
     }
 }

@@ -11,17 +11,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::{
-    Author, Limits, NoteError, batch,
+    Author, Limits, NoteError, State, batch,
     write::{self, Context},
 };
 use crate::redact::Redactor;
-use input::{Batch, Get, Request};
+use input::{Batch, Request};
 
 const CAPABILITIES: &str = "memory_v1_capabilities";
 const GET: &str = "memory_v1_note_get";
 const ADD: &str = "memory_v1_note_add_batch";
 const UPDATE: &str = "memory_v1_note_update_batch";
 const FINGERPRINT_VERSION: i64 = 1;
+const MAX_NOTE_BYTES: usize = 240 * 1024;
 
 /// The complete structured result. Only mutations carry a replay flag.
 #[derive(Debug, Serialize)]
@@ -76,6 +77,7 @@ impl Response {
 struct Bounds {
     max_items: usize,
     max_bytes: usize,
+    max_note_bytes: usize,
     title_max_chars: usize,
     body_max_bytes: usize,
     document_body_max_bytes: usize,
@@ -98,6 +100,7 @@ enum Data {
         space_id: String,
         note_id: String,
         revision: i64,
+        current_state: State,
         category: String,
         title: String,
         body: String,
@@ -173,6 +176,7 @@ impl From<anyhow::Error> for Failure {
         if let Some(error) = error.downcast_ref::<NoteError>() {
             return Self::new(match error.code {
                 "note_quota" => "quota_exceeded",
+                "note_too_large" => "note_too_large",
                 "notes_disabled" | "note_forbidden" => "forbidden",
                 "note_not_found" => "not_found",
                 "note_conflict" if error.field.as_deref() == Some("external_id") => {
@@ -220,7 +224,53 @@ pub fn execute(
     run(conn, ctx, author, method, arguments).unwrap_or_else(Response::failure)
 }
 
-/// Select one consistent read snapshot or serialize receipt lookup with all writes.
+/// Read the canonical name chosen by the first successful v1 call, if any.
+fn bound_workspace(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT value FROM note_meta WHERE key='spaces_workspace'",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Refuse a different workspace on a bound store without writing or adopting it.
+/// Legacy-only stores remain unbound. Call inside the operation's transaction
+/// when a concurrent first v1 call can establish the binding.
+pub fn verify_workspace_binding(conn: &Connection, workspace: &str) -> Result<()> {
+    if bound_workspace(conn)?.is_some_and(|name| name != workspace) {
+        return Err(NoteError::forbidden("notes store belongs to a different workspace").into());
+    }
+    Ok(())
+}
+
+/// Bind only an empty store or one whose entire legacy history belongs to this
+/// workspace. An unsuccessful first request rolls back the binding as well.
+fn bind_workspace(tx: &Transaction<'_>, workspace: &str) -> Result<(), Failure> {
+    if let Some(name) = bound_workspace(tx)? {
+        return if name == workspace {
+            Ok(())
+        } else {
+            Err(Failure::new("store_mismatch"))
+        };
+    }
+    let foreign: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM notes WHERE workspace<>?)",
+        [workspace],
+        |r| r.get(0),
+    )?;
+    if foreign {
+        return Err(Failure::new("store_mismatch"));
+    }
+    tx.execute(
+        "INSERT INTO note_meta(key,value) VALUES('spaces_workspace',?)",
+        [workspace],
+    )?;
+    Ok(())
+}
+
+/// Bind and check the workspace and generation within the same snapshot as
+/// the requested read or the serialized batch and receipt lookup.
 fn run(
     conn: &mut Connection,
     ctx: &Context<'_>,
@@ -240,7 +290,7 @@ fn run(
     if workspace != ctx.workspace {
         return Err(Failure::new("forbidden"));
     }
-    let tx = if matches!(request, Request::Batch(_)) {
+    let tx = if matches!(request, Request::Batch(_) | Request::Capabilities(_)) {
         write::begin(conn)?
     } else {
         conn.transaction()?
@@ -251,6 +301,15 @@ fn run(
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
+    let requested_store = match &request {
+        Request::Capabilities(_) => None,
+        Request::Get(args) => Some(&args.store_id),
+        Request::Batch(args) => Some(&args.store_id),
+    };
+    if requested_store.is_some_and(|id| id != &store) {
+        return Err(Failure::new("store_mismatch"));
+    }
+    bind_workspace(&tx, workspace)?;
     let result = match request {
         Request::Capabilities(_) => {
             Response::success(capabilities(ctx.limits, store, general), None, false)
@@ -259,14 +318,14 @@ fn run(
             if args.space_id != general {
                 return Err(Failure::new("not_found"));
             }
-            Response::success(get(&tx, args)?, None, false)
+            let id = input::note_id(&args.note_id)?;
+            Response::success(
+                point_data(&tx, &general, id, args.revision, false)?,
+                None,
+                false,
+            )
         }
-        Request::Batch(args) => {
-            if args.store_id != store {
-                return Err(Failure::new("store_mismatch"));
-            }
-            apply(&tx, ctx, author, method, args, &general)?
-        }
+        Request::Batch(args) => apply(&tx, ctx, author, method, args, &general)?,
     };
     tx.commit()?;
     Ok(result)
@@ -295,6 +354,7 @@ fn capabilities(limits: &Limits, store_id: String, general_space_id: String) -> 
         limits: Bounds {
             max_items: batch::MAX_ITEMS,
             max_bytes: batch::MAX_BYTES,
+            max_note_bytes: MAX_NOTE_BYTES,
             title_max_chars: limits.title_max_chars,
             body_max_bytes: limits.body_max_bytes,
             document_body_max_bytes: limits.document_body_max_bytes,
@@ -303,63 +363,87 @@ fn capabilities(limits: &Limits, store_id: String, general_space_id: String) -> 
     }
 }
 
-/// Prove membership before revealing the current version or inspecting history.
-fn current(tx: &Connection, id: i64) -> Result<(String, i64), Failure> {
-    tx.query_row(
-        "SELECT category,revision FROM notes WHERE id=? AND space_slot=1",
-        [id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .optional()?
-    .ok_or_else(|| Failure::new("not_found"))
+/// Read the mutable head separately from the content saved at a revision.
+fn current(tx: &Connection, id: i64) -> Result<(String, i64, State), Failure> {
+    let (category, revision, state): (String, i64, String) = tx
+        .query_row(
+            "SELECT category,revision,state FROM notes WHERE id=? AND space_slot=1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| Failure::new("not_found"))?;
+    Ok((
+        category,
+        revision,
+        State::parse(&state).ok_or_else(|| Failure::new("not_found"))?,
+    ))
 }
 
-/// Read the requested revision, never substituting a later category or fields.
-fn get(tx: &Connection, args: Get) -> Result<Data, Failure> {
-    let id = input::note_id(&args.note_id)?;
-    let (category, latest) = current(tx, id)?;
-    let revision = args.revision.unwrap_or(latest);
-    let (category, title, body, mut fields) = if args.revision.is_none() {
-        let (title, body) = tx.query_row("SELECT title,body FROM notes WHERE id=?", [id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        let fields = write::read_fields(tx, &category, id)?;
-        (category, title, body, fields)
-    } else {
-        let unavailable = || Failure::new("revision_unavailable");
-        let (title, body, stored): (String, String, String) = tx
-            .query_row(
-                "SELECT title,body,fields FROM note_revisions WHERE note_id=? AND revision=?",
-                params![id, revision],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?
-            .ok_or_else(unavailable)?;
-        let stored: Value = serde_json::from_str(&stored).map_err(|_| unavailable())?;
-        let category = stored
-            .get("category")
-            .and_then(Value::as_str)
-            .ok_or_else(unavailable)?;
-        let fields = stored
-            .get("fields")
-            .and_then(Value::as_object)
-            .ok_or_else(unavailable)?;
-        (category.to_owned(), title, body, fields.clone())
-    };
+/// Required content of note_revisions.fields. Missing history must never be
+/// reconstructed from a mutable note, the journal or a receipt.
+#[derive(Deserialize)]
+struct RevisionFields {
+    category: String,
+    fields: Map<String, Value>,
+}
+
+/// Current and exact reads both return immutable revision data with today's
+/// lifecycle state. A staged write must fit even after the state changes.
+fn point_data(
+    tx: &Connection,
+    space_id: &str,
+    id: i64,
+    requested: Option<i64>,
+    reserve_state: bool,
+) -> Result<Data, Failure> {
+    let (_, latest, current_state) = current(tx, id)?;
+    let revision = requested.unwrap_or(latest);
+    let unavailable = || Failure::new("revision_unavailable");
+    let (title, body, stored): (String, String, String) = tx
+        .query_row(
+            "SELECT title,body,fields FROM note_revisions WHERE note_id=? AND revision=?",
+            params![id, revision],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(unavailable)?;
+    let RevisionFields {
+        category,
+        mut fields,
+    } = serde_json::from_str(&stored).map_err(|_| unavailable())?;
     if category == "task"
         && let Some(parent) = fields.get("parent").and_then(Value::as_i64)
     {
         fields.insert("parent".into(), Value::String(format!("note-{parent}")));
     }
-    Ok(Data::Note {
-        space_id: args.space_id,
-        note_id: args.note_id,
+    let data = Data::Note {
+        space_id: space_id.to_owned(),
+        note_id: format!("note-{id}"),
         revision,
+        current_state,
         category,
         title,
         body,
         fields,
-    })
+    };
+    let reserve = if reserve_state {
+        State::Superseded
+            .as_str()
+            .len()
+            .saturating_sub(current_state.as_str().len())
+    } else {
+        0
+    };
+    if serde_json::to_vec(&data)
+        .map_err(|_| Failure::new("unavailable"))?
+        .len()
+        + reserve
+        > MAX_NOTE_BYTES
+    {
+        return Err(Failure::new("note_too_large"));
+    }
+    Ok(data)
 }
 
 /// Persistent operation identity is global to the notes store, even across UIDs.
@@ -371,8 +455,9 @@ struct Saved {
     receipt: String,
 }
 
-/// Look up the key before any current note, quota or duplicate checks. Every failure
-/// rolls back the entire caller-owned transaction, including journal and receipt.
+/// Look up the key before current note, quota or duplicate checks. A new receipt
+/// costs one mutation when there are no journaled changes. Every failure rolls
+/// back the caller-owned transaction, including journal and receipt.
 fn apply(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -433,6 +518,8 @@ fn apply(
     for item in args.items {
         let key = item.key().to_owned();
         let outcome = item.apply(tx, &ctx, author).map_err(|e| e.item(&key))?;
+        point_data(tx, general, outcome.id, Some(outcome.revision), true)
+            .map_err(|e| e.item(&key))?;
         changed |= !outcome.batch.is_empty();
         items.push(ItemResult {
             key,
@@ -442,12 +529,21 @@ fn apply(
             deduplicated: outcome.action == "duplicate",
         });
     }
+    let (mutation_actor, mutation_at) = if !changed && !author.exempt && !ctx.limits.migration_mode
+    {
+        write::check_quota(tx, &ctx, author, false, &mut Vec::new())?;
+        (Some(author.key()), Some(ctx.now))
+    } else {
+        (None, None)
+    };
     batch::finish_journal(tx, ctx.limits, author, &batch, changed)?;
     let receipt = serde_json::to_string(&items).map_err(|_| Failure::new("unavailable"))?;
     tx.execute(
-        "INSERT INTO note_write_receipts(actor,request_key,fingerprint,receipt,fingerprint_version,method)
-         VALUES(?,?,?,?,?,?)",
-        params![actor, args.idempotency_key, fingerprint.as_slice(), receipt, FINGERPRINT_VERSION, method],
+        "INSERT INTO note_write_receipts(actor,request_key,fingerprint,receipt,fingerprint_version,method,
+                                         mutation_actor,mutation_at)
+         VALUES(?,?,?,?,?,?,?,?)",
+        params![actor, args.idempotency_key, fingerprint.as_slice(), receipt, FINGERPRINT_VERSION, method,
+                mutation_actor, mutation_at],
     )?;
     Ok(Response::success(
         Data::Batch { items },

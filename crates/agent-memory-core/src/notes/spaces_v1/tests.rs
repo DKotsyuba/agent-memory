@@ -1,5 +1,8 @@
 //! Offline API checks against private WAL stores, including legacy callers and recovery.
 
+mod lifecycle;
+mod limits;
+
 use std::{
     sync::{Arc, Barrier},
     time::Duration,
@@ -66,14 +69,23 @@ impl Fixture {
         assert_eq!(f.caps["can_manage_spaces"], false);
         assert_eq!(f.caps["methods"], json!([CAPABILITIES, GET, ADD, UPDATE]));
         assert_eq!(f.caps["limits"]["max_items"], 20);
+        assert_eq!(f.caps["limits"]["max_note_bytes"], 245760);
         Ok(f)
     }
 
     /// Check the adapter-facing projection and success hints alongside public JSON.
     fn call(&mut self, method: &str, args: Value) -> Value {
+        self.call_in("demo", method, args)
+    }
+
+    /// Simulate registration routing independently of the untrusted JSON workspace.
+    fn call_in(&mut self, workspace: &str, method: &str, args: Value) -> Value {
         let response = execute(
             &mut self.db,
-            &context(&self.redactor, &self.limits),
+            &Context {
+                workspace,
+                ..context(&self.redactor, &self.limits)
+            },
             &self.author,
             method,
             args,
@@ -93,9 +105,29 @@ impl Fixture {
                "idempotency_key":format!("aaaaaaaa-0000-4000-8000-{n:012}"), "items":items})
     }
 
-    /// Exact point selection in the store's general space.
+    /// Pin the discovered store generation even for a current read.
     fn get(&self, id: i64) -> Value {
-        json!({"workspace":"demo","space_id":self.caps["general_space_id"],"note_id":format!("note-{id}")})
+        json!({"workspace":"demo","store_id":self.caps["store_id"],"space_id":self.caps["general_space_id"],"note_id":format!("note-{id}")})
+    }
+
+    /// Compare the head to an explicit read of the same immutable revision.
+    fn head(&mut self, id: i64, revision: i64, state: &str) -> Value {
+        let mut args = self.get(id);
+        let current = self.call(GET, args.clone());
+        assert_eq!(current["data"]["revision"], revision);
+        assert_eq!(current["data"]["current_state"], state);
+        args["revision"] = json!(revision);
+        assert_eq!(self.call(GET, args), current);
+        current
+    }
+
+    /// Commit an ordinary legacy undo, rejecting partial restores in the fixture.
+    fn undo(&mut self, batch: String) -> Result<()> {
+        let tx = write::begin(&mut self.db)?;
+        let result = write::undo(&tx, &self.author, &UndoTarget::Batch(batch), NOW)?;
+        assert!(result.conflicts.is_empty() && !result.restored.is_empty());
+        tx.commit()?;
+        Ok(())
     }
 
     /// Check for partial writes to any of the authoritative rows.
@@ -154,15 +186,23 @@ fn strict_preflight_matches_execution() -> Result<()> {
         (CAPABILITIES, json!({"workspace":"demo","uid":1001})),
         (
             GET,
-            json!({"workspace":"demo","space_id":"sp","note_id":"1"}),
+            json!({"workspace":"demo","space_id":"sp","note_id":"note-1"}),
         ),
         (
             GET,
-            json!({"workspace":"demo","space_id":"sp","note_id":"note-01"}),
+            json!({"workspace":"demo","space_id":"sp","note_id":"note-1","revision":1}),
         ),
         (
             GET,
-            json!({"workspace":"demo","space_id":"sp","note_id":"note-1","revision":null}),
+            json!({"workspace":"demo","store_id":"db","space_id":"sp","note_id":"1"}),
+        ),
+        (
+            GET,
+            json!({"workspace":"demo","store_id":"db","space_id":"sp","note_id":"note-01"}),
+        ),
+        (
+            GET,
+            json!({"workspace":"demo","store_id":"db","space_id":"sp","note_id":"note-1","revision":null}),
         ),
         (ADD, f.batch(1, json!([]))),
         (ADD, f.batch(1, json!([task(), task()]))),
@@ -397,6 +437,10 @@ fn read_current_and_exact_history_after_patch_and_conflict() -> Result<()> {
     // Historical rows without complete category fields must not borrow current ones.
     f.db.execute("UPDATE note_revisions SET fields='{}' WHERE revision=2", [])?;
     assert_eq!(f.call(GET, exact)["error"]["code"], "revision_unavailable");
+    assert_eq!(
+        f.call(GET, f.get(1))["error"]["code"],
+        "revision_unavailable"
+    );
     Ok(())
 }
 
@@ -577,7 +621,8 @@ fn vacuum_preserves_both_ids_including_the_legacy_original() -> Result<()> {
     Ok(())
 }
 
-/// Restoring an old image requires explicit offline rotation before admitting writes.
+/// A restored generation can reuse an ID and revision. Old readers and writers
+/// must not accidentally address the new content through their previous handles.
 #[test]
 fn wrong_store_space_and_restored_generation_cannot_write() -> Result<()> {
     let mut f = Fixture::new()?;
@@ -595,6 +640,8 @@ fn wrong_store_space_and_restored_generation_cannot_write() -> Result<()> {
     let copy = f.dir.path().join("restore.sqlite");
     f.db.execute("VACUUM INTO ?", [copy.to_str().context("path")?])?;
     assert_eq!(f.call(ADD, request.clone())["ok"], true);
+    let old_read = f.get(1);
+    assert_eq!(f.head(1, 1, "active")["data"]["title"], "Check source");
     f.db = notes::open_writable(&copy)?;
     let caps = json!({"workspace":"demo"});
     assert_eq!(
@@ -607,9 +654,25 @@ fn wrong_store_space_and_restored_generation_cannot_write() -> Result<()> {
     assert_eq!(f.call(ADD, request)["error"]["code"], "store_mismatch");
     assert_eq!(f.counts()?, [0; 6]);
     assert_eq!(
-        f.call(CAPABILITIES, caps)["data"]["general_space_id"],
+        f.call(CAPABILITIES, caps.clone())["data"]["general_space_id"],
         f.caps["general_space_id"]
     );
+    f.caps = f.call(CAPABILITIES, caps)["data"].take();
+    let mut replacement = f.batch(2, json!([task()]));
+    replacement["items"][0]["note"]["title"] = json!("Different identity");
+    assert_eq!(f.call(ADD, replacement)["ok"], true);
+    assert_eq!(
+        f.head(1, 1, "active")["data"]["title"],
+        "Different identity"
+    );
+    let mut old_exact = old_read.clone();
+    old_exact["revision"] = json!(1);
+    for read in [old_read, old_exact] {
+        assert_eq!(
+            f.call(GET, read),
+            json!({"ok":false,"error":{"code":"store_mismatch","retryable":false,"details":{}}})
+        );
+    }
     Ok(())
 }
 
@@ -714,6 +777,35 @@ fn migration_preserves_legacy_evidence_and_journal() -> Result<()> {
     assert_eq!(undo.restored, vec![1]);
     tx.commit()?;
     assert_eq!(write::live_note_count(&db)?, 0);
+    Ok(())
+}
+
+/// Logical equality alone cannot qualify a hard link as an independent rollback image.
+#[cfg(unix)]
+#[test]
+fn migration_rejects_checkpointed_v5_hard_link_before_opening_backup() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("notes.sqlite");
+    let backup = dir.path().join("notes.sqlite.v5.bak");
+    let (old, _) = legacy_store(&path)?;
+    let db = Connection::open(&path)?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    drop(db);
+    std::fs::hard_link(&path, &backup)?;
+    let bytes = std::fs::read(&path)?;
+    let error = notes::open_writable(&path)
+        .err()
+        .context("hard link accepted")?;
+    assert!(error.to_string().contains("same file"));
+    assert_eq!(std::fs::read(&path)?, bytes);
+    assert_eq!(std::fs::read(&backup)?, bytes);
+    let db = Connection::open(&path)?;
+    assert_eq!(
+        db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+        5
+    );
+    assert_eq!(write::snapshot(&db, 1)?, Some(old));
     Ok(())
 }
 

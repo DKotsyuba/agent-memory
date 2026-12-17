@@ -1,7 +1,7 @@
 //! Private `notes.sqlite` connections and migrations.
 
 #[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     fs::{self, OpenOptions},
     io,
@@ -13,7 +13,8 @@ use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 const APPLICATION_ID: i32 = 0x414D_4E54; // AMNT
-const VERSION: i32 = 6;
+/// Highest supported notes schema, including direct read-only quota queries.
+pub const VERSION: i32 = 6;
 
 /// The notes store that belongs to a workspace index.
 pub fn path_for(index: &Path) -> PathBuf {
@@ -128,8 +129,8 @@ fn validate_backup(source: &Connection, path: &Path, version: i32) -> Result<()>
     Ok(())
 }
 
-/// The caller holds BEGIN IMMEDIATE. Use an independent reader for VACUUM INTO,
-/// then publish the verified snapshot without replacing any previous backup.
+/// The caller holds BEGIN IMMEDIATE. Reuse only an independent regular file,
+/// or publish a verified VACUUM INTO snapshot without replacing a previous backup.
 fn backup_before_upgrade(source: &Connection, path: &Path, version: i32) -> Result<()> {
     let dir = path
         .parent()
@@ -138,8 +139,21 @@ fn backup_before_upgrade(source: &Connection, path: &Path, version: i32) -> Resu
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(format!(".v{version}.bak"));
     let backup = path.with_file_name(name);
-    if backup.try_exists()? {
-        return validate_backup(source, &backup, version);
+    match fs::symlink_metadata(&backup) {
+        Ok(meta) => {
+            ensure!(meta.is_file(), "notes backup must be a regular file");
+            #[cfg(unix)]
+            {
+                let original = fs::symlink_metadata(path)?;
+                ensure!(
+                    (meta.dev(), meta.ino()) != (original.dev(), original.ino()),
+                    "notes backup is the same file as the source; preserve it separately before upgrading"
+                );
+            }
+            return validate_backup(source, &backup, version);
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("inspect notes backup"),
     }
     let tmp = tempfile::NamedTempFile::new_in(dir)?;
     let reader = Connection::open_with_flags(
