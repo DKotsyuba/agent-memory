@@ -80,12 +80,12 @@ fn decode(frame: &[u8]) -> Option<(u32, Selection, api::Call)> {
 }
 
 /// Resolve the exact served project and use the resident's note policy for every call,
-/// including a replay. Management access comes from the authenticated resident ingress.
+/// including a replay. Owner access comes from the authenticated resident ingress.
 pub(super) async fn dispatch(
     frame: &[u8],
     served: &Served,
     peer: Peer,
-    can_manage_spaces: bool,
+    is_owner: bool,
 ) -> Result<Page> {
     let Some((version, selection, call)) = decode(frame) else {
         return Ok(api::page(api::failure("invalid_arguments", false)));
@@ -96,16 +96,11 @@ pub(super) async fn dispatch(
     let Ok(entry) = served.select(&selection) else {
         return Ok(api::page(api::failure("invalid_selection", false)));
     };
-    answer(entry, peer.uid, can_manage_spaces, call).await
+    answer(entry, peer.uid, is_owner, call).await
 }
 
 /// Invoke the storage adapter on a bounded blocking lane and wake projection after changes.
-async fn answer(
-    entry: Arc<Resident>,
-    uid: u32,
-    can_manage_spaces: bool,
-    call: api::Call,
-) -> Result<Page> {
+async fn answer(entry: Arc<Resident>, uid: u32, is_owner: bool, call: api::Call) -> Result<Page> {
     static LANES: Semaphore = Semaphore::const_new(4);
     let Ok(permit) = LANES.try_acquire() else {
         return Ok(api::page(api::failure("busy", true)));
@@ -114,7 +109,7 @@ async fn answer(
         let entry = Arc::clone(&entry);
         move || {
             let _permit = permit;
-            execute(&entry, uid, can_manage_spaces, call)
+            execute(&entry, uid, is_owner, call)
         }
     })
     .await??;
@@ -125,23 +120,25 @@ async fn answer(
 }
 
 /// Apply the configured note policy and request validation before the writer may open or
-/// migrate the store. Socket credentials supply the metered actor and management access.
-fn execute(
-    entry: &Resident,
-    uid: u32,
-    can_manage_spaces: bool,
-    call: api::Call,
-) -> Result<(Page, bool)> {
+/// migrate the store. Socket credentials supply the metered actor and owner access,
+/// including permission to request or replay an explicitly verified publication.
+fn execute(entry: &Resident, uid: u32, is_owner: bool, call: api::Call) -> Result<(Page, bool)> {
     let target = &entry.target;
     let workspace = &target.workspace;
     let policy = || config::notes_limits(workspace, target.service_config.as_deref());
     let refused = || (api::page(api::failure("forbidden", false)), false);
-    if !policy()?.enabled || call.operation.manages_spaces() && !can_manage_spaces {
+    if !policy()?.enabled || call.operation.manages_spaces() && !is_owner {
         return Ok(refused());
     }
     let method = call.operation.name();
     if let Err(failure) = notes::spaces_v1::validate_arguments(method, &call.arguments) {
         return Ok((api::page(serde_json::to_value(failure)?), false));
+    }
+    if !is_owner
+        && call.operation == api::Operation::NotePublish
+        && call.arguments.get("verified").and_then(Value::as_bool) == Some(true)
+    {
+        return Ok(refused());
     }
     let author = notes::Author {
         kind: "session".into(),
@@ -170,7 +167,7 @@ fn execute(
                 conn,
                 &context,
                 &author,
-                can_manage_spaces,
+                is_owner,
                 method,
                 call.arguments,
             ))

@@ -51,13 +51,19 @@ pub enum Operation {
     /// Read bounded sections of notes from the selected spaces.
     #[serde(rename = "memory_v1_brief")]
     Brief,
+    /// Publish explicit content from a pinned source to a different open durable space.
+    #[serde(rename = "memory_v1_note_publish")]
+    NotePublish,
+    /// Withdraw a live note by expected revision while preserving history.
+    #[serde(rename = "memory_v1_note_withdraw")]
+    NoteWithdraw,
 }
 
 use Operation::*;
 
 impl Operation {
     /// Tools available in the v1 profile, in catalog order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Capabilities,
         NoteGet,
         NoteAddBatch,
@@ -68,6 +74,8 @@ impl Operation {
         NoteList,
         Search,
         Brief,
+        NotePublish,
+        NoteWithdraw,
     ];
 
     /// The public name, also used by the storage contract.
@@ -83,6 +91,8 @@ impl Operation {
             NoteList => "memory_v1_note_list",
             Search => "memory_v1_search",
             Brief => "memory_v1_brief",
+            NotePublish => "memory_v1_note_publish",
+            NoteWithdraw => "memory_v1_note_withdraw",
         }
     }
 
@@ -90,7 +100,7 @@ impl Operation {
     pub const fn writes(self) -> bool {
         matches!(
             self,
-            NoteAddBatch | NoteUpdateBatch | SpaceCreate | SpaceClose
+            NoteAddBatch | NoteUpdateBatch | SpaceCreate | SpaceClose | NotePublish | NoteWithdraw
         )
     }
 
@@ -113,7 +123,7 @@ impl Operation {
                 "Discover the selected workspace's v1 methods, store ID, general space ID and write limits."
             }
             NoteGet => {
-                "Read a note by ID in one store generation and space, optionally at an exact revision. Includes the note's current lifecycle state."
+                "Read a note by ID in one store generation and space, optionally at an exact revision. Includes its current lifecycle state. Select additional spaces to see their direct provenance."
             }
             NoteAddBatch => {
                 "Atomically add notes to one explicit space. Retry with the original operation key and arguments."
@@ -139,6 +149,12 @@ impl Operation {
             Brief => {
                 "Read a brief from explicit spaces under a shared byte budget. Each section has its own continuation."
             }
+            NotePublish => {
+                "Publish explicit content from a pinned source revision to a different open durable space. Only the resident owner can request verified publication."
+            }
+            NoteWithdraw => {
+                "Withdraw a live note from recommendations using its expected revision. History is preserved."
+            }
         }
     }
 
@@ -154,7 +170,10 @@ impl Operation {
             Capabilities => (json!({}), vec![]),
             NoteGet => (
                 json!({"space_id":nonempty, "note_id":note_id_schema(), "revision":revision_schema(),
-                       "include_closed":include_closed_schema()}),
+                       "include_closed":include_closed_schema(),
+                       "source_spaces":{"type":"array","minItems":1,"maxItems":7,"uniqueItems":true,
+                                        "items":nonempty,
+                                        "description":"Additional provenance spaces, excluding the primary space."}}),
                 vec!["space_id", "note_id"],
             ),
             NoteAddBatch | NoteUpdateBatch => {
@@ -218,6 +237,31 @@ impl Operation {
                 }),
                 vec!["space_id", "expect_revision", "idempotency_key"],
             ),
+            NotePublish => (
+                json!({
+                    "source":closed(
+                        json!({"space_id":nonempty,"note_id":note_id_schema(),"expect_revision":revision_schema()}),
+                        &["space_id","note_id","expect_revision"],
+                    ),
+                    "target_space_id":nonempty,
+                    "content":add_note_schema(),
+                    "include_closed":{"type":"boolean","default":false,
+                                      "description":"Allow a closed source. The target must be open."},
+                    "verified":{"type":"boolean","default":false,"description":"Requires the verified resident owner."},
+                    "on_duplicate":{"enum":["reject","create","return_existing"],"default":"reject"},
+                    "target_note_id":note_id_schema(),
+                    "expect_target_revision":revision_schema(),
+                    "idempotency_key":idempotency_key
+                }),
+                vec!["source", "target_space_id", "content", "idempotency_key"],
+            ),
+            NoteWithdraw => (
+                json!({
+                    "space_id":nonempty,"note_id":note_id_schema(),"expect_revision":revision_schema(),
+                    "idempotency_key":idempotency_key
+                }),
+                vec!["space_id", "note_id", "expect_revision", "idempotency_key"],
+            ),
             NoteList | Search | Brief => self.section_input(),
         };
         properties["workspace"] = json!({
@@ -231,6 +275,15 @@ impl Operation {
         let mut schema = closed(properties, &required);
         if matches!(self, NoteList | Search | Brief) {
             schema["dependentRequired"] = json!({"cursor":["space_id"],"space_id":["cursor"]});
+        }
+        if self == NotePublish {
+            schema["if"] = json!({
+                "required":["on_duplicate"], "properties":{"on_duplicate":{"const":"return_existing"}}
+            });
+            schema["then"] = json!({"required":["target_note_id","expect_target_revision"]});
+            schema["else"] = json!({
+                "not":{"anyOf":[{"required":["target_note_id"]},{"required":["expect_target_revision"]}]}
+            });
         }
         schema
     }
@@ -314,7 +367,8 @@ impl Operation {
                 json!({
                     "space_id":string, "note_id":note_id_schema(), "revision":revision_schema(),
                     "current_state":{"type":"string","description":"Current lifecycle state, independent of the requested revision."},
-                    "category":string, "title":string, "body":string, "fields":{"type":"object"}
+                    "category":string, "title":string, "body":string, "fields":{"type":"object"},
+                    "published_from":{"type":"array","maxItems":32,"items":provenance_schema()}
                 }),
                 &[
                     "space_id",
@@ -325,6 +379,7 @@ impl Operation {
                     "title",
                     "body",
                     "fields",
+                    "published_from",
                 ],
             ),
             SpaceCreate | SpaceClose => space_schema(),
@@ -354,6 +409,27 @@ impl Operation {
                     )}
                 }),
                 &["items"],
+            ),
+            NotePublish => object(
+                json!({
+                    "space_id":string, "note_id":note_id_schema(), "revision":revision_schema(),
+                    "deduplicated":{"type":"boolean"},
+                    "published_from":{"type":"array","minItems":1,"maxItems":1,"items":source_revision_schema()}
+                }),
+                &[
+                    "space_id",
+                    "note_id",
+                    "revision",
+                    "deduplicated",
+                    "published_from",
+                ],
+            ),
+            NoteWithdraw => object(
+                json!({
+                    "space_id":string, "note_id":note_id_schema(), "revision":revision_schema(),
+                    "current_state":{"const":"withdrawn"}
+                }),
+                &["space_id", "note_id", "revision", "current_state"],
             ),
         };
         let success = if self.writes() {
@@ -430,9 +506,12 @@ fn section_schema(search: bool) -> Value {
             json!({
                 "space_id":{"type":"string"}, "note_id":note_id_schema(), "revision":revision_schema(),
                 "current_state":{"type":"string"}, "category":{"type":"string"}, "title":{"type":"string"},
-                "fields":{"type":"object"}, "excerpt":{"type":"string"}, "truncated":{"type":"boolean"}
+                "fields":{"type":"object"}, "excerpt":{"type":"string"}, "truncated":{"type":"boolean"},
+                "published_from":{"type":"array","maxItems":2,"items":provenance_schema()},
+                "published_from_truncated":{"type":"boolean"}
             }),
-            &["space_id","note_id","revision","current_state","category","title","fields","excerpt","truncated"],
+            &["space_id","note_id","revision","current_state","category","title","fields","excerpt","truncated",
+              "published_from","published_from_truncated"],
         )},
         "next_cursor":{"type":["string","null"]},
         "truncated":{"type":"boolean"}
@@ -444,6 +523,33 @@ fn section_schema(search: bool) -> Value {
         required.extend(["mode", "lag"]);
     }
     object(properties, &required)
+}
+
+/// Immediate source named by a publication receipt.
+fn source_revision_schema() -> Value {
+    object(
+        json!({"space_id":{"type":"string"},"note_id":note_id_schema(),"revision":revision_schema()}),
+        &["space_id", "note_id", "revision"],
+    )
+}
+
+/// Read provenance provides pinned visible source IDs or an opaque outside-selection marker.
+fn provenance_schema() -> Value {
+    let mut visible = source_revision_schema();
+    visible["properties"]["target_revision"] = revision_schema();
+    visible["properties"]["target_revision"]["description"] =
+        "Target revision that attached the source. A different returned revision inherits the edge.".into();
+    visible["properties"]["needs_recheck"] = json!({"type":"boolean"});
+    visible["required"] = json!([
+        "space_id",
+        "note_id",
+        "revision",
+        "target_revision",
+        "needs_recheck"
+    ]);
+    json!({"oneOf":[visible,
+        closed(json!({"outside_selection":{"const":true}}), &["outside_selection"])
+    ]})
 }
 
 /// Note IDs preserve the legacy stable textual form.
@@ -859,7 +965,9 @@ mod tests {
                 "memory_v1_space_close",
                 "memory_v1_note_list",
                 "memory_v1_search",
-                "memory_v1_brief"
+                "memory_v1_brief",
+                "memory_v1_note_publish",
+                "memory_v1_note_withdraw"
             ]
         );
         for (tool, operation) in tools.iter().zip(Operation::ALL) {
@@ -977,6 +1085,107 @@ mod tests {
         Ok(())
     }
 
+    /// Pin publication's exact source, duplicate policy and bounded scoped provenance.
+    #[test]
+    fn spaces_v1_publication_schemas() {
+        let input = NotePublish.input();
+        assert_eq!(
+            input["required"],
+            json!([
+                "workspace",
+                "store_id",
+                "source",
+                "target_space_id",
+                "content",
+                "idempotency_key"
+            ])
+        );
+        let fields = &input["properties"];
+        assert_eq!(fields["source"]["additionalProperties"], false);
+        assert_eq!(
+            fields["source"]["required"],
+            json!(["space_id", "note_id", "expect_revision"])
+        );
+        assert_eq!(fields["content"], add_note_schema());
+        assert_eq!(fields["verified"]["default"], false);
+        assert_eq!(fields["include_closed"]["default"], false);
+        assert_eq!(fields["on_duplicate"]["default"], "reject");
+        assert_eq!(input["if"]["required"], json!(["on_duplicate"]));
+        assert_eq!(
+            input["then"]["required"],
+            json!(["target_note_id", "expect_target_revision"])
+        );
+        assert_eq!(
+            input["else"]["not"]["anyOf"],
+            json!([{"required":["target_note_id"]},{"required":["expect_target_revision"]}])
+        );
+        assert_eq!(
+            NoteWithdraw.input()["required"],
+            json!([
+                "workspace",
+                "store_id",
+                "space_id",
+                "note_id",
+                "expect_revision",
+                "idempotency_key"
+            ])
+        );
+        let receipt = &NotePublish.output()["oneOf"][0];
+        assert_eq!(receipt["required"], json!(["ok", "data", "replayed"]));
+        let sources = &receipt["properties"]["data"]["properties"]["published_from"];
+        assert_eq!(sources["maxItems"], 1);
+        assert_eq!(
+            sources["items"]["required"],
+            json!(["space_id", "note_id", "revision"])
+        );
+        let withdraw = &NoteWithdraw.output()["oneOf"][0];
+        assert_eq!(withdraw["required"], json!(["ok", "data", "replayed"]));
+        assert_eq!(
+            withdraw["properties"]["data"]["properties"]["current_state"]["const"],
+            "withdrawn"
+        );
+
+        assert_eq!(
+            NoteGet.input()["properties"]["source_spaces"]["maxItems"],
+            7
+        );
+        assert_eq!(
+            NoteGet.input()["properties"]["source_spaces"]["uniqueItems"],
+            true
+        );
+        let point = &NoteGet.output()["oneOf"][0]["properties"]["data"];
+        assert_eq!(point["required"][8], "published_from");
+        assert_eq!(point["properties"]["published_from"]["maxItems"], 32);
+        let provenance = &point["properties"]["published_from"]["items"]["oneOf"];
+        assert_eq!(
+            provenance[0]["required"],
+            json!([
+                "space_id",
+                "note_id",
+                "revision",
+                "target_revision",
+                "needs_recheck"
+            ])
+        );
+        assert_eq!(provenance[1]["additionalProperties"], false);
+        assert_eq!(
+            provenance[1]["properties"]["outside_selection"]["const"],
+            true
+        );
+        for operation in [NoteList, Search, Brief] {
+            let output = operation.output();
+            let item = &output["oneOf"][0]["properties"]["data"]["properties"]["sections"]["items"]
+                ["properties"]["items"]["items"];
+            assert_eq!(item["required"][9], "published_from");
+            assert_eq!(item["required"][10], "published_from_truncated");
+            assert_eq!(item["properties"]["published_from"]["maxItems"], 2);
+            assert_eq!(
+                item["properties"]["published_from_truncated"]["type"],
+                "boolean"
+            );
+        }
+    }
+
     /// The raw ceiling includes LF. A line one byte over closes the input without
     /// forwarding or continuing to the next otherwise valid frame.
     #[tokio::test]
@@ -1063,8 +1272,11 @@ mod tests {
                 let Method::SpacesV1(call) = request.method else {
                     panic!("legacy fallback");
                 };
-                assert_eq!(call.operation, NoteAddBatch);
                 let nth = count.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(
+                    call.operation,
+                    [NoteAddBatch, NotePublish, NoteWithdraw][nth]
+                );
                 Box::pin(async move {
                     if nth == 0 {
                         Ok(page(failure("store_mismatch", false)))
@@ -1089,8 +1301,9 @@ mod tests {
             result.structured_content,
             Some(failure("store_mismatch", false))
         );
-        assert!(invoke(&backend, NoteAddBatch, args).await.is_err());
-        assert_eq!(count.load(Ordering::SeqCst), 2);
+        assert!(invoke(&backend, NotePublish, args.clone()).await.is_err());
+        assert!(invoke(&backend, NoteWithdraw, args).await.is_err());
+        assert_eq!(count.load(Ordering::SeqCst), 3);
         Ok(())
     }
 }

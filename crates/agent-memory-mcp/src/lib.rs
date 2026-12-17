@@ -1031,10 +1031,14 @@ fn has_space_selector(value: &serde_json::Value) -> bool {
             "spaces",
             "include_closed",
             "source_space_id",
+            "source_spaces",
             "target_space_id",
         ]
         .iter()
         .any(|field| object.get(*field).is_some())
+            || object
+                .get("source")
+                .is_some_and(|source| source.get("space_id").is_some())
     };
     selected(value) || value.get("selection").is_some_and(selected)
 }
@@ -2665,6 +2669,9 @@ mod tests {
         for args in [
             json!({"space":"general"}),
             json!({"space":null}),
+            json!({"source_spaces":["work"]}),
+            json!({"source":{"space_id":"work","note_id":"note-1","expect_revision":1}}),
+            json!({"selection":{"source":{"space_id":"work"}}}),
             json!({"selection":{"space":"general"}}),
             json!({"items":[{"key":"1","space":"general"}]}),
             json!({"items":[{"key":"1","note":{"space":"general"}}]}),
@@ -2674,7 +2681,8 @@ mod tests {
         ] {
             assert!(has_space_selection(&args), "{args}");
         }
-        let fields = json!({"metrics":{"space":"units","spaces":12,"links":[{"space_id":"lab"}]}});
+        let fields = json!({"metrics":{"space":"units","spaces":12,"links":[{"space_id":"lab"}],
+                                      "source":{"space_id":"lab"},"source_spaces":["lab"]}});
         assert!(!has_space_selection(&json!({"fields":fields})));
         assert!(!has_space_selection(
             &json!({"items":[{"note":{"fields":fields}}]})
@@ -2744,6 +2752,9 @@ mod tests {
 
         for (index, (name, arguments)) in [
             ("memory_note_list", json!({"space":"general"})),
+            ("memory_show", json!({"reference":"note-1","source_spaces":["work"]})),
+            ("memory_note_add", json!({"category":"fact","title":"Claim","body":"Evidence",
+                                     "source":{"space_id":"work","note_id":"note-1","expect_revision":1}})),
             (
                 "memory_note_add_batch",
                 json!({
@@ -2832,6 +2843,25 @@ mod tests {
                         "data":{"space_id":"sp_00000000000000000000000000000002",
                                 "client_key":"fixture","kind":"work","name":"Fixture","state":"open","revision":1}
                     })));
+                }
+                if call.operation == spaces_v1::Operation::NotePublish {
+                    assert_eq!(request.selection.workspace.as_deref(), Some("demo"));
+                    assert_eq!(call.arguments["source"]["expect_revision"], 3);
+                    assert_eq!(call.arguments["content"]["title"], "Explicit publication");
+                    assert!(call.arguments.get("verified").is_none());
+                    assert!(call.arguments.get("target_note_id").is_none());
+                    return Ok(spaces_v1::page(json!({
+                        "ok":true,"replayed":false,
+                        "data":{"space_id":call.arguments["target_space_id"],"note_id":"note-2","revision":1,
+                                "deduplicated":false,"published_from":[{"space_id":call.arguments["source"]["space_id"],
+                                                                       "note_id":"note-1","revision":3}]}
+                    })));
+                }
+                if call.operation == spaces_v1::Operation::NoteWithdraw {
+                    assert_eq!(request.selection.workspace.as_deref(), Some("demo"));
+                    assert_eq!(call.arguments["note_id"], "note-2");
+                    assert_eq!(call.arguments["expect_revision"], 1);
+                    return Ok(spaces_v1::page(spaces_v1::failure("space_closed", false)));
                 }
                 if call.operation == spaces_v1::Operation::NoteAddBatch {
                     assert!(compact.len() < 100_000);
@@ -2950,6 +2980,47 @@ mod tests {
         assert_eq!(created["replayed"], false);
         assert_eq!(created["data"]["state"], "open");
 
+        let publication = json!({
+            "jsonrpc":"2.0","id":"publish","method":"tools/call",
+            "params":{"name":"memory_v1_note_publish","arguments":{
+                "workspace":"demo","store_id":"db_00000000000000000000000000000001",
+                "source":{"space_id":"sp_00000000000000000000000000000002","note_id":"note-1","expect_revision":3},
+                "target_space_id":"sp_00000000000000000000000000000001",
+                "content":{"category":"fact","title":"Explicit publication","body":"Selected evidence"},
+                "idempotency_key":"20000000-0000-4000-8000-000000000002"
+            }}
+        });
+        write
+            .write_all(format!("{publication}\n").as_bytes())
+            .await?;
+        let response = receive(&mut responses).await?;
+        assert_eq!(response["id"], "publish");
+        let result: CallToolResult = serde_json::from_value(response["result"].clone())?;
+        assert_eq!(result.is_error, Some(false));
+        let published = result
+            .structured_content
+            .context("missing publication receipt")?;
+        assert_eq!(published["data"]["published_from"][0]["revision"], 3);
+
+        let withdraw = json!({
+            "jsonrpc":"2.0","id":"withdraw","method":"tools/call",
+            "params":{"name":"memory_v1_note_withdraw","arguments":{
+                "workspace":"demo","store_id":"db_00000000000000000000000000000001",
+                "space_id":published["data"]["space_id"],"note_id":published["data"]["note_id"],
+                "expect_revision":published["data"]["revision"],
+                "idempotency_key":"20000000-0000-4000-8000-000000000003"
+            }}
+        });
+        write.write_all(format!("{withdraw}\n").as_bytes()).await?;
+        let response = receive(&mut responses).await?;
+        assert_eq!(response["id"], "withdraw");
+        let result: CallToolResult = serde_json::from_value(response["result"].clone())?;
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            result.structured_content,
+            Some(spaces_v1::failure("space_closed", false))
+        );
+
         for (id, params) in [
             (
                 "extra",
@@ -2958,6 +3029,10 @@ mod tests {
             (
                 "array",
                 r#"{"name":"memory_v1_capabilities","arguments":[]}"#,
+            ),
+            (
+                "duplicate-publication-source",
+                r#"{"name":"memory_v1_note_publish","arguments":{"workspace":"demo","source":{"space_id":"work","note_id":"note-1","note_id":"note-2","expect_revision":1}}}"#,
             ),
             (
                 "over-u64-a",

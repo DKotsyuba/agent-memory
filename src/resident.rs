@@ -3916,9 +3916,12 @@ fn render<'a>(
                     &workspace.name,
                 )?);
             }
-            if let Some(footer) =
-                agent_memory_core::notes::project::attached(conn, &shown, &listed)?
-            {
+            if let Some(footer) = agent_memory_core::notes::project::attached_live(
+                conn,
+                backend.notes,
+                &shown,
+                &listed,
+            )? {
                 if !text.ends_with(b"\n") {
                     text.push(b'\n');
                 }
@@ -4769,6 +4772,15 @@ mod tests {
         for (method, arguments) in [
             ("note_list", json!({"space":"general"})),
             (
+                "show",
+                json!({"reference":"note-1","source_spaces":["work"]}),
+            ),
+            (
+                "note_add",
+                json!({"category":"fact","title":"Claim","body":"Evidence",
+                              "source":{"space_id":"work","note_id":"note-1","expect_revision":1}}),
+            ),
+            (
                 "note_add_batch",
                 json!({"idempotency_key":"old","items":[{"key":"1","note":{
                     "category":"fact", "title":"Claim", "body":"Evidence", "space":"general"
@@ -5349,6 +5361,193 @@ mod tests {
         while let Some(worker) = workers.join_next().await {
             worker?;
         }
+        Ok(())
+    }
+
+    /// The socket verifies publication authority on fresh requests and receipt replay.
+    /// An admitted delegate can publish unverified content and withdraw it.
+    #[tokio::test]
+    async fn spaces_v1_publication_owner_and_replay() -> Result<()> {
+        use serde_json::{Value, json};
+
+        let uid = rustix::process::geteuid().as_raw();
+        let owner = Ingress {
+            owner: uid,
+            allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
+            check_uid: None,
+        };
+        let delegated = Ingress {
+            owner: if uid == 42 { 43 } else { 42 },
+            allowed_uids: BTreeSet::from([uid]),
+            checkpoint_owner: Some(uid),
+            check_uid: Some(uid),
+        };
+        let temp = tempfile::tempdir()?;
+        let served = Served::default();
+        let entry = listed_entry(&temp.path().join("demo"), "demo")?;
+        let notes_path = notes::path_for(&entry.target.workspace.db);
+        served.insert(entry);
+        let call =
+            async |policy: &Ingress, operation: &str, mut arguments: Value| -> Result<Value> {
+                arguments["workspace"] = json!("demo");
+                let wire = json!({
+                    "version":VERSION, "method":"spaces_v1", "selection":{"workspace":"demo"},
+                    "arguments":{"operation":format!("memory_v1_{operation}"),"arguments":arguments}
+                });
+                let response = raw_exchange(policy, &served, &wire.to_string()).await?;
+                ensure!(response.error.is_none(), "{:?}", response.error);
+                response
+                    .result
+                    .context("missing result")?
+                    .page
+                    .data
+                    .context("missing data")
+            };
+        let caps = call(&owner, "capabilities", json!({})).await?;
+        assert_eq!(
+            caps["data"]["methods"]
+                .as_array()
+                .context("missing catalog")?
+                .len(),
+            12
+        );
+        let store_id = &caps["data"]["store_id"];
+        let general = &caps["data"]["general_space_id"];
+        let work = call(
+            &owner,
+            "space_create",
+            json!({
+                "store_id":store_id,"client_key":"draft","kind":"work","name":"Draft",
+                "idempotency_key":"50000000-0000-4000-8000-000000000001"
+            }),
+        )
+        .await?;
+        assert_eq!(work["ok"], true, "{work}");
+        let work_id = &work["data"]["space_id"];
+        let draft = call(&delegated, "note_add_batch", json!({
+            "store_id":store_id,"space_id":work_id,
+            "idempotency_key":"50000000-0000-4000-8000-000000000002",
+            "items":[{"key":"1","note":{"category":"fact","title":"Private draft","body":"Source evidence."}}]
+        })).await?;
+        assert_eq!(draft["ok"], true, "{draft}");
+        let source = &draft["data"]["items"][0];
+        let mut publish = json!({
+            "store_id":store_id,"source":{"space_id":work_id,"note_id":source["note_id"],
+                                         "expect_revision":source["revision"]},
+            "target_space_id":general,"content":{"category":"fact","title":"Verified finding","body":"Explicit finding."},
+            "verified":true,"idempotency_key":"50000000-0000-4000-8000-000000000003"
+        });
+        for field in [
+            "store_id",
+            "source",
+            "target_space_id",
+            "content",
+            "idempotency_key",
+        ] {
+            let mut invalid = publish.clone();
+            invalid
+                .as_object_mut()
+                .context("missing arguments")?
+                .remove(field);
+            let refused = call(&owner, "note_publish", invalid).await?;
+            assert_eq!(
+                refused["error"]["code"], "invalid_arguments",
+                "omitted {field}: {refused}"
+            );
+        }
+        for (field, value) in [
+            ("verified", json!(null)),
+            ("owner", json!(true)),
+            ("on_duplicate", json!("return_existing")),
+            ("target_note_id", json!("note-2")),
+            (
+                "source",
+                json!({"space_id":work_id,"note_id":source["note_id"]}),
+            ),
+        ] {
+            let mut invalid = publish.clone();
+            invalid[field] = value;
+            let refused = call(&owner, "note_publish", invalid).await?;
+            assert_eq!(
+                refused["error"]["code"], "invalid_arguments",
+                "{field}: {refused}"
+            );
+        }
+        let denied = call(&delegated, "note_publish", publish.clone()).await?;
+        assert_eq!(
+            denied,
+            agent_memory_mcp::spaces_v1::failure("forbidden", false)
+        );
+        let counts = notes::open_readable(&notes_path)?.context("missing notes store")?;
+        assert_eq!(
+            counts.query_row(
+                "SELECT (SELECT count(*) FROM notes), (SELECT count(*) FROM note_write_receipts)",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?,
+            (1, 2)
+        );
+        let verified = call(&owner, "note_publish", publish.clone()).await?;
+        assert_eq!(verified["ok"], true, "{verified}");
+        assert_eq!(verified["replayed"], false);
+        let denied = call(&delegated, "note_publish", publish.clone()).await?;
+        assert_eq!(
+            denied,
+            agent_memory_mcp::spaces_v1::failure("forbidden", false)
+        );
+        let replayed = call(&owner, "note_publish", publish.clone()).await?;
+        assert_eq!(replayed["replayed"], true, "{replayed}");
+        assert_eq!(replayed["data"], verified["data"]);
+
+        publish
+            .as_object_mut()
+            .context("missing arguments")?
+            .remove("verified");
+        publish["idempotency_key"] = json!("50000000-0000-4000-8000-000000000004");
+        publish["content"]["title"] = json!("Unverified finding");
+        let published = call(&delegated, "note_publish", publish.clone()).await?;
+        assert_eq!(published["ok"], true, "{published}");
+        assert_eq!(
+            published["data"]["published_from"],
+            json!([{
+                "space_id":work_id,"note_id":source["note_id"],"revision":source["revision"]
+            }])
+        );
+        publish["verified"] = json!(false);
+        let replayed_default = call(&delegated, "note_publish", publish).await?;
+        assert_eq!(replayed_default["replayed"], true, "{replayed_default}");
+        assert_eq!(replayed_default["data"], published["data"]);
+
+        let get =
+            json!({"store_id":store_id,"space_id":general,"note_id":published["data"]["note_id"]});
+        let implicit = call(&delegated, "note_get", get.clone()).await?;
+        assert_eq!(implicit["data"]["current_state"], "unverified");
+        assert_eq!(
+            implicit["data"]["published_from"],
+            json!([{"outside_selection":true}])
+        );
+        let mut explicit = get.clone();
+        explicit["source_spaces"] = json!([work_id]);
+        let visible = call(&delegated, "note_get", explicit).await?;
+        let edge = &visible["data"]["published_from"][0];
+        assert_eq!(edge["space_id"], *work_id);
+        assert_eq!(edge["note_id"], source["note_id"]);
+        assert_eq!(edge["target_revision"], published["data"]["revision"]);
+        assert_eq!(edge["needs_recheck"], false);
+        let mut withdraw = get;
+        withdraw["idempotency_key"] = json!("50000000-0000-4000-8000-000000000005");
+        let unpinned = call(&delegated, "note_withdraw", withdraw.clone()).await?;
+        assert_eq!(unpinned["error"]["code"], "invalid_arguments", "{unpinned}");
+        withdraw["expect_revision"] = published["data"]["revision"].clone();
+        let withdrawn = call(&delegated, "note_withdraw", withdraw.clone()).await?;
+        assert_eq!(
+            withdrawn["data"]["current_state"], "withdrawn",
+            "{withdrawn}"
+        );
+        let replayed = call(&delegated, "note_withdraw", withdraw).await?;
+        assert_eq!(replayed["replayed"], true);
+        assert_eq!(replayed["data"], withdrawn["data"]);
         Ok(())
     }
 
