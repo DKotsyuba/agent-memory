@@ -3254,9 +3254,7 @@ async fn handle(
         )
         .await;
     }
-    let request: Request =
-        serde_json::from_slice(&frame).map_err(|_| anyhow::anyhow!("invalid resident request"))?;
-    if request.method.is_note_method() && spaces_v1::legacy_has_selection(&frame)? {
+    if spaces_v1::legacy_has_selection(&frame)? {
         return reply(
             &mut stream,
             None,
@@ -3265,6 +3263,8 @@ async fn handle(
         )
         .await;
     }
+    let request: Request =
+        serde_json::from_slice(&frame).map_err(|_| anyhow::anyhow!("invalid resident request"))?;
     if uid != access.owner && matches!(request.method, Method::Refresh) {
         return reply(&mut stream, None, Some("unauthorized"), MAX_FRAME).await;
     }
@@ -4641,6 +4641,58 @@ mod tests {
         Ok(serde_json::from_slice(
             &agent_memory_mcp::read_frame(&mut client).await?,
         )?)
+    }
+
+    /// Refuse legacy space selectors before parsing typed arguments or resolving the
+    /// index. This checks both note methods and discovery through the evidence index.
+    #[tokio::test]
+    async fn legacy_space_selection_resident_wire() -> Result<()> {
+        use serde_json::json;
+
+        let policy = Ingress {
+            owner: rustix::process::geteuid().as_raw(),
+            allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
+            check_uid: None,
+        };
+        let served = Served::default();
+        for (method, arguments) in [
+            ("note_list", json!({"space":"general"})),
+            (
+                "note_add_batch",
+                json!({"idempotency_key":"old","items":[{"key":"1","note":{
+                    "category":"fact", "title":"Claim", "body":"Evidence", "space":"general"
+                }}]}),
+            ),
+            (
+                "note_update_batch",
+                json!({"idempotency_key":"old","items":[{"key":"1",
+                    "note":{"id":"note-1","expect_revision":1,"title":"Updated"}, "space":"general"
+                }]}),
+            ),
+            ("brief", json!({"space":"general"})),
+            ("search", json!({"query":"claim","space":"general"})),
+            (
+                "pack",
+                json!({"query":"claim","refs":["note-1"],"space":"general"}),
+            ),
+        ] {
+            let wire = json!({
+                "version":VERSION,"method":method,"selection":{"workspace":"demo"},"arguments":arguments
+            });
+            let response = raw_exchange(&policy, &served, &wire.to_string()).await?;
+            assert_eq!(
+                response.error.as_deref(),
+                Some("invalid_space_selection"),
+                "{method}"
+            );
+            assert!(response.result.is_none());
+        }
+        let wire = r#"{"version":1,"method":"search","selection":{"workspace":"demo","space":"general"},
+            "arguments":{"query":"claim"}}"#;
+        let response = raw_exchange(&policy, &served, &wire.replace('\n', "")).await?;
+        assert_eq!(response.error.as_deref(), Some("invalid_space_selection"));
+        Ok(())
     }
 
     /// The public ingress resolves one workspace, rejects forged identity and selection before

@@ -984,11 +984,13 @@ impl Method {
     }
 }
 
-/// Detect v1 selection supplied to a legacy note operation, including batch note inputs.
-/// Category field maps are content and do not control routing.
+/// Detect reserved v1 selection keys in legacy request arguments, including batch note
+/// inputs. Only the routing and argument objects are inspected. Note content may use
+/// these keys inside field maps.
 pub fn has_space_selection(value: &serde_json::Value) -> bool {
     fn has_fields(value: &serde_json::Value) -> bool {
         [
+            "space",
             "space_id",
             "spaces",
             "include_closed",
@@ -999,14 +1001,18 @@ pub fn has_space_selection(value: &serde_json::Value) -> bool {
         .any(|field| value.get(*field).is_some())
     }
 
-    has_fields(value)
+    fn selected(value: &serde_json::Value) -> bool {
+        has_fields(value) || value.get("selection").is_some_and(has_fields)
+    }
+
+    selected(value)
         || value
             .get("items")
             .and_then(serde_json::Value::as_array)
             .is_some_and(|items| {
                 items
                     .iter()
-                    .any(|item| has_fields(item) || item.get("note").is_some_and(has_fields))
+                    .any(|item| selected(item) || item.get("note").is_some_and(selected))
             })
 }
 
@@ -2323,7 +2329,7 @@ impl ServerHandler for Memory {
         }
         let mut value = serde_json::Value::Object(request.arguments.unwrap_or_default());
         let note_tool = request.name.starts_with("memory_note_");
-        if (note_tool || request.name == "memory_brief") && has_space_selection(&value) {
+        if has_space_selection(&value) {
             return Err(ErrorData::invalid_params(
                 "Space selection requires the memory v1 integration tools.",
                 None,
@@ -2589,6 +2595,92 @@ mod tests {
             structured,
             conversations,
         }
+    }
+
+    /// Legacy discovery and batch arguments reject space selection. Field maps still
+    /// accept arbitrary content keys for categories that support structured fields.
+    #[test]
+    fn legacy_space_selection_argument_shapes() {
+        use serde_json::json;
+
+        for args in [
+            json!({"space":"general"}),
+            json!({"space":null}),
+            json!({"selection":{"space":"general"}}),
+            json!({"items":[{"key":"1","space":"general"}]}),
+            json!({"items":[{"key":"1","note":{"space":"general"}}]}),
+        ] {
+            assert!(has_space_selection(&args), "{args}");
+        }
+        let fields = json!({"metrics":{"space":"units","spaces":12}});
+        assert!(!has_space_selection(&json!({"fields":fields})));
+        assert!(!has_space_selection(
+            &json!({"items":[{"note":{"fields":fields}}]})
+        ));
+    }
+
+    /// The default MCP profile rejects space selection before dispatch, including on
+    /// tools that discover notes through the main index.
+    #[tokio::test]
+    async fn legacy_space_selection_mcp_wire() -> Result<()> {
+        use serde_json::{Value, json};
+        use tokio::io::AsyncWriteExt;
+
+        let memory = memory_with_conversations(Profile::Default, false, None);
+        let (server, client) = tokio::io::duplex(8192);
+        let session = tokio::spawn(async move {
+            memory.serve(server).await?.waiting().await?;
+            Ok::<(), anyhow::Error>(())
+        });
+        let mut client = BufReader::new(client);
+        client.write_all(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}
+"#).await?;
+        let read_reply = async |client: &mut BufReader<_>| -> Result<Value> {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(3), client.read_line(&mut line)).await??;
+            Ok(serde_json::from_str(&line)?)
+        };
+        assert_eq!(read_reply(&mut client).await?["id"], 1);
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            .await?;
+
+        for (index, (name, arguments)) in [
+            ("memory_note_list", json!({"space":"general"})),
+            (
+                "memory_note_add_batch",
+                json!({
+                    "idempotency_key":"old", "items":[{"key":"1","note":{
+                        "category":"fact", "title":"Claim", "body":"Evidence", "space":"general"
+                    }}]
+                }),
+            ),
+            ("memory_brief", json!({"space":"general"})),
+            ("memory_search", json!({"query":"claim","space":"general"})),
+            (
+                "memory_pack",
+                json!({"query":"claim","refs":["note-1"],"space":"general"}),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = index + 2;
+            let wire = json!({
+                "jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}
+            });
+            client.write_all(format!("{wire}\n").as_bytes()).await?;
+            let reply = read_reply(&mut client).await?;
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["error"]["code"], -32602, "{name}");
+            assert_eq!(
+                reply["error"]["message"],
+                "Space selection requires the memory v1 integration tools."
+            );
+        }
+        drop(client);
+        session.await??;
+        Ok(())
     }
 
     /// Exercise the integration-only profile through the actual MCP JSON-RPC runtime.

@@ -43,14 +43,12 @@ pub(super) fn is_request(frame: &[u8]) -> Result<bool> {
     Ok(header.method == "spaces_v1")
 }
 
-/// Legacy note methods continue to operate in general. Refuse an explicit space selection
-/// before routing, including selection switches buried inside a batch item.
+/// Detect an explicit space selector in the legacy envelope or its arguments before
+/// the legacy deserializer can ignore it. This covers discovery and batch note calls.
 pub(super) fn legacy_has_selection(frame: &[u8]) -> Result<bool> {
     let data: Value =
         serde_json::from_slice(frame).map_err(|_| anyhow!("invalid resident request"))?;
-    Ok(has_space_selection(&data)
-        || data.get("selection").is_some_and(has_space_selection)
-        || data.get("arguments").is_some_and(has_space_selection))
+    Ok(has_space_selection(&data) || data.get("arguments").is_some_and(has_space_selection))
 }
 
 /// Parse the new socket envelope strictly. The outer selection carries no client-supplied
