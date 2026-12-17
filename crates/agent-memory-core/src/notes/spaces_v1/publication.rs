@@ -108,7 +108,7 @@ pub(super) enum Receipt {
 }
 
 impl Receipt {
-    /// Identify the target for point-size validation before committing.
+    /// Identify the target for receipt validation without consulting current heads.
     fn target(&self) -> (&str, &str, i64) {
         match self {
             Self::Published {
@@ -281,6 +281,10 @@ impl Command {
             )?,
             Self::Withdraw(args) => {
                 let slot = catalog::resolve(tx, &args.space_id, false)?;
+                let (id, category) = live_pin(tx, slot, &args.note_id, args.expect_revision)?;
+                if category == "task" {
+                    catalog::require_finished_tasks(tx, slot, Some(id))?;
+                }
                 (slot, slot)
             }
         };
@@ -293,8 +297,6 @@ impl Command {
             Self::Publish(args) => args.publish(tx, &ctx, author, source_slot, slot)?,
             Self::Withdraw(args) => (args.withdraw(tx, &ctx, author, slot)?, true),
         };
-        let (space, id, revision) = receipt.target();
-        point_data(tx, space, slot, note_id(id)?, Some(revision), None)?;
         batch::finish_journal(tx, ctx.limits, author, &batch, changed)?;
         pending.save(tx, &ctx, author, &receipt, changed)?;
         Ok(Response::success(
@@ -356,6 +358,7 @@ impl Publish {
                 author.uid,
             )?;
         }
+        point_data(tx, &self.target_space_id, slot, id, Some(revision), None)?;
         Ok((
             Receipt::Published {
                 space_id: self.target_space_id,
@@ -374,7 +377,8 @@ impl Publish {
 }
 
 impl Withdraw {
-    /// Deactivate this copy only. Its existing evidence, quota and ID remain.
+    /// Deactivate the checked head without requiring a point read. Even an
+    /// oversized legacy note can be withdrawn and retain its evidence and quota.
     fn withdraw(
         self,
         tx: &Transaction<'_>,
@@ -382,7 +386,7 @@ impl Withdraw {
         author: &Author,
         slot: i64,
     ) -> Result<Receipt, Failure> {
-        let (id, _) = live_pin(tx, slot, &self.note_id, self.expect_revision)?;
+        let id = note_id(&self.note_id)?;
         let before = write::snapshot_in(tx, id, slot)?.ok_or_else(|| Failure::new("not_found"))?;
         let revision = revise(tx, ctx, author, slot, &before, true)?;
         Ok(Receipt::Withdrawn {

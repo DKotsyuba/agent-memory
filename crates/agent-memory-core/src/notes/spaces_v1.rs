@@ -545,8 +545,9 @@ fn published_from(
 }
 
 /// Current and exact reads return immutable revision data with today's lifecycle.
-/// With no selection, validate a staged write against all sources and the longest
-/// possible state so later reads need no truncation.
+/// With no selection, validate staged content against all sources, the longest
+/// state and a full-width revision. Withdrawal after undo can skip revision
+/// numbers, even when the head being withdrawn has a single digit.
 fn point_data(
     tx: &Connection,
     space_id: &str,
@@ -598,6 +599,10 @@ fn point_data(
             .as_str()
             .len()
             .saturating_sub(current_state.len())
+            + i64::MAX
+                .to_string()
+                .len()
+                .saturating_sub(revision.to_string().len())
     } else {
         0
     };

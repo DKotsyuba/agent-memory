@@ -36,7 +36,7 @@ impl Fixture {
     }
 
     /// Build a withdrawal of exactly one revision.
-    fn withdraw(&self, n: u32, id: i64, revision: i64) -> Value {
+    pub(super) fn withdraw(&self, n: u32, id: i64, revision: i64) -> Value {
         let mut args = self.get(id);
         args["idempotency_key"] = json!(format!("aaaaaaaa-0000-4000-8000-{n:012}"));
         args["expect_revision"] = json!(revision);
@@ -738,6 +738,7 @@ fn point_size_accounts_for_authorized_evidence_before_commit() -> Result<()> {
     let mut worst = f.call(GET, read.clone())["data"].clone();
     worst["fields"]["assignee"] = json!("");
     worst["current_state"] = json!("superseded");
+    worst["revision"] = json!(i64::MAX);
     let fits = MAX_NOTE_BYTES - serde_json::to_vec(&worst)?.len();
     let mut patch = f.batch(
         6,
@@ -753,5 +754,282 @@ fn point_size_accounts_for_authorized_evidence_before_commit() -> Result<()> {
     patch["items"][0]["fields"]["assignee"] = json!("y".repeat(fits));
     assert_eq!(f.call(UPDATE, patch)["ok"], true);
     assert_eq!(f.call(GET, read)["data"]["revision"], 2);
+    Ok(())
+}
+
+/// Review and triage flag the same revision. A default, unverified conclusion
+/// has no adverse reason, and undo must restore that distinction at every hop.
+#[test]
+fn review_and_triage_propagate_recheck_without_changing_revisions() -> Result<()> {
+    use crate::notes::curate::{self, Review, Triage};
+    for verified in [false, true] {
+        let mut f = Fixture::new()?;
+        let (a, _) = f.sources();
+        let mut source = f.publish(5, &a, 1);
+        source["verified"] = json!(verified);
+        f.mutation(PUBLISH, source, verified, true);
+        let general = f.caps["general_space_id"].clone();
+        let mut reads = Vec::new();
+        let mut previous = general;
+        for (n, id) in [(6, 4), (8, 5)] {
+            let mut create = f.create_args(n, &format!("durable-{n}"));
+            create["kind"] = json!("durable");
+            let space = f.manage(CREATE, create)["data"]["space_id"].clone();
+            let mut next = f.publish(n + 1, &previous, id - 1);
+            next["target_space_id"] = space.clone();
+            f.mutation(PUBLISH, next, false, false);
+            let mut read = f.get(id);
+            read["space_id"] = space.clone();
+            read["source_spaces"] = json!([previous]);
+            reads.push(read);
+            previous = space;
+        }
+        let check = |f: &mut Fixture, expected: bool| {
+            for args in &reads {
+                let data = f.call(GET, args.clone());
+                assert_eq!(
+                    data["data"]["published_from"][0]["needs_recheck"], expected,
+                    "{data}"
+                );
+            }
+        };
+        check(&mut f, false);
+        let tx = write::begin(&mut f.db)?;
+        let ctx = context(&f.redactor, &f.limits);
+        let result = if verified {
+            curate::triage(
+                &tx,
+                &ctx,
+                &f.author,
+                3,
+                Triage::MoveUnverified,
+                "Evidence in doubt",
+                (None, None),
+            )?
+        } else {
+            curate::review(
+                &tx,
+                &ctx,
+                &Author::cli(123),
+                3,
+                Review::Reject,
+                &Default::default(),
+                Some("Incorrect"),
+            )?
+        };
+        tx.commit()?;
+        assert_eq!(result.revision, 1);
+        check(&mut f, true);
+        f.undo(result.batch)?;
+        check(&mut f, false);
+    }
+    Ok(())
+}
+
+/// Only finished work tasks can be withdrawn. Refusals reserve no keys, and
+/// a successful withdrawal can still be replayed after the space closes.
+#[test]
+fn unfinished_work_tasks_cannot_be_withdrawn_to_bypass_close() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let space = f.provision(1, "tasks");
+    let items: Vec<_> = [
+        "backlog",
+        "open",
+        "in_progress",
+        "blocked",
+        "done",
+        "cancelled",
+    ]
+    .into_iter()
+    .map(|status| {
+        json!({"key":status,"note":{"category":"task","title":status,
+            "body":"Work item","fields":{"status":status}}})
+    })
+    .collect();
+    assert_eq!(f.call(ADD, f.scoped(2, &space, json!(items)))["ok"], true);
+    let intent = |f: &Fixture, id: u32, revision: i64| {
+        let mut args = f.withdraw(id + 2, i64::from(id), revision);
+        args["space_id"] = space.clone();
+        args
+    };
+    let before = f.counts()?;
+    for id in 1..=4 {
+        assert_eq!(
+            f.call(WITHDRAW, intent(&f, id, 1))["error"],
+            json!({"code":"open_tasks","retryable":false,"details":{"count":1}})
+        );
+    }
+    assert_eq!(before, f.counts()?);
+    for id in [5, 6] {
+        assert_eq!(
+            f.call(WITHDRAW, intent(&f, id, 1))["data"]["current_state"],
+            "withdrawn"
+        );
+    }
+    let close = f.close_args(9, &space, 1);
+    assert_eq!(
+        f.manage(CLOSE, close.clone())["error"]["details"]["count"],
+        4
+    );
+    let updates: Vec<_> = (1..=4)
+        .map(|id| {
+            json!({"key":format!("t{id}"),"note_id":format!("note-{id}"),
+         "expect_revision":1,"fields":{"status":"done"}})
+        })
+        .collect();
+    assert_eq!(
+        f.call(UPDATE, f.scoped(10, &space, json!(updates)))["ok"],
+        true
+    );
+    assert_eq!(
+        f.call(WITHDRAW, intent(&f, 1, 1))["error"]["code"],
+        "revision_conflict"
+    );
+    let corrected = intent(&f, 1, 2);
+    assert_eq!(f.call(WITHDRAW, corrected.clone())["data"]["revision"], 3);
+    assert_eq!(f.manage(CLOSE, close)["data"]["state"], "closed");
+    assert_eq!(f.call(WITHDRAW, corrected)["replayed"], true);
+    assert_eq!(
+        f.call(WITHDRAW, intent(&f, 2, 2))["error"]["code"],
+        "space_closed"
+    );
+    Ok(())
+}
+
+/// An attachment can arrive after the vacuum was planned. Protect the current
+/// branch in both roles of a merge, without permanently changing the legacy ID.
+#[test]
+fn preplanned_vacuum_preserves_tracker_on_a_newly_published_legacy_note() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let (a, _) = f.sources();
+    let tx = write::begin(&mut f.db)?;
+    let ctx = context(&f.redactor, &f.limits);
+    for (title, status, tracker) in [("First", "done", Some("ABC-1")), ("Second", "open", None)] {
+        write::add(
+            &tx,
+            &ctx,
+            &f.author,
+            &Draft {
+                category: "todo".into(),
+                title: title.into(),
+                body: "Evidence".into(),
+                fields: serde_json::from_value(json!({"status":status}))?,
+                external_id: tracker.map(str::to_owned),
+                ..Default::default()
+            },
+        )?;
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO note_similar(a,b,score,seen_at) VALUES(3,4,0.9,?)",
+        [NOW],
+    )?;
+    tx.commit()?;
+    let plan = vacuum::plan(&f.db, &f.limits.vacuum, ("demo", "/demo"), NOW, true, true)?;
+    let batch = plan.batch_id.context("missing vacuum batch")?;
+    let similar = |work: &[vacuum::WorkItem]| {
+        work.iter()
+            .filter(|item| item.why.iter().any(|why| why == "similar"))
+            .count()
+    };
+    assert_eq!(similar(&plan.work), 2);
+    f.db.execute(
+        "UPDATE note_similar SET seen_at=? WHERE a=3 AND b=4",
+        [NOW + 1],
+    )?;
+    let mut attach = f.attach(5, &a, 1, 3, 1);
+    attach["verified"] = json!(true);
+    attach["content"] = json!({"category":"todo","title":"First","body":"Evidence",
+        "fields":{"status":"done"},"external_id":"ABC-1"});
+    f.mutation(PUBLISH, attach, true, true);
+    let later = NOW + 40 * 86_400_000;
+    let work = vacuum::work(&f.db, &f.limits.vacuum, later)?;
+    assert_eq!(similar(&work), 0);
+    assert!(
+        !work
+            .iter()
+            .any(|item| item.why.iter().any(|why| why == "forget-candidate"))
+    );
+    let attempt = |f: &mut Fixture| -> Result<()> {
+        let tx = write::begin(&mut f.db)?;
+        let admitted = vacuum::admit(&tx, &batch, NOW + 2)?;
+        vacuum::check(
+            &tx,
+            &admitted,
+            Action::Merge {
+                survivor: 4,
+                ids: &[3],
+            },
+            NOW + 2,
+        )?;
+        let ctx = Context {
+            batch: Some(&batch),
+            now: NOW + 2,
+            ..context(&f.redactor, &f.limits)
+        };
+        let author = Author {
+            kind: "vacuum".into(),
+            exempt: true,
+            ..peer()
+        };
+        notes::curate::merge(
+            &tx,
+            &ctx,
+            &author,
+            4,
+            &[3],
+            ("Combined", "Evidence"),
+            "merge similar notes",
+        )?;
+        tx.commit()?;
+        Ok(())
+    };
+    let before = f.counts()?;
+    let error = attempt(&mut f).err().context("unexpected merge")?;
+    assert_eq!(
+        error.downcast_ref::<NoteError>().context("guard")?.code,
+        "note_forbidden"
+    );
+    assert_eq!(f.counts()?, before);
+    let published = write::snapshot(&f.db, 3)?.context("target")?;
+    assert_eq!(published.state, "active");
+    assert_eq!(published.external_id.as_deref(), Some("ABC-1"));
+    assert!(
+        write::snapshot(&f.db, 4)?
+            .context("partner")?
+            .external_id
+            .is_none()
+    );
+    let tx = write::begin(&mut f.db)?;
+    let admitted = vacuum::admit(&tx, &batch, NOW + 2)?;
+    for action in [
+        Action::Merge {
+            survivor: 3,
+            ids: &[4],
+        },
+        Action::Supersede(3),
+        Action::Triage {
+            id: 3,
+            action: "forget",
+        },
+    ] {
+        assert!(vacuum::check(&tx, &admitted, action, later).is_err());
+    }
+    tx.rollback()?;
+    f.undo(f.journal_batch(3, "publish")?)?;
+    let work = vacuum::work(&f.db, &f.limits.vacuum, later)?;
+    assert_eq!(similar(&work), 2);
+    assert!(work.iter().any(|item|item.id=="note-3" && item.why.iter().any(|why|why=="forget-candidate")));
+    attempt(&mut f)?;
+    assert_eq!(
+        write::snapshot(&f.db, 3)?.context("merged")?.superseded_by,
+        Some(4)
+    );
+    assert_eq!(
+        write::snapshot(&f.db, 4)?
+            .context("survivor")?
+            .external_id
+            .as_deref(),
+        Some("ABC-1")
+    );
     Ok(())
 }

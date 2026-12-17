@@ -50,8 +50,8 @@ pub(super) fn attach(
 }
 
 /// Traverse the evidence DAG using UNION to visit a shared ancestor only once
-/// per pinned revision. Undoing an add can deactivate the same revision, so
-/// current liveness matters independently of the revision number.
+/// per pinned revision. Undo, review and triage can change a head's standing
+/// without revising it. Only an explicit reason flags an unverified head.
 fn needs_recheck(tx: &Connection, id: i64, revision: i64) -> Result<bool, Failure> {
     Ok(tx
         .prepare_cached(
@@ -67,6 +67,7 @@ fn needs_recheck(tx: &Connection, id: i64, revision: i64) -> Result<bool, Failur
             LEFT JOIN note_revisions r ON r.note_id=a.id AND r.revision=a.rev
             WHERE r.note_id IS NULL OR n.id IS NULL OR n.revision<>a.rev
                OR n.state NOT IN ('active','unverified')
+               OR (n.state='unverified' AND n.unverified_reason IS NOT NULL)
                OR EXISTS(SELECT 1 FROM note_publications p
                          WHERE p.note_id=a.id AND p.revision=a.rev AND p.derived=1)
          )",

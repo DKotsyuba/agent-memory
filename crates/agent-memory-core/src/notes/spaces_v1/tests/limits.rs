@@ -46,7 +46,7 @@ fn numeric_preflight_rejects_colliding_floats_in_object_fields() -> Result<()> {
 }
 
 /// Two individually small patches can create one unreadable note. Reserve the
-/// longest lifecycle state before committing, including within a larger batch.
+/// longest state and a full revision number before committing a batch.
 #[test]
 fn point_bytes_bound_accumulated_patches_and_oversized_legacy_reads() -> Result<()> {
     let mut f = Fixture::new()?;
@@ -66,6 +66,7 @@ fn point_bytes_bound_accumulated_patches_and_oversized_legacy_reads() -> Result<
     let mut target = before["data"].clone();
     target["fields"]["assignee"] = json!("");
     target["current_state"] = json!("superseded");
+    target["revision"] = json!(i64::MAX);
     let fits = MAX_NOTE_BYTES - serde_json::to_vec(&target)?.len();
     let mut update = f.batch(3, json!([
         {"key":"t2","note_id":"note-2","expect_revision":1,"title":"Do not commit"},
@@ -83,9 +84,10 @@ fn point_bytes_bound_accumulated_patches_and_oversized_legacy_reads() -> Result<
     update["items"][1]["fields"]["assignee"] = json!("x".repeat(fits));
     assert_eq!(f.call(UPDATE, update)["ok"], true);
     let accepted = f.head(1, 3, "active");
+    let spare = "superseded".len() - "active".len() + i64::MAX.to_string().len() - 1;
     assert_eq!(
         serde_json::to_vec(&accepted["data"])?.len(),
-        MAX_NOTE_BYTES - 4
+        MAX_NOTE_BYTES - spare
     );
 
     let tx = write::begin(&mut f.db)?;
@@ -96,7 +98,7 @@ fn point_bytes_bound_accumulated_patches_and_oversized_legacy_reads() -> Result<
         1,
         &Change {
             fields: Some(serde_json::from_value(
-                json!({"assignee":"x".repeat(fits+5)}),
+                json!({"assignee":"x".repeat(fits+spare+1)}),
             )?),
             ..Default::default()
         },
@@ -112,7 +114,64 @@ fn point_bytes_bound_accumulated_patches_and_oversized_legacy_reads() -> Result<
         );
     }
     exact["revision"] = json!(3);
-    assert_eq!(f.call(GET, exact), accepted);
+    assert_eq!(f.call(GET, exact.clone()), accepted);
+    let withdraw = f.withdraw(4, 1, 4);
+    let result = f.call(WITHDRAW, withdraw.clone());
+    assert_eq!(result["data"]["current_state"], "withdrawn");
+    assert_eq!(f.call(GET, exact)["data"]["current_state"], "withdrawn");
+    assert_eq!(f.call(GET, f.get(1))["error"]["code"], "note_too_large");
+    let before = f.counts()?;
+    assert_eq!(f.call(WITHDRAW, withdraw)["replayed"], true);
+    assert_eq!(
+        f.call(WITHDRAW, f.withdraw(5, 1, 5))["error"]["code"],
+        "not_found"
+    );
+    assert_eq!(f.counts()?, before);
+    Ok(())
+}
+
+/// A legacy claim that fits at revision 9 can exceed the point limit by one
+/// byte at revision 10. Its withdrawal must still commit exactly once.
+#[test]
+fn withdrawal_can_cross_the_point_limit_at_a_revision_boundary() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.limits.body_max_bytes = MAX_NOTE_BYTES;
+    assert_eq!(f.call(ADD, f.batch(1, json!([task()])))["ok"], true);
+    let mut target = f.head(1, 1, "active")["data"].clone();
+    target["body"] = json!("");
+    target["current_state"] = json!("withdrawn");
+    let bytes = MAX_NOTE_BYTES - serde_json::to_vec(&target)?.len();
+    let tx = write::begin(&mut f.db)?;
+    let ctx = context(&f.redactor, &f.limits);
+    for rev in 2..=9 {
+        let body = if rev == 9 {
+            "x".repeat(bytes)
+        } else {
+            format!("Edit {rev}")
+        };
+        write::update(
+            &tx,
+            &ctx,
+            &f.author,
+            1,
+            &Change {
+                body: Some(body),
+                ..Default::default()
+            },
+        )?;
+    }
+    tx.commit()?;
+    let intent = f.withdraw(2, 1, 9);
+    let result = f.call(WITHDRAW, intent.clone());
+    assert_eq!(result["data"]["revision"], 10);
+    let mut history = f.get(1);
+    history["revision"] = json!(9);
+    let exact = f.call(GET, history);
+    assert_eq!(exact["data"]["current_state"], "withdrawn");
+    assert_eq!(serde_json::to_vec(&exact["data"])?.len(), MAX_NOTE_BYTES);
+    assert_eq!(f.call(GET, f.get(1))["error"]["code"], "note_too_large");
+    assert_eq!(f.call(WITHDRAW, intent)["replayed"], true);
+    assert!(write::snapshot(&f.db, 1)?.context("head")?.withdrawn);
     Ok(())
 }
 

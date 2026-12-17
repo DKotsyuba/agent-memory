@@ -303,8 +303,7 @@ fn create(tx: &Connection, key: &str, kind: &str, name: &str) -> Result<Space, F
     )?)
 }
 
-/// Under the same writer lock as every add and patch, count unfinished tasks
-/// including backlog and conservatively treat missing status as unfinished.
+/// Close only a work space whose tasks are finished under the writer lock.
 fn close(tx: &Connection, id: &str, expected: i64) -> Result<Space, Failure> {
     let space = by_id(tx, id)?.ok_or_else(|| Failure::new("invalid_selection"))?;
     if space.kind != "work" {
@@ -318,11 +317,25 @@ fn close(tx: &Connection, id: &str, expected: i64) -> Result<Space, Failure> {
     if space.state == "closed" {
         return Ok(space);
     }
+    require_finished_tasks(tx, space.slot, None)?;
+    Ok(tx.query_row(&format!("UPDATE note_spaces SET state='closed',revision=revision+1 WHERE slot=? RETURNING {COLUMNS}"),[space.slot],row)?)
+}
+
+/// Check the whole work space for closure or just the named task for withdrawal.
+/// Missing status and backlog both count as unfinished. Durable spaces do not
+/// have this lifecycle constraint.
+pub(super) fn require_finished_tasks(
+    tx: &Connection,
+    slot: i64,
+    id: Option<i64>,
+) -> Result<(), Failure> {
     let count: i64 = tx.query_row(
-        "SELECT count(*) FROM notes n LEFT JOIN note_task t ON t.note_id=n.id
-         WHERE n.space_slot=? AND n.category='task' AND n.state IN ('active','unverified')
+        "SELECT count(*) FROM notes n JOIN note_spaces s ON s.slot=n.space_slot
+         LEFT JOIN note_task t ON t.note_id=n.id
+         WHERE n.space_slot=?1 AND s.kind='work' AND (?2 IS NULL OR n.id=?2)
+         AND n.category='task' AND n.state IN ('active','unverified')
          AND coalesce(t.status,'') NOT IN ('done','cancelled')",
-        [space.slot],
+        params![slot, id],
         |r| r.get(0),
     )?;
     if count != 0 {
@@ -330,7 +343,7 @@ fn close(tx: &Connection, id: &str, expected: i64) -> Result<Space, Failure> {
         err.details.count = Some(count);
         return Err(err);
     }
-    Ok(tx.query_row(&format!("UPDATE note_spaces SET state='closed',revision=revision+1 WHERE slot=? RETURNING {COLUMNS}"),[space.slot],row)?)
+    Ok(())
 }
 
 /// Normalized filters also serve as the authenticated pagination binding.
