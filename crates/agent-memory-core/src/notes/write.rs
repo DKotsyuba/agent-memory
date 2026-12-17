@@ -934,7 +934,13 @@ pub(crate) fn lookup_category(name: &str) -> Result<&'static Category> {
     })
 }
 
-fn prepare(ctx: &Context<'_>, tx: &Connection, draft: &Draft) -> Result<Prepared> {
+/// Validate and redact a draft. Versioned callers already supplied frozen defaults.
+fn prepare(
+    ctx: &Context<'_>,
+    tx: &Connection,
+    draft: &Draft,
+    registry_defaults: bool,
+) -> Result<Prepared> {
     if !ctx.limits.enabled {
         return Err(NoteError::disabled().into());
     }
@@ -948,7 +954,7 @@ fn prepare(ctx: &Context<'_>, tx: &Connection, draft: &Draft) -> Result<Prepared
         tx,
         category,
         (Map::new(), Some(&draft.fields)),
-        true,
+        registry_defaults,
         None,
         &mut redacted,
     )?;
@@ -1329,15 +1335,15 @@ pub(crate) fn write_parts(tx: &Connection, snap: &Snapshot) -> Result<()> {
     Ok(())
 }
 
-/// Write a new note row and its parts, returning the assigned id.
-fn insert(tx: &Connection, snap: &mut Snapshot) -> Result<i64> {
+/// Store a new note and first revision, returning its ID. Independent IDs may share text.
+fn insert(tx: &Connection, snap: &mut Snapshot, independent: bool) -> Result<i64> {
     let seq = next_seq(tx)?;
     let id: i64 = tx.query_row(
         "INSERT INTO notes(category,state,title,body,repo,revision,superseded_by,text_digest,created_at,
             updated_at,author_kind,author_id,author_launch,author_model,author_uid,author_verified,client,
             workspace,confirmed_at,confirmed_by,stale_since,stale_reason,unverified_reason,seq,
-            external_id)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
+            external_id,independent)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
         params![
             snap.category,
             snap.state,
@@ -1363,7 +1369,8 @@ fn insert(tx: &Connection, snap: &mut Snapshot) -> Result<i64> {
             snap.stale_reason,
             snap.unverified_reason,
             seq,
-            snap.external_id
+            snap.external_id,
+            independent
         ],
         |r| r.get(0),
     )?;
@@ -1443,7 +1450,23 @@ pub(crate) fn revision(tx: &Connection, snap: &Snapshot, actor: &str) -> Result<
     Ok(())
 }
 
-/// Find another live note with the same digest, except for independent experiments.
+/// Read enough live matches in general to distinguish a unique match from ambiguity.
+fn matches_in_general(
+    tx: &Connection,
+    category: &str,
+    title: &str,
+    body: &str,
+) -> Result<Vec<i64>> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT id FROM notes WHERE space_slot=1 AND text_digest=?
+         AND state IN ('active','unverified') ORDER BY id LIMIT 2",
+        )?
+        .query_map([text_digest(category, title, body)], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Legacy dedupe skips experiments and must never pick an arbitrary independent ID.
 pub(crate) fn duplicate_of(
     tx: &Connection,
     category: &str,
@@ -1453,13 +1476,13 @@ pub(crate) fn duplicate_of(
     if category == experiment::CATEGORY {
         return Ok(None);
     }
-    Ok(tx
-        .query_row(
-            "SELECT id FROM notes WHERE text_digest=? AND state IN ('active','unverified') AND category<>'experiment'",
-            [text_digest(category, title, body)],
-            |r| r.get(0),
-        )
-        .optional()?)
+    match matches_in_general(tx, category, title, body)?.as_slice() {
+        [] => Ok(None),
+        [id] => Ok(Some(*id)),
+        _ => {
+            Err(NoteError::conflict("multiple notes record this text; select a note by ID").into())
+        }
+    }
 }
 
 /// Count active and unverified notes charged to the ordinary live capacity.
@@ -1775,25 +1798,101 @@ fn new_snapshot(
     }
 }
 
-/// Create a note, or merge into an exact live duplicate.
+/// Legacy creation may merge into a unique live duplicate.
 pub fn add(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
     author: &Author,
     draft: &Draft,
 ) -> Result<Outcome> {
-    let prepared = prepare(ctx, tx, draft)?;
+    let prepared = prepare(ctx, tx, draft, true)?;
     let duplicate = duplicate_of(tx, prepared.category.name, &prepared.title, &prepared.body)?;
     check_external(tx, ctx, prepared.external_id.as_deref(), duplicate)?;
     if let Some(existing) = duplicate {
         check_quota(tx, ctx, author, false, &mut Vec::new())?;
         return merge_duplicate(tx, ctx, author, existing, prepared);
     }
+    create(tx, ctx, author, &prepared, draft.model.as_deref(), false)
+}
+
+/// Explicit create semantics for independent notes. No policy merges records.
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum OnDuplicate {
+    #[default]
+    Reject,
+    Create,
+    ReturnExisting,
+}
+
+/// A permitted match for a caller who must explicitly choose a duplicate policy.
+#[derive(Debug)]
+pub(super) struct Duplicate(pub i64);
+
+impl std::fmt::Display for Duplicate {
+    /// Name only the conflicting ID within the selected space.
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "note-{} already records this text", self.0)
+    }
+}
+
+impl std::error::Error for Duplicate {}
+
+/// Apply duplicate policy to the validated, redacted draft in the writer transaction.
+pub(super) fn add_independent(
+    tx: &Transaction<'_>,
+    ctx: &Context<'_>,
+    author: &Author,
+    draft: &Draft,
+    policy: OnDuplicate,
+) -> Result<Outcome> {
+    let prepared = prepare(ctx, tx, draft, false)?;
+    if policy != OnDuplicate::Create {
+        let matches =
+            matches_in_general(tx, prepared.category.name, &prepared.title, &prepared.body)?;
+        if let Some(&id) = matches.first() {
+            if policy == OnDuplicate::ReturnExisting && matches.len() == 1 {
+                let old = live(tx, id, "return_existing")?;
+                if old.category == prepared.category.name
+                    && old.state == prepared.state.as_str()
+                    && old.title == prepared.title
+                    && old.body == prepared.body
+                    && old.fields == prepared.fields
+                    && old.external_id == prepared.external_id
+                    && old.repo == prepared.repo
+                    && old.labels == prepared.labels
+                    && old.links == prepared.links
+                {
+                    return Ok(outcome(
+                        "duplicate",
+                        &old,
+                        String::new(),
+                        prepared.redacted,
+                        ctx,
+                    ));
+                }
+            }
+            return Err(Duplicate(id).into());
+        }
+    }
+    check_external(tx, ctx, prepared.external_id.as_deref(), None)?;
+    create(tx, ctx, author, &prepared, None, true)
+}
+
+/// Charge quota and persist a validated addition with its revision and journal.
+fn create(
+    tx: &Transaction<'_>,
+    ctx: &Context<'_>,
+    author: &Author,
+    prepared: &Prepared,
+    model: Option<&str>,
+    independent: bool,
+) -> Result<Outcome> {
     let mut warnings = Vec::new();
     let quota = check_quota(tx, ctx, author, true, &mut warnings)?;
-    let mut snap = new_snapshot(ctx, author, &prepared, draft.model.as_deref());
+    let mut snap = new_snapshot(ctx, author, prepared, model);
     let batch = batch_for(tx, ctx, author)?;
-    let id = insert(tx, &mut snap)?;
+    let id = insert(tx, &mut snap, independent)?;
     journal(tx, (&batch, ctx.now), "add", id, None, None, Some(&snap))?;
     let similar = near_duplicates(tx, &snap, ctx.now)?;
     let mut result = outcome("added", &snap, batch, prepared.redacted, ctx);
@@ -1818,7 +1917,7 @@ pub(crate) fn live(tx: &Connection, id: i64, action: &str) -> Result<Snapshot> {
     Ok(snap)
 }
 
-/// Refine the same claim: new revision of the same id.
+/// Refine one ID. Existing equal text must not prevent independent field patches.
 pub fn update(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -2052,7 +2151,8 @@ pub(crate) fn update_as(
     if after == before {
         return Ok(outcome("unchanged", &before, String::new(), redacted, ctx));
     }
-    if let Some(other) = duplicate_of(tx, &after.category, &after.title, &after.body)?
+    if (moved || reworded)
+        && let Some(other) = duplicate_of(tx, &after.category, &after.title, &after.body)?
         && other != id
     {
         return Err(NoteError::conflict(format!(
@@ -2098,7 +2198,7 @@ pub fn supersede(
     if draft.category.trim().is_empty() {
         draft.category = before.category.clone();
     }
-    let mut prepared = prepare(ctx, tx, &draft)?;
+    let mut prepared = prepare(ctx, tx, &draft, true)?;
     if author.kind == "vacuum"
         && (before.category == experiment::CATEGORY
             || prepared.category.name == experiment::CATEGORY)
@@ -2133,7 +2233,7 @@ pub fn supersede(
     }
     store(tx, &old)?;
     let mut snap = new_snapshot(ctx, author, &prepared, draft.model.as_deref());
-    let new_id = insert(tx, &mut snap)?;
+    let new_id = insert(tx, &mut snap, false)?;
     journal(
         tx,
         (&batch, ctx.now),

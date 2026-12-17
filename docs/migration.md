@@ -12,6 +12,36 @@ the [int8 conversion](retrieval.md#protocols-paths-and-refresh). See the
 [archive rehearsal and upgrade runbook](conversations.md#local-archive-tiering)
 for an independently deployed conversation archive.
 
+## Notes schema v6 rehearsal (unreleased)
+
+Use isolated copies only. Steps 1–3 of Memory Spaces share one migration.
+Even a read can upgrade a store. Never point an older binary at v6.
+
+1. Stop all access, including background jobs. Record the last committed
+   write and verify a restorable SQLite backup. An offline snapshot must
+   keep the database and its WAL together. Copying the main file alone
+   can lose committed writes.
+2. Opening v5 creates a private `notes.sqlite.v5.bak` before migration.
+   A retry reuses it only if its schema and rows match the current store.
+   SQLite header and page layout differences are harmless. On a stale
+   backup error, keep access stopped, verify the current store and WAL
+   against the recorded boundary, and preserve the old backup and any
+   sidecars together under a separate private name. Reopen the current
+   v5 store to create and verify a fresh backup.
+3. Check IDs, revisions, states, links, journal and receipts before admitting
+   writes. Until then, rollback may use the verified v5 snapshot and old
+   binary after confirming the write boundary. **Once writes are enabled,
+   fix forward.** Stop writes on failure, preserve the current store and
+   recover all later changes and receipts on a compatible schema. Stay
+   read-only if continuity cannot be proven.
+
+An authorized restore with lost history requires explicit acceptance of the
+loss and a new `store_id` before writes resume. Clients must rediscover the
+generation and reconcile outstanding operations before retrying. Raw file
+replacement is unsupported and can silently retain a stale generation.
+The offline core helper `spaces_v1::rotate_store_id` has no operator command.
+This rehearsal does not authorize production use.
+
 ## Move Markdown knowledge into notes
 
 Memory does not scan, classify or import Markdown on its own. Tracked

@@ -161,21 +161,22 @@ fn open_batch(conn: &Connection) -> Result<Option<(String, i64)>> {
         .optional()?)
 }
 
-/// Collect the work list: stale, near-duplicate, new and changed live notes since the last
-/// batch, then old superseded notes and done todos that may be forgotten.
+/// Collect stale, similar, new and changed notes and eligible old records.
+/// Independent notes are never suggested as merge partners.
 pub fn work(conn: &Connection, settings: &VacuumSettings, now: i64) -> Result<Vec<WorkItem>> {
     let since = last_vacuum(conn)?;
     let cap = usize::try_from(settings.max_actions)?
         .saturating_mul(3)
         .max(1);
     let forget_before = now - i64::from(settings.forget_after_days) * DAY;
-    let rows: Vec<WorkRow> =
-        conn.prepare(
+    let rows: Vec<WorkRow> = conn
+        .prepare(
             "SELECT n.id,n.category,n.title,n.state,n.created_at,n.updated_at,n.stale_reason,
                     n.confirmed_at IS NOT NULL,
                     (SELECT CASE WHEN s.a=n.id THEN s.b ELSE s.a END FROM note_similar s
                       JOIN notes o ON o.id=CASE WHEN s.a=n.id THEN s.b ELSE s.a END
-                      WHERE (s.a=n.id OR s.b=n.id) AND s.seen_at>?1 AND o.state IN ('active','unverified')
+                      WHERE n.independent=0 AND o.independent=0 AND (s.a=n.id OR s.b=n.id)
+                        AND s.seen_at>?1 AND o.state IN ('active','unverified')
                       ORDER BY s.score DESC LIMIT 1)
              FROM notes n ORDER BY n.id",
         )?
@@ -467,22 +468,40 @@ pub enum Action<'a> {
     },
 }
 
-/// Enforce the vacuum rules beyond the budget: confirmed notes may only be re-anchored, and
+/// Confirmed notes may only be re-anchored. Vacuum cannot replace independent IDs, and
 /// `forget` needs an exact duplicate, an old superseded note, an old done todo, or an
 /// unverified note rejected by an owner review.
 pub fn check(conn: &Connection, admitted: &Admitted, action: Action<'_>, now: i64) -> Result<()> {
-    let confirmed = |id: i64| -> Result<bool> {
-        Ok(conn
+    let protect = |id: i64| -> Result<()> {
+        let (confirmed, protected_identity) = conn
             .query_row(
-                "SELECT confirmed_at IS NOT NULL FROM notes WHERE id=?",
+                "SELECT confirmed_at IS NOT NULL, independent OR EXISTS (
+                    SELECT 1 FROM notes twin
+                    WHERE twin.space_slot=n.space_slot AND twin.text_digest=n.text_digest
+                      AND twin.state IN ('active','unverified') AND twin.independent=1
+                 ) FROM notes n WHERE n.id=?",
                 [id],
-                |r| r.get(0),
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
             )
             .optional()?
-            .unwrap_or(false))
-    };
-    let protect = |id: i64| -> Result<()> {
-        if confirmed(id)? {
+            .unwrap_or_default();
+        if protected_identity
+            && matches!(
+                action,
+                Action::Merge { .. }
+                    | Action::Supersede(_)
+                    | Action::Triage {
+                        action: "forget",
+                        ..
+                    }
+            )
+        {
+            return Err(NoteError::forbidden(
+                "the vacuum cannot replace or forget an independent note",
+            )
+            .into());
+        }
+        if confirmed {
             return Err(NoteError::forbidden(format!(
                 "note-{id} is confirmed by the owner; the vacuum may only re-anchor it"
             ))
@@ -507,6 +526,7 @@ pub fn check(conn: &Connection, admitted: &Admitted, action: Action<'_>, now: i6
     }
 }
 
+/// Independent records cannot justify forgetting a legacy duplicate.
 fn forgettable(conn: &Connection, id: i64, days: u32, now: i64) -> Result<()> {
     let Some(snap) = super::write::snapshot(conn, id)? else {
         return Err(NoteError::not_found(id).into());
@@ -520,7 +540,7 @@ fn forgettable(conn: &Connection, id: i64, days: u32, now: i64) -> Result<()> {
     let old = snap.updated_at < now - i64::from(days) * DAY;
     let normalized = |text: &str| super::normalized(text);
     let duplicate = conn
-        .prepare("SELECT title,body FROM notes WHERE id<>? AND state IN ('active','unverified')")?
+        .prepare("SELECT title,body FROM notes WHERE id<>? AND independent=0 AND state IN ('active','unverified')")?
         .query_map([id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?

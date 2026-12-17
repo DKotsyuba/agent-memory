@@ -14,6 +14,7 @@ pub mod document;
 pub mod experiment;
 pub mod project;
 pub mod read;
+pub mod spaces_v1;
 pub mod stale;
 pub mod vacuum;
 pub mod write;

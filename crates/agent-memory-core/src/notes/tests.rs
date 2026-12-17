@@ -1176,7 +1176,7 @@ fn notes_store_v2_upgrades_in_place() -> Result<()> {
     }
     let conn = super::open_readable(&path)?.ok_or_else(|| anyhow::anyhow!("store exists"))?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     assert!(
         dir.path().join("notes.sqlite.v2.bak").exists(),
         "the old store is copied before the upgrade"
@@ -1812,7 +1812,7 @@ fn v4_upgrade_preserves_notes_and_registers_experiments() -> Result<()> {
     );
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
-        5
+        6
     );
     assert!(path.with_file_name("notes.sqlite.v4.bak").exists());
     let count: i64 = conn.query_row("SELECT count(*) FROM v_experiment", [], |r| r.get(0))?;
