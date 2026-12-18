@@ -124,6 +124,8 @@ impl<F: FnMut(&Event) -> Result<bool>> Scan<'_, F> {
 
     /// Check rows in one exact session. A listing needs only the first
     /// permitted row. Other methods may resume inside a previously shown row.
+    /// Apply time bounds after accounting for the row so selective filters
+    /// cannot bypass the scan cap or change the ingestion keyset.
     fn events(&mut self, session: &str, last: &mut i64, offset: &mut usize) -> Result<bool> {
         let after = if *offset > 0 { *last - 1 } else { *last };
         let mut keys = self.db.prepare_cached(EVENTS)?;
@@ -152,7 +154,7 @@ impl<F: FnMut(&Event) -> Result<bool>> Scan<'_, F> {
             self.rows -= 1;
             self.bytes -= len;
             let event = self.event(seq, session, len)?;
-            if !(self.visible)(&event)? {
+            if !(self.visible)(&event)? || !self.request.includes_time(Some(event.at)) {
                 ensure!(*offset == 0, super::MissingPosition);
             } else if self.request.session.is_none() {
                 if !self.push(json!({"session": session}))? {

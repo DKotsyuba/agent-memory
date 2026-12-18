@@ -55,14 +55,111 @@ fn page(db: &Connection, method: &str, args: &Value) -> Result<Value> {
     Ok(data)
 }
 
-/// The second page can be retried after new arrivals. Older event times
-/// and new policy pins do not move the cursor or widen the original range.
+/// A half-open time window filters observations without reordering them.
+/// Epoch zero and repeated timestamps are valid, and recall also filters text.
+#[test]
+fn event_time_filters_keep_ingestion_order() -> Result<()> {
+    let at = |id, time, text| Event {
+        at: time,
+        ..row(id, "s", text)
+    };
+    let db = fixture(&[
+        at("upper", 10, "target"),
+        at("later", 8, "target"),
+        at("z", 0, "target"),
+        at("early", -1, "target"),
+        at("a", 0, "target"),
+        at("other", 5, "Target"),
+    ])?;
+    let ids = |method, args: &Value| -> Result<Vec<String>> {
+        let data = page(&db, method, args)?;
+        assert!(data["next_cursor"].is_null());
+        assert_eq!(data["coverage"]["range"], "authorized_scan");
+        data["items"]
+            .as_array()
+            .context("missing items")?
+            .iter()
+            .map(|item| Ok(item["event_id"].as_str().context("missing ID")?.to_owned()))
+            .collect()
+    };
+    let mut args = json!({"workspace":"demo","session":"s","from_ms":0,"until_ms":10});
+    for method in [GET, RESTORE] {
+        assert_eq!(ids(method, &args)?, ["later", "z", "a", "other"]);
+    }
+    args["query"] = json!("target");
+    assert_eq!(ids(RECALL, &args)?, ["later", "z", "a"]);
+    assert_eq!(
+        ids(GET, &json!({"workspace":"demo","session":"s","until_ms":0}))?,
+        ["early"]
+    );
+    assert_eq!(
+        ids(GET, &json!({"workspace":"demo","session":"s","from_ms":8}))?,
+        ["upper", "later"]
+    );
+    Ok(())
+}
+
+/// Only exact-session reads accept time selectors, both of which must be
+/// JSON integers in the safe range. An omitted bound stays unbounded.
+#[test]
+fn event_time_bounds_are_strict() -> Result<()> {
+    let db = fixture(&[row("a", "s", "target")])?;
+    let invalid = |method, args: &Value| {
+        assert_eq!(
+            read(&db, &scope(), 7, method, args, b"grant", |_| Ok(true)),
+            Err(INVALID),
+            "{args}"
+        );
+    };
+    let max = 9_007_199_254_740_991_i64;
+    // V2 requires a timestamp in storage. Exercise missing time at the
+    // selector boundary rather than treating an epoch value as unknown.
+    let untimed = |args: &Value| {
+        Request::parse(&scope(), GET, args).map(|request| request.includes_time(None))
+    };
+    assert_eq!(
+        untimed(&json!({"workspace":"demo","session":"s"})),
+        Ok(true)
+    );
+    for key in ["from_ms", "until_ms"] {
+        let mut list = json!({"workspace":"demo"});
+        list[key] = json!(0);
+        invalid(LIST, &list);
+        let mut args = json!({"workspace":"demo","session":"s"});
+        args[key] = json!(0);
+        assert_eq!(untimed(&args), Ok(false));
+        for value in [
+            Value::Null,
+            json!("1"),
+            json!(1.0),
+            json!(false),
+            json!(-max - 1),
+            json!(max + 1),
+        ] {
+            args[key] = value;
+            invalid(GET, &args);
+        }
+    }
+    for end in [-1, 0] {
+        invalid(
+            RESTORE,
+            &json!({"workspace":"demo","session":"s","from_ms":0,"until_ms":end}),
+        );
+    }
+    let args =
+        json!({"workspace":"demo","session":"s","query":"target","from_ms":-max,"until_ms":max});
+    assert_eq!(page(&db, RECALL, &args)?["items"][0]["event_id"], "a");
+    Ok(())
+}
+
+/// The second page can be retried after an in-range, backdated arrival.
+/// The new event only appears on a new walk through the same window.
 #[test]
 fn retry_and_late_arrival_preserve_ingest_order() -> Result<()> {
     let mut unknown = row("z", "s", "first");
     unknown.kind = "new-kind".into();
     let mut db = fixture(&[unknown, row("a", "s", "second"), row("b", "s", "last")])?;
-    let mut args = json!({"workspace":"demo","session":"s","limit":1});
+    let mut args = json!({"workspace":"demo","session":"s","limit":1,"from_ms":0,"until_ms":2});
     let first = page(&db, GET, &args)?;
     assert_eq!(first["items"][0]["event_id"], "z");
     assert_eq!(first["items"][0]["kind"], "unknown");
@@ -81,7 +178,11 @@ fn retry_and_late_arrival_preserve_ingest_order() -> Result<()> {
     let end = page(&db, GET, &args)?;
     assert_eq!(end["items"][0]["event_id"], "b");
     assert!(end["next_cursor"].is_null());
-    let fresh = page(&db, RESTORE, &json!({"workspace":"demo","session":"s"}))?;
+    let fresh = page(
+        &db,
+        GET,
+        &json!({"workspace":"demo","session":"s","from_ms":0,"until_ms":2}),
+    )?;
     assert_eq!(fresh["items"][3]["event_id"], "late");
     assert_eq!(fresh["items"][3]["event_time_ms"], 0);
     Ok(())
@@ -107,6 +208,8 @@ fn cursor_is_bound_to_the_walk() -> Result<()> {
     assert_eq!(request(&scope(), 7, GET, &args, b"changed"), Err(STALE));
     for (field, value, code) in [
         ("limit", json!(2), STALE),
+        ("from_ms", json!(0), STALE),
+        ("until_ms", json!(2), STALE),
         ("session", json!(" s "), STALE),
         ("cursor", json!("broken"), STALE),
         ("cursor", json!(""), INVALID),
@@ -136,32 +239,45 @@ fn cursor_is_bound_to_the_walk() -> Result<()> {
     Ok(())
 }
 
-/// Scanning nonmatches and revoked rows advances a bounded keyset even
-/// when no item was emitted. Literal search uses the exact session and text.
+/// Either text or time alone can filter an entire physical page. Both
+/// scans must continue through the same exact session to the late match.
 #[test]
 fn empty_scan_page_is_not_end_of_history() -> Result<()> {
     let mut rows: Vec<_> = (0..256)
         .map(|id| row(&id.to_string(), " s ", "needle"))
         .collect();
-    rows.push(row("foreign", "s", "Needle"));
-    rows.push(row("wanted", " s ", "Needle"));
+    rows.push(Event {
+        at: 2,
+        ..row("foreign", "s", "Needle")
+    });
+    rows.push(Event {
+        at: 2,
+        ..row("wanted", " s ", "Needle")
+    });
     let db = fixture(&rows)?;
-    let mut args = json!({"workspace":"demo","session":" s ","query":"Needle"});
-    let first = page(&db, RECALL, &args)?;
-    assert_eq!(first["items"], json!([]));
-    let mut cursor = first["next_cursor"].clone();
-    for _ in 0..8 {
-        assert!(cursor.is_string());
-        args["cursor"] = cursor;
-        let next = page(&db, RECALL, &args)?;
-        if next["next_cursor"].is_null() {
-            assert_eq!(next["items"].as_array().context("missing items")?.len(), 1);
-            assert_eq!(next["items"][0]["event_id"], "wanted");
-            return Ok(());
+    for (method, mut args) in [
+        (
+            RECALL,
+            json!({"workspace":"demo","session":" s ","query":"Needle"}),
+        ),
+        (GET, json!({"workspace":"demo","session":" s ","from_ms":2})),
+    ] {
+        let mut data = page(&db, method, &args)?;
+        assert_eq!(data["items"], json!([]));
+        assert!(data["next_cursor"].is_string());
+        for _ in 0..8 {
+            args["cursor"] = data["next_cursor"].clone();
+            data = page(&db, method, &args)?;
+            if data["next_cursor"].is_null() {
+                break;
+            }
+            assert_eq!(data["items"], json!([]));
         }
-        cursor = next["next_cursor"].clone();
+        assert!(data["next_cursor"].is_null());
+        assert_eq!(data["items"].as_array().context("missing items")?.len(), 1);
+        assert_eq!(data["items"][0]["event_id"], "wanted");
     }
-    anyhow::bail!("scan did not terminate")
+    Ok(())
 }
 
 /// One hidden session and a long hidden prefix of another must disclose
@@ -249,7 +365,7 @@ fn escaped_tiered_parts_recheck_visibility() -> Result<()> {
         [],
         |r| r.get::<_, bool>(0)
     )?);
-    let mut args = json!({"workspace":"demo","session":"s"});
+    let mut args = json!({"workspace":"demo","session":"s","from_ms":1,"until_ms":2});
     let mut restored = String::new();
     for index in 0..20 {
         let data = page(&db, RESTORE, &args)?;
@@ -272,6 +388,12 @@ fn escaped_tiered_parts_recheck_visibility() -> Result<()> {
             return Ok(());
         }
         args["cursor"] = data["next_cursor"].clone();
+        let mut changed = args.clone();
+        changed["until_ms"] = json!(3);
+        assert_eq!(
+            read(&db, &scope(), 7, RESTORE, &changed, b"grant", |_| Ok(true)),
+            Err(STALE)
+        );
         assert_eq!(
             read(&db, &scope(), 7, RESTORE, &args, b"grant", |_| Ok(false)),
             Err(STALE)

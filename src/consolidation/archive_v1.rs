@@ -15,6 +15,7 @@ use cursor::Position;
 
 const PAGE_BYTES: usize = 98_304;
 const MAX_CURSOR: usize = 256;
+const MAX_SAFE_MS: i64 = 9_007_199_254_740_991;
 const INVALID: &str = "invalid_arguments";
 const STALE: &str = "stale_cursor";
 const UNAVAILABLE: &str = "result_unavailable";
@@ -70,11 +71,13 @@ fn ceiling(db: &Connection) -> Result<i64, &'static str> {
     scan::watermark(db).map_err(failure)
 }
 
-/// Validated selectors retain their exact spelling. Only omitted limits
-/// have a default, and null is never a substitute for omission.
+/// Validated selectors retain exact strings and optional Unix millisecond
+/// bounds. The lower bound is inclusive and the upper bound exclusive.
 struct Request<'a> {
     session: Option<&'a str>,
     query: Option<&'a str>,
+    from_ms: Option<i64>,
+    until_ms: Option<i64>,
     limit: usize,
     cursor: Option<&'a str>,
 }
@@ -90,11 +93,10 @@ impl<'a> Request<'a> {
         };
         let fields = args.as_object().ok_or(INVALID)?;
         if args["workspace"].as_str() != Some(&scope.workspace)
-            || fields.keys().any(|key| {
-                !matches!(
-                    key.as_str(),
-                    "workspace" | "session" | "query" | "limit" | "cursor"
-                )
+            || fields.keys().any(|key| match key.as_str() {
+                "workspace" | "session" | "query" | "limit" | "cursor" => false,
+                "from_ms" | "until_ms" => !session,
+                _ => true,
             })
             || fields.contains_key("session") != session
             || fields.contains_key("query") != query
@@ -115,6 +117,25 @@ impl<'a> Request<'a> {
         if session.is_some_and(|s| s.chars().any(char::is_control)) {
             return Err(INVALID);
         }
+        let bound = |key: &str| {
+            fields
+                .get(key)
+                .map(|value| {
+                    value
+                        .as_i64()
+                        .filter(|ms| (-MAX_SAFE_MS..=MAX_SAFE_MS).contains(ms))
+                        .ok_or(INVALID)
+                })
+                .transpose()
+        };
+        let from_ms = bound("from_ms")?;
+        let until_ms = bound("until_ms")?;
+        if from_ms
+            .zip(until_ms)
+            .is_some_and(|(start, end)| start >= end)
+        {
+            return Err(INVALID);
+        }
         let limit = match fields.get("limit") {
             Some(v) => v.as_u64().filter(|n| (1..=50).contains(n)).ok_or(INVALID)? as usize,
             None => 20,
@@ -130,9 +151,23 @@ impl<'a> Request<'a> {
         Ok(Self {
             session,
             query: selector("query")?,
+            from_ms,
+            until_ms,
             limit,
             cursor,
         })
+    }
+
+    /// Unknown event times qualify only for an unbounded walk. Zero is
+    /// the Unix epoch and has the same semantics as any other timestamp.
+    fn includes_time(&self, at: Option<i64>) -> bool {
+        match at {
+            Some(ms) => {
+                self.from_ms.is_none_or(|start| ms >= start)
+                    && self.until_ms.is_none_or(|end| ms < end)
+            }
+            None => self.from_ms.is_none() && self.until_ms.is_none(),
+        }
     }
 }
 
@@ -163,6 +198,8 @@ pub(super) fn read(
         method,
         request.session,
         request.query,
+        request.from_ms,
+        request.until_ms,
         request.limit,
         grant_binding,
     ))
