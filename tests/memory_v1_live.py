@@ -18,7 +18,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 from memory_v1 import (
     ApplicationError, JsonRpcError, LIMIT_KEYS, PROTOCOL, ProtocolError, Session, Stdio,
-    PREFIX, PUBLICATION_METHODS, SPACE_METHODS, mutate,
+    PREFIX, PUBLICATION_METHODS, SPACE_METHODS, is_synthetic, mutate,
     publication_receipt, publication_smoke,
     receipt, require, smoke, space_receipt, spaces_smoke, withdrawal_receipt, write_intent,
 )
@@ -984,7 +984,22 @@ def check_migration(fixture, candidate, old):
 
 
 def check_old_resident(fixture, candidate, old, session):
-    """Require stale discovery and fresh discovery to fail without writing legacy notes."""
+    """Require v1 discovery and writes to fail across a pre-v1 resident replacement."""
+    before = fixture.legacy_total(old)
+    require(before == 0, "Replacement must have a fresh note store")
+    checkpoint_path = fixture.project / ".agent-memory" / "checkpoints.sqlite"
+    require(not checkpoint_path.exists(), "Replacement must have no checkpoint store")
+    try:
+        session.call("capabilities", {
+            "workspace": WORKSPACE, "scope": "checkpoints", "store_id": session.store,
+        })
+    except JsonRpcError as error:
+        require(error.code == -32603, f"Unexpected replacement checkpoint discovery error: {error.code}")
+    else:
+        raise ProtocolError("Retained v1 session discovered checkpoints on the old resident")
+    require(not checkpoint_path.exists() and fixture.legacy_total(old) == before,
+            "Unsupported checkpoint discovery changed the replacement store")
+
     stale_add = {
         "workspace": WORKSPACE, "store_id": session.store, "space_id": session.space,
         "idempotency_key": str(uuid.uuid4()),
@@ -992,8 +1007,6 @@ def check_old_resident(fixture, candidate, old, session):
             "category": "fact", "title": "Resident replacement probe", "body": "Synthetic.",
         }}],
     }
-    before = fixture.legacy_total(old)
-    require(before == 0, "Replacement must have a fresh note store")
     try:
         session.call("note_add_batch", stale_add)
     except JsonRpcError as error:

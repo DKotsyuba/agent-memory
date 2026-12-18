@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 import uuid
 
@@ -18,7 +19,7 @@ from memory_v1 import (
     check_publication_point, publication_receipt, receipt, smoke, withdrawal_receipt,
 )
 from memory_v1_live import (
-    CHECKPOINT_METHODS, check_capability_schema, checkpoint_refused, resume_task, tool,
+    CHECKPOINT_METHODS, check_capability_schema, check_handoff, checkpoint_refused, resume_task, tool,
     withdraw_publication,
 )
 
@@ -34,7 +35,9 @@ def fake(state_file, mode):
     state = json.loads(state_file.read_text()) if state_file.exists() else {
         "calls": [], "receipts": {}, "notes": {}, "writes": 0, "store": STORE,
     }
-    methods = METHODS | ({"memory_v1_note_withdraw"} if mode == "withdrawal-journal" else set())
+    methods = PUBLICATION_METHODS if mode == "handoff" else METHODS
+    if mode == "withdrawal-journal":
+        methods = methods | {"memory_v1_note_withdraw"}
     for line in sys.stdin.buffer:
         request = json.loads(line)
         if mode == "utf8-frame":
@@ -107,7 +110,7 @@ def fake(state_file, mode):
                     }}
             elif name == "memory_v1_capabilities":
                 data = {"api_version": 1, "store_id": state["store"], "general_space_id": SPACE,
-                        "methods": sorted(methods), "can_manage_spaces": mode == "future-catalog"}
+                        "methods": sorted(methods), "can_manage_spaces": mode in {"future-catalog", "handoff"}}
                 if mode == "future-catalog":
                     data["methods"].append("memory_v1_future_operation")
                 if mode == "missing-capability":
@@ -120,9 +123,32 @@ def fake(state_file, mode):
                 if mode == "invalid-limits":
                     limits["max_items"] = True
                 reply = {"ok": True, "data": data}
+            elif name == "memory_v1_space_create":
+                assert args["store_id"] == state["store"] and args["kind"] == "work"
+                spaces = state.setdefault("spaces", {})
+                space_id = f"sp_{len(spaces) + 4:032x}"
+                data = {key: args[key] for key in ("client_key", "name", "kind")}
+                data.update(space_id=space_id, revision=1, state="open")
+                spaces[space_id] = data
+                reply = {"ok": True, "data": data, "replayed": False}
+            elif name == "memory_v1_note_list":
+                space_id, = args["spaces"]
+                assert args["store_id"] == state["store"] and space_id in state["spaces"]
+                items = []
+                for note in state["notes"].values():
+                    if note["space_id"] == space_id:
+                        item = dict(note, current_state="active", published_from=[],
+                                    truncated=False, published_from_truncated=False)
+                        item["excerpt"] = item.pop("body")
+                        items.append(item)
+                reply = {"ok": True, "data": {"sections": [
+                    {"space_id": space_id, "items": items, "truncated": False, "next_cursor": None},
+                ]}}
             elif name == "memory_v1_note_get":
-                assert args["store_id"] == state["store"] and args["space_id"] == SPACE
-                data = dict(state["notes"][args["note_id"]], published_from=[])
+                note = state["notes"][args["note_id"]]
+                assert args["store_id"] == state["store"] and args["space_id"] == note["space_id"]
+                assert args.get("revision", note["revision"]) == note["revision"]
+                data = dict(note, published_from=[])
                 if mode == "missing-provenance":
                     del data["published_from"]
                 if mode != "missing-state":
@@ -135,7 +161,10 @@ def fake(state_file, mode):
                     "revision": args["expect_revision"] + 1, "current_state": "withdrawn",
                 }}
             else:
-                assert args["store_id"] == state["store"] and args["space_id"] == SPACE
+                assert name in {"memory_v1_note_add_batch", "memory_v1_note_update_batch"}
+                space_id = args["space_id"]
+                assert args["store_id"] == state["store"]
+                assert space_id == SPACE or space_id in state.get("spaces", {})
                 key = args["idempotency_key"]
                 item, = args["items"]
                 if key in state["receipts"]:
@@ -156,9 +185,12 @@ def fake(state_file, mode):
                             note["revision"] += 1
                             note["fields"].update(item["fields"])
                     else:
-                        assert item["on_duplicate"] == "create"
+                        if mode != "handoff":
+                            assert item["on_duplicate"] == "create"
                         note_id = f"note-{len(state['notes']) + 1}"
-                        note = dict(item["note"], space_id=SPACE, note_id=note_id, revision=1)
+                        note = dict(item["note"], space_id=space_id, note_id=note_id, revision=1)
+                        if mode == "handoff":
+                            note["fields"] = {"status": "open", **note.get("fields", {})}
                         state["notes"][note_id] = note
                     if not error:
                         state["writes"] += 1
@@ -219,6 +251,42 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(before["receipts"], after["receipts"])
         self.assertEqual([name for name, _ in after["calls"][len(before["calls"]):]],
                          ["memory_v1_capabilities", "memory_v1_note_get"] * 2)
+
+    def test_handoff_replays_lost_reply_without_changing_source(self):
+        """Run the live handoff fixture over pipes and check the exact persisted notes and intents."""
+        command = [sys.executable, __file__, "--fake", str(self.state), "handoff"]
+        fixture = SimpleNamespace(base=self.root, mcp=lambda _: Stdio(command, 3))
+        check_handoff(fixture, None)
+
+        state = json.loads(self.state.read_text())
+        source_space, target_space = state["spaces"]
+        self.assertEqual(state["notes"], {
+            "note-1": {
+                "space_id": source_space, "note_id": "note-1", "revision": 1, "category": "task",
+                "title": "A-only synthetic context", "body": "A-only synthetic context",
+                "fields": {"status": "open", "priority": "p1"},
+            },
+            "note-2": {
+                "space_id": target_space, "note_id": "note-2", "revision": 1, "category": "task",
+                "title": "Confirm the synthetic outcome", "body": "Review the approved checklist.",
+                "fields": {"status": "open"},
+            },
+        })
+        source = {"workspace": WORKSPACE, "store_id": STORE, "space_id": source_space, "note_id": "note-1"}
+        source_pin = dict(source, revision=1)
+        target_pin = dict(source, space_id=target_space, note_id="note-2", revision=1)
+        reads = [args for name, args in state["calls"] if name == "memory_v1_note_get"]
+        self.assertEqual(reads, [source_pin, source_pin, target_pin, source_pin, source])
+        self.assertEqual(state["writes"], 2)
+        journal_path = self.root / "handoff-intents.jsonl"
+        journal = [json.loads(line) for line in journal_path.read_text(encoding="utf-8").splitlines()]
+        creates = [args for name, args in state["calls"] if name == "memory_v1_space_create"]
+        adds = [args for name, args in state["calls"] if name == "memory_v1_note_add_batch"]
+        self.assertEqual(journal, [
+            {"method": "memory_v1_space_create", "arguments": args} for args in creates
+        ] + [{"method": "memory_v1_note_add_batch", "arguments": args} for args in adds[:2]])
+        self.assertEqual(len(state["receipts"]), 2)
+        self.assertEqual(set(state["receipts"]), {args["idempotency_key"] for args in adds})
 
     def test_capability_catalog_checks_required_keys_on_each_scope(self):
         """The capability data union has no top-level required list."""
