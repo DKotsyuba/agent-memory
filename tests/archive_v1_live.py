@@ -444,7 +444,7 @@ def page(wire, method, **args):
             and len(json_bytes(data)) <= LIMITS["max_page_bytes"],
             "Archive page exceeded its declared item or byte limit")
     require(cursor is None or isinstance(cursor, str) and 1 <= len(cursor) <= 256
-            and cursor.isascii() and items, "Archive page lacks a usable continuation")
+            and cursor.isascii(), "Archive page returned an invalid continuation")
     view = data["coverage"]
     require(view.get("order") == "ingest_or_reconstructed" and view.get("range") == "authorized_scan"
             and "known_gaps" in view and view["known_gaps"] is None, "Unexpected archive coverage span")
@@ -466,7 +466,7 @@ def page(wire, method, **args):
 
 
 def remaining(wire, method, cursor, **args):
-    """Follow a small fixture walk to completion and detect non-progressing cursors."""
+    """Follow cursors through empty pages and bound the walk to detect stalls."""
     items = []
     seen = set()
     while cursor is not None:
@@ -587,16 +587,27 @@ def check_walk(fixture):
         require(late_text == LATE and late_time < original[FIRST],
                 "A new walk did not append the earlier-timestamp arrival last")
 
+        window = dict(args, from_ms=late_time, until_ms=original[FIRST])
+        bounded = page(wire, TRANSCRIPT, **window)
+        bounded_items = bounded["items"] + remaining(wire, TRANSCRIPT, bounded["next_cursor"], **window)
+        require(list(records(bounded_items).items()) == ordered[-1:],
+                "Time window excluded its inclusive start or included its exclusive end")
+
         match = page(wire, RECALL, query="Needle", **args)
         require(match["next_cursor"] is not None, "Expected two literal uppercase matches")
         call(wire, RECALL, query="needle", cursor=match["next_cursor"], **args, error="stale_cursor")
         upper = match["items"] + remaining(wire, RECALL, match["next_cursor"], query="Needle", **args)
-        lower = page(wire, RECALL, query="needle", **args)
+        lower_first = page(wire, RECALL, query="needle", **args)
+        lower = lower_first["items"] + remaining(
+            wire, RECALL, lower_first["next_cursor"], query="needle", **args,
+        )
         require({item["text"] for item in upper} == {FIRST, LATE}
-                and [item["text"] for item in lower["items"]] == [SECOND]
-                and lower["next_cursor"] is None, "Recall is not a case-sensitive literal match")
-        empty = page(wire, RECALL, query="no such fixture string", **args)
-        require(not empty["items"] and empty["next_cursor"] is None, "Expected a successful empty end")
+                and [item["text"] for item in lower] == [SECOND],
+                "Recall is not a case-sensitive literal match")
+        no_match = dict(args, query="no such fixture string")
+        empty = page(wire, RECALL, **no_match)
+        require(not (empty["items"] + remaining(wire, RECALL, empty["next_cursor"], **no_match)),
+                "Expected a successful walk without matches")
 
         fixture.write_policy(revoked=True)
         call(wire, TRANSCRIPT, cursor=fresh["next_cursor"], **args, error="forbidden")
@@ -653,6 +664,31 @@ def check_sigterm_unwind(temp):
             "SIGTERM did not close the descriptor, reap the child, clean up, and restore the handler")
 
 
+def check_empty_continuation():
+    """Exercise empty scan pages and ensure continuations preserve all filters."""
+    filters = {"session": ALPHA, "limit": 1, "query": "needle", "from_ms": 4, "until_ms": 5}
+    match = {"event_id": "synthetic-1", "session": ALPHA, "source": "native", "kind": "message",
+             "event_time_ms": 4, "author": None, "text": SECOND, "offset_bytes": 0, "more": False}
+    view = {"order": "ingest_or_reconstructed", "range": "authorized_scan", "known_gaps": None,
+            "sources": [{"source": "native", "messages": "unknown", "tool_calls": "not_captured",
+                         "tool_results": "not_captured"}]}
+    pages = {"start": ([], "matching"), "matching": ([match], "end"), "end": ([], None)}
+
+    class ScriptedWire:
+        def rpc(self, method, params):
+            cursor = params["arguments"].get("cursor")
+            require(method == "tools/call" and params["name"] == RECALL and cursor in pages
+                    and params["arguments"] == dict(filters, cursor=cursor, workspace=WORKSPACE),
+                    "Walk changed its filters or requested an unexpected page")
+            items, next_cursor = pages.pop(cursor)
+            return {"structuredContent": {"ok": True, "data": {
+                "items": items, "next_cursor": next_cursor, "coverage": view,
+            }}}
+
+    require(remaining(ScriptedWire(), RECALL, "start", **filters) == [match] and not pages,
+            "Walk failed to collect matches across empty pages")
+
+
 def self_test():
     """Exercise offline policy and pagination logic without a candidate or privileges."""
     digests = {name: sha256(name.encode()).hexdigest() for name in ("writer", "listing", "scoped")}
@@ -674,11 +710,12 @@ def self_test():
         except ProtocolError:
             continue
         raise ProtocolError("Invalid archive part sequence was accepted")
+    check_empty_continuation()
     temp = os.environ.get("TMPDIR")
     require(temp, "Set TMPDIR to a writable fixture directory for --self-test")
     check_registered_append(temp)
     check_sigterm_unwind(temp)
-    print("Archive policy, UTF-8 pagination, pinned append, and SIGTERM cleanup checks passed offline.")
+    print("Archive policy, UTF-8 and empty-page pagination, pinned append, and SIGTERM cleanup checks passed offline.")
 
 
 def main():
