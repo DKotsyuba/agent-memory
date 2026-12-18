@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 r"""Qualify typed archive reads using a disposable native capture and no notes resident.
 
-Offline checks: python3 -B tests/archive_v1_live.py --self-test
+Offline checks with a writable TMPDIR: python3 -B tests/archive_v1_live.py --self-test
 
 On a reviewed, isolated Linux test host only, an authorized root operator runs:
   python3 -B tests/archive_v1_live.py --isolated-host --memory /abs/candidate \
@@ -14,10 +14,15 @@ The driver keeps the private policy under this directory and runs every Memory
 command as one of the two test users. It creates no accounts and touches no
 installed services, real transcripts, or chat identity. Native capture and the
 documented offline archive upgrade provision the fixture.
+
+Run in a dedicated process group, for example with setsid on Linux. For normal
+shutdown, send SIGTERM to the driver and let it reap the children. If forced
+termination is necessary, stop the entire dedicated process group and verify
+it is empty. Then remove only the exact disposable directory printed on stderr.
 """
 
 import argparse
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 import json
 import os
@@ -25,6 +30,7 @@ from pathlib import Path
 import pwd
 import secrets
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -98,12 +104,76 @@ def environment(home, temp):
     }
 
 
+@contextmanager
+def opened_private_file(path, contents, account=None):
+    """Create a new private file and retain its original append descriptor."""
+    def exclusive(name, flags):
+        return os.open(name, flags | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+
+    with open(path, "ab", opener=exclusive) as file:
+        os.fchmod(file.fileno(), 0o600)
+        file.write(contents)
+        file.flush()
+        if account is not None:
+            os.fchown(file.fileno(), account.pw_uid, account.pw_gid)
+        yield file
+
+
 def private_file(path, contents, account):
-    """Create one configuration or transcript file in the disposable fixture."""
-    path.touch(mode=0o600, exist_ok=False)
-    path.write_bytes(contents)
-    path.chmod(0o600)
-    os.chown(path, account.pw_uid, account.pw_gid)
+    """Create a configuration file without reopening or changing ownership by path."""
+    with opened_private_file(path, contents, account):
+        pass
+
+
+def verify_registered_file(path, file):
+    """Check that the original single-link inode is still present at its enrolled path."""
+    pinned = os.fstat(file.fileno())
+    try:
+        current = path.lstat()
+    except (FileNotFoundError, NotADirectoryError) as error:
+        raise ProtocolError("Enrolled fixture transcript disappeared") from error
+    require(stat.S_ISREG(current.st_mode) and current.st_nlink == pinned.st_nlink == 1
+            and (current.st_dev, current.st_ino) == (pinned.st_dev, pinned.st_ino),
+            "Enrolled fixture transcript changed identity")
+
+
+def append_registered_file(path, file, contents):
+    """Append through the pinned descriptor, checking for rotation on both sides."""
+    verify_registered_file(path, file)
+    file.write(contents)
+    file.flush()
+    verify_registered_file(path, file)
+
+
+@contextmanager
+def fixture_signals():
+    """Make SIGTERM unwind fixture resources and preserve the original handler on exit."""
+    def terminate(signum, _frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise SystemExit(128 + signum)
+
+    original = signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, original)
+
+
+@contextmanager
+def running_child(command, **kwargs):
+    """Reap a child on normal exit or interruption, escalating after a bounded wait."""
+    process = None
+    try:
+        process = subprocess.Popen(command, **kwargs)
+        yield process
+    finally:
+        if process is not None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
 
 
 def scoped_policy(archive_uid, client_uid, digests, streams, *, revoked=False):
@@ -133,19 +203,25 @@ class FixtureStdio(Stdio):
 
     def __enter__(self):
         """Start the candidate after dropping privileges and make its pipes nonblocking."""
-        self.process = subprocess.Popen(
-            self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            env=self.env, bufsize=0, **credentials(self.account),
-        )
-        os.set_blocking(self.process.stdin.fileno(), False)
-        os.set_blocking(self.process.stdout.fileno(), False)
+        self.process = None
+        try:
+            self.process = subprocess.Popen(
+                self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=self.env, bufsize=0, **credentials(self.account),
+            )
+            os.set_blocking(self.process.stdin.fileno(), False)
+            os.set_blocking(self.process.stdout.fileno(), False)
+        except BaseException:
+            if self.process is not None:
+                self.__exit__()
+            raise
         return self
 
 
 class Fixture:
     """Own three isolated capabilities, one archive, and disposable non-root processes."""
 
-    def __init__(self, base, candidate, archive, client):
+    def __init__(self, base, candidate, archive, client, opened_files):
         """Enroll synthetic transcript inodes and install owner-controlled fixture files."""
         self.base, self.archive, self.client = base, archive, client
         self.socket = base / "s" / "a"
@@ -177,9 +253,10 @@ class Fixture:
         ):
             transcript = transcripts / f"{session}.jsonl"
             header = {"type": "session_meta", "payload": {"id": session, "cwd": str(self.project)}}
-            private_file(transcript, b"".join(json_bytes(row) + b"\n" for row in [header, *rows]), client)
-            info = transcript.stat()
-            self.transcripts[session] = transcript
+            contents = b"".join(json_bytes(row) + b"\n" for row in [header, *rows])
+            file = opened_files.enter_context(opened_private_file(transcript, contents, client))
+            info = os.fstat(file.fileno())
+            self.transcripts[session] = (transcript, file)
             self.streams[session] = sha256(f"codex\0{session}\0{info.st_dev}\0{info.st_ino}".encode()).hexdigest()
 
         self.policy = base / "policy.json"
@@ -232,7 +309,7 @@ class Fixture:
         temp = self.base / "policy.new"
         with temp.open("xb") as file:
             file.write(json_bytes(document))
-        temp.chmod(0o644)
+            os.fchmod(file.fileno(), 0o644)
         temp.replace(self.policy)
 
     def administer(self, operation):
@@ -248,42 +325,43 @@ class Fixture:
     @contextmanager
     def serve(self):
         """Start the disposable listener, then reap it and remove only its stopped socket."""
-        process = subprocess.Popen(
-            [str(self.binary), "conversations", "serve", "--config", str(self.server)],
-            cwd=self.base, env=self.archive_env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **credentials(self.archive),
-        )
         try:
-            deadline = time.monotonic() + 15
-            while True:
-                require(process.poll() is None, "Disposable archive exited before readiness")
-                if self.socket.exists() and stat.S_ISSOCK(self.socket.stat().st_mode):
-                    if stat.S_IMODE(self.socket.stat().st_mode) == 0o660:
-                        break
-                require(time.monotonic() < deadline, "Disposable archive readiness timed out")
-                time.sleep(0.05)
-            yield
+            with running_child(
+                [str(self.binary), "conversations", "serve", "--config", str(self.server)],
+                cwd=self.base, env=self.archive_env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **credentials(self.archive),
+            ) as process:
+                deadline = time.monotonic() + 15
+                while True:
+                    require(process.poll() is None, "Disposable archive exited before readiness")
+                    if self.socket.exists() and stat.S_ISSOCK(self.socket.stat().st_mode):
+                        if stat.S_IMODE(self.socket.stat().st_mode) == 0o660:
+                            break
+                    require(time.monotonic() < deadline, "Disposable archive readiness timed out")
+                    time.sleep(0.05)
+                yield
         finally:
-            process.terminate()
-            try:
-                process.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=3)
             if self.socket.exists():
                 info = self.socket.lstat()
                 require(stat.S_ISSOCK(info.st_mode) and info.st_uid == self.archive.pw_uid,
                         "Unexpected disposable socket ownership")
                 self.socket.unlink()
 
+    def append(self, session, row):
+        """Append a native row to the same inode from which its stream was derived."""
+        path, file = self.transcripts[session]
+        append_registered_file(path, file, json_bytes(row) + b"\n")
+
     def capture(self, session):
         """Run the explicit native hook as the enrolled transcript owner."""
+        path, file = self.transcripts[session]
+        verify_registered_file(path, file)
         result = subprocess.run(
             [str(self.binary), "conversations", "hook", "--config", str(self.configs["writer"]),
              "--host", "codex"],
             cwd=self.project, env=self.client_env, capture_output=True, timeout=15,
             input=json_bytes({"hook_event_name": "Stop", "cwd": str(self.project),
-                              "session_id": session, "transcript_path": str(self.transcripts[session])}),
+                              "session_id": session, "transcript_path": str(path)}),
             **credentials(self.client),
         )
         require(result.returncode == 0 and not result.stderr,
@@ -481,12 +559,12 @@ def check_walk(fixture):
         require(delivered is not None and delivered.get("next_cursor") is not None,
                 "No successful nonterminal second page was discarded")
 
-    with fixture.transcripts[ALPHA].open("ab") as transcript:
-        transcript.write(json_bytes(message(LATE, at=EARLIER)) + b"\n")
+    fixture.append(ALPHA, message(LATE, at=EARLIER))
     fixture.capture(ALPHA)
     with fixture.mcp("scoped") as wire:
         require(previous is not wire.process and previous.poll() is not None,
                 "Continuation recovery did not open a new MCP process")
+        capabilities(wire, listing=False)
         second = page(wire, TRANSCRIPT, cursor=cursor, **args)
         require(second["items"] == delivered["items"] and second["next_cursor"] is not None,
                 "Retry did not recover the same nonterminal page")
@@ -502,9 +580,12 @@ def check_walk(fixture):
         require(len(parts) > 1, "Oversized text did not exercise a UTF-8 continuation")
         fresh = page(wire, TRANSCRIPT, **args)
         latest = records(fresh["items"] + remaining(wire, TRANSCRIPT, fresh["next_cursor"], **args))
-        newest = {text: at for at, text in latest.values()}
-        require(set(newest) == {FIRST, SECOND, LONG, LATE} and len(latest) == 4
-                and newest[LATE] < newest[FIRST], "A new walk lost or duplicated a late arrival")
+        ordered = list(latest.items())
+        require(len(ordered) == len(old_records) + 1 and ordered[:-1] == list(old_records.items()),
+                "A new walk changed the original reconstructed prefix")
+        late_time, late_text = ordered[-1][1]
+        require(late_text == LATE and late_time < original[FIRST],
+                "A new walk did not append the earlier-timestamp arrival last")
 
         match = page(wire, RECALL, query="Needle", **args)
         require(match["next_cursor"] is not None, "Expected two literal uppercase matches")
@@ -521,6 +602,55 @@ def check_walk(fixture):
         call(wire, TRANSCRIPT, cursor=fresh["next_cursor"], **args, error="forbidden")
     with fixture.mcp("listing") as wire:
         require(page(wire, TRANSCRIPT, **args)["items"], "Revocation affected a separate capability")
+
+
+def check_registered_append(temp):
+    """Prove rotation and disappearance cannot redirect writes or recreate a path."""
+    with tempfile.TemporaryDirectory(prefix="av1-inode-", dir=temp) as directory:
+        root = Path(directory)
+        path, old, rotated = (root / name for name in ("live.jsonl", "old.jsonl", "replacement.jsonl"))
+        with opened_private_file(path, b"initial\n") as file:
+            append_registered_file(path, file, b"late\n")
+            require(path.read_bytes() == b"initial\nlate\n", "Registered append failed")
+            path.rename(old)
+            path.write_bytes(b"replacement\n")
+            try:
+                append_registered_file(path, file, b"must not be written\n")
+            except ProtocolError:
+                pass
+            else:
+                raise ProtocolError("Rotated transcript was accepted")
+            require(path.read_bytes() == b"replacement\n", "Replacement transcript was modified")
+            path.rename(rotated)
+            try:
+                append_registered_file(path, file, b"must not be written\n")
+            except ProtocolError:
+                pass
+            else:
+                raise ProtocolError("Missing transcript was accepted")
+            require(not os.path.lexists(path), "Missing transcript was recreated")
+            require(old.read_bytes() == b"initial\nlate\n", "Moved transcript was modified")
+        require(file.closed, "Registered transcript descriptor was not closed")
+
+
+def check_sigterm_unwind(temp):
+    """Exercise normal SIGTERM cleanup with an ordinary disposable Python child."""
+    original = signal.getsignal(signal.SIGTERM)
+    try:
+        with fixture_signals(), tempfile.TemporaryDirectory(prefix="av1-term-", dir=temp) as directory:
+            path = Path(directory) / "registered.jsonl"
+            with opened_private_file(path, b"fixture\n") as file, running_child(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            ) as child:
+                signal.raise_signal(signal.SIGTERM)
+    except SystemExit as error:
+        require(error.code == 128 + signal.SIGTERM, "SIGTERM returned an unexpected status")
+    else:
+        raise ProtocolError("SIGTERM did not unwind fixture resources")
+    require(file.closed and child.poll() is not None and not Path(directory).exists()
+            and signal.getsignal(signal.SIGTERM) == original,
+            "SIGTERM did not close the descriptor, reap the child, clean up, and restore the handler")
 
 
 def self_test():
@@ -544,7 +674,11 @@ def self_test():
         except ProtocolError:
             continue
         raise ProtocolError("Invalid archive part sequence was accepted")
-    print("Archive policy, synthetic native rows, and UTF-8 pagination checks passed offline.")
+    temp = os.environ.get("TMPDIR")
+    require(temp, "Set TMPDIR to a writable fixture directory for --self-test")
+    check_registered_append(temp)
+    check_sigterm_unwind(temp)
+    print("Archive policy, UTF-8 pagination, pinned append, and SIGTERM cleanup checks passed offline.")
 
 
 def main():
@@ -578,8 +712,10 @@ def main():
             credentials(account)
         tmp = Path(os.environ["TMPDIR"])
         trusted_tmp(tmp, (archive, client))
-        with tempfile.TemporaryDirectory(prefix="av1-", dir=tmp) as directory:
-            fixture = Fixture(Path(directory), candidate, archive, client)
+        with fixture_signals(), tempfile.TemporaryDirectory(prefix="av1-", dir=tmp) as directory, \
+                ExitStack() as opened_files:
+            print(f"Disposable archive fixture directory: {directory}", file=sys.stderr, flush=True)
+            fixture = Fixture(Path(directory), candidate, archive, client, opened_files)
             fixture.administer("initialize-forget-ledger")
             with fixture.serve():
                 fixture.capture(ALPHA)
