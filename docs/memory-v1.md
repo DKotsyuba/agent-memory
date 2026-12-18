@@ -62,8 +62,9 @@ scope. Read `api_version: 1`, the opaque notes `store_id`, the opaque
 `can_manage_spaces`. Subsequent notes calls supply the returned `store_id`.
 Checkpoint scope discovery also needs the notes `store_id`. It returns
 a separate checkpoint generation and its own method subset. The bridge
-catalog has 14 tools on Step 4 builds. Notes capabilities advertise 12 methods,
-and checkpoint capabilities advertise the two checkpoint tools.
+catalog has 18 tools on Step 5 builds. Notes capabilities advertises 12
+methods, checkpoint capabilities advertises two, and archive capabilities
+returns the granted subset of four archive methods.
 
 ### Limits and response handling
 
@@ -390,7 +391,7 @@ To opt in, call capabilities with `scope: "checkpoints"` and the current
 notes generation. An authorized checkpoint owner can provision a missing
 checkpoint generation. A non-owner can discover an existing generation
 only when permitted. Ordinary notes capabilities never provision the
-checkpoint store. Reserve `scope: "archive"` for a later API.
+checkpoint store. Archive has a separate [opt-in scope](#optional-archive-reads).
 
 ```json
 {"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"memory_v1_capabilities","arguments":{"workspace":"demo","scope":"checkpoints","store_id":"db_00000000000000000000000000000007"}}}
@@ -466,6 +467,48 @@ required SQLite sidecars. Restore procedures must rotate any generation
 whose recorded history was lost before retries can resume. Use the
 [migration and recovery guide](migration.md).
 
+## Optional archive reads
+
+Start the local bridge with a private archive client configuration for
+the intended workspace. Archive permissions are independent of notes and
+checkpoints. See the [archive runbook](conversations.md) for configuration.
+
+```sh
+agent-memory mcp --structured --api-v1 --conversations-config "$ARCHIVE_CLIENT_CONFIG"
+```
+
+After MCP initialization, check `tools/list` and call capabilities for
+`scope: "archive"`. The catalog advertises the tool names even without
+archive configuration. The scope reply lists the methods the configured
+client can use. Keep the token in the private configuration.
+
+```json
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"memory_v1_capabilities","arguments":{"workspace":"demo","scope":"archive"}}}
+```
+
+Use a known exact session for a session-scoped grant. Only an explicit
+owner-wide `read_v1` grant permits `memory_v1_sessions` enumeration.
+Use `memory_v1_transcript` to page through events, `memory_v1_recall` to
+filter by a literal case-sensitive substring, or `memory_v1_restore`
+to read context from the same authorized session. Restore has no side
+effects. Each request uses the canonical workspace and exact session,
+independent of host chat metadata.
+
+```json
+{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"memory_v1_recall","arguments":{"workspace":"demo","session":"review-demo","query":"approved checklist","limit":20}}}
+```
+
+Read `data.items`, `data.next_cursor`, and `data.coverage`.
+Events can span pages. Assemble their text by event ID and UTF-8 byte
+offset. Continue with the same method and arguments, adding the returned
+cursor. If a reply is lost, repeat that read and cursor under the same
+grant. If the walk expires, start a new one without the cursor.
+An exhausted scan covers the authorized traversal. The coverage fields
+describe capture limitations and order, including events reconstructed
+without a proven causal order. See the
+[archive wire reference](memory-v1-reference.md#archive-reads) for response
+shapes, limits and errors.
+
 ## Review decisions
 
 | ID | Contract |
@@ -485,10 +528,10 @@ The supported matrix covers released 0.8.57 and the combined Steps 1–3
 release. This includes migration of a 0.8.57 notes store to the combined
 release. Intermediate bridge or service builds and intermediate v6 stores
 are outside this matrix. The combined Steps 1–3 catalog has 12 tools.
-Step 4 adds the two checkpoint tools for a total of 14. For each tool your
-application uses, check both `tools/list` and that tool's capability scope.
-A notes-only workflow can run without checkpoint discovery or either
-checkpoint tool.
+Step 4 adds two checkpoint tools for a total of 14. Step 5 adds four
+archive tools for a total of 18. For each tool your application uses, check
+both `tools/list` and that tool's capability scope. A notes-only workflow
+needs only notes discovery.
 
 A 0.8.57 MCP process lacks the v1 flag and catalog. A newer MCP bridge connected
 to a 0.8.57 resident receives no resident reply for v1 methods. The bridge

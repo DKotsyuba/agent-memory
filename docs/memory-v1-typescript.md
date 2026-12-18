@@ -196,7 +196,8 @@ try {
 The example accepts a subset of the advertised methods in both discovery
 responses. Default workspace capabilities advertise the 12 workspace methods.
 On a build with Step 4, checkpoint tools appear separately in the MCP catalog
-and use their own scope. See the [checkpoint reference](memory-v1-reference.md#checkpoints)
+and use their own scope. Step 5 adds four read-only archive tools for a
+static catalog of 18. See the [checkpoint reference](memory-v1-reference.md#checkpoints)
 for discovery and call arguments. An application should require only the methods it uses.
 For a long-lived session, serialize calls as above or route replies by ID
 if you multiplex. Close and reconnect after a timeout, lost pipe, mismatched
@@ -211,6 +212,26 @@ the continued section. A null cursor ends the section. Cursors are opaque,
 caller-bound and expire after one hour. Discard a stale cursor and restart the
 read from page one. If the store changed, rediscover it before starting a new
 read. Preserve the order of the selection during each traversal.
+
+## Read an authorized archive
+
+For an archive client, use the same direct stdio transport and start the
+bridge with `mcp --structured --api-v1 --conversations-config PATH`. Use a
+private configured client for the workspace. Call capabilities with
+`workspace` and `scope: "archive"` and check its granted methods against
+`tools/list`. Leave notes and checkpoint store IDs out of archive calls.
+An exact known session can be read under its own grant. Enumerating
+sessions requires separate owner-wide listing authority. See the
+[archive wire reference](memory-v1-reference.md#archive-reads).
+
+Validate the page's items, cursor, and coverage before using them. Retain
+integer precision for event timestamps and offsets. For event parts,
+track offsets in UTF-8 bytes using `Buffer.byteLength(text, "utf8")`;
+string length counts UTF-16 code units. Use the same tool and effective
+arguments with each returned cursor. After a lost reply, rediscover the
+same grant and repeat the same read. Start a fresh scan if the cursor is
+stale. A null cursor ends the authorized walk. Coverage describes the
+limits of captured evidence. See [archive pages and coverage](memory-v1-reference.md#archive-pages-and-coverage).
 
 ## Create and update a task
 
