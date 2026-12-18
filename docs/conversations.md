@@ -617,6 +617,97 @@ with worker processes. A named workspace must match the configured client.
 Calls without a usable grant fail independently of code and note reads.
 Standalone `agent-memory conversations mcp --config CLIENT` is unchanged.
 
+### Enable typed Memory v1 archive reads
+
+Memory v1 Step 5 reads an upgraded archive through a private, explicitly
+configured client. Its archive capabilities and grants are independent of
+notes and checkpoints. For the MCP request and response schemas, see the
+[Memory v1 archive reference](memory-v1-reference.md#archive-reads).
+
+Roll out the upgraded archive daemon before activating any `read_v1`
+policy grant. An older daemon rejects an unknown operation in the active
+policy, which can interrupt ordinary ingest and reads. Preserve the
+previous compatible server configuration and policy together. Keep the
+existing grants and enrollments during the rollout.
+
+1. Stop the archive service and all direct SQLite clients. Preserve the
+   current independent forget ledger and a tested recovery path. For an
+   existing ledger-bound archive, run the offline `archive-pilot` and
+   `archive-upgrade` procedure as the configured archive account. See
+   [local archive tiering](#local-archive-tiering). The read API requires
+   the published v2 archive and returns `unsupported_feature` on an
+   unupgraded store.
+2. Start the upgraded archive daemon with the compatible configuration and
+   policy. Once the upgraded daemon is in use, add the dedicated startup
+   grant and activate the matching current policy grant. Reload or restart
+   the daemon as required for startup configuration changes.
+3. Give the local application its private client file. After MCP
+   initialization, verify both `tools/list` and
+   `memory_v1_capabilities` with `scope: "archive"`.
+
+Add a startup grant like the following to the existing server TOML.
+The UID identifies the client process and must differ from the archive
+daemon's UID. The digest is lowercase SHA-256 of the exact client token
+bytes.
+
+```toml
+[[grants]]
+uid = 4200
+token_sha256 = "<lowercase SHA-256 of the client token>"
+permissions = ["read_v1"]
+```
+
+Add the matching entry to the existing policy's `grants` array. The policy
+keeps its existing workspace, principal, archive UID, and stream
+enrollments. For a known exact session, the grant is:
+
+```json
+{"uid":4200,"token_sha256":"<lowercase SHA-256 of the client token>","op":"read_v1","session":"review-demo"}
+```
+
+For a client explicitly authorized to enumerate sessions and read across
+them, use the owner-wide form in place of the exact-session grant.
+Each UID, digest, and operation tuple can appear only once. Use a
+dedicated capability for different access.
+
+```json
+{"uid":4200,"token_sha256":"<lowercase SHA-256 of the client token>","op":"read_v1","owner_wide":true}
+```
+
+The two forms are mutually exclusive. Both require the `read_v1` startup
+permission. A legacy `read` grant does not authorize either form.
+Enumeration returns sessions only after current row authorization.
+Enrollment and ingest checks continue to apply.
+
+Use a private, single-link, mode `0600` client TOML owned by the client UID
+or root, readable by the client process. The workspace and socket must
+match the server configuration, and `server_uid` is the archive UID.
+Provision a dedicated token privately and replace the placeholder only
+in that file.
+
+```toml
+workspace = "demo"
+socket = "/run/agent-memory-conversations/archive.sock"
+server_uid = 4100
+token = "<private client token>"
+```
+
+```sh
+agent-memory mcp --structured --api-v1 --conversations-config "$ARCHIVE_CLIENT_CONFIG"
+```
+
+The bridge uses the private configuration for the archive socket exchange.
+MCP callers send workspace and explicit session selectors without a token
+or host chat metadata.
+
+To roll back archive access, stop the daemon and restore the previous
+compatible configuration and policy before starting a binary that lacks
+`read_v1` support. A binary that supports only the v1 archive schema
+cannot open a published v2 archive. Any storage restoration must retain
+the latest independent forget ledger and reconcile deletion intents before
+service resumes. Follow the [archive recovery procedure](#lifecycle-and-recovery)
+for schema-compatible recovery.
+
 ## Storage estimates
 
 The read-only request `{"op":"stats"}` requires a dedicated server permission

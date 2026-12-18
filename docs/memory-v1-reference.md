@@ -12,10 +12,10 @@ Negotiate MCP with `initialize`, send `notifications/initialized`, call
 running bridge advertises `inputSchema` for arguments and `outputSchema`
 for the structured tool payload. Capabilities describes the workspace's
 contract version, store generation, limits, and management permission.
-The Step 5 MCP catalog has 18 tools. Notes capabilities lists 12 methods,
-[checkpoint capabilities](#checkpoint-capabilities) lists two, and
-[archive capabilities](#archive-capabilities) lists the granted subset
-of four archive methods. Check for the methods you need in both the
+The Step 5 MCP catalog has 18 tools. The notes scope lists 12 methods,
+the [checkpoint scope](#checkpoint-capabilities) lists two, and the
+[archive scope](#archive-capabilities) lists the granted subset of four
+archive methods. Check for the methods you need in both the
 catalog and the relevant scope. The service also
 checks rules that depend on redaction, stored data, quotas, or caller
 identity. MCP's negotiated protocol version, the Memory API version, and
@@ -717,7 +717,7 @@ capabilities to determine the connected client's grants. This path uses
 the configured archive client and an explicit workspace and session.
 It has no chat metadata requirement and no legacy fallback. Notes and
 checkpoint permissions and store IDs confer no archive grant. See the
-[conversation archive runbook](conversations.md) for private client setup.
+[conversation archive runbook](conversations.md#enable-typed-memory-v1-archive-reads) for private client setup.
 
 ### Archive capabilities
 
@@ -737,10 +737,12 @@ Call `memory_v1_capabilities` with exactly `workspace` and
 {"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"memory_v1_capabilities","arguments":{"workspace":"demo","scope":"archive"}}}
 ```
 
-This example shows a native source and a session-scoped grant.
+This example shows discovery with a session-scoped grant. Step 5
+advertises all four supported sources regardless of enrollment or stored
+rows.
 
 ```json
-{"ok":true,"data":{"api_version":1,"scope":"archive","workspace":"demo","methods":["memory_v1_transcript","memory_v1_recall","memory_v1_restore"],"sources":[{"source":"native","messages":"unknown","tool_calls":"not_captured","tool_results":"not_captured"}],"limits":{"max_items":50,"max_query_bytes":512,"cursor_ttl_seconds":3600,"max_page_bytes":98304}}}
+{"ok":true,"data":{"api_version":1,"scope":"archive","workspace":"demo","methods":["memory_v1_transcript","memory_v1_recall","memory_v1_restore"],"sources":[{"source":"native","messages":"unknown","tool_calls":"not_captured","tool_results":"not_captured"},{"source":"run","messages":"unknown","tool_calls":"unknown","tool_results":"unknown"},{"source":"pool","messages":"unknown","tool_calls":"unknown","tool_results":"unknown"},{"source":"bridge","messages":"unknown","tool_calls":"unknown","tool_results":"unknown"}],"limits":{"max_items":50,"max_query_bytes":512,"cursor_ttl_seconds":3600,"max_page_bytes":98304}}}
 ```
 
 ### Methods and authority
@@ -754,12 +756,24 @@ This example shows a native source and a session-scoped grant.
 
 All four methods accept optional `limit` (integer 1–50, default 20) and
 `cursor` (omit on the first request). The workspace must match the private
-client configuration. `session` must be a nonblank string of at most
+client configuration and any explicit CLI `--workspace` selection. A
+mismatch returns `forbidden` before the bridge contacts the archive. `session` must be a nonblank string of at most
 512 UTF-8 bytes with no control characters. Its untrimmed value is used
 for the exact match. `query` must occupy 1–512 UTF-8 bytes and contain
 non-whitespace. It has no operators, wildcards, or semantic expansion.
-Send only the fields listed for the method. Omit unused optionals,
-including a null cursor.
+Transcript, recall, and restore also accept optional `from_ms`
+(inclusive) and `until_ms` (exclusive) event-time bounds. Each is a
+signed Unix millisecond JSON integer from −9007199254740991 through
+9007199254740991. Omit either bound to leave that side unbounded.
+Explicit null, a reversed interval, or equal bounds returns
+`invalid_arguments`. Session enumeration rejects both fields.
+
+With either bound present, events with unknown times are excluded.
+The filter preserves ascending ingestion traversal and the same
+ingestion high-water mark. The output shape is unchanged, and
+`coverage.range: "authorized_scan"` describes the scan under the
+requested filters. Send only fields accepted by the method, omitting
+unused optionals including an absent cursor.
 
 Use a session the application already knows when its grant is restricted
 to that session. Enumeration requires an explicit `read_v1` owner-wide
@@ -767,7 +781,7 @@ grant. An archive service forwards only authorized rows under its current
 project and row rules. A configured archive client must pass the peer UID
 and token checks, the startup `permissions = ["read_v1"]` grant, and the
 current policy grant for `op: "read_v1"`. Use an exact `session` in that
-grant, or `owner_wide: true` for enumeration. Legacy `read` grants do
+grant, or `owner_wide: true` for enumeration. An owner-wide grant also allows the three exact-session methods. Legacy `read` grants do
 not confer v1 access. The bridge handles the private capability via its
 configuration. Keep tokens out of MCP arguments and logs.
 
@@ -781,14 +795,15 @@ All four methods return the following read-success `data`.
 | Field | Type |
 | --- | --- |
 | `items` | Array of session items or event parts, depending on the method. |
-| `next_cursor` | Opaque string or null at the end of the walk. |
-| `coverage` | Object with `sources` (source coverage array), `known_gaps` (null when unassessed), `order: "ingest_or_reconstructed"`, and `range: "authorized_scan"`. |
+| `next_cursor` | Required opaque string, or null at the end of the walk. A missing field is a malformed response. |
+| `coverage` | Object with `sources` (source coverage array), `known_gaps: null` (gaps are unassessed in Step 5), `order: "ingest_or_reconstructed"`, and `range: "authorized_scan"`. |
 
 Each source coverage entry has `source` (`native`, `run`, `pool`, or
 `bridge`) and `messages`, `tool_calls`, and `tool_results` coverage
 values. Values are `unknown` when coverage is unassessed, `partial` for
 known omissions, or `not_captured` for event types the source did not
-capture. Native tool calls and results are `not_captured`. A native
+capture. The current service reports `unknown` except for native tool calls and
+results, which it reports as `not_captured`. A native
 message may identify its source generically as `native` if its host is
 uncertain. Use the coverage fields independently of the page length.
 `authorized_scan` describes the range the service can scan under the
@@ -799,52 +814,66 @@ establishes complete capture or original causal order.
 | --- | --- |
 | `event_id`, `session` | Strings. An event keeps its ID across parts. |
 | `source`, `kind` | Strings. Source uses the vocabulary above. Kind is `unknown` when the service cannot classify it. |
-| `event_time_ms` | Integer Unix milliseconds or null if unavailable. |
-| `author` | String or null if unavailable. |
+| `event_time_ms` | Signed 64-bit Unix milliseconds or null if unavailable. The current service emits the stored timestamp. |
+| `author` | String or null. The current service exposes the actor labels `agent` and `owner`, and returns null for other actors. |
 | `text` | String containing a UTF-8-safe part of event text. |
 | `offset_bytes` | Nonnegative integer byte offset within that event's UTF-8 text. |
 | `more` | Boolean. True if the event has text after this part. |
 
 Use `event_id` and `offset_bytes` to assemble parts, including parts
 on different pages. Count UTF-8 bytes when checking continuity. `more`
-describes the event, while `next_cursor` describes the page walk. The
-98,304-byte page cap can stop a page before its item limit.
+describes the event, while `next_cursor` describes the page walk. An
+event part with `more: true` must be the final item on the page and
+requires a non-null `next_cursor`. A partial event at EOF is malformed.
+The compact `data` page cap is 98,304 bytes (96 KiB), which can stop
+the page before its item limit. The entire compact archive envelope
+is capped at 131,072 bytes (128 KiB).
 
 ```json
-{"workspace":"demo","session":"review-demo","limit":20}
+{"workspace":"demo","session":"review-demo","from_ms":1797552000000,"until_ms":1797638400000,"limit":20}
 ```
 
 One possible `memory_v1_transcript` response for that synthetic session:
 
 ```json
-{"ok":true,"data":{"items":[{"event_id":"demo-event-1","session":"review-demo","source":"native","kind":"unknown","event_time_ms":null,"author":null,"text":"Review the approved checklist.","offset_bytes":0,"more":false}],"next_cursor":null,"coverage":{"sources":[{"source":"native","messages":"unknown","tool_calls":"not_captured","tool_results":"not_captured"}],"known_gaps":null,"order":"ingest_or_reconstructed","range":"authorized_scan"}}}
+{"ok":true,"data":{"items":[{"event_id":"demo-event-1","session":"review-demo","source":"native","kind":"message","event_time_ms":1797552000000,"author":null,"text":"Review the approved checklist.","offset_bytes":0,"more":false}],"next_cursor":null,"coverage":{"sources":[{"source":"native","messages":"unknown","tool_calls":"not_captured","tool_results":"not_captured"},{"source":"run","messages":"unknown","tool_calls":"unknown","tool_results":"unknown"},{"source":"pool","messages":"unknown","tool_calls":"unknown","tool_results":"unknown"},{"source":"bridge","messages":"unknown","tool_calls":"unknown","tool_results":"unknown"}],"known_gaps":null,"order":"ingest_or_reconstructed","range":"authorized_scan"}}}
 ```
 
 ### Archive pagination and errors
 
 Continue with the returned cursor and the same method, workspace,
-effective limit, session and query wherever present. A cursor must be
+effective limit, session, query, and event-time bounds wherever present. A cursor must be
 nonempty ASCII of at most 256 bytes. Its contents are opaque. The
 one-hour expiry applies to the whole walk and does not renew with each
-page. Each continuation is subject to current authorization. If a
-transcript page returns a cursor, copy its exact value into the next
-request in place of `SERVER_CURSOR` below.
+page. The first page fixes the ingestion high-water mark. Later ingested
+events are outside the walk even if they carry earlier event timestamps.
+Each page checks current authorization and row proofs. A continuation
+can omit rows that were revoked after the previous page. If a split
+event's saved position can no longer be resumed, the service returns
+`stale_cursor`. An archive service restart also invalidates existing
+cursors.
+
+Continue with every non-null cursor even when `items` is empty. The
+scan can reach its work budget before finding an authorized match.
+For a transcript continuation, copy the exact token in place of
+`SERVER_CURSOR` below.
 
 ```json
-{"workspace":"demo","session":"review-demo","limit":20,"cursor":"SERVER_CURSOR"}
+{"workspace":"demo","session":"review-demo","from_ms":1797552000000,"until_ms":1797638400000,"limit":20,"cursor":"SERVER_CURSOR"}
 ```
 
 | Code | Meaning and recovery |
 | --- | --- |
-| `archive_disabled` | No archive client configuration is enabled for this bridge. |
+| `archive_disabled` | The bridge started without `--conversations-config`. |
 | `invalid_arguments` | Malformed request or cursor type or shape. Correct the input. |
 | `forbidden` | The peer, workspace, operation or exact session is outside the current grant. |
 | `stale_cursor` | Cursor contents are invalid for this walk or the walk expired. Start a new authorized walk without the cursor. |
 | `unsupported_feature` | The archive store has not been upgraded for this read contract. |
-| `result_unavailable` | The service could not provide an unambiguous v1 result, including a broken or incompatible backend response. |
-| `busy` | Recovery is pending. A retryable response permits a bounded retry with backoff. |
+| `result_unavailable` | The explicit configuration path is missing or unusable, its archive service is unreachable, or the backend reply is missing, malformed or incompatible. |
+| `busy` | Read lane, archive lease or storage contention, or pending forget-ledger recovery. Use a bounded retry with backoff. |
 
-The archive uses the [common v1 error envelope](#discovery-and-envelopes).
+The archive uses the [common v1 error envelope](#discovery-and-envelopes)
+with empty error details. Only `busy` is retryable.
 After a lost or malformed reply, reconnect as needed, confirm archive
 capabilities, and repeat the same read and cursor. These calls use no
 operation key. Deduplicate any previously processed page items by session

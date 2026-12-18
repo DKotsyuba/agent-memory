@@ -228,10 +228,13 @@ Validate the page's items, cursor, and coverage before using them. Retain
 integer precision for event timestamps and offsets. For event parts,
 track offsets in UTF-8 bytes using `Buffer.byteLength(text, "utf8")`;
 string length counts UTF-16 code units. Use the same tool and effective
-arguments with each returned cursor. After a lost reply, rediscover the
-same grant and repeat the same read. Start a fresh scan if the cursor is
-stale. A null cursor ends the authorized walk. Coverage describes the
-limits of captured evidence. See [archive pages and coverage](memory-v1-reference.md#archive-pages-and-coverage).
+arguments with each returned cursor, including when `items` is empty.
+A null cursor ends the walk. A missing `next_cursor` is a malformed
+reply. After a lost reply, rediscover the same grant and repeat the same
+read. Start a fresh scan if the cursor is stale or the archive service
+restarts. The first page fixes the ingestion high-water mark and later
+pages recheck row authorization. Coverage describes the limits of
+captured evidence. See [archive pages and coverage](memory-v1-reference.md#archive-pages-and-coverage).
 
 ## Create and update a task
 

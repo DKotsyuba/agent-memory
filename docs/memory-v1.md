@@ -62,9 +62,9 @@ scope. Read `api_version: 1`, the opaque notes `store_id`, the opaque
 `can_manage_spaces`. Subsequent notes calls supply the returned `store_id`.
 Checkpoint scope discovery also needs the notes `store_id`. It returns
 a separate checkpoint generation and its own method subset. The bridge
-catalog has 18 tools on Step 5 builds. Notes capabilities advertises 12
-methods, checkpoint capabilities advertises two, and archive capabilities
-returns the granted subset of four archive methods.
+catalog has 18 tools on Step 5 builds. The notes scope lists 12 methods,
+the checkpoint scope lists two, and the archive scope lists the granted
+subset of four archive methods.
 
 ### Limits and response handling
 
@@ -471,7 +471,7 @@ whose recorded history was lost before retries can resume. Use the
 
 Start the local bridge with a private archive client configuration for
 the intended workspace. Archive permissions are independent of notes and
-checkpoints. See the [archive runbook](conversations.md) for configuration.
+checkpoints. See the [archive runbook](conversations.md#enable-typed-memory-v1-archive-reads) for configuration.
 
 ```sh
 agent-memory mcp --structured --api-v1 --conversations-config "$ARCHIVE_CLIENT_CONFIG"
@@ -498,11 +498,23 @@ independent of host chat metadata.
 {"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"memory_v1_recall","arguments":{"workspace":"demo","session":"review-demo","query":"approved checklist","limit":20}}}
 ```
 
+Transcript, recall, and restore can restrict the scan by event time with
+inclusive `from_ms` or exclusive `until_ms` bounds in Unix milliseconds.
+Preserve any time bounds on continuation and retry. See the [archive wire
+reference](memory-v1-reference.md#methods-and-authority) for their input
+constraints.
+
 Read `data.items`, `data.next_cursor`, and `data.coverage`.
 Events can span pages. Assemble their text by event ID and UTF-8 byte
 offset. Continue with the same method and arguments, adding the returned
-cursor. If a reply is lost, repeat that read and cursor under the same
-grant. If the walk expires, start a new one without the cursor.
+cursor, even when the page contains no items. A missing `next_cursor`
+is malformed. If a reply is lost, repeat that read and cursor under the
+same grant. Start a new walk without a cursor after expiry, staleness,
+or an archive service restart. The first page fixes an ingestion
+high-water mark, excluding later arrivals even if backdated. Current
+authorization can remove rows from later pages. An explicit config path
+that is missing or unusable, or an unreachable archive service, returns
+`result_unavailable`; omitting the config flag returns `archive_disabled`.
 An exhausted scan covers the authorized traversal. The coverage fields
 describe capture limitations and order, including events reconstructed
 without a proven causal order. See the
