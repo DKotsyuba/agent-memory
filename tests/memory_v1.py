@@ -3,19 +3,23 @@
 
 import json
 import os
+import re
 from pathlib import Path
 import sys
 import tempfile
 import time
 import unittest
+import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "examples"))
 from memory_v1 import (
-    MAX_FRAME, METHODS, PROTOCOL, JsonRpcError, ProtocolError, Session, Stdio,
+    LIMIT_KEYS, MAX_FRAME, METHODS, PROTOCOL, PUBLICATION_METHODS, JsonRpcError, ProtocolError,
+    Session, Stdio,
     check_publication_point, publication_receipt, receipt, smoke, withdrawal_receipt,
 )
 from memory_v1_live import (
-    CHECKPOINT_METHODS, checkpoint_refused, resume_task, tool, withdraw_publication,
+    CHECKPOINT_METHODS, check_capability_schema, checkpoint_refused, resume_task, tool,
+    withdraw_publication,
 )
 
 
@@ -98,7 +102,7 @@ def fake(state_file, mode):
                         "task": args["task"], "revision": 1,
                         "saved": {"goal": "Review approved text", "stage": "Verify",
                                   "assignee": "ag-synthetic", "runs": [], "experiments": [],
-                                  "links": [], "remaining_checks": [], "review_required": False},
+                                  "links": [], "remaining_checks": []},
                         "current": {"checked_at_ms": 1, "runs": [], "experiments": [], "links": []},
                     }}
             elif name == "memory_v1_capabilities":
@@ -215,6 +219,61 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(before["receipts"], after["receipts"])
         self.assertEqual([name for name, _ in after["calls"][len(before["calls"]):]],
                          ["memory_v1_capabilities", "memory_v1_note_get"] * 2)
+
+    def test_capability_catalog_checks_required_keys_on_each_scope(self):
+        """The capability data union has no top-level required list."""
+        selector = {"properties": {"scope": {"enum": ["notes", "checkpoints"]}},
+                    "then": {"required": ["store_id"]}, "required": ["workspace"]}
+        keys = [*LIMIT_KEYS, "max_open_spaces"]
+        limits = {"required": keys, "properties": {key: {"type": "integer"} for key in keys}}
+        limits["properties"]["max_open_spaces"]["const"] = 1024
+        notes = {
+            "api_version": {"const": 1}, "scope": {"const": "notes"},
+            "store_id": {"type": "string"}, "general_space_id": {"type": "string"},
+            "can_manage_spaces": {"type": "boolean"}, "open_spaces_remaining": {"type": "integer"},
+            "limits": limits, "methods": {"items": {"enum": sorted(PUBLICATION_METHODS)}},
+        }
+        note_required = [key for key in notes if key != "scope"]
+        checkpoint = {
+            "api_version": {"const": 1}, "scope": {"const": "checkpoints"},
+            "store_id": {"type": "string"}, "checkpoint_store_id": {"type": "string"},
+            "can_manage_checkpoints": {"type": "boolean"},
+            "methods": {"items": {"enum": sorted(CHECKPOINT_METHODS)}},
+        }
+        data = {"oneOf": [
+            {"properties": notes, "required": note_required},
+            {"properties": checkpoint, "required": list(checkpoint)},
+        ]}
+        check_capability_schema(selector, data)
+        note_required.remove("open_spaces_remaining")
+        with self.assertRaisesRegex(ProtocolError, "Notes capability schema"):
+            check_capability_schema(selector, data)
+
+    def test_guide_checkpoint_examples_use_wire_draft_shapes(self):
+        """Keep the saved and save examples aligned with nested Run flags and distinct keys."""
+        guide = Path(__file__).resolve().parents[1] / "docs" / "memory-v1.md"
+        examples = [json.loads(block) for block in re.findall(
+            r"```json\n(.*?)\n```", guide.read_text(encoding="utf-8"), flags=re.S,
+        )]
+        calls = [example["params"] for example in examples if example.get("method") == "tools/call"]
+        keys = [uuid.UUID(call["arguments"]["idempotency_key"]) for call in calls
+                if "idempotency_key" in call["arguments"]]
+        self.assertEqual(len(keys), len(set(keys)))
+        self.assertTrue(all(key.version == 4 for key in keys))
+        request, = [call["arguments"] for call in calls if call["name"] == "memory_v1_checkpoint_save"]
+        response, = [example["data"] for example in examples if "saved" in example.get("data", {})]
+        saved, draft = response["saved"], request["draft"]
+        self.assertEqual(request["task"], response["task"])
+        self.assertEqual(set(saved), {
+            "goal", "stage", "assignee", "runs", "experiments", "links", "remaining_checks",
+        })
+        self.assertEqual(set(draft), {"goal", "stage", "assignee", "runs"})
+        self.assertEqual(draft["runs"], [{"id": saved["assignee"]}])
+        self.assertEqual(saved["runs"], [{"id": saved["assignee"], "review_required": False}])
+        self.assertEqual(response["current"]["runs"],
+                         [{"id": saved["assignee"], "status": "unknown", "report": None}])
+        for key in ("experiments", "links", "remaining_checks"):
+            self.assertEqual(saved[key], [])
 
     def test_checkpoint_scope_is_explicit(self):
         """Exercise fake read-only refusal, opt-in discovery and split checkpoint data."""

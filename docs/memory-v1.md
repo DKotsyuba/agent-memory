@@ -419,26 +419,33 @@ saved content with Run unavailable; unavailable observations are reported as
 unknown rather than widened or reused as evidence.
 
 ```json
-{"ok":true,"data":{"task":"review-demo","revision":1,"saved":{"goal":"Confirm the approved outcome","stage":"Verify","assignee":"ag-synthetic","runs":[],"experiments":[],"links":[],"remaining_checks":["Review the approved checklist."],"review_required":false},"current":{"checked_at_ms":1797552000000,"runs":[],"experiments":[],"links":[]}}}
+{"ok":true,"data":{"task":"review-demo","revision":1,"saved":{"goal":"Confirm the approved outcome","stage":"Verify","assignee":"ag-synthetic","runs":[{"id":"ag-synthetic","review_required":false}],"experiments":[],"links":[],"remaining_checks":[]},"current":{"checked_at_ms":1797552000000,"runs":[{"id":"ag-synthetic","status":"unknown","report":null}],"experiments":[],"links":[]}}}
 ```
 
 `memory_v1_checkpoint_save` adds `expect_revision`, a UUIDv4
-`idempotency_key`, and the full `draft`. Put `task` only at the top level.
-The draft carries `goal`, `stage`, `assignee`, optional lists `runs`,
-`experiments`, `links`, and `remaining_checks`, and optional
-`review_required`. Omitted lists default to empty and `review_required`
-defaults to false. Only the owner can create at revision 0, with a visible
+`idempotency_key`, and a full replacement `draft`. Put `task` only at the
+top level. Each save replaces the authored draft. Copy any values you mean
+to retain into the new draft. The required fields are `goal`, `stage`, and
+`assignee`. Optional lists are `runs`, `experiments`, `links`, and
+`remaining_checks`. Omitting a list supplies `[]`, so it clears any earlier
+entries in that list. Each `runs` entry supplies `id` and may supply
+`review_required`, which defaults to false for that entry. Only the owner
+can create at revision 0, with a visible
 assigned execution. That assignment is immutable in v1. Updates use the
 expected revision and preserve the assignment. Owner save and replay require
 assignee visibility, and workers must reprove their live assignment.
 
 ```json
-{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"memory_v1_checkpoint_save","arguments":{"workspace":"demo","store_id":"db_00000000000000000000000000000007","checkpoint_store_id":"cp_00000000000000000000000000000009","task":"review-demo","expect_revision":0,"idempotency_key":"79f1b062-da80-41b5-ade8-4dec3d04fddf","draft":{"goal":"Confirm the approved outcome","stage":"Verify","assignee":"ag-synthetic","remaining_checks":["Review the approved checklist."]}}}}
+{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"memory_v1_checkpoint_save","arguments":{"workspace":"demo","store_id":"db_00000000000000000000000000000007","checkpoint_store_id":"cp_00000000000000000000000000000009","task":"review-demo","expect_revision":0,"idempotency_key":"844542a2-6227-4e15-8462-352fd7c2d528","draft":{"goal":"Confirm the approved outcome","stage":"Verify","assignee":"ag-synthetic","runs":[{"id":"ag-synthetic"}]}}}}
 ```
 
 ```json
 {"ok":true,"data":{"task":"review-demo","revision":1},"replayed":false}
 ```
+
+In this save, the run's omitted `review_required` becomes `false`.
+The omitted `experiments`, `links`, and `remaining_checks` become empty,
+as shown in the GET result above.
 
 An owner GET without an initialized checkpoint generation returns
 `result_unavailable`. An unauthorized caller receives `forbidden`.

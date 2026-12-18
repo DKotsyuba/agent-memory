@@ -178,25 +178,7 @@ def check_catalog(wire):
         data = success_props["data"]
         fields = data.get("properties", {})
         if name == "memory_v1_capabilities":
-            data_shapes = [shape for outcome in successes
-                           for shape in capability_shapes(outcome["properties"]["data"])]
-            notes, = [shape["properties"] for shape in data_shapes
-                      if "limits" in shape.get("properties", {})]
-            checkpoints, = [shape["properties"] for shape in data_shapes
-                            if "checkpoint_store_id" in shape.get("properties", {})]
-            require("scope" in input_schema["properties"] and
-                    {"scope", "can_manage_checkpoints", "methods"} <= checkpoints.keys(),
-                    "Checkpoint capability schema is missing scoped discovery")
-            fields = notes
-            limits = fields["limits"]
-            keys = (*LIMIT_KEYS, "max_open_spaces")
-            require(set(keys) <= set(limits["required"])
-                    and all(limits["properties"][key]["type"] == "integer" for key in keys)
-                    and type(limits["properties"]["max_open_spaces"]["const"]) is int
-                    and limits["properties"]["max_open_spaces"]["const"] == 1024
-                    and "open_spaces_remaining" in data["required"]
-                    and fields["open_spaces_remaining"]["type"] == "integer",
-                    "Capabilities limits schema differs from the client contract")
+            check_capability_schema(input_schema, data)
         elif name == "memory_v1_note_get":
             require("store_id" in input_schema["required"]
                     and {"note_id", "revision", "current_state", "fields", "published_from"} <= set(data["required"])
@@ -226,10 +208,25 @@ def check_catalog(wire):
             data_required = {"task", "revision"}
             if name == "memory_v1_checkpoint_save":
                 required.update({"idempotency_key", "expect_revision", "draft"})
-                require(success_props["replayed"]["type"] == "boolean",
+                require("replayed" in success["required"]
+                        and success_props["replayed"]["type"] == "boolean",
                         "Checkpoint save receipt has no replay flag")
+                draft = input_schema["properties"]["draft"]
+                require(draft["additionalProperties"] is False, "Checkpoint save accepts extra draft fields")
             else:
                 data_required.update({"saved", "current"})
+                draft = fields["saved"]
+                require({"checked_at_ms", "runs", "experiments", "links"}
+                        <= set(fields["current"]["required"]), "Invalid checkpoint observations schema")
+            draft_fields = draft["properties"]
+            require({"goal", "stage", "assignee"} <= set(draft["required"])
+                    and "review_required" not in draft_fields
+                    and draft_fields["runs"]["items"]["properties"]["review_required"] == {
+                        "type": "boolean", "default": False,
+                    }
+                    and all(draft_fields[key]["default"] == []
+                            for key in ("runs", "experiments", "links", "remaining_checks")),
+                    "Invalid checkpoint draft schema")
             require(required <= set(input_schema["required"])
                     and data_required <= set(data["required"])
                     and "execution" in input_schema["properties"]
@@ -237,9 +234,37 @@ def check_catalog(wire):
                     f"Unexpected checkpoint selector or result schema for {name}")
 
 
-def capability_shapes(schema):
-    """Read the scoped capability variants from the advertised schema."""
-    return schema.get("oneOf", schema.get("anyOf", [schema]))
+def check_capability_schema(input_schema, data):
+    """Check each capability branch's required keys rather than the union wrapper."""
+    variants = data.get("oneOf", [])
+    require(len(variants) == 2, "Expected notes and checkpoint capability branches")
+    by_scope = {branch["properties"]["scope"]["const"]: branch for branch in variants}
+    require(by_scope.keys() == {"notes", "checkpoints"}, "Unexpected capability scopes")
+    conditional = input_schema.get("then", {})
+    require(set(input_schema["properties"]["scope"]["enum"]) == {"notes", "checkpoints"}
+            and "store_id" in conditional.get("required", [])
+            and "store_id" not in input_schema["required"], "Unexpected capability scope selector")
+    notes = by_scope["notes"]
+    checkpoints = by_scope["checkpoints"]
+    fields = notes["properties"]
+    cp_fields = checkpoints["properties"]
+    require({"api_version", "scope", "store_id", "can_manage_checkpoints",
+             "checkpoint_store_id", "methods"} <= set(checkpoints["required"])
+            and cp_fields["can_manage_checkpoints"]["type"] == "boolean"
+            and set(cp_fields["methods"]["items"]["enum"]) == CHECKPOINT_METHODS,
+            "Checkpoint capability schema is missing scoped discovery")
+    require({"api_version", "store_id", "general_space_id", "can_manage_spaces",
+             "open_spaces_remaining", "limits", "methods"} <= set(notes["required"])
+            and set(fields["methods"]["items"]["enum"]) == PUBLICATION_METHODS
+            and fields["open_spaces_remaining"]["type"] == "integer",
+            "Notes capability schema is missing required fields")
+    limits = fields["limits"]
+    keys = (*LIMIT_KEYS, "max_open_spaces")
+    require(set(keys) <= set(limits["required"])
+            and all(limits["properties"][key]["type"] == "integer" for key in keys)
+            and type(limits["properties"]["max_open_spaces"]["const"]) is int
+            and limits["properties"]["max_open_spaces"]["const"] == 1024,
+            "Capabilities limits schema differs from the client contract")
 
 
 def check_candidate(fixture, candidate):
