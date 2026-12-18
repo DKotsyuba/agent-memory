@@ -302,7 +302,10 @@ async function notesSmoke(fix: Fixture) {
   }
 
   const outsideMarker = "Excluded synthetic work marker";
-  const draftBody = "Check the sample. Draft annotation.";
+  const task = {
+    category: "task", title: "Check the synthetic sample", body: "Check the sample. Draft annotation.",
+    fields: { status: "open", assignee: "synthetic-author" },
+  };
   const revisedBody = "Check the sample. Synthetic source-only annotation.";
 
   try {
@@ -329,16 +332,22 @@ async function notesSmoke(fix: Fixture) {
       const workB = await create("synthetic-b", "work");
       assert(new Set([general, durable, workA, workB]).size === 4, "Expected four distinct spaces");
 
-      const generalNote = await add(call, scope, general, "general", {
-        category: "fact", title: "Synthetic baseline", body: "A sample exists.",
-      });
+      // Five complete items put the General section over its tighter byte share.
+      const generalNotes = [];
+      for (const sample of [1, 2, 3, 4, 5]) {
+        const note = await add(call, scope, general, "general-" + sample, {
+          category: "fact", title: "Synthetic baseline sample " + sample,
+          body: "The synthetic checklist records one completed sample.",
+        });
+        generalNotes.push(note.pin);
+      }
       const excluded = await add(call, scope, workB, "excluded", {
         category: "fact", title: outsideMarker, body: outsideMarker,
       });
-      const draft = await add(call, scope, workA, "draft", {
-        category: "task", title: "Check the synthetic sample", body: draftBody,
-        fields: { status: "open", assignee: "synthetic-author" },
-      });
+      const draft = await add(call, scope, workA, "draft", task);
+      const twin = await add(call, scope, workB, "draft", task);
+      assert(draft.pin.note_id !== twin.pin.note_id,
+        "Identical drafts in distinct work spaces must have independent note IDs");
       const updated = await write(call, "note_update_batch", { ...scope, space_id: workA,
         items: [{ key: "draft", note_id: draft.pin.note_id, expect_revision: draft.pin.revision,
           body: revisedBody, fields: { status: "in_progress" } }] });
@@ -346,22 +355,35 @@ async function notesSmoke(fix: Fixture) {
       assert(head.note_id === draft.pin.note_id && head.revision > draft.pin.revision,
         "Expected an updated draft revision");
 
-      const control = await read(call, "brief", { ...scope, spaces: [workB], limit_per_space: 1 });
-      const visible = await read(call, "brief", { ...scope, spaces: [general, workA],
-        limit_per_space: 1, budget_bytes: 2048 });
-      const sections = records(visible.sections);
-      const expected = [generalNote.pin, head];
+      const control = await read(call, "brief", { ...scope, spaces: [workB], limit_per_space: 2 });
+      const selection = { ...scope, spaces: [general, workA], limit_per_space: 10 };
+      const sectionBudget = 1024;
+      const loose = await read(call, "brief", { ...selection, budget_bytes: 8192 });
+      const tight = await read(call, "brief", { ...selection, budget_bytes: sectionBudget * 2 });
       assert(JSON.stringify(control).includes(outsideMarker) &&
-        !JSON.stringify(visible).includes(outsideMarker), "Brief did not respect the selection");
-      assert(sections.length === 2, "Expected two brief sections");
-      for (const [index, section] of sections.entries()) {
-        const items = records(section.items);
-        assert(section.space_id === expected[index].space_id && items.length === 1 &&
-          isDeepStrictEqual(pin(items[0], expected[index].space_id), expected[index]) &&
-          Buffer.byteLength(JSON.stringify(section.items)) <= 1024, "Unexpected bounded brief section");
-      }
+        !JSON.stringify(loose).includes(outsideMarker) &&
+        !JSON.stringify(tight).includes(outsideMarker), "Brief did not respect the selection");
+
+      const looseSections = records(loose.sections);
+      const tightSections = records(tight.sections);
+      assert([looseSections, tightSections].every(sections => sections.length === 2 &&
+        sections[0].space_id === general && sections[1].space_id === workA), "Unexpected brief sections");
+      const looseGeneral = records(looseSections[0].items).map(item => pin(item, general));
+      assert(looseGeneral.length === generalNotes.length &&
+        isDeepStrictEqual(new Set(looseGeneral), new Set(generalNotes)) &&
+        looseSections[0].next_cursor === null &&
+        Buffer.byteLength(JSON.stringify(looseSections[0].items)) > sectionBudget,
+        "Loose brief did not establish byte pressure in General");
+      const tightGeneral = records(tightSections[0].items).map(item => pin(item, general));
+      assert(tightGeneral.length > 0 && tightGeneral.length < looseGeneral.length &&
+        isDeepStrictEqual(tightGeneral, looseGeneral.slice(0, tightGeneral.length)) &&
+        tightSections[0].truncated === true && typeof tightSections[0].next_cursor === "string" &&
+        tightSections[0].next_cursor.length > 0, "Tight brief did not truncate the General section");
+      assert(tightSections.every(section => Buffer.byteLength(JSON.stringify(section.items)) <= sectionBudget) &&
+        isDeepStrictEqual(records(tightSections[1].items).map(item => pin(item, workA)), [head]),
+        "Tight brief exceeded a section budget or lost the selected draft");
       return { scope, general, durable, workA, workB, draft: draft.pin, head,
-        generalNote: generalNote.pin, excluded: excluded.pin };
+        generalNotes, excluded: excluded.pin, twin: twin.pin };
     });
 
     await bridge(fix, catalog, async call => {
@@ -370,9 +392,12 @@ async function notesSmoke(fix: Fixture) {
         "Store or General identity changed during reconnect");
       const { draft, head, durable, workA, workB } = saved;
       const recovered = await read(call, "note_get", { ...scope, ...draft });
-      assert(isDeepStrictEqual(pin(recovered, workA), draft) && recovered.body === draftBody &&
-        recovered.category === "task" && recovered.current_state === "active" &&
+      assert(isDeepStrictEqual(pin(recovered, workA), draft) && recovered.body === task.body &&
+        recovered.title === task.title && recovered.category === task.category && recovered.current_state === "active" &&
         object(recovered.fields).status === "open", "Exact draft recovery failed");
+      const peer = await read(call, "note_get", { ...scope, ...saved.twin });
+      assert(isDeepStrictEqual(pin(peer, workB), saved.twin) && peer.category === recovered.category &&
+        peer.title === recovered.title && peer.body === recovered.body, "Cross-space draft content differs");
 
       const { data: publication } = await write(call, "note_publish", { ...scope, target_space_id: durable,
         source: { space_id: workA, note_id: head.note_id, expect_revision: head.revision },
@@ -410,9 +435,9 @@ async function notesSmoke(fix: Fixture) {
         object(original.fields).assignee === "synthetic-author", "Original task changed during handoff");
 
       const ordered = [durable, workB, general, workA];
-      const { sections } = await read(call, "note_list", { ...scope, spaces: ordered, limit_per_space: 3 });
+      const { sections } = await read(call, "note_list", { ...scope, spaces: ordered, limit_per_space: 10 });
       const groups = records(sections);
-      const expected = [[target], [saved.excluded, successor.pin], [saved.generalNote], [head]];
+      const expected = [[target], [saved.excluded, saved.twin, successor.pin], saved.generalNotes, [head]];
       assert(groups.length === ordered.length && groups.every((section, index) =>
         section.space_id === ordered[index] && section.next_cursor === null &&
         isDeepStrictEqual(records(section.items).map(item => pin(item, ordered[index])), expected[index])),
