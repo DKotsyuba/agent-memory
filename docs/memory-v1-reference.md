@@ -10,7 +10,9 @@ stdio and the JSON number ranges below. See the [integration guide](memory-v1.md
 Negotiate MCP with `initialize`, send `notifications/initialized`, call
 `tools/list`, then call `memory_v1_capabilities` for the workspace. The
 running bridge advertises `inputSchema` for arguments and `outputSchema`
-for the structured tool payload. Capabilities describes the workspace's
+for the structured tool payload. Use the programmatic
+[`tools/list` exchange](memory-v1.md#connect-from-a-local-application) for
+the running bridge's schemas. Capabilities describes the workspace's
 contract version, store generation, limits, and management permission.
 The Step 5 MCP catalog has 18 tools. The notes scope lists 12 methods,
 the [checkpoint scope](#checkpoint-capabilities) lists two, and the
@@ -821,8 +823,13 @@ establishes complete capture or original causal order.
 | `more` | Boolean. True if the event has text after this part. |
 
 Use `event_id` and `offset_bytes` to assemble parts, including parts
-on different pages. Count UTF-8 bytes when checking continuity. `more`
-describes the event, while `next_cursor` describes the page walk. An
+on different pages. A nonzero offset is allowed only on the first item
+of a cursor request. If assembling an event from an earlier page, check
+that the next part has the same event ID and starts at the preceding
+offset plus that part's UTF-8 text length. The bridge validates the shape
+of each page. The consumer verifies continuity across pages before
+using an assembled event. `more` describes the event, while
+`next_cursor` describes the page walk. An
 event part with `more: true` must be the final item on the page and
 requires a non-null `next_cursor`. A partial event at EOF is malformed.
 The compact `data` page cap is 98,304 bytes (96 KiB), which can stop

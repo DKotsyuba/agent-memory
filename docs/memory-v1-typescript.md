@@ -3,7 +3,9 @@
 Desk and other Node services can use a long-lived `agent-memory` MCP child
 over stdio. The example uses Node 26.13.0 with native TypeScript type stripping
 and built-in modules. See the [Memory v1 guide](memory-v1.md) and
-[API reference](memory-v1-reference.md) for the application contract.
+[API reference](memory-v1-reference.md) for the application contract. The
+[independent consumer smoke](memory-v1.md#independent-node-smoke)
+runs both fixture modes against the candidate over the same protocol.
 
 Save the first block as `memory-read.mts`. Supply the paths to the binary,
 service config, and resident socket, plus the canonical workspace name. The
@@ -227,7 +229,10 @@ sessions requires separate owner-wide listing authority. See the
 Validate the page's items, cursor, and coverage before using them. Retain
 integer precision for event timestamps and offsets. For event parts,
 track offsets in UTF-8 bytes using `Buffer.byteLength(text, "utf8")`;
-string length counts UTF-16 code units. Use the same tool and effective
+string length counts UTF-16 code units. Only the first item in a
+continuation response can have a nonzero offset. To join parts, check
+the event ID and that the next offset equals the previous offset plus
+the previous part's UTF-8 byte length. Use the same tool and effective
 arguments with each returned cursor, including when `items` is empty.
 A null cursor ends the walk. A missing `next_cursor` is a malformed
 reply. After a lost reply, rediscover the same grant and repeat the same

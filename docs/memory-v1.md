@@ -536,14 +536,15 @@ shapes, limits and errors.
 
 ## Release compatibility
 
-The supported matrix covers released 0.8.57 and the combined Steps 1–3
-release. This includes migration of a 0.8.57 notes store to the combined
-release. Intermediate bridge or service builds and intermediate v6 stores
-are outside this matrix. The combined Steps 1–3 catalog has 12 tools.
-Step 4 adds two checkpoint tools for a total of 14. Step 5 adds four
-archive tools for a total of 18. For each tool your application uses, check
-both `tools/list` and that tool's capability scope. A notes-only workflow
-needs only notes discovery.
+Memory v1 is available in the development candidate. The candidate has
+18 tools: 12 from Steps 1–3, two checkpoint tools added in Step 4, and
+four archive tools added in Step 5. No newer build has been published.
+The qualification covers the candidate and released 0.8.57, including
+migration from a 0.8.57 notes store. Intermediate bridge or service
+builds and intermediate v6 stores are outside that compatibility matrix.
+For each tool your application uses, check both `tools/list` and that
+tool's capability scope. A notes-only workflow needs only notes
+discovery. See the [candidate qualification and measured baseline](memory-v1-qualification.md).
 
 A 0.8.57 MCP process lacks the v1 flag and catalog. A newer MCP bridge connected
 to a 0.8.57 resident receives no resident reply for v1 methods. The bridge
@@ -557,6 +558,34 @@ rename the workspace or rewrite a saved intent.
 Existing clients retain their legacy general-space operations.
 
 ## Synthetic examples and tests
+
+### Independent Node smoke
+
+Run the [independent acceptance consumer](../tests/memory_v1_consumer.mts)
+from the repository root with Node 26 and the candidate executable. Both
+standalone modes are for an authorized, disposable offline fixture.
+Use a fresh project registered as `memory-v1-synthetic`, dedicated
+workspace and state paths, isolated home, XDG and Git settings, and
+synthetic data only. Disable unrelated sources and embeddings.
+
+Pass absolute paths to the candidate executable, service config and
+running fixture resident's Unix socket. The supplied config and socket
+must be canonical paths inside the config's private directory, which the
+current UID owns. The same UID must own the socket and the private
+regular config files. This interface takes the config and socket paths
+explicitly. The notes mode requires a fresh store and owner permission
+to create three spaces. It leaves synthetic notes and a private intent
+journal in the fixture. The archive mode also takes a private archive
+client config inside that fixture and an exact session with at least two
+short synthetic events and a matching `read_v1` grant. It sends archive
+reads only.
+
+```sh
+node tests/memory_v1_consumer.mts --synthetic "$MEMORY" "$MEMORY_CONFIG" "$MEMORY_SOCKET"
+node tests/memory_v1_consumer.mts --synthetic-archive "$MEMORY" "$MEMORY_CONFIG" "$MEMORY_SOCKET" "$ARCHIVE_CONFIG" "$SESSION"
+```
+
+### Optional Python smoke and fixtures
 
 The optional smoke example uses Python 3.9+ on Linux and the standard library.
 Applications use the MCP protocol above independently. Run the offline
