@@ -400,3 +400,36 @@ fn listing_and_continuation_use_current_row_proofs() -> Result<()> {
     assert_eq!(run(&db, &pins, LIST, &list)?["items"], json!([]));
     Ok(())
 }
+
+/// Older v2 writers did not install the new range indexes. Only the
+/// authorized writable open may add them. Thereafter read-only scans
+/// must both use ordered seeks and leave every stored row untouched.
+#[test]
+fn existing_tiered_archive_gets_indexed_on_open() -> Result<()> {
+    use crate::consolidation::storage;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let path = dir.path().canonicalize()?;
+    let mut db = storage::open(&path)?;
+    assert_eq!(check(&db), Err("unsupported_feature"));
+    let events = [row("pre", "session", "stored before migration")];
+    archive::ingest(&mut db, &scope(), "stream", 0, 1, &events)?;
+    archive_tiers::migrate(&mut db, 0)?;
+    db.execute_batch("DROP INDEX consolidation_session_seq; DROP INDEX consolidation_scope_seq;")?;
+    assert_eq!(check(&db), Err(UNAVAILABLE));
+    drop(db);
+    let db = storage::open(&path)?;
+    db.pragma_update(None, "query_only", "ON")?;
+    assert_eq!(check(&db), Ok(()));
+    assert_eq!(archive::read(&db, &scope())?, events);
+    assert_eq!(
+        page(&db, LIST, &json!({"workspace":"demo"}))?["items"],
+        json!([{"session":"session"}])
+    );
+    let args = json!({"workspace":"demo","session":"session"});
+    assert_eq!(page(&db, RESTORE, &args)?["items"][0]["event_id"], "pre");
+    Ok(())
+}

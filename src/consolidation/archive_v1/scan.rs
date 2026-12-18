@@ -182,7 +182,7 @@ impl<F: FnMut(&Event) -> Result<bool>> Scan<'_, F> {
     /// identity used for selection to agree with the verified JSON.
     fn event(&self, seq: i64, session: &str, len: usize) -> Result<Event> {
         let mut bodies = self.db.prepare_cached(&format!(
-            "SELECT {}, e.id, e.at FROM main.consolidation_events AS e
+            "SELECT {}, e.id, e.at FROM main.consolidation_events AS e INDEXED BY consolidation_events_seq
              WHERE workspace=?1 AND principal=?2 AND session=?3 AND seq=?4",
             archive::body_columns(true)
         ))?;
@@ -198,6 +198,7 @@ impl<F: FnMut(&Event) -> Result<bool>> Scan<'_, F> {
         let event: Event = serde_json::from_slice(&bytes)?;
         ensure!(
             event.session == session
+                && (1..=512).contains(&event.id.len())
                 && event.id == row.get_ref(4)?.as_str()?
                 && event.at == row.get::<_, i64>(5)?,
             "archive identity mismatch"
@@ -234,4 +235,30 @@ impl<F: FnMut(&Event) -> Result<bool>> Scan<'_, F> {
             ensure!(size >= 4, "archive metadata exceeds page limit");
         }
     }
+}
+
+/// Verify that both keysets and the correlated first-row probe seek into
+/// their indexes. A table scan or temporary sort would defeat the row cap.
+#[test]
+fn bounded_query_plans() -> Result<()> {
+    let mut db = Connection::open_in_memory()?;
+    archive::init(&db)?;
+    db.pragma_update(None, "user_version", 1)?;
+    super::archive_tiers::migrate(&mut db, 0)?;
+    for (query, searches) in [(EVENTS, 1), (SESSIONS, 2)] {
+        let mut plan = db.prepare(&format!("EXPLAIN QUERY PLAN {query}"))?;
+        let details = plan
+            .query_map(
+                rusqlite::params_from_iter(std::iter::repeat_n(0, plan.parameter_count())),
+                |row| row.get::<_, String>(3),
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .join("\n");
+        assert_eq!(details.matches("SEARCH ").count(), searches, "{details}");
+        assert!(
+            !details.contains("SCAN ") && !details.contains("TEMP B-TREE"),
+            "{details}"
+        );
+    }
+    Ok(())
 }
