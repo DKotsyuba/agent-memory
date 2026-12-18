@@ -44,7 +44,8 @@
 //! ```
 //!
 //! Grant one operation per UID and capability pair. Use either `session` or
-//! `owner_wide: true` for `read`. Owner-wide operations such as `browse`,
+//! `owner_wide: true` for each of `read` and `read_v1` independently. Only
+//! owner-wide `read_v1` allows v1 enumeration. Owner-wide operations such as `browse`,
 //! `semantic`, `forget`, `review`, `pending`, `clear_vectors`, `prepare`, and
 //! `complete` each require a matching grant with `owner_wide: true`.
 //! `assert_owner`, `withdraw_owner`, and `timeline` also require a dedicated
@@ -124,6 +125,7 @@ struct Grant {
 #[serde(rename_all = "snake_case")]
 enum Operation {
     Read,
+    ReadV1,
     Browse,
     Stats,
     ArchiveMaintain,
@@ -274,7 +276,7 @@ fn authorize_snapshot(
     request: &Value,
 ) -> Result<(Value, Vec<u8>)> {
     let policy = parse(&bytes)?;
-    let request = validate(&policy, scope, service_uid, uid, token_digest, request)?;
+    let (_, request) = validate(&policy, scope, service_uid, uid, token_digest, request)?;
     Ok((request, bytes))
 }
 
@@ -357,15 +359,15 @@ fn parse(bytes: &[u8]) -> Result<Policy> {
     serde_json::from_slice(bytes).map_err(|_| anyhow::anyhow!("invalid archive policy JSON"))
 }
 
-/// Validate policy and bind an operation to this scope, peer and capability.
-fn validate(
-    policy: &Policy,
+/// Return the unique matching grant and normalized request after full validation.
+fn validate<'a>(
+    policy: &'a Policy,
     scope: &Scope,
     service_uid: u32,
     uid: u32,
     token_digest: &str,
     request: &Value,
-) -> Result<Value> {
+) -> Result<(&'a Grant, Value)> {
     ensure!(
         policy.version == 1
             && identifier(&policy.workspace)
@@ -419,10 +421,38 @@ fn validate(
 
     match op {
         Operation::Read => authorize_read(grant, request)?,
+        Operation::ReadV1 => {
+            let args = &request["args"];
+            ensure!(
+                args["workspace"] == scope.workspace,
+                "wrong archive workspace"
+            );
+            match request["tool"].as_str() {
+                Some("memory_v1_capabilities") => ensure!(args["scope"] == "archive"),
+                Some("memory_v1_sessions") => ensure!(grant.owner_wide),
+                Some("memory_v1_transcript" | "memory_v1_restore" | "memory_v1_recall") => {
+                    let session = args["session"]
+                        .as_str()
+                        .context("missing archive session")?;
+                    ensure!(
+                        identifier(session)
+                            && grant
+                                .session
+                                .as_deref()
+                                .is_none_or(|bound| bound == session),
+                        "archive read session denied"
+                    );
+                }
+                _ => bail!("invalid archive read operation"),
+            }
+        }
         Operation::Checkpoint | Operation::Ingest | Operation::Projection => {
             let stream = authorize_stream(grant, &streams, request)?;
             if op == Operation::Projection {
-                return normalize_projection(scope, stream, request, &policy.streams);
+                return Ok((
+                    grant,
+                    normalize_projection(scope, stream, request, &policy.streams)?,
+                ));
             }
         }
         Operation::Forget => {
@@ -433,13 +463,38 @@ fn validate(
         }
         _ => {}
     }
-    Ok(request.clone())
+    Ok((grant, request.clone()))
+}
+
+/// Permission to enumerate sessions and private input to the scanner's cursor MAC.
+/// The binding excludes enrollment pins so row revocation takes effect on every page.
+pub(super) struct ReadAccess {
+    pub(super) owner_wide: bool,
+    pub(super) binding: Vec<u8>,
+}
+
+/// Bind a strictly parsed v1 read to the current grant and authenticated identities.
+pub(super) fn read_access(
+    bytes: &[u8],
+    scope: &Scope,
+    service_uid: u32,
+    uid: u32,
+    token_digest: &str,
+    request: &Value,
+) -> Result<ReadAccess> {
+    ensure!(request["op"] == "read_v1");
+    let policy = parse(bytes)?;
+    let (grant, _) = validate(&policy, scope, service_uid, uid, token_digest, request)?;
+    Ok(ReadAccess {
+        owner_wide: grant.owner_wide,
+        binding: serde_json::to_vec(&(token_digest, grant.owner_wide, &grant.session))?,
+    })
 }
 
 /// Check that each grant uses precisely the access mode its handler supports.
 fn validate_grant(grant: &Grant, streams: &HashMap<&str, &Stream>) -> Result<()> {
     match grant.op {
-        Operation::Read => ensure!(
+        Operation::Read | Operation::ReadV1 => ensure!(
             grant.streams.is_empty()
                 && match &grant.session {
                     Some(session) => !grant.owner_wide && identifier(session),
@@ -741,8 +796,8 @@ fn outside_maintenance(value: &Value) -> bool {
         })
 }
 
-/// Parse arbitrary binding JSON with duplicate detection at every object level.
-fn strict_json<'de, D>(deserializer: D) -> std::result::Result<Value, D::Error>
+/// Parse binding and socket JSON with duplicate detection at every object level.
+pub(super) fn strict_json<'de, D>(deserializer: D) -> std::result::Result<Value, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -905,6 +960,61 @@ mod tests {
                 .to_string(),
             "archive policy too large"
         );
+        Ok(())
+    }
+
+    /// Discovery reveals no session and a narrow grant cannot enumerate. Changing
+    /// enrollment leaves cursor authority intact but changing grant scope does not.
+    #[test]
+    fn structured_reads_require_their_own_current_session_grant() -> Result<()> {
+        let mut policy = fixture();
+        let get = json!({"op":"read_v1","tool":"memory_v1_restore",
+            "args":{"workspace":"project","session":SESSION}});
+        let list = json!({"op":"read_v1","tool":"memory_v1_sessions",
+            "args":{"workspace":"project"}});
+        let discover = json!({"op":"read_v1","tool":"memory_v1_capabilities",
+            "args":{"workspace":"project","scope":"archive"}});
+        let access = |policy: &Value, request: &Value| {
+            read_access(
+                &serde_json::to_vec(policy)?,
+                &scope(),
+                ARCHIVE_UID,
+                WORKER_UID,
+                TOKEN,
+                request,
+            )
+        };
+        assert!(access(&policy, &discover).is_err());
+        policy["grants"][0]["op"] = json!("read_v1");
+        let narrow = access(&policy, &get)?;
+        assert!(!narrow.owner_wide);
+        assert_eq!(access(&policy, &discover)?.binding, narrow.binding);
+        assert!(access(&policy, &list).is_err());
+        assert!(
+            check(
+                &policy,
+                &json!({"op":"read","tool":"memory_restore",
+            "args":{"session":SESSION}})
+            )
+            .is_err()
+        );
+        assert!(check_as(&policy, OWNER_UID, &get).is_err());
+        for field in ["workspace", "session"] {
+            let mut other = get.clone();
+            other["args"][field] = json!("other");
+            assert!(access(&policy, &other).is_err());
+        }
+        policy["streams"] = json!([]);
+        policy["grants"] = json!([policy["grants"][0]]);
+        assert_eq!(access(&policy, &get)?.binding, narrow.binding);
+        policy["grants"][0]["owner_wide"] = json!(true);
+        assert!(access(&policy, &get).is_err());
+        policy["grants"][0] = json!({"uid":WORKER_UID,"token_sha256":TOKEN,
+            "op":"read_v1","owner_wide":true});
+        assert!(access(&policy, &list)?.owner_wide);
+        assert_ne!(access(&policy, &get)?.binding, narrow.binding);
+        policy["grants"] = json!([]);
+        assert!(access(&policy, &get).is_err());
         Ok(())
     }
 
