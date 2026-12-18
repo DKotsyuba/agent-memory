@@ -12,7 +12,8 @@ Negotiate MCP with `initialize`, send `notifications/initialized`, call
 running bridge advertises `inputSchema` for arguments and `outputSchema`
 for the structured tool payload. Capabilities describes the workspace's
 contract version, store generation, limits, and management permission.
-Check that the methods you need appear in both results. The service also
+The full MCP catalog has 14 tools. Notes capabilities lists 12 methods,
+and [checkpoint capabilities](#checkpoint-capabilities) lists two. Check that the methods you need appear in both results. The service also
 checks rules that depend on redaction, stored data, quotas, or caller
 identity. MCP's negotiated protocol version, the Memory API version, and
 the binary version are independent.
@@ -31,8 +32,10 @@ The payload is a discriminated union:
 | Write success | `ok: true`, `data: object`, `replayed: boolean` |
 | Application refusal | `ok: false`, `error: {code: string, retryable: boolean, details: object}`. MCP `result.isError` is true. |
 
-Accept additional optional response fields. The six write methods are
-space create and close, both note batches, publish, and withdraw.
+Accept additional optional response fields. The notes scope has six write
+methods (space create and close, both note batches, publish, and withdraw).
+The checkpoint scope has one write method (checkpoint save), for seven in
+the full catalog.
 A JSON-RPC error, disconnect, timeout, or malformed result after sending a
 write can leave its outcome unknown. A bridge that receives no usable
 resident reply can return a correlated JSON-RPC `-32603`. See
@@ -47,7 +50,7 @@ these common arguments. Response fields listed for each shape are required.
 | Name | Wire type and constraints |
 | --- | --- |
 | `workspace` | Required for every method. Use the canonical workspace name, with one or more characters from `A–Z a–z 0–9 . _ -` and excluding `.` and `..`. |
-| `store_id` | Required for every method except capabilities. Use that workspace's current opaque generation string from discovery, shaped as `db_` plus 32 lowercase hex digits. |
+| `store_id` | Required for every method except notes capabilities. Use that workspace's current opaque notes generation string from discovery, shaped as `db_` plus 32 lowercase hex digits. |
 | Space ID | Nonempty string. Use the opaque catalog ID, shaped as `sp_` plus 32 lowercase hex digits. Names and client keys serve different fields. |
 | Note ID | String matching `^note-[1-9][0-9]{0,17}$`. |
 | Revision | JSON integer from 1 through 9223372036854775807. Round-trip the exact token when pinning a revision. |
@@ -79,15 +82,17 @@ invalid as a metric value. Use a lossless parser and serializer for full
 integer range support in runtimes with binary64 numbers. Quoting an integer
 changes its wire type.
 
-## Capabilities
+## Notes capabilities
 
-`memory_v1_capabilities` requires only `workspace`. Its `data` contains:
+`memory_v1_capabilities` requires `workspace`. Omit `scope` or send
+`scope: "notes"`. Omit `store_id` for this scope. The notes `data`
+shape has no `scope` field.
 
 | Field | Type and meaning |
 | --- | --- |
 | `api_version` | Integer literal `1`. |
 | `store_id`, `general_space_id` | Opaque store generation and General space IDs. |
-| `methods` | Array of unique full tool names. This catalog includes the twelve methods documented here for all admitted callers. |
+| `methods` | Array of unique full tool names. The notes catalog advertises its twelve names for all admitted callers. |
 | `can_manage_spaces` | Boolean. True for an authenticated resident owner. |
 | `open_spaces_remaining` | Integer 0–1024. Counts remaining open non-General slots. |
 | `limits` | Object with the required integer fields below. |
@@ -444,7 +449,7 @@ Details may be empty.
 | --- | --- |
 | `invalid_arguments` | Shape, range, category validation, reference validation, or cursor binding failure. Correct the request after a definitive refusal. |
 | `invalid_selection` | Workspace or space selection could not be resolved or is invalid for this operation. Rediscover and choose explicitly. |
-| `store_mismatch` | Wrong store generation or canonical workspace binding. Stop recovery and reconcile with the original store. |
+| `store_mismatch` | Wrong store generation or store binding. Stop recovery and reconcile with the original store. |
 | `forbidden` | Local peer, owner authorization, policy, or lifecycle operation disallows this call. |
 | `space_closed` | A selected space is closed and this call requires it open. Read with `include_closed` where allowed. |
 | `not_found` | Note is absent in the primary space, or the operation requires a live head and the note is inactive. |
@@ -462,14 +467,16 @@ Details may be empty.
 | `busy`, `unavailable` | Contention or temporary service failure. Use a bounded retry with backoff and the same write intent. |
 | `unsupported_feature` | An incompatible method or resident contract reached the service. Check discovery and version pairing. A tool name absent from the bridge catalog can instead fail at the MCP layer. |
 
-Only `busy` and `unavailable` have `retryable: true`. For an interrupted
+Only `busy` and `unavailable` have `retryable: true`. See [checkpoint recovery](#checkpoint-recovery) for checkpoint-specific cases. For an interrupted
 or malformed write reply, reconnect as the same local UID and confirm the
 original canonical workspace, store generation, and required API method.
 
 ### Write recovery
 
 Persist the full method, arguments, and UUIDv4 before sending a write.
-The key is unique across v1 mutations in a store, including across UIDs.
+The key is unique across v1 notes mutations in a notes store, including
+across UIDs. [Checkpoint receipts](#checkpoint-recovery) use a separate
+namespace.
 Replay the original method and arguments, including the same idempotency
 key and generation. A matching replay returns the original `data` with
 `replayed: true`, even after subsequent edits, space closure, or note
@@ -505,3 +512,195 @@ capacity usage. A note keeps its space and ID across revisions. Legacy
 note interfaces and the General index remain General-scoped. Scoped
 retrieval keeps withdrawn notes out of recommendations, and exact
 reads preserve their current withdrawal state. [Notes lifecycle](notes.md#withdrawal-and-storage-capacity)
+
+## Checkpoints
+
+Checkpoint tasks are separate from notes and legacy checkpoint heads.
+Use a checkpoint task key and both store generation IDs. A selected space,
+note ID, or execution claim conveys no checkpoint permission.
+
+### Checkpoint capabilities
+
+Call `memory_v1_capabilities` with `workspace`, `scope: "checkpoints"`,
+and the current notes `store_id` from notes capabilities. These are all
+the accepted fields in this mode. The advertised scopes are `notes` and
+`checkpoints`. A capabilities request with only `workspace` and
+`scope: "archive"` returns `unsupported_feature`.
+
+| Required response field | Type and meaning |
+| --- | --- |
+| `api_version` | Integer literal `1`. |
+| `scope` | String literal `checkpoints`. |
+| `store_id` | The current notes generation. |
+| `checkpoint_store_id` | Opaque checkpoint generation, matching `^cp_[0-9a-f]{32}$`. |
+| `methods` | The two strings `memory_v1_checkpoint_get` and `memory_v1_checkpoint_save`. |
+| `can_manage_checkpoints` | Boolean. True for the authenticated checkpoint owner. |
+
+Only this discovery call, made by the checkpoint owner, can provision a
+missing checkpoint generation. It checks the current notes store first.
+An admitted non-owner can discover an existing checkpoint identity with
+the matching notes generation. Discovery supplies no task authority.
+An absent store or generation yields `forbidden` for a non-owner.
+
+```json
+{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"memory_v1_capabilities","arguments":{"workspace":"demo","scope":"checkpoints","store_id":"db_00000000000000000000000000000007"}}}
+```
+
+```json
+{"ok":true,"data":{"api_version":1,"scope":"checkpoints","store_id":"db_00000000000000000000000000000007","checkpoint_store_id":"cp_00000000000000000000000000000009","methods":["memory_v1_checkpoint_get","memory_v1_checkpoint_save"],"can_manage_checkpoints":true}}
+```
+
+### Task operations
+
+Both methods require `workspace`, `store_id`, `checkpoint_store_id`,
+and `task`. Use the exact IDs returned by checkpoint discovery. A malformed
+`checkpoint_store_id` is invalid input. The notes ID has the shape
+advertised by discovery and is checked against the current notes store.
+The task key matches `^[A-Za-z0-9_-]{1,80}$` and must pass
+the resident's identifier redaction checks. Both accept optional
+`execution` (omit for owner mode, or supply `"self"` or the exact Run
+execution ID for worker mode). Run IDs start with `ag-` and contain
+1–128 ASCII letters, digits, underscores, or hyphens in total, including
+the prefix. Use the actual ID from Run. Explicit null is invalid.
+
+| Method | Additional required arguments | Required `data` fields |
+| --- | --- | --- |
+| `memory_v1_checkpoint_get` | None | `task: string`, `revision` (positive integer), `saved` (draft), `current` (observations). |
+| `memory_v1_checkpoint_save` | `expect_revision` (integer 0–9223372036854775806), `idempotency_key` (UUIDv4), `draft` (object below) | `task: string`, `revision` (positive integer). Write success also includes top-level `replayed: boolean`. |
+
+On a private socket without allowed peers, the resident UID owns
+checkpoints. On a shared socket, the configured
+`service.checkpoint_owner_uid` must be an admitted UID distinct from the
+resident UID. Checkpoint ownership is separate from note-space
+management. An owner who supplies `execution` uses worker mode. Worker
+mode requires Linux with Run source support and verification of the
+socket peer's live Run ancestry, workspace membership, and assignment to
+an existing task. The supplied claim must match the verified execution
+unless it is `"self"`. The proposed assignee must match the verified
+execution.
+
+Only an owner can create, using `expect_revision: 0`. Owner save and
+replay require the assignee to be currently visible in that workspace's
+Run source. Owner GET can return an authorized saved draft when Run is
+unavailable. The assignment is immutable through this API. Every fresh
+save replaces the full draft and increments the revision by one, even if
+the draft is unchanged. Omitted arrays become empty on replacement.
+
+GET opens existing checkpoint storage for reading and reconciles evidence at
+request time. GET and SAVE require an existing current-schema notes store.
+Neither initializes or migrates either store, writes notes, transfers
+legacy checkpoint data, or appends a lifecycle capture. The checkpoint
+generation binds the registered workspace and root, and each task head
+pins the notes generation. A fresh discovery after a notes restore cannot
+make an older task head valid against the new notes generation.
+
+### Draft fields
+
+| Field | Save requirement and shape |
+| --- | --- |
+| `goal` | Required nonblank single-line string, max 600 UTF-8 bytes. |
+| `stage` | Required nonblank single-line string, max 240 UTF-8 bytes. |
+| `assignee` | Required exact Run execution ID. |
+| `runs` | Optional array of objects. Each has required `id` (exact Run execution ID) and optional Boolean `review_required` (default false). IDs must be unique within the array. |
+| `experiments` | Optional array of unique canonical note IDs. Use the 18-digit maximum from [common types](#common-arguments-and-types). The advertised checkpoint draft pattern permits 19 digits, but the service rejects them. |
+| `links` | Optional array of objects with required `kind: "report" or "file" or "note"` and `reference: string` of up to 256 UTF-8 bytes. Each kind/reference pair must be unique. |
+| `remaining_checks` | Optional ordered array of nonblank single-line strings, each up to 240 UTF-8 bytes. |
+
+The four arrays default to `[]` and each allows 0–8 items. The compact
+JSON encoding of the sanitized draft, including defaults, must fit in
+16,384 UTF-8 bytes. Goal, stage, and checks are trimmed and redacted,
+with the byte bounds applied before and after sanitation. Control
+characters are disallowed. IDs and references must pass redaction checks.
+Only run entries carry `review_required`.
+
+A report reference is a Run ID. A note reference is a canonical note ID.
+A file reference uses `repo@full-commit:path` with a 40- or 64-digit hex
+commit, a valid eligible path, and no line or part suffix. Save validates
+the syntax of these references. Retrieval checks their availability.
+
+```json
+{"workspace":"demo","store_id":"db_00000000000000000000000000000007","checkpoint_store_id":"cp_00000000000000000000000000000009","task":"review-demo","expect_revision":0,"idempotency_key":"79f1b062-da80-41b5-ade8-4dec3d04fddf","draft":{"goal":"Review the approved outcome","stage":"Verify","assignee":"ag-synthetic","runs":[{"id":"ag-synthetic"},{"id":"ag-second","review_required":true}],"links":[{"kind":"note","reference":"note-42"}],"remaining_checks":["Review the approved checklist."]}}
+```
+
+```json
+{"ok":true,"data":{"task":"review-demo","revision":1},"replayed":false}
+```
+
+### Checkpoint read data
+
+`saved` has the draft's three strings and all four arrays, including
+`review_required: boolean` on every saved run entry. `current` has
+required `checked_at_ms` (integer Unix milliseconds) and the three arrays
+below, each containing up to eight observations in draft order.
+
+| Array | Required fields per entry |
+| --- | --- |
+| `runs` | `id: string`, `status: string`, `report: string or null`. A report value is the exact execution ID when an eligible indexed report is available. |
+| `experiments` | `id: string`, `status: string`, `revision: integer or null`. A found note can retain its revision when a dependency check results in `unknown`. |
+| `links` | `kind: "report" or "file" or "note"`, `reference: string`, `available: boolean`. |
+
+The advertised status values are `completed`, `active`, `review`,
+`recorded`, and `unknown`. Run observations use `completed` for verified
+terminal success without a review flag, `review` for terminal success
+with that flag or finished failure, timeout, cancellation, or loss, and
+`active` for verified live starting or running executions. Otherwise
+they use `unknown`. Experiment observations use `recorded` for active,
+non-stale evidence without unresolved dependency warnings, `review` for
+evidence needing review, and `unknown` when current evidence cannot be
+established. Experiment and note lookup is confined to General.
+Run evidence is filtered by current workspace membership and exclusions.
+Missing Run or index evidence produces unknown observations, null report
+references or unavailable links as applicable. A note link reports
+availability only. Its shape omits note content and revision. The compact
+structured checkpoint result must be smaller than 261,120 UTF-8 bytes.
+
+```json
+{"workspace":"demo","store_id":"db_00000000000000000000000000000007","checkpoint_store_id":"cp_00000000000000000000000000000009","task":"review-demo"}
+```
+
+```json
+{"ok":true,"data":{"task":"review-demo","revision":1,"saved":{"goal":"Review the approved outcome","stage":"Verify","assignee":"ag-synthetic","runs":[{"id":"ag-synthetic","review_required":false},{"id":"ag-second","review_required":true}],"experiments":[],"links":[{"kind":"note","reference":"note-42"}],"remaining_checks":["Review the approved checklist."]},"current":{"checked_at_ms":1797552000000,"runs":[{"id":"ag-synthetic","status":"completed","report":null},{"id":"ag-second","status":"review","report":null}],"experiments":[],"links":[{"kind":"note","reference":"note-42","available":true}]}}}
+```
+
+### Checkpoint recovery
+
+Save commits the head and minimal task/revision receipt atomically in the
+checkpoint store. Its UUID namespace spans tasks and callers in that
+store and is independent of the notes receipt namespace. Replay checks
+the local UID, owner mode or verified execution, and the original
+intent. Preserve the exact arguments, including the `execution` spelling.
+Changing between `"self"` and the explicit ID changes the fingerprint
+even when both resolve to the same worker. Fingerprinting normalizes UUID
+case and fills default arrays and per-run review flags. It preserves
+authored text before redaction, array order, and both store IDs.
+
+Authorization and generation checks precede receipt lookup. For task
+operations, a non-owner omitting `execution` is refused immediately.
+Worker verification and assignment checks precede comparison of the
+supplied generation IDs once the stores are open and their bindings are
+readable. Save also checks proposed assignment and owner visibility
+before receipt lookup. Receipt checks precede the current-revision
+comparison. A replay returns the original revision after later saves,
+provided the current authorization and both generation bindings pass.
+
+| Result | Checkpoint behavior |
+| --- | --- |
+| `invalid_arguments` | Malformed shape, selector, draft, or size. Draft syntax and bounds are validated before task store access. |
+| `invalid_selection` | The requested workspace could not be selected. |
+| `forbidden` | Access, notes policy, worker verification, visibility, or assignment check failed. A worker querying an unknown or unassigned task receives this code. |
+| `store_mismatch` | The notes or checkpoint generation or registration binding differs. Stop replay on either generation change. |
+| `not_found` | Authorized GET found no task, or owner save used a positive expected revision for a missing task. |
+| `revision_conflict` | Fresh save targets an existing task at the wrong revision. Only an authorized task conflict includes `details.current_revision`. |
+| `idempotency_mismatch` | Same receipt principal and operation key, different fingerprint. |
+| `result_unavailable` | Missing generation for an owner task call, unreadable or outdated required storage, unusable receipt, another receipt principal, or oversized result. |
+| `busy` | Lane or SQLite contention. The checkpoint service marks this code retryable. |
+| `unsupported_feature` | Unsupported contract or reserved archive discovery scope. |
+
+The bridge can also report retryable `unavailable` if the resident is
+absent. After an interrupted save, rediscover both generations as the
+original caller and resend only the saved intent under the same key.
+Use GET for current state. If authority, a generation, or the receipt
+cannot be recovered, stop automatic replay. Notes and checkpoints use
+independent transactions. If an application writes both, recover each
+commit separately. For private and shared resident setup, see
+[checkpoint ownership configuration](notes.md#experiment-conflicts-and-handoff).
