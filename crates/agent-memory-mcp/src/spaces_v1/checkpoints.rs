@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-use super::{Call, Operation, closed, object, revision_schema};
+use super::{Call, Operation, closed, note_id_schema, object, revision_schema};
 use crate::CheckpointDraft;
 
 const TASK_PATTERN: &str = "^[A-Za-z0-9_-]{1,80}$";
@@ -107,7 +107,7 @@ fn draft(saved: bool) -> Value {
         json!({
             "goal":text(600), "stage":text(240), "assignee":{"type":"string","pattern":RUN_PATTERN},
             "runs":list(runs),
-            "experiments":list(json!({"type":"string","pattern":"^note-[1-9][0-9]{0,18}$"})),
+            "experiments":list(note_id_schema()),
             "links":list(links), "remaining_checks":list(text(240))
         }),
         if saved {
@@ -137,7 +137,7 @@ fn current() -> Value {
                 "id":{"type":"string","pattern":RUN_PATTERN},"status":status,"report":{"type":["string","null"]}
             }), &["id","status","report"])),
             "experiments":list(object(json!({
-                "id":{"type":"string"},"status":status,"revision":{"type":["integer","null"]}
+                "id":note_id_schema(),"status":status,"revision":{"type":["integer","null"]}
             }), &["id","status","revision"])),
             "links":list(object(json!({
                 "kind":{"enum":["report","file","note"]},"reference":{"type":"string"},"available":{"type":"boolean"}

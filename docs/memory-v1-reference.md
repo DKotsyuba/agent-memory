@@ -12,8 +12,10 @@ Negotiate MCP with `initialize`, send `notifications/initialized`, call
 running bridge advertises `inputSchema` for arguments and `outputSchema`
 for the structured tool payload. Capabilities describes the workspace's
 contract version, store generation, limits, and management permission.
-The full MCP catalog has 14 tools. Notes capabilities lists 12 methods,
-and [checkpoint capabilities](#checkpoint-capabilities) lists two. Check that the methods you need appear in both results. The service also
+The Step 4 MCP catalog has 14 tools. The notes capability scope lists 12
+methods, and the [checkpoint capability scope](#checkpoint-capabilities)
+lists two. Check that the methods you need appear in the catalog and the
+relevant scope. The service also
 checks rules that depend on redaction, stored data, quotas, or caller
 identity. MCP's negotiated protocol version, the Memory API version, and
 the binary version are independent.
@@ -602,7 +604,7 @@ make an older task head valid against the new notes generation.
 | `stage` | Required nonblank single-line string, max 240 UTF-8 bytes. |
 | `assignee` | Required exact Run execution ID. |
 | `runs` | Optional array of objects. Each has required `id` (exact Run execution ID) and optional Boolean `review_required` (default false). IDs must be unique within the array. |
-| `experiments` | Optional array of unique canonical note IDs. Use the 18-digit maximum from [common types](#common-arguments-and-types). The advertised checkpoint draft pattern permits 19 digits, but the service rejects them. |
+| `experiments` | Optional array of unique canonical note IDs with at most 18 digits. See [common types](#common-arguments-and-types). |
 | `links` | Optional array of objects with required `kind: "report" or "file" or "note"` and `reference: string` of up to 256 UTF-8 bytes. Each kind/reference pair must be unique. |
 | `remaining_checks` | Optional ordered array of nonblank single-line strings, each up to 240 UTF-8 bytes. |
 

@@ -62,7 +62,7 @@ scope. Read `api_version: 1`, the opaque notes `store_id`, the opaque
 `can_manage_spaces`. Subsequent notes calls supply the returned `store_id`.
 Checkpoint scope discovery also needs the notes `store_id`. It returns
 a separate checkpoint generation and its own method subset. The bridge
-catalog currently has 14 tools. Notes capabilities advertise 12 methods,
+catalog has 14 tools on Step 4 builds. Notes capabilities advertise 12 methods,
 and checkpoint capabilities advertise the two checkpoint tools.
 
 ### Limits and response handling
@@ -484,8 +484,11 @@ whose recorded history was lost before retries can resume. Use the
 The supported matrix covers released 0.8.57 and the combined Steps 1–3
 release. This includes migration of a 0.8.57 notes store to the combined
 release. Intermediate bridge or service builds and intermediate v6 stores
-are outside this matrix. Confirm capabilities and the required method subset
-even on supported versions.
+are outside this matrix. The combined Steps 1–3 catalog has 12 tools.
+Step 4 adds the two checkpoint tools for a total of 14. For each tool your
+application uses, check both `tools/list` and that tool's capability scope.
+A notes-only workflow can run without checkpoint discovery or either
+checkpoint tool.
 
 A 0.8.57 MCP process lacks the v1 flag and catalog. A newer MCP bridge connected
 to a 0.8.57 resident receives no resident reply for v1 methods. The bridge

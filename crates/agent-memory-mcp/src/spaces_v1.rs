@@ -1196,6 +1196,16 @@ mod tests {
         );
         let save = CheckpointSave.input();
         let draft = &save["properties"]["draft"];
+        let experiment_id = json!({"type":"string","pattern":"^note-[1-9][0-9]{0,17}$"});
+        assert_eq!(draft["properties"]["experiments"]["items"], experiment_id);
+        assert_eq!(
+            data["properties"]["saved"]["properties"]["experiments"]["items"],
+            experiment_id
+        );
+        assert_eq!(
+            data["properties"]["current"]["properties"]["experiments"]["items"]["properties"]["id"],
+            experiment_id
+        );
         assert_eq!(draft["additionalProperties"], false);
         assert_eq!(draft["properties"]["runs"]["default"], json!([]));
         assert_eq!(

@@ -196,7 +196,8 @@ try {
 The example accepts a subset of the advertised methods in both discovery
 responses. Default workspace capabilities advertise the 12 workspace methods.
 On a build with Step 4, checkpoint tools appear separately in the MCP catalog
-and use their own scope. An application should require only the methods it uses.
+and use their own scope. See the [checkpoint reference](memory-v1-reference.md#checkpoints)
+for discovery and call arguments. An application should require only the methods it uses.
 For a long-lived session, serialize calls as above or route replies by ID
 if you multiplex. Close and reconnect after a timeout, lost pipe, mismatched
 ID, or malformed reply. JSON-RPC errors are protocol-level responses.
@@ -255,7 +256,9 @@ function startTask(scope: Scope, receipt: TaskReceipt) {
 
 Send each returned object as the params of `tools/call`. Before sending,
 persist the method name and complete arguments, including the UUIDv4
-`idempotency_key`, in an application-private journal. On success, require
+`idempotency_key`, in an application-private journal. The example's `read()`
+returns only `data` and discards `replayed`. Process the full
+`structuredContent` envelope when writing. On success, require
 Boolean `replayed` alongside `ok: true` and validate the item in `data.items`
 before using its note ID or revision. A receipt records the original write.
 For current state, use `memory_v1_note_get` with the same scope and the
