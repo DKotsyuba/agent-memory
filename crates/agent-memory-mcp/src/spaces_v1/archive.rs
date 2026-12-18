@@ -91,7 +91,8 @@ pub(super) fn data(operation: Operation) -> Value {
                 "event_time_ms":{"type":["integer","null"]},
                 "author":{"type":["string","null"]},
                 "text":{"type":"string"},
-                "offset_bytes":{"type":"integer","minimum":0},
+                "offset_bytes":{"type":"integer","minimum":0,
+                                "description":"Unescaped UTF-8 byte offset. Only the first item of a cursor request may have a nonzero offset."},
                 "more":{"type":"boolean","description":"An unfinished event is the final item and requires a continuation cursor."}
             }),
             &[
@@ -292,9 +293,10 @@ fn valid_sources(value: &Value) -> bool {
     })
 }
 
-/// Validate the requested session, time interval, item limit and event continuation boundary.
+/// Validate the requested session, time interval, item limit and event continuation boundaries.
 fn valid_page(operation: Operation, arguments: &Value, data: &Value) -> bool {
     let limit = arguments["limit"].as_u64().unwrap_or(DEFAULT_LIMIT);
+    let continuation = arguments["cursor"].is_string();
     let coverage = &data["coverage"];
     let Some((from, until)) = time_bounds(arguments) else {
         return false;
@@ -336,7 +338,9 @@ fn valid_page(operation: Operation, arguments: &Value, data: &Value) -> bool {
                             .get("author")
                             .is_some_and(|author| author.is_null() || author.is_string())
                         && item["text"].is_string()
-                        && item["offset_bytes"].as_u64().is_some()
+                        && item["offset_bytes"]
+                            .as_u64()
+                            .is_some_and(|offset| offset == 0 || continuation && index == 0)
                         && match item["more"].as_bool() {
                             Some(false) => true,
                             Some(true) => {
@@ -469,13 +473,19 @@ mod tests {
         let args = json!({"workspace":"demo","session":"known","limit":2});
         let mut page = json!({"ok":true,"data":{
             "items":[{"event_id":"event","session":"known","source":"native","kind":"unknown",
-                      "event_time_ms":null,"author":null,"text":"é","offset_bytes":2,"more":true}],
+                      "event_time_ms":null,"author":null,"text":"é","offset_bytes":0,"more":true}],
             "next_cursor":"opaque",
             "coverage":{"sources":[{"source":"native","messages":"unknown",
                                     "tool_calls":"not_captured","tool_results":"not_captured"}],
                         "known_gaps":null,"order":"ingest_or_reconstructed","range":"authorized_scan"}
         }});
         assert!(valid_archive_response(method, &args, &page));
+        let continuation = json!({"workspace":"demo","session":"known","limit":2,"cursor":"prior"});
+        let mut resumed = page.clone();
+        resumed["data"]["items"][0]["offset_bytes"] = json!(2);
+        assert!(valid_archive_response(method, &continuation, &resumed));
+        assert!(!valid_archive_response(method, &args, &resumed));
+
         let mut empty_part = page.clone();
         empty_part["data"]["items"][0]["text"] = json!("");
         assert!(!valid_archive_response(method, &args, &empty_part));
@@ -506,6 +516,11 @@ mod tests {
         complete["more"] = json!(false);
         two_events["data"]["items"] = json!([complete, page["data"]["items"][0]]);
         assert!(valid_archive_response(method, &args, &two_events));
+        let mut resumed_two = two_events.clone();
+        resumed_two["data"]["items"][0]["offset_bytes"] = json!(2);
+        assert!(valid_archive_response(method, &continuation, &resumed_two));
+        resumed_two["data"]["items"][1]["offset_bytes"] = json!(2);
+        assert!(!valid_archive_response(method, &continuation, &resumed_two));
         let mut split_before_end = two_events.clone();
         split_before_end["data"]["items"][0]["more"] = json!(true);
         split_before_end["data"]["items"][1]["more"] = json!(false);

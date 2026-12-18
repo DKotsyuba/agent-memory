@@ -1133,11 +1133,15 @@ def check_archive_without_notes(fixture, candidate):
     malformed = {key: value for key, value in page.items() if key != "next_cursor"}
     terminal = dict(page, items=[], next_cursor=None)
     unfinished_terminal = dict(terminal, items=[dict(page["items"][0], more=True)])
+    nonzero_fresh_offset = dict(page, items=[dict(page["items"][0], offset_bytes=2)])
+    nonzero_later_offset = dict(page, items=[
+        page["items"][0], dict(page["items"][0], event_id="synthetic-event-2", offset_bytes=2),
+    ])
     fragment = dict(page["items"][0], event_time_ms=0, more=True)
     filtered = dict(page, items=[fragment], next_cursor="filtered-cursor")
     last_fragment = dict(fragment, text=" continued", offset_bytes=len(fragment["text"].encode("utf-8")), more=False)
     filtered_end = dict(terminal, items=[last_fragment])
-    point = {"workspace": WORKSPACE, "session": ARCHIVE_SESSION, "limit": 1}
+    point = {"workspace": WORKSPACE, "session": ARCHIVE_SESSION, "limit": 2}
     continuation = dict(point, cursor=page["next_cursor"])
     time_selection = dict(point, from_ms=0, until_ms=1)
     filtered_continuation = dict(time_selection, cursor=filtered["next_cursor"])
@@ -1153,6 +1157,8 @@ def check_archive_without_notes(fixture, candidate):
         ("transcript", continuation, {"ok": True, "result": "Legacy archive transcript"}, unavailable),
         ("transcript", continuation, success(malformed), unavailable),
         ("transcript", continuation, success(unfinished_terminal), unavailable),
+        ("transcript", point, success(nonzero_fresh_offset), unavailable),
+        ("transcript", continuation, success(nonzero_later_offset), unavailable),
         ("transcript", continuation, success(terminal, padding="x" * (1 << 20)), unavailable),
         ("transcript", continuation, success(terminal), terminal),
         ("transcript", time_selection, success(filtered), filtered),
