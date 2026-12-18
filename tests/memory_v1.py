@@ -5,6 +5,7 @@ import json
 import os
 import re
 from pathlib import Path
+import socket
 import sys
 import tempfile
 import time
@@ -19,8 +20,9 @@ from memory_v1 import (
     check_publication_point, publication_receipt, receipt, smoke, withdrawal_receipt,
 )
 from memory_v1_live import (
-    CHECKPOINT_METHODS, check_capability_schema, check_handoff, checkpoint_refused, resume_task, tool,
-    withdraw_publication,
+    ARCHIVE_LIMITS, ARCHIVE_METHODS, ARCHIVE_SCOPE, CHECKPOINT_METHODS, archive_peer,
+    check_archive_page_schema, check_archive_unavailable, check_capability_schema, check_handoff,
+    resume_task, tool, tool_refused, withdraw_publication,
 )
 
 
@@ -35,9 +37,14 @@ def fake(state_file, mode):
     state = json.loads(state_file.read_text()) if state_file.exists() else {
         "calls": [], "receipts": {}, "notes": {}, "writes": 0, "store": STORE,
     }
-    methods = PUBLICATION_METHODS if mode == "handoff" else METHODS
+    archive_error = {"archive-disabled": "archive_disabled", "archive-broken": "result_unavailable"}.get(mode)
+    methods = PUBLICATION_METHODS if mode == "handoff" or archive_error is not None else METHODS
     if mode == "withdrawal-journal":
         methods = methods | {"memory_v1_note_withdraw"}
+    has_checkpoints = mode == "checkpoint" or archive_error is not None
+    extras = CHECKPOINT_METHODS if has_checkpoints else set()
+    if archive_error is not None:
+        extras = extras | ARCHIVE_METHODS
     for line in sys.stdin.buffer:
         request = json.loads(line)
         if mode == "utf8-frame":
@@ -72,8 +79,7 @@ def fake(state_file, mode):
             result = {"protocolVersion": "1900-01-01" if mode == "version" else PROTOCOL}
         elif method == "tools/list":
             names = ["note_add_batch"] if mode == "legacy" else sorted(methods)
-            if mode == "checkpoint":
-                names.extend(sorted(CHECKPOINT_METHODS))
+            names.extend(sorted(extras))
             if mode == "future-catalog":
                 names.append("memory_v1_future_operation")
             result = {"tools": [{"name": name} for name in names]}
@@ -81,12 +87,17 @@ def fake(state_file, mode):
             assert method == "tools/call"
             name = request["params"]["name"]
             args = request["params"]["arguments"]
-            assert (name in methods or mode == "checkpoint" and name in CHECKPOINT_METHODS)
+            assert name in methods | extras
             assert args["workspace"] == WORKSPACE
             state["calls"].append([name, args])
             error = False
-            if name == "memory_v1_capabilities" and args.get("scope") == "checkpoints":
-                assert mode == "checkpoint" and args["store_id"] == STORE
+            if name in ARCHIVE_METHODS or name == "memory_v1_capabilities" and args.get("scope") == "archive":
+                assert archive_error is not None
+                error = True
+                code = archive_error if valid_fake_archive_request(name, args) else "invalid_arguments"
+                reply = {"ok": False, "error": {"code": code, "retryable": False, "details": {}}}
+            elif name == "memory_v1_capabilities" and args.get("scope") == "checkpoints":
+                assert has_checkpoints and args["store_id"] == STORE
                 state["checkpoint_store_id"] = CHECKPOINT_STORE
                 reply = {"ok": True, "data": {
                     "api_version": 1, "scope": "checkpoints", "store_id": STORE,
@@ -220,6 +231,40 @@ def fake(state_file, mode):
         print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
 
 
+def valid_fake_archive_request(name, args):
+    """Model the unavailable archive's accepted request shapes for offline wire checks."""
+    if name == "memory_v1_capabilities":
+        return args == ARCHIVE_SCOPE
+    required = {"workspace"}
+    if name != "memory_v1_sessions":
+        required.add("session")
+    if name == "memory_v1_recall":
+        required.add("query")
+    if not required <= args.keys() <= required | {"cursor", "limit"}:
+        return False
+    limit = args.get("limit", 20)
+    cursor = args.get("cursor", "synthetic-cursor")
+    session = args.get("session", "synthetic-session")
+    query = args.get("query", "synthetic")
+    return (type(limit) is int and 1 <= limit <= 50
+            and isinstance(cursor, str) and cursor.isascii() and 1 <= len(cursor) <= 256
+            and isinstance(session, str) and session.strip() and len(session.encode("utf-8")) <= 512
+            and not any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in session)
+            and isinstance(query, str) and query.strip() and len(query.encode("utf-8")) <= 512)
+
+
+def schema_object(fields):
+    """Build an offline fixture for an object with all supplied fields required."""
+    return {"type": "object", "properties": fields, "required": list(fields)}
+
+
+def sources_schema():
+    """Describe the public source coverage fields used in the offline schema controls."""
+    statuses = ["unknown", "partial", "not_captured"]
+    fields = {key: {"enum": list(statuses)} for key in ("messages", "tool_calls", "tool_results")}
+    return {"type": "array", "items": schema_object(dict(fields, source={"type": "string"}))}
+
+
 class SmokeTests(unittest.TestCase):
     """Verify client behavior through real pipes, including interrupted writes."""
 
@@ -290,8 +335,12 @@ class SmokeTests(unittest.TestCase):
 
     def test_capability_catalog_checks_required_keys_on_each_scope(self):
         """The capability data union has no top-level required list."""
-        selector = {"properties": {"scope": {"enum": ["notes", "checkpoints"]}},
-                    "then": {"required": ["store_id"]}, "required": ["workspace"]}
+        selector = {
+            "properties": {"scope": {"enum": ["notes", "checkpoints", "archive"]}},
+            "if": {"required": ["scope"], "properties": {"scope": {"const": "checkpoints"}}},
+            "then": {"required": ["store_id"]}, "else": {"not": {"required": ["store_id"]}},
+            "required": ["workspace"],
+        }
         keys = [*LIMIT_KEYS, "max_open_spaces"]
         limits = {"required": keys, "properties": {key: {"type": "integer"} for key in keys}}
         limits["properties"]["max_open_spaces"]["const"] = 1024
@@ -308,14 +357,55 @@ class SmokeTests(unittest.TestCase):
             "can_manage_checkpoints": {"type": "boolean"},
             "methods": {"items": {"enum": sorted(CHECKPOINT_METHODS)}},
         }
+        archive = schema_object({
+            "api_version": {"const": 1}, "scope": {"const": "archive"}, "workspace": {"type": "string"},
+            "methods": {"type": "array", "items": {"enum": sorted(ARCHIVE_METHODS)}},
+            "sources": sources_schema(),
+            "limits": schema_object({key: {"const": value} for key, value in ARCHIVE_LIMITS.items()}),
+        })
         data = {"oneOf": [
             {"properties": notes, "required": note_required},
             {"properties": checkpoint, "required": list(checkpoint)},
+            archive,
         ]}
         check_capability_schema(selector, data)
         note_required.remove("open_spaces_remaining")
         with self.assertRaisesRegex(ProtocolError, "Notes capability schema"):
             check_capability_schema(selector, data)
+        note_required.append("open_spaces_remaining")
+        archive["required"].remove("sources")
+        with self.assertRaisesRegex(ProtocolError, "Archive capability schema"):
+            check_capability_schema(selector, data)
+
+    def test_archive_page_schema_requires_terminal_cursor(self):
+        """Check session and event item shapes and reject an omittable continuation cursor."""
+        for name in sorted(ARCHIVE_METHODS):
+            with self.subTest(name=name):
+                required = {"workspace": {"type": "string"}}
+                item = {"session": {"type": "string"}}
+                if name != "memory_v1_sessions":
+                    required.update(session={"type": "string"})
+                    item.update({key: {"type": "string"} for key in ("event_id", "source", "kind", "text")})
+                    item.update(event_time_ms={"type": ["integer", "null"]}, author={"type": ["string", "null"]},
+                                offset_bytes={"type": "integer"}, more={"type": "boolean"})
+                if name == "memory_v1_recall":
+                    required.update(query={"type": "string"})
+                selector = schema_object(required)
+                selector["properties"] = dict(required, cursor={"type": "string"}, limit={
+                    "type": "integer", "minimum": 1, "maximum": 50, "default": 20,
+                })
+                data = schema_object({
+                    "items": {"type": "array", "items": schema_object(item)},
+                    "next_cursor": {"type": ["string", "null"]},
+                    "coverage": schema_object({
+                        "sources": sources_schema(), "known_gaps": {"type": "null"},
+                        "order": {"const": "ingest_or_reconstructed"}, "range": {"const": "authorized_scan"},
+                    }),
+                })
+                check_archive_page_schema(name, selector, data)
+                data["required"].remove("next_cursor")
+                with self.assertRaisesRegex(ProtocolError, "Invalid archive page schema"):
+                    check_archive_page_schema(name, selector, data)
 
     def test_guide_checkpoint_examples_use_wire_draft_shapes(self):
         """Keep the saved and save examples aligned with nested Run flags and distinct keys."""
@@ -351,7 +441,7 @@ class SmokeTests(unittest.TestCase):
         with Stdio(cmd, 3) as wire:
             session = Session(wire, WORKSPACE)
             self.assertTrue(session.methods.isdisjoint(CHECKPOINT_METHODS))
-            checkpoint_refused(wire, "checkpoint_get", args, "result_unavailable")
+            tool_refused(wire, "checkpoint_get", args, "result_unavailable")
             self.assertNotIn("checkpoint_store_id", json.loads(self.state.read_text()))
             caps = session.call("capabilities", {
                 "workspace": WORKSPACE, "store_id": STORE, "scope": "checkpoints",
@@ -361,6 +451,39 @@ class SmokeTests(unittest.TestCase):
             self.assertEqual(data["task"], args["task"])
             self.assertEqual(data["saved"]["goal"], "Review approved text")
             self.assertEqual(data["current"]["runs"], [])
+
+    def test_unavailable_archive_keeps_notes_and_checkpoints_available(self):
+        """Exercise disabled and broken archive refusals over stdio between successful scope calls."""
+        for mode, code in (("archive-disabled", "archive_disabled"), ("archive-broken", "result_unavailable")):
+            with self.subTest(mode=mode):
+                state_file = self.root / (mode + ".json")
+                command = [sys.executable, __file__, "--fake", str(state_file), mode]
+                with Stdio(command, 3) as wire:
+                    session = Session(wire, WORKSPACE)
+                    self.assertTrue(session.methods.isdisjoint(ARCHIVE_METHODS | CHECKPOINT_METHODS))
+                    check_archive_unavailable(wire, code)
+                    notes = session.call("capabilities", {"workspace": WORKSPACE})["data"]
+                    self.assertEqual(set(notes["methods"]), PUBLICATION_METHODS)
+                    caps = session.call("capabilities", {
+                        "workspace": WORKSPACE, "scope": "checkpoints", "store_id": session.store,
+                    })["data"]
+                    self.assertEqual(set(caps["methods"]), CHECKPOINT_METHODS)
+                self.assertEqual(json.loads(state_file.read_text())["writes"], 0)
+
+    def test_archive_peer_records_only_inner_wire_request(self):
+        """Exercise the isolated peer's bounded framing and confirm its record omits auth values."""
+        endpoint = self.root / "a"
+        token = uuid.uuid4().hex
+        packet = {"op": "read_v1", "tool": "memory_v1_capabilities", "args": ARCHIVE_SCOPE}
+        with archive_peer(endpoint, token, [{"ok": False}]) as requests:
+            with socket.socket(socket.AF_UNIX) as caller:
+                caller.settimeout(2)
+                caller.connect(str(endpoint))
+                envelope = {"workspace": WORKSPACE, "token": token, "request": packet}
+                caller.sendall((json.dumps(envelope) + "\n").encode("utf-8"))
+                with caller.makefile("rb") as reader:
+                    self.assertEqual(json.loads(reader.readline()), {"ok": False})
+        self.assertEqual(requests, [packet])
 
     def test_success_and_stale_conflict(self):
         """One add and one update persist despite a fresh stale-revision request."""

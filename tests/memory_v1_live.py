@@ -2,6 +2,7 @@
 """Qualify candidate Memory binaries against disposable synthetic MCP residents."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import json
 import os
@@ -11,6 +12,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import time
 from unittest.mock import patch
 import uuid
@@ -26,6 +28,11 @@ from memory_v1 import (
 
 WORKSPACE = "memory-v1-synthetic"
 CHECKPOINT_METHODS = {"memory_v1_checkpoint_get", "memory_v1_checkpoint_save"}
+ARCHIVE_METHODS = {"memory_v1_sessions", "memory_v1_transcript", "memory_v1_recall", "memory_v1_restore"}
+ARCHIVE_LIMITS = {"max_items": 50, "max_query_bytes": 512, "cursor_ttl_seconds": 3600,
+                  "max_page_bytes": 98304}
+ARCHIVE_SCOPE = {"workspace": WORKSPACE, "scope": "archive"}
+ARCHIVE_SESSION = " Synthetic archive session "
 
 
 def run(command, cwd):
@@ -33,14 +40,19 @@ def run(command, cwd):
     subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL, check=True, timeout=60)
 
 
-def initialize_legacy(wire):
-    """Negotiate ordinary MCP and return the legacy tool names."""
+def initialize(wire):
+    """Negotiate MCP independently of any workspace capability call."""
     reply = wire.rpc("initialize", {
         "protocolVersion": PROTOCOL, "capabilities": {},
         "clientInfo": {"name": "memory-v1-live", "version": "1"},
     })
-    require(reply.get("protocolVersion") == PROTOCOL, "Unsupported legacy MCP protocol")
+    require(reply.get("protocolVersion") == PROTOCOL, "Unsupported MCP protocol")
     wire.rpc("notifications/initialized", {}, notify=True)
+
+
+def initialize_legacy(wire):
+    """Negotiate ordinary MCP and return the legacy tool names."""
+    initialize(wire)
     return {entry["name"] for entry in wire.rpc("tools/list", {})["tools"]}
 
 
@@ -83,9 +95,11 @@ class Fixture:
         return [str(binary), "--service-config", str(self.config), *args,
                 "--socket", str(self.socket)]
 
-    def mcp(self, binary, *, v1=True):
+    def mcp(self, binary, *, v1=True, conversations_config=None):
         """Return a bounded MCP client pinned to the synthetic workspace."""
         flags = ["--structured", "--api-v1"] if v1 else ["--structured"]
+        if conversations_config is not None:
+            flags.extend(["--conversations-config", str(conversations_config)])
         return Stdio(self.command(binary, "--root", str(self.project),
                                   "--workspace", WORKSPACE, "mcp", *flags), 5)
 
@@ -154,7 +168,7 @@ def refused(session, operation, args, *expected):
 def check_catalog(wire):
     """Check declared input closure and the key success and refusal shapes used by the fixture."""
     catalog = wire.rpc("tools/list", {})
-    expected_catalog = PUBLICATION_METHODS | CHECKPOINT_METHODS
+    expected_catalog = PUBLICATION_METHODS | CHECKPOINT_METHODS | ARCHIVE_METHODS
     require(len(catalog["tools"]) == len(expected_catalog) and not catalog.get("nextCursor")
             and {spec["name"] for spec in catalog["tools"]} == expected_catalog,
             "Unexpected v1 tool catalog")
@@ -232,17 +246,23 @@ def check_catalog(wire):
                     and "execution" in input_schema["properties"]
                     and "execution" not in input_schema["required"],
                     f"Unexpected checkpoint selector or result schema for {name}")
+        elif name in ARCHIVE_METHODS:
+            require("replayed" not in success_props, f"Unexpected replay schema for {name}")
+            check_archive_page_schema(name, input_schema, data)
 
 
 def check_capability_schema(input_schema, data):
     """Check each capability branch's required keys rather than the union wrapper."""
     variants = data.get("oneOf", [])
-    require(len(variants) == 2, "Expected notes and checkpoint capability branches")
+    require(len(variants) == 3, "Expected notes, checkpoint and archive capability branches")
     by_scope = {branch["properties"]["scope"]["const"]: branch for branch in variants}
-    require(by_scope.keys() == {"notes", "checkpoints"}, "Unexpected capability scopes")
+    require(by_scope.keys() == {"notes", "checkpoints", "archive"}, "Unexpected capability scopes")
     conditional = input_schema.get("then", {})
-    require(set(input_schema["properties"]["scope"]["enum"]) == {"notes", "checkpoints"}
+    require(set(input_schema["properties"]["scope"]["enum"]) == by_scope.keys()
+            and input_schema["if"]["properties"]["scope"]["const"] == "checkpoints"
+            and "scope" in input_schema["if"]["required"]
             and "store_id" in conditional.get("required", [])
+            and "store_id" in input_schema["else"]["not"]["required"]
             and "store_id" not in input_schema["required"], "Unexpected capability scope selector")
     notes = by_scope["notes"]
     checkpoints = by_scope["checkpoints"]
@@ -265,6 +285,71 @@ def check_capability_schema(input_schema, data):
             and type(limits["properties"]["max_open_spaces"]["const"]) is int
             and limits["properties"]["max_open_spaces"]["const"] == 1024,
             "Capabilities limits schema differs from the client contract")
+    archive = by_scope["archive"]
+    fields = archive["properties"]
+    require(set(archive["required"]) == {"api_version", "scope", "workspace", "methods", "sources", "limits"}
+            and fields["api_version"]["const"] == 1 and fields["workspace"]["type"] == "string"
+            and not {"store_id", "checkpoint_store_id"} & fields.keys()
+            and fields["methods"]["type"] == "array"
+            and set(fields["methods"]["items"]["enum"]) == ARCHIVE_METHODS,
+            "Archive capability schema is missing scoped discovery")
+    limits = fields["limits"]
+    require(set(limits["required"]) == ARCHIVE_LIMITS.keys()
+            and all(limits["properties"][key]["const"] == value for key, value in ARCHIVE_LIMITS.items()),
+            "Archive limits schema differs from the client contract")
+    check_archive_source_schema(fields["sources"])
+
+
+def check_archive_source_schema(schema):
+    """Check the shared archive coverage vocabulary in discovery and pages."""
+    item = schema["items"]
+    fields = item["properties"]
+    facets = {"messages", "tool_calls", "tool_results"}
+    require(schema["type"] == "array" and set(item["required"]) == facets | {"source"}
+            and fields["source"]["type"] == "string"
+            and all(set(fields[key]["enum"]) == {"unknown", "partial", "not_captured"} for key in facets),
+            "Invalid archive source coverage schema")
+
+
+def check_archive_page_schema(name, input_schema, data):
+    """Check strict archive selectors and distinguish continuation from terminal pages."""
+    required = {"workspace"}
+    if name != "memory_v1_sessions":
+        required.add("session")
+    if name == "memory_v1_recall":
+        required.add("query")
+    inputs = input_schema["properties"]
+    require(set(input_schema["required"]) == required
+            and set(inputs) == required | {"limit", "cursor"}
+            and all(inputs[key]["type"] == "string" for key in required | {"cursor"})
+            and all(inputs["limit"][key] == value for key, value in {
+                "type": "integer", "minimum": 1, "maximum": 50, "default": 20,
+            }.items()), f"Invalid archive selector schema for {name}")
+    fields = data["properties"]
+    require(set(data["required"]) == {"items", "next_cursor", "coverage"}
+            and fields["items"]["type"] == "array"
+            and set(fields["next_cursor"]["type"]) == {"string", "null"},
+            f"Invalid archive page schema for {name}")
+    coverage = fields["coverage"]
+    coverage_fields = coverage["properties"]
+    require(set(coverage["required"]) == {"sources", "known_gaps", "order", "range"}
+            and (coverage_fields["known_gaps"].get("type") == "null"
+                 or "const" in coverage_fields["known_gaps"] and coverage_fields["known_gaps"]["const"] is None)
+            and coverage_fields["order"]["const"] == "ingest_or_reconstructed"
+            and coverage_fields["range"]["const"] == "authorized_scan", "Invalid archive page coverage schema")
+    check_archive_source_schema(coverage_fields["sources"])
+    item = fields["items"]["items"]
+    item_types = {"session": {"string"}}
+    if name != "memory_v1_sessions":
+        item_types.update(event_id={"string"}, source={"string"}, kind={"string"}, text={"string"},
+                          event_time_ms={"integer", "null"}, author={"string", "null"},
+                          offset_bytes={"integer"}, more={"boolean"})
+    require(set(item["required"]) == item_types.keys() and item["properties"].keys() == item_types.keys(),
+            f"Invalid archive item schema for {name}")
+    for key, expected_types in item_types.items():
+        actual = item["properties"][key]["type"]
+        require(({actual} if isinstance(actual, str) else set(actual)) == expected_types,
+                f"Invalid archive item type for {name}.{key}")
 
 
 def check_candidate(fixture, candidate):
@@ -803,7 +888,7 @@ def handoff_smoke(connect, workspace, journal):
 
 
 def check_handoff(fixture, candidate):
-    """Exercise exact read-only resume and a single B task despite a dropped B reply."""
+    """Exercise replay and read-only resume, then return the source pin for later checks."""
     dropped = {}
     recovered = []
     writes = []
@@ -846,29 +931,31 @@ def check_handoff(fixture, candidate):
         point = session.call("note_get", latest)["data"]
         require(point["revision"] == source["revision"] and point["fields"]["status"] == "open"
                 and target["revision"] == 1, "Resume or handoff edited a task unexpectedly")
+    return source
 
 
-def checkpoint_refused(wire, operation, args, expected):
-    """Check a typed refusal directly on the checkpoint tool without legacy fallback."""
+def tool_refused(wire, operation, args, expected):
+    """Check the typed refusal returned by a directly invoked v1 tool."""
     reply = tool(wire, f"memory_v1_{operation}", args)
     structured = reply.get("structuredContent", {})
     error = structured.get("error", {})
     require(reply.get("isError") is True and structured.get("ok") is False
             and error.get("code") == expected and type(error.get("retryable")) is bool
             and isinstance(error.get("details"), dict),
-            f"Expected checkpoint {expected}, received {error.get('code')}")
+            f"Expected {expected} for {operation}, received {error.get('code')}")
 
 
 def check_checkpoints_without_run(fixture, candidate):
-    """Exercise owner provisioning and reject a process with no live Run identity."""
+    """Check owner provisioning and unauthorized reads and writes, then return discovery."""
     checkpoint_path = fixture.project / ".agent-memory" / "checkpoints.sqlite"
     with fixture.mcp(candidate) as wire:
         session = Session(wire, WORKSPACE)
-        require(not (session.methods & CHECKPOINT_METHODS), "Notes discovery advertised checkpoints")
+        require(not (session.methods & (CHECKPOINT_METHODS | ARCHIVE_METHODS)),
+                "Notes discovery advertised checkpoint or archive tools")
         stale = {"workspace": WORKSPACE, "store_id": session.store,
                  "checkpoint_store_id": "cp_" + "0" * 32, "task": "synthetic-handoff"}
         require(not checkpoint_path.exists(), "Fresh fixture already has checkpoints")
-        checkpoint_refused(wire, "checkpoint_get", stale, "result_unavailable")
+        tool_refused(wire, "checkpoint_get", stale, "result_unavailable")
         require(not checkpoint_path.exists(), "Checkpoint GET provisioned a store")
         caps = session.call("capabilities", {
             "workspace": WORKSPACE, "scope": "checkpoints", "store_id": session.store,
@@ -877,13 +964,160 @@ def check_checkpoints_without_run(fixture, candidate):
                 and set(caps["methods"]) == CHECKPOINT_METHODS
                 and caps["store_id"] == session.store and caps["can_manage_checkpoints"] is True,
                 "Invalid checkpoint capabilities for the fixture owner")
-        checkpoint_refused(wire, "checkpoint_get", stale, "store_mismatch")
+        tool_refused(wire, "checkpoint_get", stale, "store_mismatch")
         worker = dict(stale, checkpoint_store_id=caps["checkpoint_store_id"], execution="self")
-        checkpoint_refused(wire, "checkpoint_get", worker, "forbidden")
-        checkpoint_refused(wire, "checkpoint_save", dict(
+        tool_refused(wire, "checkpoint_get", worker, "forbidden")
+        tool_refused(wire, "checkpoint_save", dict(
             worker, expect_revision=0, idempotency_key=str(uuid.uuid4()),
             draft={"goal": "Check synthetic handoff", "stage": "Verify", "assignee": "ag-synthetic"},
         ), "forbidden")
+        return caps
+
+
+def check_archive_unavailable(wire, expected):
+    """Exercise archive calls and validate strict selectors even when its backend is unavailable."""
+    workspace = {"workspace": WORKSPACE}
+    point = dict(workspace, session=ARCHIVE_SESSION)
+    requests = {
+        "capabilities": ARCHIVE_SCOPE, "sessions": workspace, "transcript": point,
+        "recall": dict(point, query="évidence"), "restore": point,
+    }
+    for operation, args in requests.items():
+        tool_refused(wire, operation, args, expected)
+    for operation, args in (
+        ("capabilities", dict(ARCHIVE_SCOPE, store_id="db_" + "0" * 32)),
+        ("sessions", dict(workspace, session=ARCHIVE_SESSION)),
+        ("sessions", dict(workspace, limit=True)),
+        ("sessions", dict(workspace, limit=51)),
+        ("sessions", dict(workspace, cursor="")),
+        ("sessions", dict(workspace, cursor="a" * 257)),
+        ("sessions", dict(workspace, cursor="é")),
+        ("transcript", workspace),
+        ("transcript", dict(point, session="  ")),
+        ("transcript", dict(point, session="bad\nname")),
+        ("transcript", dict(point, session="é" * 257)),
+        ("recall", point),
+        ("recall", dict(point, query=" ")),
+        ("recall", dict(point, query="é" * 257)),
+        ("restore", dict(point, spaces=["general"])),
+    ):
+        tool_refused(wire, operation, args, "invalid_arguments")
+
+
+def check_archive_isolation(fixture, candidate, source, checkpoint_caps):
+    """Verify archive failures leave notes and checkpoint discovery independently usable."""
+    broken = fixture.base / "broken-archive.toml"
+    broken.write_text("[syntactically incomplete\n", encoding="utf-8")
+    broken.chmod(0o600)
+    before = fixture.legacy_total(candidate)
+    previous = resume_task(lambda: fixture.mcp(candidate), source)
+    for config, expected in ((None, "archive_disabled"), (broken, "result_unavailable")):
+        with fixture.mcp(candidate, conversations_config=config) as wire:
+            session = Session(wire, WORKSPACE)
+            check_archive_unavailable(wire, expected)
+            notes = session.call("capabilities", {"workspace": WORKSPACE})["data"]
+            require(session.store == source["store_id"]
+                    and sorted(notes["methods"]) == sorted(PUBLICATION_METHODS),
+                    "Archive configuration changed notes discovery")
+            require(session.call("note_get", source)["data"] == previous,
+                    "Archive configuration changed the pinned task")
+            caps = session.call("capabilities", {
+                "workspace": WORKSPACE, "scope": "checkpoints", "store_id": session.store,
+            })["data"]
+            require(caps == checkpoint_caps, "Archive configuration changed checkpoint discovery")
+    require(fixture.legacy_total(candidate) == before, "Archive calls changed the note count")
+
+
+@contextmanager
+def archive_peer(endpoint, token, replies):
+    """Serve fixture-only archive frames and retain the inner requests without auth values."""
+    stopped = Event()
+    requests = []
+    responses = iter(replies)
+
+    def serve(listener):
+        """Read one authenticated frame per connection and send the scripted transport reply."""
+        while not stopped.is_set():
+            try:
+                stream, _ = listener.accept()
+            except OSError:
+                if stopped.is_set():
+                    return
+                raise
+            with stream, stream.makefile("rb") as reader:
+                stream.settimeout(2)
+                line = reader.readline(65536)
+                require(line.endswith(b"\n"), "Incomplete fixture archive frame")
+                try:
+                    frame = json.loads(line)
+                except ValueError:
+                    raise ProtocolError("Invalid fixture archive frame") from None
+                require(isinstance(frame, dict) and set(frame) == {"workspace", "token", "request"}
+                        and frame["workspace"] == WORKSPACE and frame["token"] == token,
+                        "Unexpected fixture archive authentication frame")
+                requests.append(frame["request"])
+                stream.sendall((json.dumps(next(responses, {"ok": False})) + "\n").encode("utf-8"))
+
+    with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(max_workers=1) as pool:
+        listener.bind(str(endpoint))
+        listener.listen()
+        server = pool.submit(serve, listener)
+        try:
+            yield requests
+        finally:
+            stopped.set()
+            listener.shutdown(socket.SHUT_RDWR)
+            server.result(timeout=3)
+
+
+def check_archive_without_notes(fixture, candidate):
+    """Distinguish typed pages and failed continuation with only a synthetic archive peer."""
+    require(not fixture.socket.exists(), "Notes fixture socket must be absent")
+    endpoint = fixture.base / "a"
+    config = fixture.base / "archive.toml"
+    token = uuid.uuid4().hex
+    config.touch(mode=0o600, exist_ok=False)
+    config.write_text(f"workspace = {json.dumps(WORKSPACE)}\nsocket = {json.dumps(str(endpoint))}\n"
+                      f"server_uid = {os.geteuid()}\ntoken = {json.dumps(token)}\n", encoding="utf-8")
+    page = {
+        "items": [{"event_id": "synthetic-event", "session": ARCHIVE_SESSION, "source": "native",
+                   "kind": "unknown", "event_time_ms": None, "author": None, "text": "Évidence",
+                   "offset_bytes": 0, "more": False}],
+        "next_cursor": "synthetic-cursor",
+        "coverage": {
+            "sources": [{"source": "native", "messages": "unknown", "tool_calls": "not_captured",
+                         "tool_results": "not_captured"}],
+            "known_gaps": None, "order": "ingest_or_reconstructed", "range": "authorized_scan",
+        },
+    }
+    malformed = {key: value for key, value in page.items() if key != "next_cursor"}
+    terminal = dict(page, items=[], next_cursor=None)
+    replies = [
+        {"ok": False}, {"ok": True, "result": {"ok": True, "data": page}},
+        {"ok": True, "result": "Legacy archive transcript"},
+        {"ok": True, "result": {"ok": True, "data": malformed}},
+        {"ok": True, "result": {"ok": True, "data": terminal}},
+    ]
+    point = {"workspace": WORKSPACE, "session": ARCHIVE_SESSION, "limit": 1}
+    continuation = dict(point, cursor=page["next_cursor"])
+    with archive_peer(endpoint, token, replies) as requests:
+        with fixture.mcp(candidate, conversations_config=config) as wire:
+            initialize(wire)
+            tool_refused(wire, "capabilities", ARCHIVE_SCOPE, "result_unavailable")
+            result = tool(wire, "memory_v1_transcript", point)
+            require(result.get("isError", False) is False
+                    and result.get("structuredContent") == {"ok": True, "data": page},
+                    "Standalone archive did not return the exact typed page")
+            tool_refused(wire, "transcript", continuation, "result_unavailable")
+            tool_refused(wire, "transcript", continuation, "result_unavailable")
+            result = tool(wire, "memory_v1_transcript", continuation)
+            require(result.get("isError", False) is False
+                    and result.get("structuredContent") == {"ok": True, "data": terminal},
+                    "Explicit null cursor did not terminate the archive walk")
+    expected = [{"op": "read_v1", "tool": "memory_v1_capabilities", "args": ARCHIVE_SCOPE}]
+    expected.extend({"op": "read_v1", "tool": "memory_v1_transcript", "args": args}
+                    for args in (point, continuation, continuation, continuation))
+    require(requests == expected, "Archive request changed shape or fell back to a legacy operation")
 
 
 def check_old_bridge(fixture, old):
@@ -1070,9 +1304,11 @@ def main():
                 with publication.resident(candidate):
                     check_publication(publication, candidate)
                 handoff = Fixture(root / "h")
+                check_archive_without_notes(handoff, candidate)
                 with handoff.resident(candidate):
-                    check_handoff(handoff, candidate)
-                    check_checkpoints_without_run(handoff, candidate)
+                    source = check_handoff(handoff, candidate)
+                    checkpoint_caps = check_checkpoints_without_run(handoff, candidate)
+                    check_archive_isolation(handoff, candidate, source, checkpoint_caps)
                 if old:
                     replacement = Fixture(root / "o", endpoint=fixture.socket)
                     with replacement.resident(old):
