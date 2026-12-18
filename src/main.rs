@@ -459,7 +459,7 @@ enum Operation {
     },
     /// Expose read tools over MCP stdio.
     Mcp {
-        /// Bind conversation reads to a private archive client instead of native session discovery.
+        /// Explicitly bind conversation reads to a private archive client.
         #[arg(long)]
         conversations_config: Option<PathBuf>,
         /// Override the configured socket path.
@@ -476,7 +476,7 @@ enum Operation {
         #[arg(long)]
         structured: bool,
         /// Offer only the structured v1 integration tools.
-        #[arg(long, requires = "structured", conflicts_with_all = ["notes_profile", "batch", "conversations_config"])]
+        #[arg(long, requires = "structured", conflicts_with_all = ["notes_profile", "batch"])]
         api_v1: bool,
     },
     /// Queue a refresh in the resident service.
@@ -1838,14 +1838,22 @@ mod mcp_profile_tests {
             integration.command,
             Operation::Mcp { api_v1: true, .. }
         ));
+        let archive = Cli::try_parse_from([
+            "agent-memory",
+            "mcp",
+            "--structured",
+            "--api-v1",
+            "--conversations-config",
+            "archive.toml",
+        ])?;
+        assert!(matches!(
+            archive.command,
+            Operation::Mcp { api_v1: true, conversations_config: Some(path), .. }
+                if path == Path::new("archive.toml")
+        ));
         for flags in [
             &["--api-v1"][..],
-            &[
-                "--structured",
-                "--api-v1",
-                "--conversations-config",
-                "archive.toml",
-            ],
+            &["--api-v1", "--conversations-config", "archive.toml"],
             &[
                 "--structured",
                 "--api-v1",

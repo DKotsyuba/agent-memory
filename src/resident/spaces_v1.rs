@@ -14,21 +14,57 @@ use tokio::sync::Semaphore;
 
 use super::{Ingress, Peer, Resident, Served, call, config, select};
 
-/// Start the stdio integration profile with a resident-only backend.
-pub(super) async fn serve(settings: config::ResidentSettings, socket: PathBuf) -> Result<()> {
-    let backend: Backend = Arc::new(move |request| {
-        let socket = socket.clone();
-        let settings = settings.clone();
-        Box::pin(async move {
-            match call(&settings, &socket, &request).await {
-                Ok(page) => Ok(page),
-                Err(ExchangeError::Absent) => Err(ResidentError::Unavailable.into()),
-                Err(ExchangeError::Failed(error)) => Err(error),
-            }
-        })
-    });
+/// Start the stdio integration profile with independent resident and archive routes.
+pub(super) async fn serve(
+    settings: config::ResidentSettings,
+    socket: PathBuf,
+    archive_config: Option<PathBuf>,
+) -> Result<()> {
+    let backend = stdio_backend(settings, socket, archive_config);
     agent_memory_mcp::serve_with_profile(backend, PathBuf::new(), Vec::new(), Profile::ApiV1, true)
         .await
+}
+
+/// Archive calls use only the explicit client config and never open the notes socket.
+fn stdio_backend(
+    settings: config::ResidentSettings,
+    socket: PathBuf,
+    archive_config: Option<PathBuf>,
+) -> Backend {
+    Arc::new(move |request| {
+        let socket = socket.clone();
+        let settings = settings.clone();
+        let archive_config = archive_config.clone();
+        Box::pin(async move {
+            match request.method {
+                Method::SpacesV1(call) if call.is_archive() => {
+                    Ok(archive_read(archive_config, call).await)
+                }
+                _ => match call(&settings, &socket, &request).await {
+                    Ok(page) => Ok(page),
+                    Err(ExchangeError::Absent) => Err(ResidentError::Unavailable.into()),
+                    Err(ExchangeError::Failed(error)) => Err(error),
+                },
+            }
+        })
+    })
+}
+
+/// Send a read to the archive on a bounded blocking lane, without chat metadata.
+async fn archive_read(config: Option<PathBuf>, call: api::Call) -> Page {
+    let Some(config) = config else {
+        return api::page(api::failure("archive_disabled", false));
+    };
+    static LANES: Semaphore = Semaphore::const_new(4);
+    let Ok(permit) = LANES.try_acquire() else {
+        return api::page(api::failure("busy", true));
+    };
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        crate::consolidation::service::read_v1(&config, call.operation.name(), call.arguments)
+    })
+    .await
+    .unwrap_or_else(|_| api::page(api::failure("result_unavailable", false)))
 }
 
 /// Identify the new dispatch name without decoding its arguments. The method itself must
@@ -100,6 +136,14 @@ pub(super) async fn dispatch(
     if version != VERSION {
         return Ok(api::page(api::failure("unsupported_feature", false)));
     }
+    if call.is_archive() {
+        let code = if api::valid_archive_arguments(call.operation.name(), &call.arguments) {
+            "unsupported_feature"
+        } else {
+            "invalid_arguments"
+        };
+        return Ok(api::page(api::failure(code, false)));
+    }
     if call.is_checkpoint() {
         if !call.valid_checkpoint_arguments() {
             return Ok(api::page(api::failure("invalid_arguments", false)));
@@ -112,9 +156,6 @@ pub(super) async fn dispatch(
     {
         match scope.as_str() {
             Some("notes") => {}
-            Some("archive") if arguments.keys().all(|key| key == "workspace") => {
-                return Ok(api::page(api::failure("unsupported_feature", false)));
-            }
             _ => return Ok(api::page(api::failure("invalid_arguments", false))),
         }
     }
@@ -261,4 +302,42 @@ fn execute(entry: &Resident, uid: u32, is_owner: bool, call: api::Call) -> Resul
     };
     let changed = response.changed();
     Ok((api::page(serde_json::to_value(response)?), changed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Archive discovery is independent of the notes socket and uses only explicit config.
+    #[tokio::test]
+    async fn spaces_v1_archive_without_notes_socket() -> Result<()> {
+        let home = tempfile::tempdir()?;
+        let socket = home.path().join("no-notes.sock");
+        let request = || Request {
+            version: VERSION,
+            selection: Selection {
+                workspace: Some("demo".into()),
+                cwd: None,
+            },
+            cursor: None,
+            client: None,
+            method: Method::SpacesV1(api::Call {
+                operation: api::Operation::Capabilities,
+                arguments: json!({"workspace":"demo","scope":"archive"}),
+            }),
+        };
+        let disabled = stdio_backend(config::ResidentSettings::default(), socket.clone(), None);
+        assert_eq!(
+            disabled(request()).await?.data,
+            Some(api::failure("archive_disabled", false))
+        );
+        let missing_config = Some(home.path().join("missing-archive.toml"));
+        let broken = stdio_backend(config::ResidentSettings::default(), socket, missing_config);
+        assert_eq!(
+            broken(request()).await?.data,
+            Some(api::failure("result_unavailable", false))
+        );
+        Ok(())
+    }
 }

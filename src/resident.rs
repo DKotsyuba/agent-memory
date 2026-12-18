@@ -1152,10 +1152,15 @@ fn registered_targets(
     list
 }
 
-/// Start the selected stdio profile. Integration requests require the authenticated resident.
+/// Start the selected stdio profile. The v1 bridge routes notes and archive independently.
 async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> Result<()> {
-    if matches!(cli.command, Operation::Mcp { api_v1: true, .. }) {
-        return spaces_v1::serve(settings, socket).await;
+    if let Operation::Mcp {
+        api_v1: true,
+        conversations_config,
+        ..
+    } = cli.command
+    {
+        return spaces_v1::serve(settings, socket, conversations_config).await;
     }
     let cwd = cli.cwd()?;
     let structured = matches!(

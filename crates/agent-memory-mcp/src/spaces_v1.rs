@@ -15,6 +15,7 @@ use crate::{
     VERSION,
 };
 
+mod archive;
 mod checkpoints;
 
 /// Raw v1 stdio frame ceiling in bytes, including the line feed.
@@ -65,6 +66,18 @@ pub enum Operation {
     /// Atomically save a task checkpoint with an immutable retry receipt.
     #[serde(rename = "memory_v1_checkpoint_save")]
     CheckpointSave,
+    /// Enumerate sessions under an explicit archive listing grant.
+    #[serde(rename = "memory_v1_sessions")]
+    Sessions,
+    /// Read recorded events in one explicitly selected session.
+    #[serde(rename = "memory_v1_transcript")]
+    Transcript,
+    /// Filter one session by a literal substring.
+    #[serde(rename = "memory_v1_recall")]
+    Recall,
+    /// Read recorded context for resuming one explicitly selected session.
+    #[serde(rename = "memory_v1_restore")]
+    Restore,
 }
 
 use Operation::*;
@@ -89,9 +102,15 @@ impl Operation {
     /// Tools in the checkpoint capability scope.
     pub const CHECKPOINTS: [Self; 2] = [CheckpointGet, CheckpointSave];
 
+    /// Tools in the explicitly configured archive capability scope.
+    pub const ARCHIVE: [Self; 4] = [Sessions, Transcript, Recall, Restore];
+
     /// Schemas listed by the v1 profile. Scope-specific capabilities report availability.
     pub fn catalog() -> impl Iterator<Item = Self> {
-        Self::NOTES.into_iter().chain(Self::CHECKPOINTS)
+        Self::NOTES
+            .into_iter()
+            .chain(Self::CHECKPOINTS)
+            .chain(Self::ARCHIVE)
     }
 
     /// The public name, also used by the storage contract.
@@ -111,6 +130,10 @@ impl Operation {
             NoteWithdraw => "memory_v1_note_withdraw",
             CheckpointGet => "memory_v1_checkpoint_get",
             CheckpointSave => "memory_v1_checkpoint_save",
+            Sessions => "memory_v1_sessions",
+            Transcript => "memory_v1_transcript",
+            Recall => "memory_v1_recall",
+            Restore => "memory_v1_restore",
         }
     }
 
@@ -133,6 +156,11 @@ impl Operation {
         matches!(self, SpaceCreate | SpaceClose)
     }
 
+    /// Whether this method belongs only to the archive scope.
+    pub const fn is_archive(self) -> bool {
+        matches!(self, Sessions | Transcript | Recall | Restore)
+    }
+
     /// Find a v1 operation by its public name.
     pub fn from_name(name: &str) -> Option<Self> {
         Self::catalog().find(|operation| operation.name() == name)
@@ -142,7 +170,7 @@ impl Operation {
     fn description(self) -> &'static str {
         match self {
             Capabilities => {
-                "Discover the selected workspace's notes methods by default. Choose checkpoints with the notes store ID to discover checkpoint availability and permissions."
+                "Discover the selected workspace's notes methods by default, or select checkpoint or archive capabilities explicitly."
             }
             NoteGet => {
                 "Read a note by ID in one store generation and space, optionally at an exact revision. Includes its current lifecycle state. Select additional spaces to see their direct provenance."
@@ -183,6 +211,12 @@ impl Operation {
             CheckpointSave => {
                 "Save the full draft of an authorized task using the expected revision. Only the checkpoint owner can create a task. Retry with the original operation key and arguments."
             }
+            Sessions => "List accessible archive sessions with an explicit listing grant.",
+            Transcript => "Read a page of recorded events from one exact authorized session.",
+            Recall => {
+                "Read matching recorded events from one authorized session using a literal case-sensitive substring."
+            }
+            Restore => "Read recorded context for resuming one exact authorized session.",
         }
     }
 
@@ -292,12 +326,13 @@ impl Operation {
             ),
             NoteList | Search | Brief => self.section_input(),
             CheckpointGet | CheckpointSave => checkpoints::input(self, idempotency_key),
+            Sessions | Transcript | Recall | Restore => archive::input(self),
         };
         properties["workspace"] = json!({
             "type":"string","pattern":"^[A-Za-z0-9._-]+$","not":{"enum":[".",".."]}
         });
         required.insert(0, "workspace");
-        if self != Capabilities {
+        if self != Capabilities && !self.is_archive() {
             if !matches!(self, CheckpointGet | CheckpointSave) {
                 properties["store_id"] = nonempty;
             }
@@ -401,7 +436,7 @@ impl Operation {
                     "open_spaces_remaining",
                     "limits",
                 ],
-            ), checkpoints::capabilities()]}),
+            ), checkpoints::capabilities(), archive::capabilities()]}),
             NoteGet => object(
                 json!({
                     "space_id":string, "note_id":note_id_schema(), "revision":revision_schema(),
@@ -471,6 +506,7 @@ impl Operation {
                 &["space_id", "note_id", "revision", "current_state"],
             ),
             CheckpointGet | CheckpointSave => checkpoints::data(self),
+            Sessions | Transcript | Recall | Restore => archive::data(self),
         };
         let success = if self.writes() {
             object(
@@ -729,6 +765,32 @@ impl Call {
     pub fn valid_checkpoint_arguments(&self) -> bool {
         self.is_checkpoint() && checkpoints::valid_arguments(self)
     }
+
+    /// Archive methods and explicit archive discovery use the dedicated archive client.
+    pub fn is_archive(&self) -> bool {
+        archive_scope(self.operation, &self.arguments)
+    }
+}
+
+/// Determine which capability scope owns the call before validating arguments.
+fn archive_scope(operation: Operation, arguments: &Value) -> bool {
+    operation.is_archive() || operation == Capabilities && arguments["scope"] == "archive"
+}
+
+/// Validate the strict arguments accepted by both the stdio bridge and archive service.
+pub fn valid_archive_arguments(method: &str, args: &Value) -> bool {
+    Operation::from_name(method).is_some_and(|operation| {
+        archive_scope(operation, args) && archive::valid_arguments(operation, args)
+    })
+}
+
+/// Accept a typed archive response to the given call, without accepting legacy results.
+pub fn valid_archive_response(method: &str, args: &Value, envelope: &Value) -> bool {
+    Operation::from_name(method).is_some_and(|operation| {
+        archive_scope(operation, args)
+            && (envelope["ok"] == false || archive::valid_arguments(operation, args))
+            && archive::valid_response(operation, args, envelope)
+    })
 }
 
 /// Convert the service response to MCP text plus structured content. The text mirrors the
@@ -774,8 +836,8 @@ pub fn page(data: Value) -> Page {
     }
 }
 
-/// Send a size-checked request only to the authenticated v1 resident backend.
-/// A size refusal is conclusive before dispatch. Later transport failures preserve uncertainty.
+/// Send a size-checked request to its authenticated v1 backend. An uncertain
+/// archive read is reported as unavailable. Mutations retain transport uncertainty.
 pub(crate) async fn invoke(
     backend: &Backend,
     operation: Operation,
@@ -791,6 +853,14 @@ pub(crate) async fn invoke(
     if call.is_checkpoint() && !call.valid_checkpoint_arguments() {
         return tool_result(operation, failure("invalid_arguments", false));
     }
+    let archive_arguments = if call.is_archive() {
+        if !valid_archive_arguments(operation.name(), &call.arguments) {
+            return tool_result(operation, failure("invalid_arguments", false));
+        }
+        Some(call.arguments.clone())
+    } else {
+        None
+    };
     if matches!(operation, NoteAddBatch | NoteUpdateBatch)
         && let Some(items) = call.arguments.get("items")
         && compact_len(items)? > agent_memory_core::notes::batch::MAX_BYTES
@@ -811,7 +881,16 @@ pub(crate) async fn invoke(
     if compact_len(&request)? >= MAX_DOCUMENT_FRAME {
         return tool_result(operation, failure("invalid_arguments", false));
     }
-    let data = match backend(request).await {
+    let response = backend(request).await;
+    if let Some(args) = archive_arguments {
+        let data = response
+            .ok()
+            .and_then(|page| page.data)
+            .filter(|data| valid_archive_response(operation.name(), &args, data))
+            .unwrap_or_else(|| failure("result_unavailable", false));
+        return tool_result(operation, data);
+    }
+    let data = match response {
         Ok(page) => page.data.unwrap_or(Value::Null),
         Err(error) => match error.downcast_ref::<ResidentError>() {
             Some(ResidentError::Unauthorized) => failure("forbidden", false),
@@ -1023,7 +1102,11 @@ mod tests {
                 "memory_v1_note_publish",
                 "memory_v1_note_withdraw",
                 "memory_v1_checkpoint_get",
-                "memory_v1_checkpoint_save"
+                "memory_v1_checkpoint_save",
+                "memory_v1_sessions",
+                "memory_v1_transcript",
+                "memory_v1_recall",
+                "memory_v1_restore"
             ]
         );
         for (tool, operation) in tools.iter().zip(Operation::catalog()) {
@@ -1035,7 +1118,7 @@ mod tests {
             assert!(required.contains(&json!("workspace")));
             assert_eq!(
                 required.contains(&json!("store_id")),
-                operation != Capabilities
+                operation != Capabilities && !operation.is_archive()
             );
             assert!(crate::Profile::ApiV1.offers(&tool.name));
             assert!(!crate::Profile::Default.offers(&tool.name));
@@ -1220,6 +1303,39 @@ mod tests {
         assert_eq!(
             save["oneOf"][0]["properties"]["data"]["required"],
             json!(["task", "revision"])
+        );
+    }
+
+    /// Archive tools require no notes generation and advertise only their scope's methods.
+    #[test]
+    fn spaces_v1_archive_schemas() {
+        let scopes = &Capabilities.output()["oneOf"][0]["properties"]["data"]["oneOf"];
+        assert_eq!(scopes[2]["properties"]["scope"]["const"], "archive");
+        assert_eq!(
+            scopes[2]["properties"]["methods"]["items"]["enum"],
+            json!(Operation::ARCHIVE.map(Operation::name))
+        );
+        assert_eq!(
+            scopes[2]["properties"]["limits"]["properties"]["max_page_bytes"]["const"],
+            98_304
+        );
+        assert_eq!(Sessions.input()["required"], json!(["workspace"]));
+        assert_eq!(
+            Recall.input()["required"],
+            json!(["workspace", "session", "query"])
+        );
+        assert_eq!(Recall.input()["properties"]["cursor"]["maxLength"], 256);
+        let result = Transcript.output();
+        let data = &result["oneOf"][0]["properties"]["data"];
+        assert_eq!(
+            data["required"],
+            json!(["items", "next_cursor", "coverage"])
+        );
+        let coverage = &data["properties"]["coverage"]["properties"];
+        assert_eq!(coverage["known_gaps"]["type"], "null");
+        assert_eq!(
+            coverage["sources"]["items"]["then"]["properties"]["tool_calls"]["const"],
+            "not_captured"
         );
     }
 

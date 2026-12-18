@@ -31,10 +31,10 @@ pub(super) fn input(operation: Operation, idempotency_key: Value) -> (Value, Vec
     (properties, required)
 }
 
-/// The separate checkpoint catalog requires a bound notes generation.
+/// Only checkpoint discovery requires the notes generation alongside its scope selector.
 pub(super) fn capability_input() -> Value {
     json!({
-        "scope":{"enum":["notes","checkpoints"],"default":"notes"},
+        "scope":{"enum":["notes","checkpoints","archive"],"default":"notes"},
         "store_id":{"type":"string","pattern":STORE_PATTERN}
     })
 }

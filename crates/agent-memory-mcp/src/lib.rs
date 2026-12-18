@@ -2864,6 +2864,34 @@ mod tests {
                 let Method::SpacesV1(call) = request.method else {
                     anyhow::bail!("wrong resident dispatch");
                 };
+                if call.is_archive() {
+                    use spaces_v1::Operation;
+                    assert!(spaces_v1::valid_archive_arguments(
+                        call.operation.name(),
+                        &call.arguments
+                    ));
+                    assert_eq!(request.selection.workspace.as_deref(), Some("demo"));
+                    return Ok(spaces_v1::page(match call.operation {
+                        Operation::Capabilities => spaces_v1::failure("archive_disabled", false),
+                        Operation::Sessions => spaces_v1::failure("forbidden", false),
+                        Operation::Transcript => {
+                            json!({"ok":true,"data":{"text":"legacy response"}})
+                        }
+                        Operation::Restore => anyhow::bail!("unknown archive backend"),
+                        Operation::Recall => {
+                            assert_eq!(
+                                call.arguments,
+                                json!({"workspace":"demo","session":"allowed","query":"literal"})
+                            );
+                            json!({"ok":true,"data":{
+                                "items":[],"next_cursor":null,
+                                "coverage":{"sources":[],"known_gaps":null,
+                                            "order":"ingest_or_reconstructed","range":"authorized_scan"}
+                            }})
+                        }
+                        _ => unreachable!("wrong archive method"),
+                    }));
+                }
                 if call.is_checkpoint() {
                     use spaces_v1::Operation;
                     assert!(call.valid_checkpoint_arguments());
@@ -2997,6 +3025,66 @@ mod tests {
                 .len(),
             spaces_v1::Operation::catalog().count()
         );
+        for (id, name, arguments, error) in [
+            (
+                "archive-scope",
+                "memory_v1_capabilities",
+                json!({"workspace":"demo","scope":"archive"}),
+                Some("archive_disabled"),
+            ),
+            (
+                "archive-sessions",
+                "memory_v1_sessions",
+                json!({"workspace":"demo"}),
+                Some("forbidden"),
+            ),
+            (
+                "archive-legacy",
+                "memory_v1_transcript",
+                json!({"workspace":"demo","session":"allowed"}),
+                Some("result_unavailable"),
+            ),
+            (
+                "archive-unknown",
+                "memory_v1_restore",
+                json!({"workspace":"demo","session":"allowed"}),
+                Some("result_unavailable"),
+            ),
+            (
+                "archive-invalid",
+                "memory_v1_recall",
+                json!({"workspace":"demo","session":"allowed","query":"é".repeat(257)}),
+                Some("invalid_arguments"),
+            ),
+            (
+                "archive-empty",
+                "memory_v1_recall",
+                json!({"workspace":"demo","session":"allowed","query":"literal"}),
+                None,
+            ),
+        ] {
+            let frame = json!({
+                "jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                    "name":name,"arguments":arguments,
+                    "_meta":{"x-codex-turn-metadata":{"thread_id":"untrusted-context"}}
+                }
+            });
+            write.write_all(format!("{frame}\n").as_bytes()).await?;
+            let response = receive(&mut responses).await?;
+            assert_eq!(response["id"], id);
+            let result: CallToolResult = serde_json::from_value(response["result"].clone())?;
+            let data = result
+                .structured_content
+                .context("missing archive result")?;
+            if let Some(error) = error {
+                assert_eq!(result.is_error, Some(true));
+                assert_eq!(data, spaces_v1::failure(error, false));
+            } else {
+                assert_eq!(result.is_error, Some(false));
+                assert_eq!(data["data"]["items"], json!([]));
+                assert_eq!(data["data"]["next_cursor"], Value::Null);
+            }
+        }
         let cp_args = json!({
             "workspace":"demo","store_id":"db_00000000000000000000000000000001",
             "checkpoint_store_id":"cp_00000000000000000000000000000002","task":"handoff"
@@ -3217,6 +3305,10 @@ mod tests {
                 "duplicate-checkpoint-assignee",
                 // Last-key-wins decoding would send the same valid save as the positive control.
                 r#"{"name":"memory_v1_checkpoint_save","arguments":{"workspace":"demo","store_id":"db_00000000000000000000000000000001","checkpoint_store_id":"cp_00000000000000000000000000000002","task":"handoff","expect_revision":0,"idempotency_key":"20000000-0000-4000-8000-000000000004","draft":{"goal":"Review the evidence","stage":"Verify","assignee":"ag-other","assignee":"ag-fixture"}}}"#,
+            ),
+            (
+                "duplicate-archive-session",
+                r#"{"name":"memory_v1_recall","arguments":{"workspace":"demo","session":"foreign","session":"allowed","query":"literal"}}"#,
             ),
             (
                 "over-u64-a",
