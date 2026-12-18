@@ -3,8 +3,12 @@
 The development candidate on 2026-12-18 advertised 18 v1 tools. Both modes
 of the [independent Node consumer](../tests/memory_v1_consumer.mts) passed
 against the actual candidate bridge, using a synthetic notes resident and
-a separate synthetic archive socket peer. The TypeScript guide snippet
-read one note. See the [smoke commands and fixture prerequisites](memory-v1.md#independent-node-smoke).
+a separate synthetic archive socket peer. Both modes also passed on the
+final consumer. The notes smoke verified that identical task drafts in
+different work spaces receive distinct IDs under the default duplicate
+policy. It also compared loose and tight budgets on a two-section brief,
+with the tight budget truncating the General section and returning a
+continuation. The TypeScript guide snippet read one note. See the [smoke commands and fixture prerequisites](memory-v1.md#independent-node-smoke).
 
 | Check | Observed result |
 | --- | --- |
@@ -20,9 +24,10 @@ observations below do not establish intermediate schema compatibility.
 
 ## Reproduce the measured baseline
 
-The [benchmark](../tests/memory_v1_bench.py) ran twice on Linux on
-2026-12-18 with embeddings disabled. Build a reviewed candidate and pass
-its absolute executable path as `MEMORY`. Use Python 3.11+, Git, and a
+The tables show the first two baseline runs of the
+[benchmark](../tests/memory_v1_bench.py) on Linux on 2026-12-18, using the
+Cargo development profile with embeddings disabled. Build a reviewed
+candidate and pass its absolute executable path as `MEMORY`. Use Python 3.11+, Git, and a
 short, private writable `TMPDIR` for the disposable fixture sockets.
 
 ```sh
@@ -30,7 +35,10 @@ cargo build --offline --locked --bin agent-memory
 python3 -B tests/memory_v1_bench.py --memory "$MEMORY" --notes 100 --cold-probes 3 --probes 30
 ```
 
-Each layout stores 100 synthetic notes. Search and brief select one space
+Each layout stores 100 synthetic notes. The fixture uses finite note
+rates sized for seeding and measured writes. The workload keeps writes
+metered and uses fixture-specific limits in place of normal workspace
+quotas. Search and brief select one space
 in the General and durable layouts, and eight of the ten work spaces in
 the third layout. The limit is five items per selected space. Brief has a
 16,384-byte shared item budget. Selection fan-out and returned item count
@@ -59,8 +67,14 @@ follow one unmeasured call per operation on a reused connection.
 | 2 | Ten work | Cold | 4.08 / 4.39 | 23.22 / 30.01 | 20.95 / 33.32 | 17.05 / 21.28 |
 | 2 | Ten work | Warm | 3.00 / 4.77 | 14.63 / 20.52 | 20.28 / 32.36 | 16.47 / 22.05 |
 
-The one-durable cold update outliers, 381.75 ms and 454.22 ms, occurred
-in both runs. Their cause remains under investigation.
+The one-durable outliers were isolated second cold update probes,
+381.75 ms in the first baseline run and 454.22 ms in the second.
+A third run used the same workload in the order General, ten work, one
+durable. Its durable cold updates took 22.68, 21.93, and 24.31 ms in probe
+order. A fourth run returned to the original order of General, one
+durable, ten work. Its durable probes took 34.20, 91.50, and 43.23 ms.
+The cause remains unresolved. Production performance and release
+readiness require separate qualification.
 
 ## Response sizes
 
