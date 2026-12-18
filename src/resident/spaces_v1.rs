@@ -19,26 +19,30 @@ pub(super) async fn serve(
     settings: config::ResidentSettings,
     socket: PathBuf,
     archive_config: Option<PathBuf>,
+    archive_workspace: Option<String>,
 ) -> Result<()> {
-    let backend = stdio_backend(settings, socket, archive_config);
+    let backend = stdio_backend(settings, socket, archive_config, archive_workspace);
     agent_memory_mcp::serve_with_profile(backend, PathBuf::new(), Vec::new(), Profile::ApiV1, true)
         .await
 }
 
-/// Archive calls use only the explicit client config and never open the notes socket.
+/// Archive calls use the explicit client config and optional CLI workspace pin.
+/// Notes and checkpoint calls use the resident independently.
 fn stdio_backend(
     settings: config::ResidentSettings,
     socket: PathBuf,
     archive_config: Option<PathBuf>,
+    archive_workspace: Option<String>,
 ) -> Backend {
     Arc::new(move |request| {
         let socket = socket.clone();
         let settings = settings.clone();
         let archive_config = archive_config.clone();
+        let archive_workspace = archive_workspace.clone();
         Box::pin(async move {
             match request.method {
                 Method::SpacesV1(call) if call.is_archive() => {
-                    Ok(archive_read(archive_config, call).await)
+                    Ok(archive_read(archive_config, archive_workspace.as_deref(), call).await)
                 }
                 _ => match call(&settings, &socket, &request).await {
                     Ok(page) => Ok(page),
@@ -50,11 +54,15 @@ fn stdio_backend(
     })
 }
 
-/// Send a read to the archive on a bounded blocking lane, without chat metadata.
-async fn archive_read(config: Option<PathBuf>, call: api::Call) -> Page {
+/// Check the CLI workspace pin before loading archive config or contacting the peer.
+/// Authorized reads use a bounded blocking lane and receive no chat metadata.
+async fn archive_read(config: Option<PathBuf>, workspace: Option<&str>, call: api::Call) -> Page {
     let Some(config) = config else {
         return api::page(api::failure("archive_disabled", false));
     };
+    if workspace.is_some_and(|workspace| call.workspace() != Some(workspace)) {
+        return api::page(api::failure("forbidden", false));
+    }
     static LANES: Semaphore = Semaphore::const_new(4);
     let Ok(permit) = LANES.try_acquire() else {
         return api::page(api::failure("busy", true));
@@ -308,8 +316,10 @@ fn execute(entry: &Resident, uid: u32, is_owner: bool, call: api::Call) -> Resul
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::{fs::OpenOptions, io::Write as _, os::unix::fs::OpenOptionsExt as _};
 
-    /// Archive discovery is independent of the notes socket and uses only explicit config.
+    /// Archive discovery distinguishes an absent flag from an unusable explicit client,
+    /// independently of the notes socket.
     #[tokio::test]
     async fn spaces_v1_archive_without_notes_socket() -> Result<()> {
         let home = tempfile::tempdir()?;
@@ -327,17 +337,59 @@ mod tests {
                 arguments: json!({"workspace":"demo","scope":"archive"}),
             }),
         };
-        let disabled = stdio_backend(config::ResidentSettings::default(), socket.clone(), None);
+        let disabled = stdio_backend(
+            config::ResidentSettings::default(),
+            socket.clone(),
+            None,
+            None,
+        );
         assert_eq!(
             disabled(request()).await?.data,
             Some(api::failure("archive_disabled", false))
         );
-        let missing_config = Some(home.path().join("missing-archive.toml"));
-        let broken = stdio_backend(config::ResidentSettings::default(), socket, missing_config);
-        assert_eq!(
-            broken(request()).await?.data,
-            Some(api::failure("result_unavailable", false))
-        );
+        let private_file = |path| {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+        };
+        let malformed = home.path().join("malformed-archive.toml");
+        writeln!(private_file(&malformed)?, "[invalid")?;
+        let offline = home.path().join("offline-archive.toml");
+        let archive_socket = serde_json::to_string(&home.path().join("no-archive.sock"))?;
+        let uid = rustix::process::geteuid().as_raw();
+        writeln!(
+            private_file(&offline)?,
+            "workspace = \"demo\"\nsocket = {archive_socket}\nserver_uid = {uid}\ntoken = \"synthetic-archive-fixture-only-0000\""
+        )?;
+        let missing = home.path().join("missing-archive.toml");
+        for path in [&missing, &malformed, &offline] {
+            let broken = stdio_backend(
+                config::ResidentSettings::default(),
+                socket.clone(),
+                Some(path.clone()),
+                None,
+            );
+            assert_eq!(
+                broken(request()).await?.data,
+                Some(api::failure("result_unavailable", false)),
+                "{}",
+                path.display()
+            );
+        }
+        for (workspace, error) in [("demo", "result_unavailable"), ("another", "forbidden")] {
+            let pinned = stdio_backend(
+                config::ResidentSettings::default(),
+                socket.clone(),
+                Some(offline.clone()),
+                Some(workspace.into()),
+            );
+            assert_eq!(
+                pinned(request()).await?.data,
+                Some(api::failure(error, false))
+            );
+        }
         Ok(())
     }
 }

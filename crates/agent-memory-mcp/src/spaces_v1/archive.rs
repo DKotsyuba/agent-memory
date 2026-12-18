@@ -8,6 +8,8 @@ const MAX_ITEMS: u64 = 50;
 const DEFAULT_LIMIT: u64 = 20;
 const MAX_QUERY_BYTES: usize = 512;
 const MAX_PAGE_BYTES: usize = 98_304;
+const MAX_ENVELOPE_BYTES: usize = 128 * 1024;
+const MAX_SAFE_TIME_MS: i64 = 9_007_199_254_740_991;
 const MAX_CURSOR_BYTES: usize = 256;
 const MAX_SESSION_BYTES: usize = 512;
 const SOURCES: [&str; 4] = ["native", "run", "pool", "bridge"];
@@ -22,6 +24,8 @@ pub(super) fn input(operation: Operation) -> (Value, Vec<&'static str>) {
     let mut required = vec![];
     if operation != Operation::Sessions {
         properties["session"] = session_schema();
+        properties["from_ms"] = time_bound_schema("Inclusive lower bound");
+        properties["until_ms"] = time_bound_schema("Exclusive upper bound");
         required.push("session");
     }
     if operation == Operation::Recall {
@@ -32,6 +36,14 @@ pub(super) fn input(operation: Operation) -> (Value, Vec<&'static str>) {
         required.push("query");
     }
     (properties, required)
+}
+
+/// Bounds are optional Unix milliseconds that JavaScript clients can represent exactly.
+fn time_bound_schema(bound: &str) -> Value {
+    json!({
+        "type":"integer","minimum":-MAX_SAFE_TIME_MS,"maximum":MAX_SAFE_TIME_MS,
+        "description":format!("{bound} in Unix milliseconds. Omit for an unbounded interval. Bounded reads exclude unknown times.")
+    })
 }
 
 /// Discovery exposes granted methods and supported sources without enumerating records.
@@ -80,7 +92,7 @@ pub(super) fn data(operation: Operation) -> Value {
                 "author":{"type":["string","null"]},
                 "text":{"type":"string"},
                 "offset_bytes":{"type":"integer","minimum":0},
-                "more":{"type":"boolean"}
+                "more":{"type":"boolean","description":"An unfinished event is the final item and requires a continuation cursor."}
             }),
             &[
                 "event_id",
@@ -155,6 +167,22 @@ fn cursor(value: &Value) -> bool {
     })
 }
 
+/// Parse a half-open interval. Only omission represents an unbounded endpoint.
+fn time_bounds(arguments: &Value) -> Option<(Option<i64>, Option<i64>)> {
+    let bound = |field| {
+        arguments.get(field).map_or(Some(None), |value| {
+            value
+                .as_i64()
+                .filter(|ms| (-MAX_SAFE_TIME_MS..=MAX_SAFE_TIME_MS).contains(ms))
+                .map(Some)
+        })
+    };
+    let (from, until) = (bound("from_ms")?, bound("until_ms")?);
+    from.zip(until)
+        .is_none_or(|(from, until)| from < until)
+        .then_some((from, until))
+}
+
 /// Reject unknown arguments, implicit sessions and out-of-range values before dispatch.
 pub(super) fn valid_arguments(operation: Operation, arguments: &Value) -> bool {
     let Some(args) = arguments.as_object() else {
@@ -172,7 +200,7 @@ pub(super) fn valid_arguments(operation: Operation, arguments: &Value) -> bool {
     }
     if !args.keys().all(|key| match key.as_str() {
         "workspace" | "limit" | "cursor" => true,
-        "session" => operation != Operation::Sessions,
+        "session" | "from_ms" | "until_ms" => operation != Operation::Sessions,
         "query" => operation == Operation::Recall,
         _ => false,
     }) || args.get("limit").is_some_and(|value| {
@@ -184,14 +212,18 @@ pub(super) fn valid_arguments(operation: Operation, arguments: &Value) -> bool {
         return false;
     }
     (operation == Operation::Sessions || session_id(&arguments["session"]))
+        && time_bounds(arguments).is_some()
         && (operation != Operation::Recall
             || arguments["query"]
                 .as_str()
                 .is_some_and(|query| query.len() <= MAX_QUERY_BYTES && !query.trim().is_empty()))
 }
 
-/// Accept only typed archive data or a documented refusal with no private details.
+/// Accept only a bounded typed archive envelope or a documented refusal with no private details.
 pub(super) fn valid_response(operation: Operation, arguments: &Value, response: &Value) -> bool {
+    if !serde_json::to_vec(response).is_ok_and(|bytes| bytes.len() <= MAX_ENVELOPE_BYTES) {
+        return false;
+    }
     if response["ok"] == false {
         let error = &response["error"];
         return response.get("data").is_none()
@@ -260,10 +292,21 @@ fn valid_sources(value: &Value) -> bool {
     })
 }
 
-/// Validate the page vocabulary and enforce the requested session and item limit.
+/// Validate the requested session, time interval, item limit and event continuation boundary.
 fn valid_page(operation: Operation, arguments: &Value, data: &Value) -> bool {
     let limit = arguments["limit"].as_u64().unwrap_or(DEFAULT_LIMIT);
     let coverage = &data["coverage"];
+    let Some((from, until)) = time_bounds(arguments) else {
+        return false;
+    };
+    let time_matches = |time: &Value| {
+        if time.is_null() {
+            return from.is_none() && until.is_none();
+        }
+        time.as_i64().is_some_and(|ms| {
+            from.is_none_or(|from| ms >= from) && until.is_none_or(|until| ms < until)
+        })
+    };
     valid_sources(&coverage["sources"])
         && coverage.get("known_gaps").is_some_and(Value::is_null)
         && coverage["order"] == "ingest_or_reconstructed"
@@ -274,27 +317,35 @@ fn valid_page(operation: Operation, arguments: &Value, data: &Value) -> bool {
         && data["items"].as_array().is_some_and(|items| {
             let mut seen = std::collections::BTreeSet::new();
             items.len() as u64 <= limit
-                && items.iter().all(|item| {
+                && items.iter().enumerate().all(|(index, item)| {
                     if operation == Operation::Sessions {
                         return item.as_object().is_some_and(|item| item.len() == 1)
                             && session_id(&item["session"])
-                            && seen.insert(item["session"].as_str());
+                            && item["session"].as_str().is_some_and(|id| seen.insert(id));
                     }
                     item["session"] == arguments["session"]
-                        && item["event_id"].as_str().is_some_and(|id| !id.is_empty())
+                        && item["event_id"]
+                            .as_str()
+                            .is_some_and(|id| !id.is_empty() && seen.insert(id))
                         && item["source"]
                             .as_str()
                             .is_some_and(|source| SOURCES.contains(&source))
                         && item["kind"].as_str().is_some_and(|kind| !kind.is_empty())
-                        && item
-                            .get("event_time_ms")
-                            .is_some_and(|time| time.is_null() || time.as_i64().is_some())
+                        && item.get("event_time_ms").is_some_and(time_matches)
                         && item
                             .get("author")
                             .is_some_and(|author| author.is_null() || author.is_string())
                         && item["text"].is_string()
                         && item["offset_bytes"].as_u64().is_some()
-                        && item["more"].is_boolean()
+                        && match item["more"].as_bool() {
+                            Some(false) => true,
+                            Some(true) => {
+                                index + 1 == items.len()
+                                    && data["next_cursor"].is_string()
+                                    && item["text"].as_str().is_some_and(|text| !text.is_empty())
+                            }
+                            None => false,
+                        }
                 })
         })
         && serde_json::to_vec(data).is_ok_and(|bytes| bytes.len() <= MAX_PAGE_BYTES)
@@ -303,7 +354,11 @@ fn valid_page(operation: Operation, arguments: &Value, data: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spaces_v1::{valid_archive_arguments, valid_archive_response};
+    use crate::{
+        Backend,
+        spaces_v1::{failure, invoke, page, valid_archive_arguments, valid_archive_response},
+    };
+    use std::sync::Arc;
 
     /// Bounds apply to UTF-8 bytes and the service receives the exact session text.
     #[test]
@@ -354,11 +409,64 @@ mod tests {
         ));
     }
 
+    /// Event time filters are optional, signed, and half-open. Listing has no time filters.
+    #[test]
+    fn spaces_v1_archive_time_bounds() {
+        for operation in [Operation::Transcript, Operation::Recall, Operation::Restore] {
+            let (schema, required) = input(operation);
+            assert_eq!(schema["from_ms"]["minimum"], -MAX_SAFE_TIME_MS);
+            assert_eq!(schema["until_ms"]["maximum"], MAX_SAFE_TIME_MS);
+            assert!(
+                !required
+                    .iter()
+                    .any(|field| matches!(*field, "from_ms" | "until_ms"))
+            );
+            let mut args = json!({"workspace":"demo","session":"known"});
+            if operation == Operation::Recall {
+                args["query"] = json!("literal");
+            }
+            assert!(valid_archive_arguments(operation.name(), &args));
+            args["from_ms"] = json!(-MAX_SAFE_TIME_MS);
+            assert!(valid_archive_arguments(operation.name(), &args));
+            args["until_ms"] = json!(MAX_SAFE_TIME_MS);
+            assert!(valid_archive_arguments(operation.name(), &args));
+            for (field, invalid) in [
+                ("from_ms", json!(-MAX_SAFE_TIME_MS - 1)),
+                ("until_ms", json!(MAX_SAFE_TIME_MS + 1)),
+                ("from_ms", Value::Null),
+                ("until_ms", Value::Null),
+                ("until_ms", json!(0.0)),
+                ("until_ms", json!(-MAX_SAFE_TIME_MS)),
+            ] {
+                let mut probe = args.clone();
+                probe[field] = invalid;
+                assert!(
+                    !valid_archive_arguments(operation.name(), &probe),
+                    "{field}"
+                );
+            }
+            args["from_ms"] = json!(8);
+            args["until_ms"] = json!(7);
+            assert!(!valid_archive_arguments(operation.name(), &args));
+        }
+        let listing = Operation::Sessions;
+        assert!(input(listing).0.get("from_ms").is_none());
+        assert!(input(listing).0.get("until_ms").is_none());
+        assert!(!valid_archive_arguments(
+            listing.name(),
+            &json!({"workspace":"demo","from_ms":0})
+        ));
+        assert!(!valid_archive_arguments(
+            listing.name(),
+            &json!({"workspace":"demo","until_ms":0})
+        ));
+    }
+
     /// Typed data distinguishes an empty successful page, uncertain history, and refusal.
     #[test]
     fn spaces_v1_archive_output() {
         let method = Operation::Transcript.name();
-        let args = json!({"workspace":"demo","session":"known","limit":1});
+        let args = json!({"workspace":"demo","session":"known","limit":2});
         let mut page = json!({"ok":true,"data":{
             "items":[{"event_id":"event","session":"known","source":"native","kind":"unknown",
                       "event_time_ms":null,"author":null,"text":"é","offset_bytes":2,"more":true}],
@@ -368,6 +476,43 @@ mod tests {
                         "known_gaps":null,"order":"ingest_or_reconstructed","range":"authorized_scan"}
         }});
         assert!(valid_archive_response(method, &args, &page));
+        let mut empty_part = page.clone();
+        empty_part["data"]["items"][0]["text"] = json!("");
+        assert!(!valid_archive_response(method, &args, &empty_part));
+
+        let bounded = json!({"workspace":"demo","session":"known","from_ms":-10,"until_ms":10});
+        let mut timed = page.clone();
+        for (time, valid) in [
+            (Value::Null, false),
+            (json!(-11), false),
+            (json!(-10), true),
+            (json!(9), true),
+            (json!(10), false),
+        ] {
+            timed["data"]["items"][0]["event_time_ms"] = time;
+            assert_eq!(valid_archive_response(method, &bounded, &timed), valid);
+        }
+
+        let mut no_cursor = page.clone();
+        no_cursor["data"]["next_cursor"] = Value::Null;
+        assert!(!valid_archive_response(method, &args, &no_cursor));
+        no_cursor["data"]["items"][0]["more"] = json!(false);
+        assert!(valid_archive_response(method, &args, &no_cursor));
+
+        let mut two_events = page.clone();
+        let mut complete = page["data"]["items"][0].clone();
+        complete["event_id"] = json!("earlier-event");
+        complete["offset_bytes"] = json!(0);
+        complete["more"] = json!(false);
+        two_events["data"]["items"] = json!([complete, page["data"]["items"][0]]);
+        assert!(valid_archive_response(method, &args, &two_events));
+        let mut split_before_end = two_events.clone();
+        split_before_end["data"]["items"][0]["more"] = json!(true);
+        split_before_end["data"]["items"][1]["more"] = json!(false);
+        assert!(!valid_archive_response(method, &args, &split_before_end));
+        two_events["data"]["items"][0]["event_id"] = json!("event");
+        assert!(!valid_archive_response(method, &args, &two_events));
+
         let mut other_session = page.clone();
         other_session["data"]["items"][0]["session"] = json!("foreign");
         assert!(!valid_archive_response(method, &args, &other_session));
@@ -395,5 +540,43 @@ mod tests {
                 &super::super::failure(code, retryable)
             ));
         }
+    }
+
+    /// Bound both reply variants before producing structured output or its MCP text mirror.
+    #[tokio::test]
+    async fn spaces_v1_archive_envelope_limits() -> anyhow::Result<()> {
+        let success = json!({"ok":true,"data":{
+            "items":[],"next_cursor":null,
+            "coverage":{"sources":[],"known_gaps":null,
+                        "order":"ingest_or_reconstructed","range":"authorized_scan"}
+        }});
+        let args = json!({"workspace":"demo","session":"known"});
+        for envelope in [success, failure("forbidden", false)] {
+            for (extra, too_large) in [("extension".into(), false), ("x".repeat(1024 * 1024), true)]
+            {
+                let mut wire = envelope.clone();
+                wire["optional_member"] = json!(extra);
+                let expected = if too_large {
+                    failure("result_unavailable", false)
+                } else {
+                    wire.clone()
+                };
+                let backend: Backend = Arc::new(move |_| {
+                    let wire = wire.clone();
+                    Box::pin(async move { Ok(page(wire)) })
+                });
+                let result = invoke(&backend, Operation::Transcript, args.clone()).await?;
+                assert_eq!(result.structured_content.as_ref(), Some(&expected));
+                assert_eq!(
+                    result
+                        .content
+                        .first()
+                        .and_then(|block| block.as_text())
+                        .map(|text| text.text.as_str()),
+                    Some(expected.to_string().as_str())
+                );
+            }
+        }
+        Ok(())
     }
 }

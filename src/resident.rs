@@ -1160,7 +1160,7 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
         ..
     } = cli.command
     {
-        return spaces_v1::serve(settings, socket, conversations_config).await;
+        return spaces_v1::serve(settings, socket, conversations_config, cli.workspace).await;
     }
     let cwd = cli.cwd()?;
     let structured = matches!(

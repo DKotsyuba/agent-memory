@@ -21,7 +21,7 @@ fn failure(code: &str) -> Value {
 }
 
 /// Submit exactly one request to the explicitly configured, authenticated peer.
-/// A legacy failure or text response cannot be interpreted as an empty page.
+/// An unusable client config or incompatible reply leaves the result unavailable.
 pub(crate) fn read_v1(config: &Path, method: &str, arguments: Value) -> Page {
     api::page(request(config, method, &arguments).unwrap_or_else(failure))
 }
@@ -31,16 +31,7 @@ fn request(config: &Path, method: &str, args: &Value) -> Reply {
     if !api::valid_archive_arguments(method, args) {
         return Err(INVALID);
     }
-    let client: Client = settings(config).map_err(|error| {
-        if error
-            .downcast_ref::<io::Error>()
-            .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
-        {
-            "archive_disabled"
-        } else {
-            UNAVAILABLE
-        }
-    })?;
+    let client: Client = settings(config).map_err(|_| UNAVAILABLE)?;
     if args["workspace"] != client.workspace {
         return Err(DENIED);
     }
