@@ -147,14 +147,25 @@ fn current() -> Value {
     )
 }
 
-/// Reject unknown, positional and null identity fields before storage dispatch.
-/// Storage retains the bounded text, evidence, membership and generation checks.
+/// Check the exact public generation syntax without examining stored identities.
+fn generation_id(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|suffix| {
+        suffix.len() == 32
+            && suffix
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Reject malformed selectors and unknown or positional fields before dispatch.
+/// Storage checks generation equality, evidence and membership.
 pub(super) fn valid_arguments(call: &Call) -> bool {
     let Some(arguments) = call.arguments.as_object() else {
         return false;
     };
     let string = |field| arguments.get(field).and_then(Value::as_str);
-    if call.workspace().is_none() || string("store_id").is_none() {
+    if call.workspace().is_none() || !string("store_id").is_some_and(|id| generation_id(id, "db_"))
+    {
         return false;
     }
     if call.operation == Operation::Capabilities {
@@ -168,8 +179,9 @@ pub(super) fn valid_arguments(call: &Call) -> bool {
         "workspace" | "store_id" | "checkpoint_store_id" | "task" | "execution" => true,
         "expect_revision" | "idempotency_key" | "draft" => save,
         _ => false,
-    }) || string("checkpoint_store_id").is_none()
-        || string("task").is_none()
+    }) || !string("checkpoint_store_id").is_some_and(|id| generation_id(id, "cp_"))
+        || !string("task")
+            .is_some_and(|task| task.len() <= 80 && agent_memory_core::archive::valid_id(task))
         || arguments.get("execution").is_some_and(|value| {
             !value.as_str().is_some_and(|claim| {
                 claim == "self"

@@ -4960,6 +4960,20 @@ mod tests {
         let mut save = get.clone();
         save["expect_revision"] = json!(0);
         save["idempotency_key"] = json!("c8a4044b-94ca-4b13-8326-d67dd4e8688b");
+        save["draft"] = json!({"goal":"Verify evidence","stage":"Review","assignee":"ag-fixture"});
+        for (operation, mut arguments) in [
+            (Operation::Capabilities, scoped.clone()),
+            (Operation::CheckpointGet, get.clone()),
+            (Operation::CheckpointSave, save.clone()),
+        ] {
+            arguments["store_id"] = json!("db_0000000000000000000000000000000A");
+            assert_eq!(
+                call(&private, operation, &arguments).await?,
+                failure("invalid_arguments", false),
+                "{}",
+                operation.name()
+            );
+        }
         save["draft"] = json!({"goal":"Verify evidence","stage":"Review","assignee":"ag-fixture",
                                "links":[["note","note-1"]]});
         assert_eq!(
@@ -5030,6 +5044,19 @@ mod tests {
                 .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
         }));
         let prior = fs::read(&checkpoint_path)?;
+
+        let wrong_store = if *store_id == "db_00000000000000000000000000000001" {
+            "db_00000000000000000000000000000002"
+        } else {
+            "db_00000000000000000000000000000001"
+        };
+        let mut stale_notes = get.clone();
+        stale_notes["store_id"] = wrong_store.into();
+        stale_notes["checkpoint_store_id"] = generation.into();
+        assert_eq!(
+            call(&checkpoint_owner, Operation::CheckpointGet, &stale_notes).await?["error"]["code"],
+            "store_mismatch"
+        );
 
         let other_generation = if generation == get["checkpoint_store_id"] {
             "cp_00000000000000000000000000000002"

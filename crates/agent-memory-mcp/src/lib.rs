@@ -3020,7 +3020,7 @@ mod tests {
             (
                 "checkpoint-get",
                 "memory_v1_checkpoint_get",
-                read_checkpoint,
+                read_checkpoint.clone(),
                 None,
             ),
             (
@@ -3028,6 +3028,42 @@ mod tests {
                 "memory_v1_checkpoint_save",
                 save_checkpoint.clone(),
                 None,
+            ),
+            (
+                "checkpoint-catalog-short-store",
+                "memory_v1_capabilities",
+                json!({"workspace":"demo","scope":"checkpoints","store_id":"db_1"}),
+                Some("invalid_arguments"),
+            ),
+            (
+                "checkpoint-get-uppercase-store",
+                "memory_v1_checkpoint_get",
+                {
+                    let mut invalid = read_checkpoint.clone();
+                    invalid["store_id"] = json!("db_0000000000000000000000000000000A");
+                    invalid
+                },
+                Some("invalid_arguments"),
+            ),
+            (
+                "checkpoint-save-wrong-store-prefix",
+                "memory_v1_checkpoint_save",
+                {
+                    let mut invalid = save_checkpoint.clone();
+                    invalid["store_id"] = invalid["checkpoint_store_id"].clone();
+                    invalid
+                },
+                Some("invalid_arguments"),
+            ),
+            (
+                "checkpoint-get-nonhex-generation",
+                "memory_v1_checkpoint_get",
+                {
+                    read_checkpoint["checkpoint_store_id"] =
+                        json!("cp_0000000000000000000000000000000g");
+                    read_checkpoint
+                },
+                Some("invalid_arguments"),
             ),
             (
                 "checkpoint-unknown",
@@ -3179,7 +3215,8 @@ mod tests {
             ),
             (
                 "duplicate-checkpoint-assignee",
-                r#"{"name":"memory_v1_checkpoint_save","arguments":{"workspace":"demo","draft":{"assignee":"ag-one","assignee":"ag-two"}}}"#,
+                // Last-key-wins decoding would send the same valid save as the positive control.
+                r#"{"name":"memory_v1_checkpoint_save","arguments":{"workspace":"demo","store_id":"db_00000000000000000000000000000001","checkpoint_store_id":"cp_00000000000000000000000000000002","task":"handoff","expect_revision":0,"idempotency_key":"20000000-0000-4000-8000-000000000004","draft":{"goal":"Review the evidence","stage":"Verify","assignee":"ag-other","assignee":"ag-fixture"}}}"#,
             ),
             (
                 "over-u64-a",
