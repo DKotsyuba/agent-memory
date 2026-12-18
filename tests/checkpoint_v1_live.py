@@ -220,9 +220,9 @@ def assert_saved(wire, args, revision, stage, *, run_available=True):
             "Unexpected checkpoint reconciliation or fabricated report evidence")
 
 
-def saved_receipt(reply, revision, *, replayed):
+def saved_receipt(reply, revision, *, replayed, task=TASK):
     """Verify the minimal immutable save receipt, including replay semantics."""
-    require(reply["data"] == {"task": TASK, "revision": revision}
+    require(reply["data"] == {"task": task, "revision": revision}
             and reply.get("replayed") is replayed, "Unexpected checkpoint receipt")
 
 
@@ -400,6 +400,131 @@ def check_role_downgrade(fixture, binary, initial, destination, original):
         require(fixture.checkpoint_files() == snapshot, "Non-owner operations modified checkpoints")
 
 
+class DiscardedReply(ProtocolError):
+    """Simulated client-side loss of one confirmed commit reply."""
+
+
+def recover_discarded_reply(fixture, binary, method, payload):
+    """Lose a real success before the caller sees it and retry unchanged on a new bridge."""
+    with fixture.mcp(binary) as wire:
+        require(client(wire).store == payload["store_id"], "Wrong store before handoff write")
+        previous = wire.process
+        rpc = wire.rpc
+        committed = None
+
+        def discard(rpc_method, params, *, notify=False):
+            """Record the commit for the test oracle, then hide its reply from the client."""
+            nonlocal committed
+            result = rpc(rpc_method, params, notify=notify)
+            if rpc_method == "tools/call" and params.get("name") == method:
+                body = result.get("structuredContent")
+                if isinstance(body, dict) and body.get("ok") is True:
+                    require(result.get("isError", False) is False and body.get("replayed") is False,
+                            "Expected a newly committed handoff write")
+                    committed = body["data"]
+                    raise DiscardedReply(f"Discarded committed {method} reply")
+            return result
+
+        with patch.object(wire, "rpc", discard):
+            try:
+                request(wire, method, payload)
+            except DiscardedReply:
+                pass
+            else:
+                raise ProtocolError(f"No successful {method} reply was discarded")
+
+    snapshot = fixture.checkpoint_files()
+    with fixture.mcp(binary) as wire:
+        require(previous is not wire.process and previous.poll() is not None,
+                "Reply recovery did not open a new MCP process")
+        require(client(wire).store == payload["store_id"], "Notes generation changed before retry")
+        if "checkpoint_store_id" in payload:
+            require(discovery(wire, payload["store_id"], owner=True) == payload["checkpoint_store_id"],
+                    "Checkpoint generation changed before retry")
+        reply = request(wire, method, payload)
+        require(reply.get("replayed") is True and reply["data"] == committed,
+                f"{method} retry did not recover its original receipt")
+    require(fixture.checkpoint_files() == snapshot, "A replay modified checkpoint storage")
+    return reply
+
+
+def check_owner_handoff(fixture, binary):
+    """Recover both writes of an explicit A-to-B handoff in an independent owner fixture."""
+    marker = "A-only-checkpoint-fixture-marker"
+    source_task, target_task = "handoff-source", "handoff-successor"
+    with fixture.resident(binary):
+        with fixture.mcp(binary) as wire:
+            notes = client(wire)
+            identity = {"workspace": WORKSPACE, "store_id": notes.store}
+            generation = discovery(wire, notes.store, owner=True)
+            spaces = [
+                notes.call("space_create", dict(
+                    identity, kind="work", client_key=f"owner-handoff-{side}",
+                    name=f"Handoff {side.upper()}", idempotency_key=str(uuid4()),
+                ))["data"]["space_id"]
+                for side in ("a", "b")
+            ]
+            source_space, target_space = spaces
+            source_note = {"key": "original", "note": {
+                "category": "task", "title": "Original assignment", "body": marker,
+            }}
+            added = notes.call("note_add_batch", dict(
+                identity, space_id=source_space, idempotency_key=str(uuid4()), items=[source_note],
+            ))
+            source_ref = dict(identity, space_id=source_space,
+                              note_id=receipt(added, source_note, source_space)["note_id"])
+            source_cp = dict(identity, checkpoint_store_id=generation, task=source_task)
+            saved_receipt(request(wire, SAVE, dict(
+                source_cp, expect_revision=0, idempotency_key=str(uuid4()), draft=draft(marker),
+            )), 1, replayed=False, task=source_task)
+            before_note = notes.call("note_get", source_ref)["data"]
+            before_cp = request(wire, GET, source_cp)["data"]
+            require(marker in before_note["body"] and marker in before_cp["saved"]["stage"],
+                    "Missing A-only marker in the source materials")
+            empty = notes.call("note_list", dict(identity, spaces=[target_space]))["data"]
+            require(empty["sections"][0]["items"] == [], "Successor space must start empty")
+            target_cp = dict(identity, checkpoint_store_id=generation, task=target_task)
+            request(wire, GET, target_cp, error="not_found")
+
+        target_note = {"key": "successor", "note": {
+            "category": "task", "title": "Successor assignment",
+            "body": "Check the selected result and record a new conclusion.",
+        }}
+        payload = dict(identity, space_id=target_space, idempotency_key=str(uuid4()),
+                       items=[target_note])
+        added = recover_discarded_reply(fixture, binary, "memory_v1_note_add_batch", payload)
+        target_ref = dict(identity, space_id=target_space,
+                          note_id=receipt(added, target_note, target_space)["note_id"])
+        target_draft = {
+            "assignee": REVIEW_RUN, "goal": "Check the selected result",
+            "stage": "Await successor review", "remaining_checks": ["Record a new conclusion"],
+        }
+        saved_receipt(recover_discarded_reply(fixture, binary, SAVE, dict(
+            target_cp, expect_revision=0, idempotency_key=str(uuid4()), draft=target_draft,
+        )), 1, replayed=True, task=target_task)
+
+        with fixture.mcp(binary) as wire:
+            notes = client(wire)
+            target = notes.call("note_get", target_ref)["data"]
+            checkpoint = request(wire, GET, target_cp)["data"]
+            after_cp = request(wire, GET, source_cp)["data"]
+            listing = notes.call("note_list", dict(identity, spaces=[target_space]))["data"]
+            section = listing["sections"][0]
+            require([item["note_id"] for item in section["items"]] == [target_ref["note_id"]]
+                    and section["next_cursor"] is None and target["revision"] == 1
+                    and target["body"] == target_note["note"]["body"],
+                    "Handoff did not leave exactly one new successor note")
+            require(checkpoint["task"] == target_task and checkpoint["revision"] == 1
+                    and checkpoint["saved"] == dict(target_draft, runs=[], experiments=[], links=[]),
+                    "Handoff changed the sanitized successor checkpoint")
+            require(marker not in json.dumps([target, checkpoint]),
+                    "Source-only marker leaked into the successor context")
+            require(notes.call("note_get", source_ref)["data"] == before_note
+                    and (after_cp["revision"], after_cp["saved"])
+                    == (before_cp["revision"], before_cp["saved"]),
+                    "Handoff modified the source note or checkpoint")
+
+
 def main():
     """Run the isolated resident lifecycle and report unexercised worker scenarios explicitly."""
     parser = argparse.ArgumentParser(
@@ -422,10 +547,11 @@ def main():
                 initial, destination, original = check_owner(fixture, candidate, store)
                 check_restart(fixture, candidate, initial)
                 check_role_downgrade(fixture, candidate, initial, destination, original)
+                check_owner_handoff(CheckpointFixture(root / "h"), candidate)
     except (ApplicationError, KeyError, OSError, ProtocolError, sqlite3.Error,
             subprocess.SubprocessError, TypeError, ValueError) as error:
         parser.exit(1, f"Checkpoint v1 fixture failed: {error}\n")
-    print("Checkpoint v1 synthetic owner, shared denial, restart, and notes-only checks passed.")
+    print("Checkpoint v1 synthetic owner, restart, denial, and handoff checks passed.")
     print("Live worker and multi-UID qualification were outside this fixture.")
 
 
