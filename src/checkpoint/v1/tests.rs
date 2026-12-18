@@ -25,7 +25,7 @@ fn caller(uid: u32, owner: bool) -> Caller {
 }
 
 /// Discover notes through the same public generation contract as a client.
-fn initialize_notes(workspace: &Workspace) -> Result<String> {
+pub(crate) fn initialize_notes(workspace: &Workspace) -> Result<String> {
     let mut db = notes::open_writable(&notes::path_for(&workspace.db))?;
     let ctx = notes::write::Context {
         workspace: &workspace.name,
@@ -210,6 +210,40 @@ fn discovery_is_explicit_and_no_other_route_initializes_storage() -> Result<()> 
         );
     }
     assert_eq!(f.owner(GET, f.get("a"))["error"]["code"], "not_found");
+    Ok(())
+}
+
+/// All three checkpoint routes reject malformed notes generations before
+/// attempting to open either store, even with no accessible state directory.
+#[test]
+fn malformed_notes_generations_are_rejected_before_storage() -> Result<()> {
+    let mut f = Fixture::new()?;
+    f.ws.db = f.ws.root.join("missing").join("index.sqlite");
+    for bad in [
+        json!(""),
+        json!(format!("cp_{}", "a".repeat(32))),
+        json!(format!("db_{}", "a".repeat(31))),
+        json!(format!("db_{}", "a".repeat(33))),
+        json!(format!("db_{}", "A".repeat(32))),
+        json!(format!("db_{}", "g".repeat(32))),
+        json!(format!("db_{}\n", "a".repeat(32))),
+        json!(123),
+        Value::Null,
+    ] {
+        for (method, mut args) in [
+            (CAPABILITIES, f.caps()),
+            (GET, f.get("a")),
+            (SAVE, f.save(1, "a", 0)),
+        ] {
+            args["store_id"] = bad.clone();
+            assert_eq!(
+                f.owner(method, args)["error"]["code"],
+                "invalid_arguments",
+                "{method}: {bad}"
+            );
+        }
+    }
+    assert!(!f.ws.root.join("missing").exists());
     Ok(())
 }
 

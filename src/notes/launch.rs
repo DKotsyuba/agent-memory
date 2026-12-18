@@ -240,6 +240,8 @@ mod tests {
         Ok(())
     }
 
+    /// Exercise legacy handoff and independent v1 worker access with one
+    /// disposable Run database bound to this test process.
     #[cfg(feature = "source-run")]
     #[test]
     fn checkpoint_restore_reconciles_exact_runs_and_handoff_with_verified_peer() -> Result<()> {
@@ -521,6 +523,96 @@ mod tests {
             &worker,
         )?;
         assert!(hint.text.is_empty());
+        v1_worker_checkpoint(&ws, &registered, &redactor, &owner, &worker, &db)
+    }
+
+    /// Verify the actual v1 authorization path before and after a pending
+    /// cancellation in the fixture. Even an exact retry requires a live launch.
+    #[cfg(feature = "source-run")]
+    fn v1_worker_checkpoint(
+        workspace: &crate::config::Workspace,
+        registered: &[&crate::config::Workspace],
+        redactor: &agent_memory_core::redact::Redactor,
+        owner: &crate::checkpoint::Caller,
+        worker: &crate::checkpoint::Caller,
+        run_db: &Connection,
+    ) -> Result<()> {
+        use crate::checkpoint;
+        use serde_json::json;
+
+        const GET: &str = "memory_v1_checkpoint_get";
+        const SAVE: &str = "memory_v1_checkpoint_save";
+        let call = |caller, method, args| {
+            checkpoint::v1::execute(workspace, registered, redactor, caller, method, args)
+                .data
+                .context("missing v1 checkpoint envelope")
+        };
+        let store_id = checkpoint::v1::initialize_notes(workspace)?;
+        let caps = call(
+            owner,
+            "memory_v1_capabilities",
+            json!({"workspace":workspace.name,"scope":"checkpoints","store_id":store_id}),
+        )?;
+        let selector = json!({"workspace":workspace.name,"store_id":store_id,
+            "checkpoint_store_id":caps["data"]["checkpoint_store_id"],"task":"handoff"});
+        let mut create = selector.clone();
+        create["idempotency_key"] = json!("aaaaaaaa-0000-4000-8000-000000000001");
+        create["expect_revision"] = json!(0);
+        create["draft"] = json!({"goal":"Check reports","assignee":"ag-active",
+            "stage":"Review","runs":[{"id":"ag-active"}]});
+        assert_eq!(call(owner, SAVE, create)?["data"]["revision"], 1);
+
+        let mut self_get = selector.clone();
+        self_get["execution"] = json!("self");
+        let first = call(worker, GET, self_get.clone())?;
+        assert_eq!(first["data"]["revision"], 1);
+        assert_eq!(first["data"]["saved"]["assignee"], "ag-active");
+        assert_eq!(first["data"]["current"]["runs"][0]["status"], "active");
+        let mut save = selector.clone();
+        save["execution"] = json!("ag-active");
+        save["idempotency_key"] = json!("aaaaaaaa-0000-4000-8000-000000000002");
+        save["expect_revision"] = json!(1);
+        save["draft"] = first["data"]["saved"].clone();
+        save["draft"]["stage"] = json!("Reviewed");
+        let result = call(worker, SAVE, save.clone())?;
+        assert_eq!(
+            result,
+            json!({"ok":true,"replayed":false,
+            "data":{"task":"handoff","revision":2}})
+        );
+
+        let reader = Connection::open_with_flags(
+            workspace.db.with_file_name(checkpoint::STORE_FILES[0]),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let version = || reader.pragma_query_value(None, "data_version", |r| r.get::<_, i64>(0));
+        let committed = version()?;
+        let replay = call(worker, SAVE, save.clone())?;
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["data"], result["data"]);
+        assert_eq!(
+            call(worker, GET, self_get.clone())?["data"]["saved"]["stage"],
+            "Reviewed"
+        );
+
+        run_db.execute(
+            "INSERT INTO commands VALUES ('ag-active','cancel','pending')",
+            [],
+        )?;
+        let mut fresh = save.clone();
+        fresh["idempotency_key"] = json!("aaaaaaaa-0000-4000-8000-000000000003");
+        fresh["expect_revision"] = json!(2);
+        fresh["draft"]["stage"] = json!("Must not commit");
+        for (method, args) in [(GET, self_get), (SAVE, save), (SAVE, fresh)] {
+            assert_eq!(
+                call(worker, method, args)?,
+                agent_memory_mcp::spaces_v1::failure("forbidden", false)
+            );
+        }
+        let head = call(owner, GET, selector)?;
+        assert_eq!(head["data"]["revision"], 2);
+        assert_eq!(head["data"]["saved"]["stage"], "Reviewed");
+        assert_eq!(version()?, committed);
         Ok(())
     }
 

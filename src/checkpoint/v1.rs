@@ -4,6 +4,8 @@
 mod storage;
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "source-run", target_os = "linux"))]
+pub(crate) use tests::initialize_notes;
 
 use agent_memory_core::{
     notes,
@@ -135,13 +137,18 @@ fn uuid_v4(value: &str) -> bool {
         })
 }
 
-/// Check the fixed-format public checkpoint generation before opening storage.
-fn checkpoint_id(value: &str) -> bool {
-    value.strip_prefix("cp_").is_some_and(|s| {
+/// Each public generation has a store-specific prefix and 32 lowercase hex digits.
+fn generation_id(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|s| {
         s.len() == 32
             && s.bytes()
                 .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
     })
+}
+
+/// Validate checkpoint IDs supplied by clients and read from private storage.
+fn checkpoint_id(value: &str) -> bool {
+    generation_id(value, "cp_")
 }
 
 /// Reject positional struct decoding and object-shaped enum variants. Serde
@@ -352,7 +359,7 @@ fn task(
     Ok(result)
 }
 
-/// Validate exact routing and shape before a file can be provisioned. The
+/// Validate routing, notes generation syntax and shape before opening any store. The
 /// resident separately checks notes policy and rejects duplicate JSON keys.
 fn run(
     workspace: &Workspace,
@@ -368,7 +375,7 @@ fn run(
         || args
             .get("store_id")
             .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
+            .is_none_or(|id| !generation_id(id, "db_"))
     {
         return Err(Failure::Invalid);
     }
