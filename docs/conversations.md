@@ -630,18 +630,29 @@ policy, which can interrupt ordinary ingest and reads. Preserve the
 previous compatible server configuration and policy together. Keep the
 existing grants and enrollments during the rollout.
 
-1. Stop the archive service and all direct SQLite clients. Preserve the
-   current independent forget ledger and a tested recovery path. For an
-   existing ledger-bound archive, run the offline `archive-pilot` and
-   `archive-upgrade` procedure as the configured archive account. See
-   [local archive tiering](#local-archive-tiering). The read API requires
-   the published v2 archive and returns `unsupported_feature` on an
-   unupgraded store.
+Run only one serving daemon per physical archive, even if different
+configurations use different socket paths. Each daemon keeps its own
+pending forget-recovery fence.
+
+1. Stop the old daemon before starting its replacement, including when
+   changing the socket path. Close all direct SQLite clients before the
+   offline upgrade. Preserve the current independent forget ledger and
+   a tested recovery path. For an existing ledger-bound archive, run the
+   offline `archive-pilot` and `archive-upgrade` procedure as the configured
+   archive account. The read API requires the published v2 archive and
+   returns `unsupported_feature` on an unupgraded store.
+   [Local archive tiering](#local-archive-tiering)
 2. Start the upgraded archive daemon with the compatible configuration and
-   policy. Once the upgraded daemon is in use, add the dedicated startup
-   grant and activate the matching current policy grant. Reload or restart
-   the daemon as required for startup configuration changes.
-3. Give the local application its private client file. After MCP
+   policy. Using an existing authorized client and a known session with a
+   retained event, run the bounded `op: "read"` transcript request from
+   [Read and maintain an archive](#read-and-maintain-an-archive). Verify
+   the reply succeeds and contains expected session evidence.
+3. Add the dedicated startup grant and activate the matching current policy
+   grant. Stop the serving daemon before any restart required by the
+   startup configuration change. Repeat the same legacy read after
+   activation with the same client and session. Verify it still succeeds
+   and returns expected evidence before enabling the v1 client.
+4. Give the local application its private client file. After MCP
    initialization, verify both `tools/list` and
    `memory_v1_capabilities` with `scope: "archive"`.
 
@@ -702,10 +713,10 @@ or host chat metadata.
 
 To roll back archive access, stop the daemon and restore the previous
 compatible configuration and policy before starting a binary that lacks
-`read_v1` support. A binary that supports only the v1 archive schema
-cannot open a published v2 archive. Any storage restoration must retain
-the latest independent forget ledger and reconcile deletion intents before
-service resumes. Follow the [archive recovery procedure](#lifecycle-and-recovery)
+`read_v1` support. Keep rollback grants limited to the restored policy.
+A binary that supports only the v1 archive schema cannot open a published
+v2 archive. Any storage restoration must retain the latest independent
+forget ledger and reconcile deletion intents before service resumes. Follow the [archive recovery procedure](#lifecycle-and-recovery)
 for schema-compatible recovery.
 
 ## Storage estimates
