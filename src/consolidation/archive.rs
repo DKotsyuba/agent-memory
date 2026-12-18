@@ -69,7 +69,8 @@ pub(super) fn read_body(row: &Row<'_>, tiered: bool) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
-/// Creates the archive tables and enables SQLite's secure deletion.
+/// Create archive tables, enable secure deletion and index already migrated
+/// stores without changing the schema version of a legacy archive.
 pub(crate) fn init(db: &Connection) -> Result<()> {
     db.pragma_update(None, "secure_delete", "ON")?;
     db.execute_batch(
@@ -100,6 +101,9 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
              PRIMARY KEY (workspace, principal, stream)
          ) WITHOUT ROWID;",
     )?;
+    if storage::has_tiers(db)? {
+        super::archive_tiers::index_history(db)?;
+    }
     Ok(())
 }
 

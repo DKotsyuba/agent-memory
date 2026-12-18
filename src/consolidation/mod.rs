@@ -8,6 +8,7 @@ mod archive_plan;
 mod archive_scan;
 mod archive_stats;
 mod archive_tiers;
+mod archive_v1;
 mod authority;
 mod briefing;
 mod browse;
