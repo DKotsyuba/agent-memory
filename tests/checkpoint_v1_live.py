@@ -30,7 +30,7 @@ from uuid import uuid4
 
 from memory_v1_live import (
     ApplicationError, Fixture, JsonRpcError, ProtocolError, PUBLICATION_METHODS,
-    Session, WORKSPACE, initialize_legacy, receipt, require, tool,
+    Session, WORKSPACE, check_catalog_names, initialize_legacy, receipt, require, tool,
 )
 
 
@@ -154,11 +154,10 @@ def request(wire, method, arguments, *, error=None):
 
 
 def client(wire):
-    """Check the 14 tools and confirm default and explicit notes discovery remain notes-only."""
+    """Check the shared v1 catalog and confirm both notes discovery forms remain notes-only."""
     notes = Session(wire, WORKSPACE, needed=PUBLICATION_METHODS)
-    names = [entry["name"] for entry in wire.rpc("tools/list", {})["tools"]]
-    require(len(names) == 14 and set(names) == PUBLICATION_METHODS | CHECKPOINT_METHODS
-            and notes.methods == PUBLICATION_METHODS, "Unexpected v1 checkpoint tool catalog")
+    check_catalog_names(wire.rpc("tools/list", {}))
+    require(notes.methods == PUBLICATION_METHODS, "Unexpected notes subset in checkpoint fixture")
     for args in ({"workspace": WORKSPACE}, {"workspace": WORKSPACE, "scope": "notes"}):
         data = request(wire, CAPABILITIES, args)["data"]
         require(len(data["methods"]) == 12 and set(data["methods"]) == PUBLICATION_METHODS

@@ -20,9 +20,10 @@ from memory_v1 import (
     check_publication_point, publication_receipt, receipt, smoke, withdrawal_receipt,
 )
 from memory_v1_live import (
-    ARCHIVE_LIMITS, ARCHIVE_METHODS, ARCHIVE_SCOPE, CHECKPOINT_METHODS, archive_peer,
-    check_archive_page_schema, check_archive_unavailable, check_capability_schema, check_handoff,
-    resume_task, tool, tool_refused, withdraw_publication,
+    ARCHIVE_LIMITS, ARCHIVE_MAX_TIME_MS, ARCHIVE_METHODS, ARCHIVE_SCOPE, ARCHIVE_SOURCES,
+    ARCHIVE_TIME_FIELDS, CHECKPOINT_METHODS, archive_peer, check_archive_page_schema,
+    check_archive_unavailable, check_capability_schema, check_handoff, resume_task, tool, tool_refused,
+    withdraw_publication,
 )
 
 
@@ -236,11 +237,18 @@ def valid_fake_archive_request(name, args):
     if name == "memory_v1_capabilities":
         return args == ARCHIVE_SCOPE
     required = {"workspace"}
+    optional = {"cursor", "limit"}
     if name != "memory_v1_sessions":
         required.add("session")
+        optional.update(ARCHIVE_TIME_FIELDS)
     if name == "memory_v1_recall":
         required.add("query")
-    if not required <= args.keys() <= required | {"cursor", "limit"}:
+    if not required <= args.keys() <= required | optional:
+        return False
+    time_fields = ARCHIVE_TIME_FIELDS & args.keys()
+    if any(type(args[key]) is not int or abs(args[key]) > ARCHIVE_MAX_TIME_MS for key in time_fields):
+        return False
+    if time_fields == ARCHIVE_TIME_FIELDS and args["from_ms"] >= args["until_ms"]:
         return False
     limit = args.get("limit", 20)
     cursor = args.get("cursor", "synthetic-cursor")
@@ -262,7 +270,10 @@ def sources_schema():
     """Describe the public source coverage fields used in the offline schema controls."""
     statuses = ["unknown", "partial", "not_captured"]
     fields = {key: {"enum": list(statuses)} for key in ("messages", "tool_calls", "tool_results")}
-    return {"type": "array", "items": schema_object(dict(fields, source={"type": "string"}))}
+    item = schema_object(dict(fields, source={"enum": sorted(ARCHIVE_SOURCES)}))
+    item["if"] = {"properties": {"source": {"const": "native"}}}
+    item["then"] = {"properties": {key: {"const": "not_captured"} for key in ("tool_calls", "tool_results")}}
+    return {"type": "array", "items": item}
 
 
 class SmokeTests(unittest.TestCase):
@@ -378,25 +389,30 @@ class SmokeTests(unittest.TestCase):
             check_capability_schema(selector, data)
 
     def test_archive_page_schema_requires_terminal_cursor(self):
-        """Check session and event item shapes and reject an omittable continuation cursor."""
+        """Check archive selectors and page items, including optional time bounds and a mandatory cursor."""
+        cursor = {"type": "string", "minLength": 1, "maxLength": 256, "pattern": r"^[\x00-\x7f]+$"}
+        time_bound = {"type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991}
         for name in sorted(ARCHIVE_METHODS):
             with self.subTest(name=name):
                 required = {"workspace": {"type": "string"}}
                 item = {"session": {"type": "string"}}
                 if name != "memory_v1_sessions":
                     required.update(session={"type": "string"})
-                    item.update({key: {"type": "string"} for key in ("event_id", "source", "kind", "text")})
+                    item.update({key: {"type": "string"} for key in ("event_id", "kind", "text")})
+                    item["source"] = {"enum": sorted(ARCHIVE_SOURCES)}
                     item.update(event_time_ms={"type": ["integer", "null"]}, author={"type": ["string", "null"]},
                                 offset_bytes={"type": "integer"}, more={"type": "boolean"})
                 if name == "memory_v1_recall":
                     required.update(query={"type": "string"})
                 selector = schema_object(required)
-                selector["properties"] = dict(required, cursor={"type": "string"}, limit={
+                selector["properties"] = dict(required, cursor=cursor, limit={
                     "type": "integer", "minimum": 1, "maximum": 50, "default": 20,
                 })
+                if name != "memory_v1_sessions":
+                    selector["properties"].update(from_ms=time_bound, until_ms=time_bound)
                 data = schema_object({
                     "items": {"type": "array", "items": schema_object(item)},
-                    "next_cursor": {"type": ["string", "null"]},
+                    "next_cursor": {"oneOf": [cursor, {"type": "null"}]},
                     "coverage": schema_object({
                         "sources": sources_schema(), "known_gaps": {"type": "null"},
                         "order": {"const": "ingest_or_reconstructed"}, "range": {"const": "authorized_scan"},
@@ -406,6 +422,15 @@ class SmokeTests(unittest.TestCase):
                 data["required"].remove("next_cursor")
                 with self.assertRaisesRegex(ProtocolError, "Invalid archive page schema"):
                     check_archive_page_schema(name, selector, data)
+                data["required"].append("next_cursor")
+                if name == "memory_v1_sessions":
+                    selector["properties"]["from_ms"] = time_bound
+                    with self.assertRaisesRegex(ProtocolError, "Invalid archive selector schema"):
+                        check_archive_page_schema(name, selector, data)
+                else:
+                    selector["properties"]["until_ms"] = dict(time_bound, maximum=1 << 53)
+                    with self.assertRaisesRegex(ProtocolError, "Invalid archive time bound schema"):
+                        check_archive_page_schema(name, selector, data)
 
     def test_guide_checkpoint_examples_use_wire_draft_shapes(self):
         """Keep the saved and save examples aligned with nested Run flags and distinct keys."""

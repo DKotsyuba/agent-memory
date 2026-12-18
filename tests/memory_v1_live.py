@@ -29,8 +29,11 @@ from memory_v1 import (
 WORKSPACE = "memory-v1-synthetic"
 CHECKPOINT_METHODS = {"memory_v1_checkpoint_get", "memory_v1_checkpoint_save"}
 ARCHIVE_METHODS = {"memory_v1_sessions", "memory_v1_transcript", "memory_v1_recall", "memory_v1_restore"}
+ARCHIVE_SOURCES = {"native", "run", "pool", "bridge"}
 ARCHIVE_LIMITS = {"max_items": 50, "max_query_bytes": 512, "cursor_ttl_seconds": 3600,
                   "max_page_bytes": 98304}
+ARCHIVE_TIME_FIELDS = {"from_ms", "until_ms"}
+ARCHIVE_MAX_TIME_MS = (1 << 53) - 1
 ARCHIVE_SCOPE = {"workspace": WORKSPACE, "scope": "archive"}
 ARCHIVE_SESSION = " Synthetic archive session "
 
@@ -95,13 +98,13 @@ class Fixture:
         return [str(binary), "--service-config", str(self.config), *args,
                 "--socket", str(self.socket)]
 
-    def mcp(self, binary, *, v1=True, conversations_config=None):
-        """Return a bounded MCP client pinned to the synthetic workspace."""
+    def mcp(self, binary, *, v1=True, conversations_config=None, workspace=WORKSPACE):
+        """Return a bounded MCP client with an explicit fixture workspace and socket."""
         flags = ["--structured", "--api-v1"] if v1 else ["--structured"]
         if conversations_config is not None:
             flags.extend(["--conversations-config", str(conversations_config)])
         return Stdio(self.command(binary, "--root", str(self.project),
-                                  "--workspace", WORKSPACE, "mcp", *flags), 5)
+                                  "--workspace", workspace, "mcp", *flags), 5)
 
     @contextmanager
     def resident(self, binary, *, register=True):
@@ -165,13 +168,18 @@ def refused(session, operation, args, *expected):
         raise ProtocolError(f"{operation} unexpectedly succeeded, expected {expected}")
 
 
-def check_catalog(wire):
-    """Check declared input closure and the key success and refusal shapes used by the fixture."""
-    catalog = wire.rpc("tools/list", {})
+def check_catalog_names(catalog):
+    """Require the complete unpaginated v1 catalog independently of scope discovery."""
     expected_catalog = PUBLICATION_METHODS | CHECKPOINT_METHODS | ARCHIVE_METHODS
     require(len(catalog["tools"]) == len(expected_catalog) and not catalog.get("nextCursor")
             and {spec["name"] for spec in catalog["tools"]} == expected_catalog,
             "Unexpected v1 tool catalog")
+
+
+def check_catalog(wire):
+    """Check declared input closure and the key success and refusal shapes used by the fixture."""
+    catalog = wire.rpc("tools/list", {})
+    check_catalog_names(catalog)
     for tool_spec in catalog["tools"]:
         name = tool_spec["name"]
         input_schema = tool_spec["inputSchema"]
@@ -305,30 +313,45 @@ def check_archive_source_schema(schema):
     item = schema["items"]
     fields = item["properties"]
     facets = {"messages", "tool_calls", "tool_results"}
+    native = item.get("then", {}).get("properties", {})
     require(schema["type"] == "array" and set(item["required"]) == facets | {"source"}
-            and fields["source"]["type"] == "string"
-            and all(set(fields[key]["enum"]) == {"unknown", "partial", "not_captured"} for key in facets),
+            and set(fields["source"].get("enum", [])) == ARCHIVE_SOURCES
+            and fields["source"].get("type", "string") == "string"
+            and all(set(fields[key]["enum"]) == {"unknown", "partial", "not_captured"} for key in facets)
+            and item.get("if", {}).get("properties", {}).get("source", {}).get("const") == "native"
+            and all(native.get(key, {}).get("const") == "not_captured" for key in ("tool_calls", "tool_results")),
             "Invalid archive source coverage schema")
 
 
 def check_archive_page_schema(name, input_schema, data):
     """Check strict archive selectors and distinguish continuation from terminal pages."""
     required = {"workspace"}
+    time_fields = set()
     if name != "memory_v1_sessions":
         required.add("session")
+        time_fields = ARCHIVE_TIME_FIELDS
     if name == "memory_v1_recall":
         required.add("query")
     inputs = input_schema["properties"]
     require(set(input_schema["required"]) == required
-            and set(inputs) == required | {"limit", "cursor"}
+            and set(inputs) == required | {"limit", "cursor"} | time_fields
             and all(inputs[key]["type"] == "string" for key in required | {"cursor"})
             and all(inputs["limit"][key] == value for key, value in {
                 "type": "integer", "minimum": 1, "maximum": 50, "default": 20,
             }.items()), f"Invalid archive selector schema for {name}")
+    for key in time_fields:
+        bound = inputs[key]
+        require(bound.get("type") == "integer" and bound.get("minimum") == -ARCHIVE_MAX_TIME_MS
+                and bound.get("maximum") == ARCHIVE_MAX_TIME_MS,
+                f"Invalid archive time bound schema for {name}.{key}")
     fields = data["properties"]
+    cursor = inputs["cursor"]
+    cursor_branches = fields["next_cursor"].get("oneOf", [])
     require(set(data["required"]) == {"items", "next_cursor", "coverage"}
             and fields["items"]["type"] == "array"
-            and set(fields["next_cursor"]["type"]) == {"string", "null"},
+            and cursor.get("minLength") == 1 and cursor.get("maxLength") == 256
+            and cursor.get("pattern") == r"^[\x00-\x7f]+$"
+            and len(cursor_branches) == 2 and cursor in cursor_branches and {"type": "null"} in cursor_branches,
             f"Invalid archive page schema for {name}")
     coverage = fields["coverage"]
     coverage_fields = coverage["properties"]
@@ -347,7 +370,10 @@ def check_archive_page_schema(name, input_schema, data):
     require(set(item["required"]) == item_types.keys() and item["properties"].keys() == item_types.keys(),
             f"Invalid archive item schema for {name}")
     for key, expected_types in item_types.items():
-        actual = item["properties"][key]["type"]
+        value_schema = item["properties"][key]
+        if key == "source":
+            require(set(value_schema.get("enum", [])) == ARCHIVE_SOURCES, "Invalid archive event source schema")
+        actual = value_schema.get("type", "string" if key == "source" else ())
         require(({actual} if isinstance(actual, str) else set(actual)) == expected_types,
                 f"Invalid archive item type for {name}.{key}")
 
@@ -984,6 +1010,9 @@ def check_archive_unavailable(wire, expected):
     }
     for operation, args in requests.items():
         tool_refused(wire, operation, args, expected)
+    tool_refused(wire, "transcript", dict(point, from_ms=ARCHIVE_MAX_TIME_MS), expected)
+    tool_refused(wire, "recall", dict(point, query="évidence", until_ms=-ARCHIVE_MAX_TIME_MS), expected)
+    tool_refused(wire, "restore", dict(point, from_ms=-1, until_ms=0), expected)
     for operation, args in (
         ("capabilities", dict(ARCHIVE_SCOPE, store_id="db_" + "0" * 32)),
         ("sessions", dict(workspace, session=ARCHIVE_SESSION)),
@@ -992,14 +1021,22 @@ def check_archive_unavailable(wire, expected):
         ("sessions", dict(workspace, cursor="")),
         ("sessions", dict(workspace, cursor="a" * 257)),
         ("sessions", dict(workspace, cursor="é")),
+        ("sessions", dict(workspace, from_ms=0)),
+        ("sessions", dict(workspace, until_ms=0)),
         ("transcript", workspace),
         ("transcript", dict(point, session="  ")),
         ("transcript", dict(point, session="bad\nname")),
         ("transcript", dict(point, session="é" * 257)),
+        ("transcript", dict(point, from_ms=None)),
+        ("transcript", dict(point, from_ms=-ARCHIVE_MAX_TIME_MS - 1)),
         ("recall", point),
         ("recall", dict(point, query=" ")),
         ("recall", dict(point, query="é" * 257)),
+        ("recall", dict(point, query="x", until_ms=ARCHIVE_MAX_TIME_MS + 1)),
+        ("recall", dict(point, query="x", until_ms=0.5)),
         ("restore", dict(point, spaces=["general"])),
+        ("restore", dict(point, from_ms=0, until_ms=0)),
+        ("restore", dict(point, from_ms=1, until_ms=0)),
     ):
         tool_refused(wire, operation, args, "invalid_arguments")
 
@@ -1009,9 +1046,12 @@ def check_archive_isolation(fixture, candidate, source, checkpoint_caps):
     broken = fixture.base / "broken-archive.toml"
     broken.write_text("[syntactically incomplete\n", encoding="utf-8")
     broken.chmod(0o600)
+    missing = fixture.base / "missing-archive.toml"
+    require(not missing.exists(), "Expected an absent explicit archive client file")
     before = fixture.legacy_total(candidate)
     previous = resume_task(lambda: fixture.mcp(candidate), source)
-    for config, expected in ((None, "archive_disabled"), (broken, "result_unavailable")):
+    for config, expected in ((None, "archive_disabled"), (broken, "result_unavailable"),
+                             (missing, "result_unavailable")):
         with fixture.mcp(candidate, conversations_config=config) as wire:
             session = Session(wire, WORKSPACE)
             check_archive_unavailable(wire, expected)
@@ -1071,7 +1111,7 @@ def archive_peer(endpoint, token, replies):
 
 
 def check_archive_without_notes(fixture, candidate):
-    """Distinguish typed pages and failed continuation with only a synthetic archive peer."""
+    """Check typed and malformed pages, filters and workspace binding with only a synthetic peer."""
     require(not fixture.socket.exists(), "Notes fixture socket must be absent")
     endpoint = fixture.base / "a"
     config = fixture.base / "archive.toml"
@@ -1092,31 +1132,51 @@ def check_archive_without_notes(fixture, candidate):
     }
     malformed = {key: value for key, value in page.items() if key != "next_cursor"}
     terminal = dict(page, items=[], next_cursor=None)
-    replies = [
-        {"ok": False}, {"ok": True, "result": {"ok": True, "data": page}},
-        {"ok": True, "result": "Legacy archive transcript"},
-        {"ok": True, "result": {"ok": True, "data": malformed}},
-        {"ok": True, "result": {"ok": True, "data": terminal}},
-    ]
+    unfinished_terminal = dict(terminal, items=[dict(page["items"][0], more=True)])
+    fragment = dict(page["items"][0], event_time_ms=0, more=True)
+    filtered = dict(page, items=[fragment], next_cursor="filtered-cursor")
+    last_fragment = dict(fragment, text=" continued", offset_bytes=len(fragment["text"].encode("utf-8")), more=False)
+    filtered_end = dict(terminal, items=[last_fragment])
     point = {"workspace": WORKSPACE, "session": ARCHIVE_SESSION, "limit": 1}
     continuation = dict(point, cursor=page["next_cursor"])
-    with archive_peer(endpoint, token, replies) as requests:
+    time_selection = dict(point, from_ms=0, until_ms=1)
+    filtered_continuation = dict(time_selection, cursor=filtered["next_cursor"])
+
+    def success(data, **extra):
+        """Wrap a typed page in the archive transport's successful reply."""
+        return {"ok": True, "result": {"ok": True, "data": data, **extra}}
+
+    unavailable = "result_unavailable"
+    steps = [
+        ("capabilities", ARCHIVE_SCOPE, {"ok": False}, unavailable),
+        ("transcript", point, success(page), page),
+        ("transcript", continuation, {"ok": True, "result": "Legacy archive transcript"}, unavailable),
+        ("transcript", continuation, success(malformed), unavailable),
+        ("transcript", continuation, success(unfinished_terminal), unavailable),
+        ("transcript", continuation, success(terminal, padding="x" * (1 << 20)), unavailable),
+        ("transcript", continuation, success(terminal), terminal),
+        ("transcript", time_selection, success(filtered), filtered),
+        ("transcript", filtered_continuation, success(filtered_end), filtered_end),
+    ]
+    with archive_peer(endpoint, token, (response for _, _, response, _ in steps)) as requests:
         with fixture.mcp(candidate, conversations_config=config) as wire:
             initialize(wire)
-            tool_refused(wire, "capabilities", ARCHIVE_SCOPE, "result_unavailable")
-            result = tool(wire, "memory_v1_transcript", point)
-            require(result.get("isError", False) is False
-                    and result.get("structuredContent") == {"ok": True, "data": page},
-                    "Standalone archive did not return the exact typed page")
-            tool_refused(wire, "transcript", continuation, "result_unavailable")
-            tool_refused(wire, "transcript", continuation, "result_unavailable")
-            result = tool(wire, "memory_v1_transcript", continuation)
-            require(result.get("isError", False) is False
-                    and result.get("structuredContent") == {"ok": True, "data": terminal},
-                    "Explicit null cursor did not terminate the archive walk")
-    expected = [{"op": "read_v1", "tool": "memory_v1_capabilities", "args": ARCHIVE_SCOPE}]
-    expected.extend({"op": "read_v1", "tool": "memory_v1_transcript", "args": args}
-                    for args in (point, continuation, continuation, continuation))
+            for step, (operation, args, _, expected) in enumerate(steps, start=1):
+                if isinstance(expected, str):
+                    try:
+                        tool_refused(wire, operation, args, expected)
+                    except ProtocolError as error:
+                        raise ProtocolError(f"Standalone archive step {step}: {error}") from error
+                else:
+                    result = tool(wire, PREFIX + operation, args)
+                    require(result.get("isError", False) is False
+                            and result.get("structuredContent") == {"ok": True, "data": expected},
+                            f"Standalone archive did not return the exact typed page at step {step}")
+        with fixture.mcp(candidate, conversations_config=config, workspace=WORKSPACE + "-other") as wire:
+            initialize(wire)
+            tool_refused(wire, "capabilities", ARCHIVE_SCOPE, "forbidden")
+    expected = [{"op": "read_v1", "tool": PREFIX + operation, "args": args}
+                for operation, args, _, _ in steps]
     require(requests == expected, "Archive request changed shape or fell back to a legacy operation")
 
 
