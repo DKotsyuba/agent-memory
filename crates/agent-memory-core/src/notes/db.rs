@@ -204,9 +204,14 @@ pub(super) fn schema_version(conn: &Connection) -> Result<i32> {
 pub fn open_readable(path: &Path) -> Result<Option<Connection>> {
     let mut upgraded = false;
     loop {
-        let Some((conn, version)) = open_existing(path)? else {
+        let Some(conn) = open_existing(path)? else {
             return Ok(None);
         };
+        conn.busy_timeout(Duration::from_secs(5))?;
+        let version = schema_version(&conn)?;
+        if version == 0 {
+            return Ok(None);
+        }
         if version == VERSION || upgraded {
             return Ok(Some(conn));
         }
@@ -228,20 +233,26 @@ impl std::fmt::Display for UpgradeRequired {
 
 impl std::error::Error for UpgradeRequired {}
 
-/// Open an existing store read-only without any write. A missing or pristine store returns
-/// `None`, like [`open_readable`], but a store of an older schema version fails with
-/// [`UpgradeRequired`] instead of being upgraded in place.
+/// Pin a read-only transaction before checking the schema. Keep the connection in this
+/// transaction through authorization and rendering, then drop it to release the snapshot.
+/// Missing or pristine stores return `None`, old schemas fail with [`UpgradeRequired`],
+/// and lock contention fails immediately. SQLite may initialize WAL coordination files.
 pub fn open_current(path: &Path) -> Result<Option<Connection>> {
-    match open_existing(path)? {
-        Some((conn, VERSION)) => Ok(Some(conn)),
-        Some(_) => Err(UpgradeRequired.into()),
-        None => Ok(None),
+    let Some(conn) = open_existing(path)? else {
+        return Ok(None);
+    };
+    conn.busy_timeout(Duration::ZERO)?;
+    conn.execute_batch("BEGIN")?;
+    match schema_version(&conn)? {
+        VERSION => Ok(Some(conn)),
+        0 => Ok(None),
+        _ => Err(UpgradeRequired.into()),
     }
 }
 
-/// Open an existing private store read-only with its schema version. A missing store, or one
-/// created but not yet migrated by a concurrent writer, returns `None`.
-fn open_existing(path: &Path) -> Result<Option<(Connection, i32)>> {
+/// Open a private store read-only, returning `None` if missing. The caller chooses the
+/// timeout and transaction boundary before the first schema read.
+fn open_existing(path: &Path) -> Result<Option<Connection>> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -252,9 +263,7 @@ fn open_existing(path: &Path) -> Result<Option<(Connection, i32)>> {
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
-    conn.busy_timeout(Duration::from_secs(5))?;
-    let version = schema_version(&conn)?;
-    Ok((version != 0).then_some((conn, version)))
+    Ok(Some(conn))
 }
 
 /// Initialize only pristine files, back up older stores, and rebuild the

@@ -21,7 +21,7 @@ use agent_memory_core::{
 };
 use agent_memory_mcp::{
     AuthorHint, BriefArgs, MAX_DOCUMENT_FRAME, Method, NoteAddArgs, NoteLink, NoteListArgs,
-    NoteUpdateArgs, NoteVacuumArgs, Page, ReviewDigestArgs,
+    NoteUpdateArgs, NoteVacuumArgs, Page, ResidentError, ReviewDigestArgs,
 };
 use anyhow::{Context as _, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -1044,24 +1044,46 @@ pub(crate) fn brief_method(
     brief_page(args, cwd, workspace, enabled, notes::open_readable)
 }
 
-/// `brief_read`: [`brief_method`] without any write. A store of an older schema fails with
-/// [`notes::UpgradeRequired`] instead of being upgraded; any other page is the same.
+/// `brief_read`: [`brief_method`] that never upgrades or repairs a store. The schema check,
+/// workspace binding check and page come from one read-only transaction. A store of an older
+/// schema fails with [`notes::UpgradeRequired`], a store bound to another workspace with
+/// [`ResidentError::NotesWorkspaceMismatch`], and a busy store fails without waiting.
 pub(crate) fn brief_read_method(
     args: &BriefArgs,
     cwd: Option<&Path>,
     workspace: &Workspace,
     enabled: bool,
 ) -> Result<Page> {
-    brief_page(args, cwd, workspace, enabled, notes::open_current)
+    brief_page(args, cwd, workspace, enabled, |path| {
+        let conn = notes::open_current(path)?;
+        if let Some(conn) = &conn {
+            verify_pinned_binding(conn, &workspace.name)?;
+        }
+        Ok(conn)
+    })
 }
 
-/// The brief page read through `open`, which decides whether an older store is upgraded.
+/// Check the binding in the caller's snapshot, keeping the safe resident error.
+fn verify_pinned_binding(conn: &Connection, workspace: &str) -> Result<()> {
+    notes::spaces_v1::verify_workspace_binding(conn, workspace).map_err(|error| {
+        if error
+            .downcast_ref::<NoteError>()
+            .is_some_and(|note| note.code == "note_forbidden")
+        {
+            error.context(ResidentError::NotesWorkspaceMismatch)
+        } else {
+            error
+        }
+    })
+}
+
+/// Render from the reader that `open` returns; disabled notes skip the open entirely.
 fn brief_page(
     args: &BriefArgs,
     cwd: Option<&Path>,
     workspace: &Workspace,
     enabled: bool,
-    open: fn(&Path) -> Result<Option<Connection>>,
+    open: impl FnOnce(&Path) -> Result<Option<Connection>>,
 ) -> Result<Page> {
     let empty = || Page {
         text: String::new(),
@@ -1141,8 +1163,9 @@ pub(crate) fn overview_method(
     overview_page(workspaces, budget, brief_method)
 }
 
-/// [`overview_method`] without any write: any store of an older schema fails the overview
-/// with [`notes::UpgradeRequired`] instead of being upgraded.
+/// [`overview_method`] over [`brief_read_method`]: one pinned counts page per enabled
+/// workspace. A refused page fails the whole overview, so its digest never covers a partially
+/// read workspace list. Snapshots are per store, not across workspaces.
 pub(crate) fn overview_read_method(
     workspaces: &[(&Workspace, bool)],
     budget: Option<u64>,
@@ -2042,6 +2065,68 @@ mod tests {
             }
         }
         assert!(cursor.is_none() && expected.is_empty());
+        Ok(())
+    }
+
+    /// The strict overview matches the ordinary one on a valid store, and refuses a store
+    /// that a writer bound to another workspace since the previous read.
+    #[test]
+    fn strict_overview_matches_ordinary_and_rechecks_binding() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        crate::config::init(
+            Some(root.path()),
+            None,
+            crate::config::InitOptions {
+                name: Some("strict-read-test"),
+                embeddings: Some(false),
+                exclude: false,
+            },
+        )?;
+        let workspace = crate::config::discover(Some(root.path()), None, None)?;
+        let mut conn = notes::open_writable(&notes::path_for(&workspace.db))?;
+        let tx = write::begin(&mut conn)?;
+        let redactor = Redactor::with_key(None)?;
+        let limits = Limits::default();
+        let ctx = Context {
+            redactor: &redactor,
+            index: None,
+            limits: &limits,
+            now: notes::now_ms(),
+            workspace: &workspace.name,
+            batch: None,
+        };
+        write::add(
+            &tx,
+            &ctx,
+            &Author::cli(0),
+            &Draft {
+                category: "fact".into(),
+                title: "Strict read".into(),
+                body: "Counted by both overview paths".into(),
+                ..Default::default()
+            },
+        )?;
+        tx.commit()?;
+
+        let workspaces = [(&workspace, true)];
+        let strict = overview_read_method(&workspaces, None)?;
+        assert!(strict.data.is_some());
+        assert_eq!(
+            serde_json::to_value(&strict)?,
+            serde_json::to_value(overview_method(&workspaces, None)?)?
+        );
+
+        conn.execute(
+            "INSERT OR REPLACE INTO note_meta(key,value) VALUES ('spaces_workspace','other')",
+            [],
+        )?;
+        let refused = overview_read_method(&workspaces, None)
+            .err()
+            .context("foreign store read")?;
+        assert!(matches!(
+            refused.downcast_ref::<ResidentError>(),
+            Some(ResidentError::NotesWorkspaceMismatch)
+        ));
         Ok(())
     }
 
