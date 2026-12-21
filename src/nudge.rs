@@ -19,6 +19,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use agent_memory_mcp::ResidentError;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -246,7 +247,8 @@ fn nudge_hint(found: &Hit) -> String {
 
 /// Detect the nudge for a tool event, reusing the hook's grep parsing and indexed hit.
 /// With `write_free`, the resident probe is forbidden and a local miss that would need it
-/// returns `resident_only`. Other `Err` static codes are `not_grep` or `not_indexed`.
+/// returns `resident_only`. Without it, a miss whose resident probe failed returns
+/// `probe_failed`. Other `Err` static codes are `not_grep` or `not_indexed`.
 pub(crate) fn detect(
     select: &Select,
     cwd: &Path,
@@ -256,7 +258,7 @@ pub(crate) fn detect(
 ) -> Result<Nudge, &'static str> {
     let grep = grep(tool, args).ok_or("not_grep")?;
     let mut found = None;
-    let mut resident_only = false;
+    let mut unknown = None;
     for path in &grep.paths {
         match hit_for(select, cwd, Path::new(path), write_free) {
             Ok(Some(hit)) => {
@@ -264,14 +266,12 @@ pub(crate) fn detect(
                 break;
             }
             Ok(None) => {}
-            Err("resident_only") => resident_only = true,
-            Err(code) => return Err(code),
+            // A later path may still hit.
+            Err(code) => unknown = Some(code),
         }
     }
-    let found = match found {
-        Some(found) => found,
-        None if resident_only => return Err("resident_only"),
-        None => return Err("not_indexed"),
+    let Some(found) = found else {
+        return Err(unknown.unwrap_or("not_indexed"));
     };
     Ok(Nudge {
         hint: nudge_hint(&found),
@@ -456,7 +456,8 @@ fn hit(select: &Select, cwd: &Path, path: &Path) -> Option<Hit> {
 }
 
 /// [`hit`], optionally without the resident fallback. In write-free mode a local miss that
-/// would need the resident's status probe returns `Err("resident_only")` instead.
+/// would need the resident's status probe returns `Err("resident_only")` instead. A probe
+/// that fails returns `Err("probe_failed")`.
 fn hit_for(
     select: &Select,
     cwd: &Path,
@@ -473,7 +474,7 @@ fn hit_for(
     if write_free {
         return Err("resident_only");
     }
-    Ok(resident_hit(select, &path))
+    resident_hit(select, &path)
 }
 
 /// The decision of a caller who can read the workspace: its configuration and the index file.
@@ -512,20 +513,43 @@ fn local_hit(select: &Select, cwd: &Path, path: &Path) -> Option<Hit> {
 
 /// The decision for a caller who cannot read `.agent-memory`, which belongs to the memory
 /// service on a shared host: the resident answers as it does for `hook context`, selecting
-/// the directory among the workspaces it serves. Unreachable, or serving nothing there, is
-/// silence. No private file is read.
-fn resident_hit(select: &Select, path: &Path) -> Option<Hit> {
+/// the directory among the workspaces it serves. Serving nothing there is `None`; no answer
+/// is `Err("probe_failed")`, which `hook search` keeps silent. No private file is read.
+fn resident_hit(select: &Select, path: &Path) -> Result<Option<Hit>, &'static str> {
     if select.index_dir.is_some() {
-        return None;
+        return Ok(None);
     }
     // The resident canonicalizes the directory, so a file is looked up from its own.
-    let dir = if path.is_dir() { path } else { path.parent()? };
-    let (workspace, repo) = crate::resident::serves(select, dir).ok()??;
-    Some(Hit {
-        workspace,
-        repo,
-        indexed: true,
-    })
+    let Some(dir) = (if path.is_dir() {
+        Some(path)
+    } else {
+        path.parent()
+    }) else {
+        return Ok(None);
+    };
+    probed(crate::resident::serves(select, dir))
+}
+
+/// A resident's definite refusal to select a workspace is a miss, not a failed probe.
+fn probed(
+    answer: anyhow::Result<Option<(String, Option<String>)>>,
+) -> Result<Option<Hit>, &'static str> {
+    match answer {
+        Ok(found) => Ok(found.map(|(workspace, repo)| Hit {
+            workspace,
+            repo,
+            indexed: true,
+        })),
+        Err(error)
+            if matches!(
+                error.downcast_ref::<ResidentError>(),
+                Some(ResidentError::Workspace | ResidentError::Cwd | ResidentError::Selection)
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err("probe_failed"),
+    }
 }
 
 /// `path` made absolute against `cwd` and resolved through its existing ancestors, so a file
@@ -1073,6 +1097,46 @@ mod tests {
         // Child and hermetic events were observed like the others today.
         assert_eq!(collect_records[6]["workspace"], "atlas");
         assert_eq!(collect_records[7]["workspace"], "atlas");
+        Ok(())
+    }
+
+    /// A resident that cannot be asked is not a miss, unlike its refusal of the directory.
+    #[test]
+    fn a_failed_probe_is_not_a_miss() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let service = base.join("service.toml");
+        fs::write(
+            &service,
+            format!("[service]\nsocket = {:?}\n", base.join("absent")),
+        )?;
+        let select = Select {
+            root: None,
+            index_dir: None,
+            workspace: None,
+            service_config: Some(service),
+        };
+        let args = serde_json::json!({"command": "rg -n evaluate ."});
+        let detected = |write_free| {
+            detect(&select, &base, "Bash", Some(&args), write_free)
+                .map(|found| found.workspace)
+                .err()
+        };
+        assert_eq!(detected(false), Some("probe_failed"));
+        assert_eq!(detected(true), Some("resident_only"));
+        assert!(hit(&select, &base, Path::new(".")).is_none());
+
+        for refusal in [
+            ResidentError::Workspace,
+            ResidentError::Cwd,
+            ResidentError::Selection,
+        ] {
+            assert!(matches!(probed(Err(refusal.into())), Ok(None)));
+        }
+        assert!(matches!(
+            probed(Err(ResidentError::Unauthorized.into())),
+            Err("probe_failed")
+        ));
         Ok(())
     }
 }

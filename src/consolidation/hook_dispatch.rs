@@ -20,6 +20,7 @@ use super::{
 const CONTEXT_DEADLINE: Duration = Duration::from_millis(650);
 const LIFECYCLE_DEADLINE: Duration = Duration::from_millis(1500);
 const MAX_INPUT_BYTES: u64 = 4 * 1024 * 1024;
+const CLIENT_CAPABILITIES: &str = "/etc/agent-memory-conversations/clients";
 
 /// Capture on the existing context hook and return evidence for SessionStart only.
 pub(crate) fn on_context(host: &str, payload: &Value) -> Option<String> {
@@ -46,9 +47,9 @@ pub(crate) fn on_context(host: &str, payload: &Value) -> Option<String> {
 ///
 /// Call it only when the archive daemon is independently confirmed to support that
 /// operation. The evidence covers only captures committed before this call, never the
-/// current event. `Ok(None)` means the session has no enrolled capability or evidence, as
-/// for [`on_context`]; any refusal, including a pending archive recovery, is an error and
-/// never falls back to the capturing read.
+/// current event. `Ok(None)` means the session has no enrolled capability or evidence; a
+/// capability that is present but cannot be used, and any refusal, including a pending
+/// archive recovery, is an error and never falls back to the capturing read.
 ///
 /// The read waits at most `wait`, and never longer than [`on_context`] waits for its
 /// capture. No time left, or a read still running at the bound, is an error; a late result
@@ -64,7 +65,7 @@ pub(crate) fn restore_evidence(
     let host = host.to_owned();
     let payload = payload.clone();
     bounded(wait.min(CONTEXT_DEADLINE), move || {
-        let Some((c, payload)) = enrolled(&host, payload) else {
+        let Some((c, payload)) = enrolled(Path::new(CLIENT_CAPABILITIES), &host, payload)? else {
             return Ok(None);
         };
         let Some((root, transcripts)) = roots(&c, &host) else {
@@ -82,7 +83,8 @@ pub(crate) fn restore_evidence(
 ///
 /// A capture that loses to a concurrent one still reads the evidence already committed.
 /// `Ok(None)` means there is no evidence: an ineligible event, no enrolled capability or an
-/// empty restore. `Err` means it failed, including a read refused or still running at the
+/// empty restore. `Err` means it failed, including an unreadable, unsafe or invalid
+/// capability and a read refused or still running at the
 /// bound, which is `wait` and never longer than 650 ms; a late result is dropped unread.
 pub(crate) fn capture_and_restore(
     host: &str,
@@ -95,7 +97,7 @@ pub(crate) fn capture_and_restore(
     let host = host.to_owned();
     let payload = payload.clone();
     bounded(wait.min(CONTEXT_DEADLINE), move || {
-        let Some((c, payload)) = enrolled(&host, payload) else {
+        let Some((c, payload)) = enrolled(Path::new(CLIENT_CAPABILITIES), &host, payload)? else {
             return Ok(None);
         };
         let Some((root, transcripts)) = roots(&c, &host) else {
@@ -198,7 +200,7 @@ fn read_payload(input: impl Read) -> Option<Value> {
 }
 
 fn capture(host: &str, payload: Value, restore: bool) -> Option<Value> {
-    let (c, payload) = enrolled(host, payload)?;
+    let (c, payload) = enrolled(Path::new(CLIENT_CAPABILITIES), host, payload).ok()??;
     let (root, transcripts) = roots(&c, host)?;
     client::capture_with(root, transcripts, host, &payload, restore, |request| {
         c.send(request)
@@ -207,24 +209,42 @@ fn capture(host: &str, payload: Value, restore: bool) -> Option<Value> {
     .flatten()
 }
 
-/// Load the capability enrolled for the target session and apply its transcript fallback.
-fn enrolled(host: &str, mut payload: Value) -> Option<(Client, Value)> {
-    let session = target_session(host, &payload)?;
+/// Load the capability enrolled for the target session from `directory` and apply its
+/// transcript fallback. `None` means the session is not enrolled: it names no single target,
+/// or the capability file or its directory is absent. A present file that cannot be opened,
+/// is unsafe or is invalid is an error.
+fn enrolled(
+    directory: &Path,
+    host: &str,
+    mut payload: Value,
+) -> anyhow::Result<Option<(Client, Value)>> {
+    let Some(session) = target_session(host, &payload) else {
+        return Ok(None);
+    };
     let uid = rustix::process::geteuid().as_raw();
-    let config = PathBuf::from(format!(
-        "/etc/agent-memory-conversations/clients/{uid}/{session}.toml"
-    ));
-    let c: Client = settings(&config).ok()?;
+    let config = directory.join(format!("{uid}/{session}.toml"));
+    let c: Client = match settings(&config) {
+        Ok(c) => c,
+        Err(error)
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|error| error.kind() == io::ErrorKind::NotFound) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
     if payload["transcript_path"].is_null()
         && !child_event(&payload)
         && let Some(file) = &c.transcript
     {
-        payload["transcript_path"] = serde_json::to_value(file).ok()?;
+        payload["transcript_path"] = serde_json::to_value(file)?;
     }
-    Some((c, payload))
+    Ok(Some((c, payload)))
 }
 
-/// The workspace root and the approved transcript root for the host.
+/// The workspace root and the approved transcript root for the host. Only capture needs
+/// them, so a capability without them is valid and simply not enrolled for this host.
 fn roots<'a>(c: &'a Client, host: &str) -> Option<(&'a Path, &'a Path)> {
     let transcripts = match host {
         "codex" => c.codex.as_deref()?,
@@ -373,6 +393,42 @@ mod tests {
                 "hookEventName": "UserPromptSubmit", "additionalContext": "evidence"}})),
             None
         );
+        Ok(())
+    }
+
+    /// Only an absent capability means "not enrolled"; one that is there but unusable is
+    /// an error.
+    #[test]
+    fn only_a_missing_capability_is_not_enrolled() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let payload = json!({"hook_event_name": "SessionStart", "session_id": "session"});
+        let load = || enrolled(temp.path(), "codex", payload.clone());
+        assert!(load()?.is_none(), "missing directory");
+        let directory = temp
+            .path()
+            .join(rustix::process::geteuid().as_raw().to_string());
+        fs::create_dir(&directory)?;
+        assert!(load()?.is_none(), "missing file");
+
+        let file = directory.join("session.toml");
+        let protect = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode));
+        fs::write(&file, "not a capability")?;
+        protect(0o600)?;
+        assert!(load().is_err(), "malformed");
+        // Valid, without the fields that only capture needs.
+        fs::write(
+            &file,
+            "workspace = \"atlas\"\nsocket = \"/absent\"\nserver_uid = 0\ntoken = \"t\"\n",
+        )?;
+        let (client, _) = load()?.context("valid capability")?;
+        assert!(roots(&client, "codex").is_none());
+        protect(0o644)?;
+        assert!(load().is_err(), "shared");
+        protect(0o000)?;
+        // Root reads any file, so only other users see the refusal.
+        if !rustix::process::geteuid().is_root() {
+            assert!(load().is_err(), "unreadable");
+        }
         Ok(())
     }
 
