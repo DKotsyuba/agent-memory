@@ -1,6 +1,6 @@
 ---
 name: agent-memory
-description: Agent Memory is the shared memory of the project: it finds code, docs, commits and earlier agents' work across all repositories and keeps notes for the next agent. Use it for discovery, history and prior decisions.
+description: "Agent Memory is the shared memory of the project: it finds code, docs, commits and earlier agents' work across all repositories and keeps notes for the next agent. Use it for discovery, history and prior decisions."
 ---
 
 # Agent Memory
