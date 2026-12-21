@@ -2,10 +2,15 @@
 
 use std::{
     fs,
-    io::Write,
-    os::unix::fs::PermissionsExt,
+    io::{BufRead, BufReader, Write},
+    os::unix::{fs::PermissionsExt, net::UnixListener},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -462,15 +467,78 @@ impl Drop for Unlock {
     }
 }
 
+/// A synthetic resident socket that counts connections and answers status queries.
+struct MockResident {
+    stop: Arc<AtomicBool>,
+    connections: Arc<AtomicUsize>,
+    thread: Option<JoinHandle<Result<()>>>,
+}
+
+impl MockResident {
+    fn start(socket: &Path) -> Result<Self> {
+        let listener = UnixListener::bind(socket)?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let worker_stop = Arc::clone(&stop);
+        let worker_connections = Arc::clone(&connections);
+        let thread = std::thread::spawn(move || -> Result<()> {
+            while !worker_stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        worker_connections.fetch_add(1, Ordering::SeqCst);
+                        let mut line = String::new();
+                        BufReader::new(&stream).read_line(&mut line)?;
+                        writeln!(
+                            stream,
+                            "{}",
+                            json!({"version":1,"result":{"text":"Workspace atlas\n",
+                                "cursor":null,"data":{"workspace":"atlas","service":"ready","repo":"lib"}}})
+                        )?;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Ok(())
+        });
+        Ok(Self {
+            stop,
+            connections,
+            thread: Some(thread),
+        })
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    fn wait_for(&self, expected: usize) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while self.connections() < expected {
+            ensure!(Instant::now() < deadline, "resident probe did not arrive");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for MockResident {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// On a shared host `.agent-memory` belongs to the memory service: the hook user can neither
 /// list it nor read the index, so a local look finds nothing. The resident decides instead,
 /// as it does for `hook context`; without one the hook stays silent.
 #[test]
 fn a_private_workspace_is_decided_by_the_resident() -> Result<()> {
-    use std::{
-        io::{BufRead, BufReader},
-        os::unix::net::UnixListener,
-    };
     let (project, outside) = indexed()?;
     let state = project.base.join("state");
     let root = project.root.as_path();
@@ -744,11 +812,23 @@ fn bridge(
     state: &Path,
     effects: bool,
 ) -> Result<Value> {
+    bridge_from(project, &project.base, host, request, state, effects)
+}
+
+/// [`bridge`] with an explicit producer working directory.
+fn bridge_from(
+    project: &Project,
+    cwd: &Path,
+    host: &str,
+    request: &Value,
+    state: &Path,
+    effects: bool,
+) -> Result<Value> {
     let line = request.to_string();
     let decoded = decode_pull_request(line.as_bytes())?;
     let mut command = memory_bin();
     command
-        .current_dir(&project.base)
+        .current_dir(cwd)
         .env("XDG_STATE_HOME", state)
         .arg("--service-config")
         .arg(&project.service)
@@ -904,14 +984,15 @@ fn bridge_pull_nudges_pre_tool_use_once_per_workspace_and_session() -> Result<()
         "{reply}"
     );
 
-    // Paths outside indexed repositories and unsupported tools stay quiet with no cookie.
+    // Paths outside local indexed repositories would need the resident probe; write-free
+    // Pull refuses that fallback, and unsupported tools stay quiet with no cookie.
     let mut outside_grep = pre.clone();
     outside_grep["native"]["tool_input"] = json!({
         "command": format!("grep -n LIMIT '{}'", outside.join("x.log").display())
     });
     let reply = bridge(&project, "claude", &outside_grep, &state, false)?;
     ensure!(
-        reply["status"] == "empty" && reply["diag"]["code"] == "not_indexed",
+        reply["status"] == "unavailable" && reply["diag"]["code"] == "resident_only",
         "{reply}"
     );
     ensure!(reply.get("cookie").is_none(), "{reply}");
@@ -1044,5 +1125,134 @@ fn bridge_pull_records_nudge_miss_only_for_opted_in_delivery() -> Result<()> {
         "{reply}"
     );
     ensure!(misses(&state)?.len() == 1, "child refusal writes no miss");
+    Ok(())
+}
+
+/// Write-free Pull never probes a private resident; legacy search and opted-in delivery do.
+#[test]
+fn bridge_pull_write_free_never_probes_a_private_resident() -> Result<()> {
+    let (project, _outside) = indexed()?;
+    let state = project.base.join("state");
+    let root = project.root.as_path();
+    let socket_dir = project.base.join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    fs::write(
+        &project.service,
+        format!(
+            "[service]\nsocket = {:?}\n",
+            socket.to_str().unwrap_or_default()
+        ),
+    )?;
+    let private = project.root.join(".agent-memory");
+    let _unlock = Unlock(private.clone());
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o000))?;
+    ensure!(
+        project
+            .root
+            .join(".agent-memory/config.toml")
+            .metadata()
+            .is_err(),
+        "fixture hides the workspace"
+    );
+    let resident = MockResident::start(&socket)?;
+
+    let mut pre = bridge_request("claude", "PreToolUse", "deliver", root, "s-1")?;
+    pre["native"]["tool_name"] = json!("Bash");
+    pre["native"]["tool_input"] = json!({"command": "rg -n 'LIMIT' src"});
+
+    // Shadow with the side-effects flag is still write-free: no probe, no cookie.
+    let mut shadow = pre.clone();
+    shadow["mode"] = json!("shadow");
+    let reply = bridge(&project, "claude", &shadow, &state, true)?;
+    ensure!(
+        reply["status"] == "unavailable"
+            && reply["diag"]["code"] == "resident_only"
+            && reply.get("items").is_none()
+            && reply.get("cookie").is_none(),
+        "{reply}"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    ensure!(
+        resident.connections() == 0,
+        "shadow probed the resident: {}",
+        resident.connections()
+    );
+
+    // Deliver without the side-effects flag is write-free too.
+    let reply = bridge(&project, "claude", &pre, &state, false)?;
+    ensure!(
+        reply["status"] == "unavailable"
+            && reply["diag"]["code"] == "resident_only"
+            && reply.get("items").is_none()
+            && reply.get("cookie").is_none(),
+        "{reply}"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    ensure!(
+        resident.connections() == 0,
+        "read-only deliver probed the resident: {}",
+        resident.connections()
+    );
+
+    // Explicitly authorized deliver and the ordinary legacy hook still probe the resident.
+    let reply = bridge(&project, "claude", &pre, &state, true)?;
+    ensure!(
+        reply["status"] == "ok" && reply["items"][0]["kind"] == "memory.nudge",
+        "{reply}"
+    );
+    resident.wait_for(1)?;
+    let out = search(
+        &project,
+        "claude",
+        &event(
+            root,
+            "s-legacy",
+            "PreToolUse",
+            "Bash",
+            json!({"command":"rg -n 'LIMIT' src"}),
+        ),
+        &state,
+    )?;
+    ensure!(
+        hint(&out, "PreToolUse")?.contains("targets lib, which"),
+        "{out}"
+    );
+    resident.wait_for(2)?;
+    Ok(())
+}
+
+/// Wrong-typed optional native fields refuse before any source call, never falling back
+/// to the producer's working directory.
+#[test]
+fn bridge_pull_refuses_wrong_typed_input_without_cwd_fallback() -> Result<()> {
+    let (project, outside) = indexed()?;
+    let state = project.base.join("state");
+    let root = project.root.as_path();
+    for event in ["SessionStart", "UserPromptSubmit"] {
+        let mut bad = bridge_request("claude", event, "deliver", &outside, "s-bad")?;
+        bad["native"]["tool_name"] = json!(7);
+        let reply = bridge_from(&project, root, "claude", &bad, &state, false)?;
+        ensure!(
+            reply["status"] == "unavailable"
+                && reply["diag"]["code"] == "invalid_input"
+                && reply.get("items").is_none()
+                && reply.get("cookie").is_none(),
+            "{event}: {reply}"
+        );
+    }
+
+    // Existing preflight refusals keep precedence over typed-input validation.
+    let mut pre = bridge_request("claude", "PreToolUse", "deliver", root, "s-pre")?;
+    pre["native"]["tool_name"] = json!(7);
+    pre["native"]["tool_input"] = json!({"command": "rg -n 'LIMIT' src"});
+    let reply = bridge_from(&project, root, "claude", &pre, &state, false)?;
+    ensure!(
+        reply["status"] == "unavailable"
+            && reply["diag"]["code"] == "missing_projection"
+            && reply.get("cookie").is_none(),
+        "{reply}"
+    );
     Ok(())
 }

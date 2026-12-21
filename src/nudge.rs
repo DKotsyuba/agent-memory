@@ -216,19 +216,34 @@ fn nudge_hint(found: &Hit) -> String {
 }
 
 /// Detect the nudge for a tool event, reusing the hook's grep parsing and indexed hit.
-/// `Err` carries a static diagnostic code: `not_grep` or `not_indexed`.
+/// With `write_free`, the resident probe is forbidden and a local miss that would need it
+/// returns `resident_only`. Other `Err` static codes are `not_grep` or `not_indexed`.
 pub(crate) fn detect(
     select: &Select,
     cwd: &Path,
     tool: &str,
     args: Option<&serde_json::Value>,
+    write_free: bool,
 ) -> Result<Nudge, &'static str> {
     let grep = grep(tool, args).ok_or("not_grep")?;
-    let found = grep
-        .paths
-        .iter()
-        .find_map(|path| hit(select, cwd, Path::new(path)))
-        .ok_or("not_indexed")?;
+    let mut found = None;
+    let mut resident_only = false;
+    for path in &grep.paths {
+        match hit_for(select, cwd, Path::new(path), write_free) {
+            Ok(Some(hit)) => {
+                found = Some(hit);
+                break;
+            }
+            Ok(None) => {}
+            Err("resident_only") => resident_only = true,
+            Err(code) => return Err(code),
+        }
+    }
+    let found = match found {
+        Some(found) => found,
+        None if resident_only => return Err("resident_only"),
+        None => return Err("not_indexed"),
+    };
     Ok(Nudge {
         hint: nudge_hint(&found),
         miss: miss(&grep, cwd, &found, "nudge", &Seen::default()),
@@ -406,8 +421,28 @@ fn cwd_workspace(workspace: &config::Workspace) -> Hit {
 
 /// The indexed repository of a workspace that contains `path`, when the index exists.
 fn hit(select: &Select, cwd: &Path, path: &Path) -> Option<Hit> {
+    hit_for(select, cwd, path, false).ok().flatten()
+}
+
+/// [`hit`], optionally without the resident fallback. In write-free mode a local miss that
+/// would need the resident's status probe returns `Err("resident_only")` instead.
+fn hit_for(
+    select: &Select,
+    cwd: &Path,
+    path: &Path,
+    write_free: bool,
+) -> Result<Option<Hit>, &'static str> {
     let path = resolve(cwd, path);
-    local_hit(select, cwd, &path).or_else(|| resident_hit(select, &path))
+    if let Some(hit) = local_hit(select, cwd, &path) {
+        return Ok(Some(hit));
+    }
+    if select.index_dir.is_some() {
+        return Ok(None);
+    }
+    if write_free {
+        return Err("resident_only");
+    }
+    Ok(resident_hit(select, &path))
 }
 
 /// The decision of a caller who can read the workspace: its configuration and the index file.
@@ -424,8 +459,8 @@ fn local_hit(select: &Select, cwd: &Path, path: &Path) -> Option<Hit> {
     };
     let workspace = discover(start)
         .or_else(|| discover(cwd).filter(|workspace| workspace.repo_of(path).is_some()))?;
-    // The index file is only readable by its owner: a failure to tell counts as absent, and
-    // the resident decides.
+    // The index file is only readable by its owner: a failure to tell counts as absent, so
+    // the caller decides (legacy consults the resident; write-free refuses it).
     if workspace.db.try_exists().ok() != Some(true) {
         return None;
     }
