@@ -53,6 +53,7 @@ dependencies = [
  "agent-memory-source-pool",
  "agent-memory-source-run",
  "anyhow",
+ "bridge-protocol",
  "chrono",
  "clap",
  "fs2",
@@ -393,6 +394,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "bridge-protocol"
+version = "0.10.3"
+source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=901460838842fd0daa569f0d5c1063454f8431b5#901460838842fd0daa569f0d5c1063454f8431b5"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]

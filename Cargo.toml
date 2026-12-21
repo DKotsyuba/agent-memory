@@ -11,6 +11,7 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
+bridge-protocol = { git = "https://github.com/DKotsyuba/agent-bridge.git", rev = "901460838842fd0daa569f0d5c1063454f8431b5" }
 tree-sitter = "=0.26.13"
 tree-sitter-rust = "=0.24.2"
 tree-sitter-typescript = "=0.23.2"
@@ -66,6 +67,7 @@ proto-sql = ["dep:agent-memory-proto-sql"]
 proto-config = ["dep:agent-memory-proto-config"]
 
 [dependencies]
+bridge-protocol.workspace = true
 agent-memory-mcp = { path = "crates/agent-memory-mcp" }
 agent-memory-source-pool = { path = "crates/agent-memory-source-pool", optional = true }
 tokio = { workspace = true, features = ["net", "io-util", "sync", "signal"] }
