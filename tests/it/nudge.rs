@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use super::{brief::Project, execute, git, memory_bin};
 
 /// An indexed project with one committed source file, and a directory outside it.
-fn indexed() -> Result<(Project, PathBuf)> {
+pub(super) fn indexed() -> Result<(Project, PathBuf)> {
     let project = Project::new()?;
     fs::create_dir_all(project.root.join("src"))?;
     fs::write(

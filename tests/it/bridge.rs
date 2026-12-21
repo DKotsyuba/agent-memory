@@ -1,0 +1,530 @@
+//! `hook bridge-pull` across processes and stores: what a shadow or refused read leaves on
+//! disk, how Pull coexists with the passive `hook lifecycle`, and Bridge's cookie cycle.
+
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    os::unix::{fs::PermissionsExt, net::UnixListener},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use agent_memory_core::notes;
+use anyhow::{Result, ensure};
+use bridge_protocol::pull::{
+    PullCookieUpdate, PullItem, PullReplyV1, PullStatus, decode_pull_reply, decode_pull_request,
+};
+use serde_json::{Value, json};
+
+use super::{
+    brief::{Project, Server, carry, denied, ok_item, pull, replaced, replay, request},
+    memory_bin,
+    nudge::indexed,
+};
+
+/// File names and bytes of a notes store directory.
+type Store = Vec<(String, Vec<u8>)>;
+
+fn store_files(project: &Project) -> Result<Store> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(project.root.join(".agent-memory"))? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            files.push((name, fs::read(entry.path())?));
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Names and lengths that differ between two store snapshots, without printing contents.
+fn changes(before: &Store, after: &Store) -> Vec<(String, Option<usize>)> {
+    let find = |store: &Store, name: &str| {
+        store
+            .iter()
+            .find(|(other, _)| other == name)
+            .map(|(_, bytes)| bytes.clone())
+    };
+    let mut names: Vec<&String> = before.iter().chain(after).map(|(name, _)| name).collect();
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .filter(|name| find(before, name) != find(after, name))
+        .map(|name| (name.clone(), find(after, name).map(|bytes| bytes.len())))
+        .collect()
+}
+
+/// A shadow pull of a closed WAL store leaves every file byte-identical and writes no hook
+/// state. SQLite may only add an empty `-wal` and a 32 KiB `-shm`.
+#[test]
+fn bridge_pull_shadow_keeps_a_closed_wal_store_byte_identical() -> Result<()> {
+    for (event, kind) in [
+        ("SessionStart", "memory.brief"),
+        ("UserPromptSubmit", "memory.counts"),
+    ] {
+        let p = Project::new()?;
+        p.populate()?;
+        let state = p.base.join("state");
+        let before = store_files(&p)?;
+        ensure!(
+            !before
+                .iter()
+                .any(|(name, _)| name.starts_with("notes.sqlite-")),
+            "the store is not closed"
+        );
+        let mut shadow = request("claude", event, None, "s-1", &p.root);
+        shadow["mode"] = "shadow".into();
+        ok_item(&pull(&p, "claude", &state, &shadow)?, Some(kind), None)?;
+        let mut changed = changes(&before, &store_files(&p)?);
+        changed.retain(|change| {
+            *change != ("notes.sqlite-wal".into(), Some(0))
+                && *change != ("notes.sqlite-shm".into(), Some(32 * 1024))
+        });
+        assert_eq!(changed, [], "{event}");
+        assert!(!state.exists(), "{event} wrote hook state");
+    }
+    Ok(())
+}
+
+/// A note committed only to an active WAL is never read stale: a delivered pull reads it, and
+/// a shadow pull reads it or refuses.
+#[test]
+fn bridge_pull_reads_a_current_active_wal_or_refuses() -> Result<()> {
+    let p = Project::new()?;
+    p.populate()?;
+    let state = p.base.join("state");
+    let _held = notes::open_writable(&p.store())?;
+    p.add(&[(
+        "task",
+        "Fresh WAL commit marker",
+        json!({"status":"open","priority":"p0"}),
+    )])?;
+    let wal = PathBuf::from(format!("{}-wal", p.store().display()));
+    ensure!(fs::metadata(&wal)?.len() > 0, "active WAL not present");
+    for mode in ["shadow", "deliver"] {
+        for (event, kind, marker) in [
+            ("SessionStart", "memory.brief", "Fresh WAL commit marker"),
+            ("UserPromptSubmit", "memory.counts", "tasks 2 open"),
+        ] {
+            let mut current = request("claude", event, None, "s-1", &p.root);
+            current["mode"] = mode.into();
+            let reply = pull(&p, "claude", &state, &current)?;
+            if mode == "shadow" && reply.status == PullStatus::Unavailable {
+                assert_eq!(reply.cookie, PullCookieUpdate::Keep, "{reply:?}");
+            } else {
+                let text = ok_item(&reply, Some(kind), None)?;
+                assert!(text.contains(marker), "{mode} {event} is stale: {text}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Disabled notes are never opened by a shadow pull, and a delivered one leaves the store's
+/// main file alone. Neither answers with notes or stores a cookie.
+#[test]
+fn bridge_pull_with_disabled_notes_leaves_the_store_untouched() -> Result<()> {
+    let p = Project::new()?;
+    p.populate()?;
+    fs::write(&p.service, "[notes]\nenabled = false\n")?;
+    let state = p.base.join("state");
+    let main = fs::read(p.store())?;
+    let before = store_files(&p)?;
+    for mode in ["shadow", "deliver"] {
+        for event in ["SessionStart", "UserPromptSubmit"] {
+            let mut off = request("claude", event, None, "s-1", &p.root);
+            off["mode"] = mode.into();
+            let reply = pull(&p, "claude", &state, &off)?;
+            // Without a resident the empty SessionStart also lacks its checkpoints.
+            let expected = match event {
+                "SessionStart" => (PullStatus::Unavailable, "checkpoints_skipped"),
+                _ => (PullStatus::Empty, "empty"),
+            };
+            denied(&reply, expected.0, expected.1)?;
+        }
+        if mode == "shadow" {
+            assert_eq!(changes(&before, &store_files(&p)?), []);
+        }
+    }
+    assert_eq!(fs::read(p.store())?, main);
+    Ok(())
+}
+
+/// Above the workspaces, a resident overview that fails is not an empty overview: both modes
+/// report it and keep the stored cookie.
+#[test]
+fn bridge_pull_keeps_the_cookie_when_the_resident_overview_fails() -> Result<()> {
+    let p = Project::new()?;
+    let socket = p.base.join("s");
+    let listener = UnixListener::bind(&socket)?;
+    fs::write(&p.service, format!("[service]\nsocket = {socket:?}\n"))?;
+    let resident = std::thread::spawn(move || -> Result<Vec<Value>> {
+        let mut methods = Vec::new();
+        for _ in 0..4 {
+            let (mut stream, _) = listener.accept()?;
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line)?;
+            methods.push(serde_json::from_str::<Value>(&line)?["method"].clone());
+            writeln!(
+                stream,
+                "{}",
+                json!({"version":1,"error":"notes_workspace_mismatch"})
+            )?;
+        }
+        Ok(methods)
+    });
+    for mode in ["shadow", "deliver"] {
+        for event in ["SessionStart", "UserPromptSubmit"] {
+            let mut above = request("claude", event, None, "s-1", &p.base);
+            above["mode"] = mode.into();
+            let above = replay(above, Some("p1:AAAA"), true, 1);
+            let reply = pull(&p, "claude", &p.base.join("state"), &above)?;
+            denied(&reply, PullStatus::Unavailable, "notes_mismatch")?;
+        }
+    }
+    let methods = resident
+        .join()
+        .map_err(|_| anyhow::anyhow!("resident panicked"))??;
+    assert_eq!(methods, ["brief_read", "brief_read", "brief", "brief"]);
+    Ok(())
+}
+
+/// While another process holds a write transaction, the committed workspace binding decides:
+/// a foreign one is refused even if the writer is about to restore it.
+#[test]
+fn bridge_pull_checks_the_committed_binding_during_a_write() -> Result<()> {
+    let p = Project::new()?;
+    p.populate()?;
+    let state = p.base.join("state");
+    let writer = notes::open_writable(&p.store())?;
+    writer.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    let start = request("claude", "SessionStart", None, "s-1", &p.root);
+    let initial = pull(&p, "claude", &state, &start)?;
+    ok_item(&initial, Some("memory.brief"), None)?;
+    let cookie = replaced(&initial)?;
+    writer.execute_batch(
+        "INSERT OR REPLACE INTO note_meta(key,value) VALUES('spaces_workspace','other');
+         BEGIN IMMEDIATE;
+         UPDATE note_meta SET value='atlas' WHERE key='spaces_workspace';",
+    )?;
+    for event in ["SessionStart", "UserPromptSubmit"] {
+        for mode in ["shadow", "deliver"] {
+            let mut bound = request("claude", event, None, "s-1", &p.root);
+            bound["mode"] = mode.into();
+            let bound = replay(bound, Some(&cookie), true, 1);
+            let reply = pull(&p, "claude", &state, &bound)?;
+            denied(&reply, PullStatus::Unavailable, "notes_mismatch")?;
+        }
+    }
+    writer.execute_batch("COMMIT")?;
+    ok_item(
+        &pull(&p, "claude", &state, &start)?,
+        Some("memory.brief"),
+        None,
+    )?;
+    Ok(())
+}
+
+/// A scripted resident that answers checkpoint calls and records each request's method and
+/// arguments. It serves every connection on its own thread and ends with the test process.
+fn checkpoint_resident(socket: &Path) -> Result<Arc<Mutex<Vec<String>>>> {
+    let listener = UnixListener::bind(socket)?;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let record = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let record = Arc::clone(&record);
+            std::thread::spawn(move || -> Result<()> {
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line)?;
+                let request: Value = serde_json::from_str(&line)?;
+                let call = format!(
+                    "{} {}",
+                    request["method"].as_str().unwrap_or_default(),
+                    request["arguments"].as_str().unwrap_or_default()
+                );
+                if let Ok(mut record) = record.lock() {
+                    record.push(call.trim_end().to_owned());
+                }
+                writeln!(
+                    stream,
+                    "{}",
+                    json!({"version":1,"result":{"text":"Task checkpoints.\n","cursor":null}})
+                )?;
+                Ok(())
+            });
+        }
+    });
+    Ok(seen)
+}
+
+/// Start one hook command outside hermetic mode, which would silence `hook lifecycle`. Its
+/// service config names only the test's own socket.
+fn spawn_hook(project: &Project, state: &Path, hook: &str) -> Result<Child> {
+    let mut command: Command = project.memory();
+    command
+        .env_remove("AGENT_MEMORY_HERMETIC")
+        .env("XDG_STATE_HOME", state)
+        .args(["hook", hook, "--host", "claude"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(command.spawn()?)
+}
+
+/// Write the input line and close stdin.
+fn feed(child: &mut Child, input: &Value) -> Result<()> {
+    let mut stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("stdin"))?;
+    writeln!(stdin, "{input}")?;
+    Ok(())
+}
+
+/// The passive hook must succeed without a byte on either stream.
+fn silent(child: Child) -> Result<()> {
+    let output = child.wait_with_output()?;
+    ensure!(
+        output.status.success() && output.stdout.is_empty() && output.stderr.is_empty(),
+        "passive hook: {output:?}"
+    );
+    Ok(())
+}
+
+fn answered(child: Child, request: &Value) -> Result<PullReplyV1> {
+    let output = child.wait_with_output()?;
+    ensure!(
+        output.status.success() && output.stderr.is_empty(),
+        "bridge-pull: {output:?}"
+    );
+    let decoded = decode_pull_request(request.to_string().as_bytes())?;
+    let out = String::from_utf8(output.stdout)?;
+    Ok(decode_pull_reply(out.trim_end().as_bytes(), &decoded)?)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Order {
+    PassiveFirst,
+    PullFirst,
+    Together,
+}
+
+/// Run both hooks of one native event.
+fn both(project: &Project, state: &Path, order: Order, pulled: &Value) -> Result<PullReplyV1> {
+    let native = &pulled["native"];
+    let passive = || -> Result<()> {
+        let mut child = spawn_hook(project, state, "lifecycle")?;
+        feed(&mut child, native)?;
+        silent(child)
+    };
+    let pull = || -> Result<PullReplyV1> {
+        let mut child = spawn_hook(project, state, "bridge-pull")?;
+        feed(&mut child, pulled)?;
+        answered(child, pulled)
+    };
+    match order {
+        Order::PassiveFirst => {
+            passive()?;
+            pull()
+        }
+        Order::PullFirst => {
+            let reply = pull()?;
+            passive()?;
+            Ok(reply)
+        }
+        Order::Together => {
+            let mut lifecycle = spawn_hook(project, state, "lifecycle")?;
+            let mut producer = spawn_hook(project, state, "bridge-pull")?;
+            feed(&mut lifecycle, native)?;
+            feed(&mut producer, pulled)?;
+            silent(lifecycle)?;
+            answered(producer, pulled)
+        }
+    }
+}
+
+/// One native event reaches the passive hook and Pull in any order: the passive hook records
+/// and prints nothing, and Pull alone returns the same items once.
+#[test]
+fn bridge_pull_and_the_passive_hook_share_an_event_in_any_order() -> Result<()> {
+    let cases = [
+        // (event, child, item kinds, what the passive hook alone sends the resident)
+        (
+            "SessionStart",
+            false,
+            &["memory.brief", "memory.checkpoints"][..],
+            Some("checkpoint_lifecycle session_start"),
+        ),
+        (
+            "SessionStart",
+            true,
+            &["memory.brief", "memory.checkpoints"][..],
+            None,
+        ),
+        (
+            "UserPromptSubmit",
+            false,
+            &["memory.counts"][..],
+            Some("checkpoint_lifecycle periodic"),
+        ),
+        ("PreToolUse", true, &["memory.nudge"][..], None),
+    ];
+    let (project, _outside) = indexed()?;
+    project.add(&[("task", "Shared event", json!({"status":"open"}))])?;
+    let socket = project.base.join("s");
+    fs::write(
+        &project.service,
+        format!("[service]\nsocket = {socket:?}\n"),
+    )?;
+    let resident = checkpoint_resident(&socket)?;
+    for (number, (event, child, kinds, recorded)) in cases.into_iter().enumerate() {
+        let mut first: Option<Vec<PullItem>> = None;
+        for order in [Order::PassiveFirst, Order::PullFirst, Order::Together] {
+            let label = format!("{event} child={child} {order:?}");
+            // Its own hook state, so one order cannot see what another recorded.
+            let state = project.base.join(format!("state-{number}-{order:?}"));
+            let mut pulled = request("claude", event, None, "passive-s-1", &project.root);
+            pulled["deadline_ms"] = 10_000.into();
+            if child {
+                pulled["native"]["agent_id"] = "passive-child-1".into();
+            }
+            if event == "PreToolUse" {
+                pulled["native"]["tool_name"] = "Bash".into();
+                pulled["native"]["tool_input"] = json!({"command": "rg -n 'fn evaluate' src"});
+            }
+            let reply = both(&project, &state, order, &pulled)?;
+            assert_eq!(reply.status, PullStatus::Ok, "{label}: {reply:?}");
+            assert_eq!(reply.diag.code, "ok", "{label}: {reply:?}");
+            let found: Vec<&str> = reply.items.iter().map(|item| item.kind.as_str()).collect();
+            assert_eq!(found, kinds, "{label}");
+            match &first {
+                Some(items) => assert_eq!(items, &reply.items, "{label}"),
+                None => first = Some(reply.items.clone()),
+            }
+
+            let calls = std::mem::take(
+                &mut *resident
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("resident lock"))?,
+            );
+            let lifecycle: Vec<&str> = calls
+                .iter()
+                .map(String::as_str)
+                .filter(|call| call.starts_with("checkpoint_lifecycle"))
+                .collect();
+            assert_eq!(
+                lifecycle,
+                recorded.into_iter().collect::<Vec<_>>(),
+                "{label}"
+            );
+            // The passive hook alone records the grep; Pull records no miss of its own.
+            let misses = state.join("agent-memory/hooks/misses.jsonl");
+            if event == "PreToolUse" {
+                assert_eq!(fs::read_to_string(misses)?.lines().count(), 1, "{label}");
+                let repeat = replay(pulled, Some(&replaced(&reply)?), true, 1);
+                let again = both(&project, &state, order, &repeat)?;
+                denied(&again, PullStatus::Empty, "unchanged")?;
+            } else {
+                assert!(!state.exists(), "{label}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bridge's cookie cycle above two served workspaces: the overview, a quiet prompt, one
+/// changed line, the same line again while its cookie is unconfirmed, and after a context
+/// reset every line again but no second nudge.
+#[test]
+fn bridge_pull_cookie_cycle_repeats_unconfirmed_and_reset_context() -> Result<()> {
+    let (alpha, _outside) = indexed()?;
+    let beta = alpha.sibling("beta")?;
+    alpha.add(&[("task", "Alpha open", json!({"status":"open"}))])?;
+    beta.add(&[("task", "Beta open", json!({"status":"open"}))])?;
+    let socket_dir = alpha.base.join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    fs::write(&alpha.service, format!("[service]\nsocket = {socket:?}\n"))?;
+    let mut serve = memory_bin();
+    serve
+        .current_dir(&alpha.base)
+        .arg("--service-config")
+        .arg(&alpha.service)
+        .args(["serve", "--refresh-seconds", "1", "--socket"])
+        .arg(&socket)
+        .stderr(Stdio::null());
+    for root in [&alpha.root, &beta.root] {
+        serve.arg("--workspace-root").arg(root);
+    }
+    let _server = Server(serve.spawn()?);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !socket.exists() {
+        ensure!(Instant::now() < deadline, "resident did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let state = alpha.base.join("state");
+    let ask = |event: &str, cookie: Option<&str>, same: bool, generation: u64| {
+        let mut value = request("claude", event, None, "s-1", &alpha.base);
+        value["deadline_ms"] = 10_000.into();
+        if event == "PreToolUse" {
+            value["native"]["tool_name"] = "Grep".into();
+            value["native"]["tool_input"] = json!({
+                "pattern": "LIMIT", "path": alpha.root.join("src/lib.rs"),
+            });
+        }
+        pull(
+            &alpha,
+            "claude",
+            &state,
+            &replay(value, cookie, same, generation),
+        )
+    };
+    let start = ask("SessionStart", None, false, 1)?;
+    let overview = ok_item(&start, Some("memory.brief"), None)?;
+    ensure!(
+        overview.contains("Memory · atlas:") && overview.contains("Memory · beta:"),
+        "{overview}"
+    );
+    let shown = replaced(&start)?;
+    let quiet = ask("UserPromptSubmit", Some(&shown), true, 1)?;
+    denied(&quiet, PullStatus::Empty, "unchanged")?;
+
+    beta.add(&[("task", "Beta more", json!({"status":"open"}))])?;
+    let changed = ask("UserPromptSubmit", Some(&shown), true, 1)?;
+    let line = ok_item(&changed, Some("memory.counts"), None)?;
+    ensure!(
+        line.starts_with("Memory · beta: tasks 2 open") && !line.contains("atlas"),
+        "{line}"
+    );
+    // Bridge never confirmed that reply, so it sends the old cookie: nothing is lost.
+    let repeated = ask("UserPromptSubmit", Some(&shown), true, 1)?;
+    assert_eq!(repeated.items, changed.items);
+    let cookie = replaced(&repeated)?;
+    denied(
+        &ask("UserPromptSubmit", Some(&cookie), true, 1)?,
+        PullStatus::Empty,
+        "unchanged",
+    )?;
+
+    let nudged = ask("PreToolUse", Some(&cookie), true, 1)?;
+    ok_item(&nudged, Some("memory.nudge"), None)?;
+    let cookie = replaced(&nudged)?;
+    let reset = ask("UserPromptSubmit", Some(&cookie), false, 2)?;
+    let counts = ok_item(&reset, Some("memory.counts"), None)?;
+    ensure!(
+        counts.contains("Memory · atlas:") && counts.contains("Memory · beta:"),
+        "{counts}"
+    );
+    let cookie = carry(&reset, Some(&cookie));
+    denied(
+        &ask("PreToolUse", cookie.as_deref(), false, 2)?,
+        PullStatus::Empty,
+        "unchanged",
+    )?;
+    Ok(())
+}

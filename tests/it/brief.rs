@@ -112,13 +112,13 @@ impl Project {
         Ok(ids)
     }
 
-    fn sql(&self, sql: &str) -> Result<()> {
+    pub(super) fn sql(&self, sql: &str) -> Result<()> {
         notes::open_writable(&self.store())?.execute_batch(sql)?;
         Ok(())
     }
 
     /// The notes of the sample brief.
-    fn populate(&self) -> Result<()> {
+    pub(super) fn populate(&self) -> Result<()> {
         let ids = self.add(&[
             (
                 "convention",
@@ -566,7 +566,13 @@ pub(super) fn envelope(output: &str, event: &str) -> Result<String> {
 }
 
 /// A synthetic `bridge.pull.v1` request for one event in the test workspace.
-fn request(host: &str, event: &str, source: Option<&str>, session: &str, cwd: &Path) -> Value {
+pub(super) fn request(
+    host: &str,
+    event: &str,
+    source: Option<&str>,
+    session: &str,
+    cwd: &Path,
+) -> Value {
     let harness = match host {
         "claude" => "claude-code",
         _ => "codex",
@@ -592,7 +598,12 @@ fn request(host: &str, event: &str, source: Option<&str>, session: &str, cwd: &P
 }
 
 /// Set the actor generation and optional last delivered opaque cookie state.
-fn replay(mut request: Value, cookie: Option<&str>, same: bool, generation: u64) -> Value {
+pub(super) fn replay(
+    mut request: Value,
+    cookie: Option<&str>,
+    same: bool,
+    generation: u64,
+) -> Value {
     request["actor"]["context_gen"] = generation.into();
     if let Some(cookie) = cookie {
         request["last_delivered"] = json!({"cookie": cookie, "same_context": same});
@@ -601,7 +612,7 @@ fn replay(mut request: Value, cookie: Option<&str>, same: bool, generation: u64)
 }
 
 /// A legacy `hook context` input carrying projected native fields and a prompt.
-fn hook_input(cwd: &Path, event: &str, source: Option<&str>, session: &str) -> String {
+pub(super) fn hook_input(cwd: &Path, event: &str, source: Option<&str>, session: &str) -> String {
     let mut value = json!({"cwd": cwd, "session_id": session, "hook_event_name": event,
                            "prompt": "private prompt text"});
     if let Some(source) = source {
@@ -611,7 +622,7 @@ fn hook_input(cwd: &Path, event: &str, source: Option<&str>, session: &str) -> S
 }
 
 /// Run `hook bridge-pull` with one request line and return its strictly decoded reply.
-fn pull(p: &Project, host: &str, state: &Path, request: &Value) -> Result<PullReplyV1> {
+pub(super) fn pull(p: &Project, host: &str, state: &Path, request: &Value) -> Result<PullReplyV1> {
     let line = request.to_string();
     let decoded = decode_pull_request(line.as_bytes())?;
     let mut child = p
@@ -638,7 +649,7 @@ fn pull(p: &Project, host: &str, state: &Path, request: &Value) -> Result<PullRe
 }
 
 /// The opaque replacement cookie a reply stores.
-fn replaced(reply: &PullReplyV1) -> Result<String> {
+pub(super) fn replaced(reply: &PullReplyV1) -> Result<String> {
     match &reply.cookie {
         PullCookieUpdate::Replace(cookie) => Ok(cookie.as_str().to_owned()),
         _ => Err(anyhow::anyhow!("missing cookie replacement: {reply:?}")),
@@ -646,7 +657,7 @@ fn replaced(reply: &PullReplyV1) -> Result<String> {
 }
 
 /// The opaque cookie Bridge carries into the next request after `reply`.
-fn carry(reply: &PullReplyV1, previous: Option<&str>) -> Option<String> {
+pub(super) fn carry(reply: &PullReplyV1, previous: Option<&str>) -> Option<String> {
     match &reply.cookie {
         PullCookieUpdate::Keep => previous.map(str::to_owned),
         PullCookieUpdate::Replace(cookie) => Some(cookie.as_str().to_owned()),
@@ -655,7 +666,11 @@ fn carry(reply: &PullReplyV1, previous: Option<&str>) -> Option<String> {
 }
 
 /// Assert an `ok` reply carries one item matching optional `kind`/`text`; returns its text.
-fn ok_item<'a>(reply: &'a PullReplyV1, kind: Option<&str>, text: Option<&str>) -> Result<&'a str> {
+pub(super) fn ok_item<'a>(
+    reply: &'a PullReplyV1,
+    kind: Option<&str>,
+    text: Option<&str>,
+) -> Result<&'a str> {
     ensure!(
         reply.status == PullStatus::Ok && reply.items.len() == 1,
         "{reply:?}"
@@ -693,7 +708,7 @@ fn over_budget(reply: &PullReplyV1) -> Result<()> {
 }
 
 /// Assert a reply is rejected with `status`/`code`, keeps the cookie, and carries no items.
-fn denied(reply: &PullReplyV1, status: PullStatus, code: &str) -> Result<()> {
+pub(super) fn denied(reply: &PullReplyV1, status: PullStatus, code: &str) -> Result<()> {
     ensure!(
         reply.status == status && reply.diag.code == code,
         "expected {status:?}/{code}: {reply:?}"
@@ -1028,6 +1043,23 @@ fn bridge_pull_shadow_matches_deliver_without_mutating_the_legacy_ledger() -> Re
             "shadow {event} returned no cookie: {shadow:?}"
         );
     }
+    // The context hook next to it still considers the counts shown, and still reports the
+    // next change itself.
+    let prompt = hook_input(&cwd, "UserPromptSubmit", None, "s-1");
+    assert_eq!(hook(&p, "claude", &prompt, &st)?, "");
+    p.add(&[("task", "Work after the shadow", json!({"status":"open"}))])?;
+    let mut shadow = request("claude", "UserPromptSubmit", None, "s-1", &cwd);
+    shadow["mode"] = "shadow".into();
+    ok_item(
+        &pull(&p, "claude", &st, &shadow)?,
+        Some("memory.counts"),
+        None,
+    )?;
+    let next = envelope(&hook(&p, "claude", &prompt, &st)?, "UserPromptSubmit")?;
+    assert_eq!(
+        next,
+        run(p.memory().args(["brief", "--counts"]))?.trim_end()
+    );
     Ok(())
 }
 

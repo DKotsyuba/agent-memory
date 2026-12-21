@@ -155,9 +155,13 @@ The installed hook commands split the same work. Configure the context and lifec
   most 2 KiB, quoted line by line after a warning that the text is untrusted
   history. The evidence joins the normal brief on the `additionalContext`
   envelope. A hook with child fields gets none.
-- `agent-memory hook lifecycle --host codex|claude` handles `Stop`, `SubagentStart`,
-  `SubagentStop`, `PreCompact` and `PostCompact` within 1.5 s. It emits no
-  context and exits successfully. It does nothing when stdin is a terminal.
+- `agent-memory hook lifecycle --host codex|claude` is the passive hook. It
+  handles `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
+  `Stop`, `SubagentStart`, `SubagentStop`, `PreCompact` and `PostCompact`
+  within 1.5 s. It records state: transcript capture, checkpoints of a primary
+  session, and nudge misses for tool events. It never prints context and exits
+  successfully. It does nothing when stdin is a terminal. Context then comes
+  only from the [Bridge pull producer](#bridge-pull-producer).
 - Both commands stop without contacting the archive when
   `AGENT_MEMORY_HERMETIC` is set in the environment.
 - Both open `/etc/agent-memory-conversations/clients/<euid>/<session>.toml`
@@ -181,115 +185,156 @@ The installed hook commands split the same work. Configure the context and lifec
 
 ### Bridge pull producer
 
-`agent-memory hook bridge-pull --host codex|claude` is an opt-in Agent Bridge
-Pull v1 (`bridge.pull.v1`) producer for primary `SessionStart`,
-`UserPromptSubmit` and `PreToolUse`. It reads one request line from stdin and
-writes one reply line to stdout, exiting 0 after a reply and nonzero without a
-valid reply. It never prints a host hook envelope itself: Bridge alone delivers
-its items. `hook context`, `hook lifecycle` and `hook search` remain separate
-entry points; this producer adds no stand-alone lifecycle hook, `PostToolUse`
-handling, automatic host fallback or configuration. `--host` is required
-(`claude` maps to `claude-code`, `codex` to `codex`), and optional `--task`,
-`--repo` and `--path` apply the same brief focus as `hook context`.
+`agent-memory hook bridge-pull --host claude|codex` answers one Agent Bridge
+Pull v1 (`bridge.pull.v1`) request. It reads one request line from stdin,
+writes one reply line to stdout and exits 0. It exits nonzero when the request
+or reply is invalid. It never prints a host hook envelope. Bridge alone
+delivers the returned items. `claude` matches the `claude-code` harness and
+`codex` matches `codex`. Optional `--task`, `--repo` and `--path` focus the
+brief as they do for `hook context`.
 
-Only a primary `root` actor is admitted, and only when the request harness
-matches `--host`, `native.hook_event_name` equals the event,
-`native.session_id` equals the session in `actor.address`, and neither native
-`agent_id` nor `agent_transcript_path` is set. `native.cwd` must be an
-absolute path (never the producer's own directory), otherwise the reply is
-unavailable (`missing_cwd`). A non-root actor, child marker or other event
-(for example `Stop`, `PostToolUse` or a lifecycle event) returns empty
-(`non_root`, `child` or `unqualified_event`) without reading sources; a
-harness, event or session mismatch returns unavailable (`unsupported_harness`,
-`event_mismatch` or `session_mismatch`). Request fields grant no authority. An
-admitted absolute `native.cwd` that cannot resolve to an existing directory
-returns empty (`no_workspace`). `PreToolUse` also requires a nonempty string
-`native.tool_name` and an object `native.tool_input`, otherwise it returns
-unavailable (`missing_projection`) before reading sources.
+This producer is opt-in and not part of a release yet. `hook context` and
+`hook search` still print context and stay available until cutover. Do not let
+them and Bridge deliver to the same session, or the context appears twice. At
+cutover the host hooks become [`hook lifecycle`](#enroll-a-native-stream),
+which records state and prints nothing. Do not register `hook lifecycle` and
+`hook search` for the same tool event: they share the nudge state, so the hint
+can be lost.
 
-By default every request, including `deliver`, is write-free: no transcript
-capture, checkpoint lifecycle, session state file, notes schema upgrade,
-resident brief or miss log. `shadow` answers the same write-free way and never
-performs side effects. A refused write-free brief costs only the brief on
-`SessionStart`: restore evidence and other independent sections are still
-returned with `ok` under the refusal code (`notes_upgrade` or `resident_only`)
-and no cookie update; with nothing else to answer the reply is `unavailable`
-with that code. On `UserPromptSubmit`, whose only section is counts, a refused
-brief returns `unavailable` with that code.
+#### Events and actors
 
-- `--deliver-side-effects` lets only a `deliver` request run today's
-  context-hook effects on `SessionStart` and `UserPromptSubmit`: transcript
-  capture with same-event restore evidence, checkpoint lifecycle and a brief
-  read that may upgrade notes or use the resident. It also lets a delivered
-  `PreToolUse` nudge record one miss in the existing private `misses.jsonl`
-  log; `PreToolUse` never captures, checkpoints or reads the brief. Shadow
-  never runs them. Default pull never captures or logs a miss, so it does not
-  duplicate capture performed by the existing context hook; the flag is not a
-  cutover decision, and passive `SessionStart` and `UserPromptSubmit`
-  collection stays required with proven deduplication before any switch.
-- `--archive-restore-read` lets a write-free `SessionStart` read committed-only
-  restore evidence through the archive's
-  [read-only restore operation](#shadow-restore-read). The read gets only the
-  remaining answer time after a 100 ms assembly reserve, capped at the context
-  hook's 650 ms capture wait: no time left starts no read, and a read still
-  running at its bound fails unread so it cannot delay the brief. The flag is
-  off by default and assumes the daemon is confirmed to serve `restore_read`
-  by another means such as its deployed version; never trial-probe an older
-  daemon. Replies report `restore_committed_only` when that committed-only read
-  is used, `restore_skipped` when the flag is off and `restore_failed` when the
-  read or policy refuses or its bound elapses. There is no fallback to the
-  legacy read.
+| Event | Items, in order | Root actor | Child actor |
+|---|---|---|---|
+| `SessionStart` | `memory.brief`, `memory.checkpoints`, `memory.restore` | all three | no `memory.restore` |
+| `UserPromptSubmit` | `memory.counts`, only for changed counts | yes | yes |
+| `PreToolUse` | `memory.nudge`, for a grep of an indexed workspace | yes | yes |
 
-`SessionStart` answers with `memory.brief`, `memory.checkpoints` and
-`memory.restore` in that order; `UserPromptSubmit` answers only
-`memory.counts` when a workspace counts digest changed. `PreToolUse` may answer
-one `memory.nudge` for a grep over an indexed workspace, reusing `hook search`
-detection and suggestion text: the `Grep` tool's pattern and optional path, or
-a `grep`, `egrep`, `fgrep` or `rg` shell command that searches files with a
-pattern. A non-grep tool or standard-input grep is empty (`not_grep`), as is a
-grep whose target paths do not resolve into an indexed workspace
-(`not_indexed`); a missing workspace is empty (`no_workspace`). The nudge is
-delivered at most once per workspace and session.
+An item with nothing to say is left out. Other events get `unqualified_event`.
 
-On brief answers, sections that do not fit `max_bytes` are dropped whole,
-never truncated, and counted with `dropped` under an `over_budget` code; a
-nudge that does not fit returns empty `over_budget` with no item or counter.
-Skipped or approximated brief sections add diagnostic counters
-(`skipped_capture`, `skipped_checkpoints` or a restore counter); an `ok`
-reply becomes `partial`, so a comparison never counts partial evidence as
-parity.
+An actor is a child when its role is not `root`, or when `native.agent_id` or
+`native.agent_transcript_path` is set. A child never reaches the archive.
+`native.session_id` must equal the session in `actor.address`. A child may
+instead be addressed by its own `agent_id`. `native.cwd` must be an absolute
+path. `PreToolUse` also needs `native.tool_name` and an object
+`native.tool_input`. Request fields grant no authority.
 
-Brief counts and nudge state use separate Bridge cookie sections, never the
-legacy session state file. Legacy brief-only cookies use `m1:` and stay
-readable; paired brief and nudge sections use `j1:`, and a dedicated nudge
-cookie uses `n1:`. Brief counts are honored only with
-`last_delivered.same_context: true`, while nudge state is retained even when
-it is false, so reset or compaction does not repeat a delivered nudge; unknown
-or malformed cookies mean fresh state. The nudge section uses domain-separated
-16-hex session and workspace digests, not workspace names, commands, patterns
-or paths; a workspace already nudged returns empty (`unchanged`), and another
-session gets its own nudge. A successful reply with delivered items and no
-dropped section replaces the cookie while preserving the other section; a
-refused brief, dropped section or over-budget reply keeps it unchanged, as do
-rejections and unchanged prompts. A `SessionStart` with no sections to deliver
-(`empty`) clears the brief cookie, or keeps only the dedicated nudge section
-when nudged state exists. Brief events fall back to a nudge-only cookie when a
-paired encoding does not fit, and clear an encoding that still exceeds the
-bound rather than truncating it. A nudge whose `max_bytes` or cookie bound
-fails returns empty (`over_budget`) without a miss and keeps the stored
-cookie. Only a `deliver` request with `--deliver-side-effects` records the
-existing miss for a delivered nudge; shadow, non-opted delivery, silent
-outcomes and budget failures write none.
+The nudge covers the `Grep` tool and `grep`, `egrep`, `fgrep` or `rg` shell
+commands that search files. It is sent at most once per workspace and session.
 
-This producer-side `PreToolUse` nudge has implementation and synthetic tests
-only: no current host tool event is qualified or rolled out for it, and
-`hook search` remains the separate host tool hook.
+Control characters other than tab, LF and CR in item text are sent as spaces.
 
-The request's `deadline_ms` bounds the answer after a 150 ms margin; a slow
-source returns `unavailable` (`timeout`). Rejected and unavailable replies
-carry no items and keep the cookie.
+#### Before enabling deliver
 
-Synthetic write-free shadow request:
+- Upgrade old notes stores. A delivered read upgrades a store in place; do it
+  first, for example with `agent-memory brief` in each workspace.
+- Set the host's `SessionStart` hook timeout clearly above 2 s. Bridge reserves
+  1500 ms of it for itself.
+
+#### Shadow and deliver
+
+A `shadow` request computes an answer and writes nothing:
+
+- Notes come from a read-only snapshot, or from the resident's `brief_read`.
+  A notes store that needs a schema upgrade is refused, not upgraded.
+- Checkpoints come from the resident's read-only restore.
+- Restore evidence is read only with `--archive-restore-read`.
+- The nudge is decided from local files. It never probes the resident.
+
+The guarantee: no hook state, miss log, transcript capture, checkpoint write
+or notes change. One exception: next to a closed WAL notes store, SQLite may
+create an empty `notes.sqlite-wal` and a 32 KiB `notes.sqlite-shm`. The main
+`notes.sqlite` stays byte-identical.
+
+A `deliver` request may do ordinary writes:
+
+- It reads the brief like `hook context`. That can upgrade the notes store or
+  ask the resident.
+- It may ask the resident to decide a nudge.
+- On a root `SessionStart` it captures the transcript (idempotent) to read
+  same-event restore evidence. This is the only thing Pull records.
+
+A missing archive capability file means the session is not enrolled: no
+evidence and no error. A file that exists but is malformed, unsafe or
+unreadable is `restore_failed`. The passive hooks skip such a file silently.
+
+`--archive-restore-read` changes only `shadow`. It reads restore evidence
+committed before this event through the archive's
+[read-only restore operation](#shadow-restore-read). Set it only after you have
+confirmed, for example from the deployed version, that the daemon serves
+`restore_read`. Never probe an older daemon. The read has at most 650 ms, less
+when the request has less time left. There is no fallback to the capturing read.
+
+So a root `SessionStart` in `shadow` never reports `ok`. Its counters show
+`restore_skipped` (flag off), `restore_committed_only` (flag on) or
+`restore_failed`.
+
+#### Cookie
+
+Bridge stores the producer's opaque cookie and sends it back. It starts with
+`p1:` and is at most 2048 bytes. It holds truncated hashes only: the host and
+actor, the workspaces already nudged, and the counts last shown per workspace.
+It holds no names, paths, commands or session ids. A child has its own state,
+apart from the root's, even when only `agent_transcript_path` marks it.
+
+- A cookie of another actor, an unknown format or damaged text counts as none.
+- `same_context: false` forgets the shown counts, so they are sent again. It
+  keeps the nudge history, so a nudge is not repeated.
+- Every `ok` reply carries a new cookie. An `empty` `SessionStart` with code
+  `empty` does too.
+- A `SessionStart` cookie records only the counts lines really in the reply:
+  none when the brief is missing, refused or over budget. It keeps the nudges.
+- A new cookie sent with items takes effect only when Bridge confirms the
+  reply. Until then Bridge sends the old one and the same items are returned
+  again.
+- The cookie is never cleared. `unavailable` replies, `empty` replies with
+  `over_budget`, and unchanged or empty prompts keep it.
+- It holds at most about 169 workspace entries. Beyond that the least recently
+  shown counts are dropped first, so the oldest lines repeat. Nudges are
+  dropped only after all counts.
+- After a `SessionStart` overview, a prompt with no change is quiet. A
+  `SessionStart` brief of a single workspace records no counts line, so the
+  first prompt after it sends one.
+
+An overview over `max_bytes` rotates: workspaces never shown come first, then
+the least recently shown. On `SessionStart` the overview also yields room to
+checkpoints and restore evidence. Lines left out are counted as `deferred` and
+come at a later prompt.
+
+#### Reply codes
+
+| `diag.code` | Status | Cookie | Meaning |
+|---|---|---|---|
+| `ok` | `ok` | new | Items are complete. |
+| `partial` | `ok` | new | Items returned; see the counters. |
+| `over_budget` | `ok` | new | Some sections did not fit. |
+| `over_budget` | `empty` | kept | Nothing fit. |
+| `empty` | `empty` | new on `SessionStart`, else kept | Nothing to show. |
+| `unchanged` | `empty` | kept | Counts or nudge already shown. |
+| `no_workspace`, `unqualified_event`, `not_grep`, `not_indexed` | `empty` | kept | Not applicable. `not_indexed` includes a resident that serves nothing there. |
+| `notes_upgrade`, `notes_mismatch`, `notes_read`, `resident_only` | `unavailable`; on `SessionStart` `ok` if other sections exist | kept; new if `ok` | Notes or the nudge could not be read without risk. |
+| `probe_failed` | `unavailable` | kept | A delivered nudge's resident probe failed. |
+| `restore_failed`, `checkpoints_skipped` | `unavailable` | kept | Nothing else to show and a read failed. |
+| `timeout` | `unavailable` | kept | The answer missed the deadline. |
+| `unsupported_harness`, `event_mismatch`, `session_mismatch`, `missing_cwd`, `missing_projection`, `invalid_input` | `unavailable` | kept | The request was refused. |
+
+A reply carries at most these counters:
+
+- `dropped`: sections that did not fit `max_bytes`. Sections are never cut.
+- `deferred`: changed workspaces left out of an overview for now.
+- `checkpoints_skipped`: no usable checkpoint answer.
+- `restore_skipped`, `restore_failed` or `restore_committed_only`: restore
+  evidence was not read, failed, or covers only earlier captures.
+
+#### Known limits
+
+- Without a resident a `SessionStart` is never complete. It is `partial` with
+  `checkpoints_skipped`, or `unavailable` when there is nothing else to show.
+- Pull never records a nudge miss. `hook lifecycle` or `hook search` does.
+- One slow read can cost the whole answer. The reply is then `timeout`, that
+  event gets nothing and the cookie is kept. The time limit is `deadline_ms`
+  minus 150 ms.
+
+Synthetic shadow request:
 
 ```sh
 printf '%s\n' '{"protocol":"bridge.pull.v1","request_id":"example-1","mode":"shadow","deadline_ms":2500,"max_bytes":16384,"event":{"name":"SessionStart","source":"startup"},"actor":{"address":"local/claude-code/example/session-1","harness":"claude-code","role":"root","context_gen":1},"native":{"hook_event_name":"SessionStart","source":"startup","session_id":"session-1","cwd":"/example/project"}}' |
