@@ -15,8 +15,10 @@
 //! `SessionStart` captures the transcript idempotently to read its restore evidence, which
 //! is the only thing Pull records. Child actors never reach the archive.
 //!
-//! A failed read is never an empty answer: it is reported under a static code and keeps the
-//! stored cookie, while the sections that succeeded are still answered.
+//! A failed read is never an empty answer: it is reported under a static code, while the
+//! sections that succeeded are still answered. It keeps the stored cookie, except that a
+//! `SessionStart` answer with items always replaces it, recording only the counts lines
+//! really in the reply and keeping the nudges.
 
 use std::{
     path::{Path, PathBuf},
@@ -296,9 +298,15 @@ fn admit(request: &PullRequestV1, host: Host, until: Instant) -> Result<Pulled, 
     {
         return Err(PullAnswer::unavailable("missing_projection"));
     }
+    // A child marked only by its transcript shares its parent's address and agent id.
     let session = opaque(
         "session",
-        &format!("{}\0{address}\0{}", host.name(), agent.unwrap_or_default()),
+        &format!(
+            "{}\0{address}\0{}{}",
+            host.name(),
+            agent.unwrap_or_default(),
+            if child { "\0child" } else { "" }
+        ),
     );
     let payload = Value::Object(native.clone());
     let input = serde_json::from_value(payload.clone())
@@ -371,7 +379,7 @@ fn produce(sources: &impl Sources, archive_restore_read: bool, pulled: &Pulled) 
 fn tool(sources: &impl Sources, pulled: &Pulled, cwd: &Path) -> PullAnswer {
     let found = match sources.nudge(cwd, &pulled.input, pulled.shadow) {
         Ok(found) => found,
-        Err("resident_only") => return PullAnswer::unavailable("resident_only"),
+        Err(code @ ("resident_only" | "probe_failed")) => return PullAnswer::unavailable(code),
         Err(code) => return PullAnswer::empty(code),
     };
     let key = opaque("workspace", &found.workspace);
@@ -436,31 +444,29 @@ fn start(
         shown: Vec::new(),
         nudged: pulled.state.nudged.clone(),
     };
-    let brief = page.map(|page| match Counts::of(&page) {
+    let brief = page.and_then(|page| match Counts::of(&page) {
         Some(counts) if counts.overview => {
-            // Leave room for the other sections, which have no later chance.
-            let others: usize = [&checkpoints, &evidence]
-                .into_iter()
-                .flatten()
-                .map(|text| text.trim_end().len())
-                .sum();
-            let mut picked = counts.select(
-                &pulled.state,
-                false,
-                pulled.max_bytes.saturating_sub(others),
-            );
-            if picked.is_empty() {
-                picked = counts.select(&pulled.state, false, pulled.max_bytes);
+            // Leave room for the other sections, which have no later chance. One that
+            // cannot fit at all takes none.
+            let mut others = 0;
+            for text in [&checkpoints, &evidence].into_iter().flatten() {
+                if others + size(text) <= pulled.max_bytes {
+                    others += size(text);
+                }
             }
+            let room = pulled.max_bytes - others;
+            let picked = counts.select(&pulled.state, false, room);
             gaps.deferred = (counts.entries.len() - picked.len()) as u64;
+            // The overview has another chance at the next prompt; alone and too large, it
+            // is left to [`fit`] to drop.
+            if picked.is_empty() && others > 0 {
+                return None;
+            }
             state.shown = counts.shown(&picked);
-            counts.text(&page, &picked, pulled.max_bytes)
+            Some(counts.text(&page, &picked, room))
         }
-        _ => page.text,
+        _ => Some(page.text),
     });
-    let due = brief
-        .as_ref()
-        .is_some_and(|text| !text.trim_end().is_empty());
     let (items, dropped) = fit(
         [
             ("memory.brief", brief),
@@ -470,7 +476,11 @@ fn start(
         pulled.max_bytes,
     );
     gaps.dropped = dropped;
-    let shown = items.iter().any(|item| item.kind == "memory.brief");
+    // A compacted child context may not start a new generation in Bridge, so the stored
+    // counts must not outlive a brief that is missing from this reply.
+    if !items.iter().any(|item| item.kind == "memory.brief") {
+        state.shown.clear();
+    }
     let answer = if items.is_empty() {
         if let Some(code) = refused {
             PullAnswer::unavailable(code)
@@ -483,17 +493,9 @@ fn start(
         } else {
             PullAnswer::empty("empty").with_cookie(encode(state, &pulled.session))
         }
-    } else if let Some(code) = refused {
-        // Without the brief no counts lines are shown, so the stored cookie stays.
-        PullAnswer::ok(items, code)
     } else {
-        let code = if dropped > 0 { "over_budget" } else { "ok" };
-        let answer = PullAnswer::ok(items, code);
-        if shown || !due {
-            answer.with_cookie(encode(state, &pulled.session))
-        } else {
-            answer
-        }
+        let code = refused.unwrap_or(if dropped > 0 { "over_budget" } else { "ok" });
+        PullAnswer::ok(items, code).with_cookie(encode(state, &pulled.session))
     };
     finish(answer, &gaps)
 }
@@ -611,7 +613,7 @@ impl<'a> Counts<'a> {
                 .iter()
                 .copied()
                 .filter(|&index| {
-                    let length = self.entries[index].line.len();
+                    let length = clean(self.entries[index].line).len();
                     let fits = used + length <= limit;
                     if fits {
                         used += length;
@@ -633,7 +635,7 @@ impl<'a> Counts<'a> {
     /// The text showing the picked lines: the page itself when it shows all of them and
     /// fits, or when nothing could be picked.
     fn text(&self, page: &Page, picked: &[usize], max_bytes: usize) -> String {
-        let whole = picked.len() == self.entries.len() && page.text.trim_end().len() <= max_bytes;
+        let whole = picked.len() == self.entries.len() && size(&page.text) <= max_bytes;
         if !self.overview || picked.is_empty() || whole {
             return page.text.clone();
         }
@@ -641,7 +643,7 @@ impl<'a> Counts<'a> {
             .iter()
             .map(|&index| self.entries[index].line)
             .collect();
-        if text.len() + POINTER.trim_end().len() <= max_bytes {
+        if clean(&text).len() + POINTER.trim_end().len() <= max_bytes {
             text.push_str(POINTER);
         }
         text
@@ -656,6 +658,20 @@ impl<'a> Counts<'a> {
     }
 }
 
+/// Item text with every control character the protocol rejects replaced by a space, so
+/// that one of them in a note title cannot cost the whole section. Never longer than `text`.
+fn clean(text: &str) -> String {
+    text.replace(
+        |character: char| character.is_control() && !matches!(character, '\t' | '\n' | '\r'),
+        " ",
+    )
+}
+
+/// The bytes a section takes in the reply.
+fn size(text: &str) -> usize {
+    clean(text).trim_end().len()
+}
+
 /// Keep nonempty sections in order while their total stays within `max_bytes`. A section
 /// that does not fit, or is not valid item text, is dropped whole and counted.
 fn fit<const N: usize>(
@@ -667,6 +683,7 @@ fn fit<const N: usize>(
     let mut dropped = 0;
     for (kind, text) in sections {
         let Some(text) = text else { continue };
+        let text = clean(&text);
         let text = text.trim_end();
         if text.is_empty() {
             continue;
@@ -932,6 +949,7 @@ mod tests {
         fn restore(&self, _: &Value, wait: Duration) -> Result<Option<String>> {
             self.record("restore");
             self.wait(wait);
+            anyhow::ensure!(!wait.is_zero(), "no time left for the read");
             anyhow::ensure!(!self.restore_fails, "synthetic refusal");
             Ok(self.restored.clone())
         }
@@ -939,6 +957,7 @@ mod tests {
         fn capture(&self, _: &Value, wait: Duration) -> Result<Option<String>> {
             self.record("capture");
             self.wait(wait);
+            anyhow::ensure!(!wait.is_zero(), "no time left for the read");
             anyhow::ensure!(!self.capture_fails, "synthetic refusal");
             Ok(self.captured.clone())
         }
@@ -1290,10 +1309,11 @@ mod tests {
             brief_fails: Some("notes_read"),
             ..sources()
         };
+        let session: Session = opaque("session", "codex\0session-1\0");
         let answer = run(&refused, &request("SessionStart", "deliver"))?;
         assert_eq!(outcome(&answer), (PullStatus::Ok, "notes_read"));
         assert_eq!(kinds(&answer), ["memory.checkpoints", "memory.restore"]);
-        assert_eq!(answer.cookie, PullCookieUpdate::Keep);
+        assert_eq!(decode(&cookie(&answer)?, &session), State::default());
 
         for fake in [
             Fake {
@@ -1312,7 +1332,7 @@ mod tests {
             assert!(matches!(answer.cookie, PullCookieUpdate::Replace(_)));
         }
 
-        // A brief that does not fit is dropped whole and keeps the cookie.
+        // A brief that does not fit is dropped whole and records no shown line.
         let long = Fake {
             brief: Some(Page {
                 text: "Project brief ".repeat(20),
@@ -1327,7 +1347,7 @@ mod tests {
         assert_eq!(outcome(&answer), (PullStatus::Ok, "over_budget"));
         assert_eq!(kinds(&answer), ["memory.checkpoints", "memory.restore"]);
         assert_eq!(counter(&answer, "dropped"), 1);
-        assert_eq!(answer.cookie, PullCookieUpdate::Keep);
+        assert_eq!(decode(&cookie(&answer)?, &session), State::default());
 
         small["max_bytes"] = json!(5);
         let none = run(&long, &small)?;
@@ -1549,6 +1569,7 @@ mod tests {
                 "resident_only",
             ),
             (Err("not_indexed"), PullStatus::Empty, "not_indexed"),
+            (Err("probe_failed"), PullStatus::Unavailable, "probe_failed"),
             (Err("not_grep"), PullStatus::Empty, "not_grep"),
         ] {
             let fake = Fake {
@@ -1590,8 +1611,11 @@ mod tests {
         };
         let mut short = request("SessionStart", "deliver");
         short["deadline_ms"] = json!(800);
-        run(&late, &short)?;
+        let answer = run(&late, &short)?;
         assert_eq!(late.waits(), [Duration::ZERO]);
+        assert_eq!(outcome(&answer), (PullStatus::Ok, "partial"));
+        assert_eq!(kinds(&answer), ["memory.brief", "memory.checkpoints"]);
+        assert_eq!(counter(&answer, "restore_failed"), 1);
 
         let lost = Fake {
             no_cwd: true,
@@ -1610,6 +1634,174 @@ mod tests {
         let answer = run(&slow, &short)?;
         assert_eq!(outcome(&answer), (PullStatus::Unavailable, "timeout"));
         assert_eq!(answer.cookie, PullCookieUpdate::Keep);
+        Ok(())
+    }
+
+    /// A rejected control character costs only itself, in every section, and budgets count
+    /// the text as replied.
+    #[test]
+    fn control_characters_become_spaces() -> Result<()> {
+        let title = "Memory \u{b7} atlas: a\u{1}b\u{7f}c\u{9f}d\te\u{1b}\n";
+        let replied = "Memory \u{b7} atlas: a b c d\te";
+        let fake = Fake {
+            brief: Some(Page {
+                text: title.into(),
+                cursor: None,
+                data: None,
+            }),
+            checkpoints: Some("task\u{0}one\n".into()),
+            captured: Some("evidence\u{c}two\n".into()),
+            ..sources()
+        };
+        let answer = run(&fake, &request("SessionStart", "deliver"))?;
+        assert_eq!(outcome(&answer), (PullStatus::Ok, "ok"));
+        assert_eq!(texts(&answer), [replied, "task one", "evidence two"]);
+
+        let mut exact = request("SessionStart", "deliver");
+        exact["max_bytes"] = json!(replied.len());
+        assert_eq!(texts(&run(&fake, &exact)?), [replied]);
+
+        // An overview line with a two-byte control fits by its replied length.
+        let name = "a\u{9f}".to_owned();
+        let fake = Fake {
+            counts: Some(overview(&[(name.clone(), 1), ("zz".into(), 1)])),
+            ..Fake::default()
+        };
+        let mut value = request("UserPromptSubmit", "deliver");
+        value["max_bytes"] = json!(line(&name, 1).len() - 2);
+        let answer = run(&fake, &value)?;
+        assert_eq!(
+            texts(&answer),
+            [line(&name, 1).replace('\u{9f}', " ").trim_end()]
+        );
+        Ok(())
+    }
+
+    /// An overview never pushes out the sections that have no later chance: it shows only
+    /// what fits beside them, or waits for the next prompt.
+    #[test]
+    fn overview_yields_to_the_other_sections() -> Result<()> {
+        let workspaces: Vec<(String, u32)> =
+            (0..3).map(|index| (format!("space-{index}"), 1)).collect();
+        let session: Session = opaque("session", "codex\0session-1\0");
+        let fake = Fake {
+            brief: Some(overview(&workspaces)),
+            counts: Some(overview(&workspaces)),
+            ..sources()
+        };
+        let sized = |text: &Option<String>| text.as_deref().map_or(0, size);
+        let others = sized(&fake.checkpoints) + sized(&fake.captured);
+
+        let mut full = request("SessionStart", "deliver");
+        full["max_bytes"] = json!(others);
+        let answer = run(&fake, &full)?;
+        assert_eq!(kinds(&answer), ["memory.checkpoints", "memory.restore"]);
+        assert_eq!(outcome(&answer), (PullStatus::Ok, "partial"));
+        assert_eq!(counter(&answer, "deferred"), 3);
+        assert_eq!(counter(&answer, "dropped"), 0);
+        let stored = cookie(&answer)?;
+        assert_eq!(decode(&stored, &session), State::default());
+        let next = run(
+            &fake,
+            &with_cookie(request("UserPromptSubmit", "deliver"), &stored, true),
+        )?;
+        assert_eq!(seen(&next, &workspaces)?.len(), 3);
+
+        // Room for one line but not for its pointer.
+        let mut tight = request("SessionStart", "deliver");
+        tight["max_bytes"] = json!(others + line("space-0", 1).len());
+        let answer = run(&fake, &tight)?;
+        assert_eq!(
+            kinds(&answer),
+            ["memory.brief", "memory.checkpoints", "memory.restore"]
+        );
+        assert_eq!(
+            texts(&answer)[0],
+            line("space-0", 1).trim_end(),
+            "no pointer"
+        );
+        assert_eq!(counter(&answer, "dropped"), 0);
+
+        // A section that can never fit reserves nothing.
+        let huge = Fake {
+            checkpoints: Some("x".repeat(400)),
+            captured: None,
+            ..fake.clone()
+        };
+        let mut value = request("SessionStart", "deliver");
+        value["max_bytes"] = json!(300);
+        assert_eq!(kinds(&run(&huge, &value)?), ["memory.brief"]);
+
+        // Alone and too large, the overview is dropped and nothing advances.
+        let alone = Fake {
+            checkpoints: Some(String::new()),
+            captured: None,
+            ..fake
+        };
+        let mut small = request("SessionStart", "deliver");
+        small["max_bytes"] = json!(5);
+        let answer = run(&alone, &small)?;
+        assert_eq!(outcome(&answer), (PullStatus::Empty, "over_budget"));
+        assert_eq!(answer.cookie, PullCookieUpdate::Keep);
+        Ok(())
+    }
+
+    /// A `SessionStart` reply without its brief forgets the shown counts, so a compacted
+    /// child gets them at its next prompt; the nudges stay.
+    #[test]
+    fn a_start_without_its_brief_repeats_the_counts() -> Result<()> {
+        let shown = Fake {
+            brief: Some(overview(&[("atlas".into(), 1)])),
+            counts: Some(overview(&[("atlas".into(), 1)])),
+            ..sources()
+        };
+        let first = run(&shown, &child("SessionStart", "deliver"))?;
+        let nudged = run(
+            &shown,
+            &with_cookie(child("PreToolUse", "deliver"), &cookie(&first)?, true),
+        )?;
+        let stored = cookie(&nudged)?;
+        let prompt = |stored: &str| with_cookie(child("UserPromptSubmit", "deliver"), stored, true);
+        assert_eq!(run(&shown, &prompt(&stored))?.code, "unchanged");
+
+        let refused = Fake {
+            brief_fails: Some("notes_read"),
+            ..shown.clone()
+        };
+        let long = Fake {
+            brief: Some(Page {
+                text: "Project brief ".repeat(20),
+                cursor: None,
+                data: None,
+            }),
+            ..shown.clone()
+        };
+        for (fake, max_bytes) in [(refused, 16384), (long, 100)] {
+            let mut start = with_cookie(child("SessionStart", "deliver"), &stored, true);
+            start["max_bytes"] = json!(max_bytes);
+            let answer = run(&fake, &start)?;
+            assert_eq!(kinds(&answer), ["memory.checkpoints"]);
+            let kept = cookie(&answer)?;
+            let next = run(&shown, &prompt(&kept))?;
+            assert_eq!(kinds(&next), ["memory.counts"]);
+            let tool = with_cookie(child("PreToolUse", "deliver"), &kept, true);
+            assert_eq!(run(&shown, &tool)?.code, "unchanged");
+        }
+        Ok(())
+    }
+
+    /// A child marked only by its transcript, at its parent's address, keeps its own state.
+    #[test]
+    fn a_marker_only_child_does_not_read_the_root_state() -> Result<()> {
+        let fake = sources();
+        let first = run(&fake, &request("UserPromptSubmit", "deliver"))?;
+        let mut shared = with_cookie(
+            request("UserPromptSubmit", "deliver"),
+            &cookie(&first)?,
+            true,
+        );
+        shared["native"]["agent_transcript_path"] = json!("/work/native/child.jsonl");
+        assert_eq!(run(&fake, &shared)?.items, first.items);
         Ok(())
     }
 
