@@ -2,6 +2,7 @@
 
 ## 0.8.57
 
+- Add the opt-in `agent-memory hook bridge-pull --host claude|codex` producer for Agent Bridge Pull v1 on primary `SessionStart` and `UserPromptSubmit`. Default and shadow replies are write-free; `--deliver-side-effects` restores capture for `deliver` only, and `--archive-restore-read` reads committed-only restore evidence after the daemon is confirmed. Change-only counts use the Bridge cookie instead of the session state file, and skipped or dropped sections are reported in diagnostic counters.
 - Prevent concurrent first searches from racing to initialize the same query cache.
 - Reuse the compiled redaction patterns across readers while keeping credentials separate.
 - Defer the embedding client and query cache until a resident search misses the response cache. Status, other tools and cached pages no longer need this setup.

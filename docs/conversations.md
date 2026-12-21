@@ -179,6 +179,80 @@ The installed hook commands split the same work. Configure the context and lifec
    grant first, then remove the matching server grant and client capability.
    Previously archived observations remain until separately forgotten.
 
+### Bridge pull producer
+
+`agent-memory hook bridge-pull --host codex|claude` is an opt-in Agent Bridge
+Pull v1 (`bridge.pull.v1`) producer for primary `SessionStart` and
+`UserPromptSubmit` only. It reads one request line from stdin and writes one
+reply line to stdout, exiting 0 after a reply and nonzero without a valid
+reply. It never prints a host hook envelope itself: Bridge alone delivers its
+items. `hook context` and `hook lifecycle` remain separate entry points; this
+producer adds no search nudge, stand-alone lifecycle hook, automatic host
+fallback or configuration. `--host` is required (`claude` maps to `claude-code`,
+`codex` to `codex`), and optional `--task`, `--repo` and `--path` apply the
+same brief focus as `hook context`.
+
+Only a primary `root` actor is admitted, and only when the request harness
+matches `--host`, `native.hook_event_name` equals the event, `native.cwd` is
+an absolute path (never the producer's own directory), `native.session_id`
+equals the session in `actor.address`, and neither native `agent_id` nor
+`agent_transcript_path` is set. A non-root actor, child marker or other event
+(for example `Stop` or a tool event) returns empty (`non_root`, `child` or
+`unqualified_event`) without reading sources; a harness, event, cwd or session
+mismatch returns `unavailable` (`unsupported_harness`, `event_mismatch`,
+`missing_cwd` or `session_mismatch`). Request fields grant no authority. A
+missing or unresolvable `native.cwd` returns empty (`no_workspace`).
+
+By default every request, including `deliver`, is write-free: no transcript
+capture, checkpoint lifecycle, session state file, notes schema upgrade or
+resident brief. `shadow` answers the same write-free way and never performs
+side effects. A write-free brief that would upgrade a notes store returns
+`unavailable` (`notes_upgrade`); a resident-only workspace returns
+`unavailable` (`resident_only`).
+
+- `--deliver-side-effects` lets only a `deliver` request run today's
+  context-hook effects: transcript capture with same-event restore evidence,
+  checkpoint lifecycle and a brief read that may upgrade notes or use the
+  resident. Shadow never runs them. Default pull never captures, so it does not
+  duplicate capture performed by the existing context hook; the flag is not a
+  cutover decision, and passive `SessionStart` and `UserPromptSubmit` collection
+  stays required with proven deduplication before any switch.
+- `--archive-restore-read` lets a write-free `SessionStart` read committed-only
+  restore evidence through the archive's
+  [read-only restore operation](#shadow-restore-read). It is off by default and
+  assumes the daemon is confirmed to serve `restore_read` by another means such
+  as its deployed version; never trial-probe an older daemon. Replies report
+  `restore_committed_only` when that committed-only read is used,
+  `restore_skipped` when the flag is off and `restore_failed` when the read or
+  policy refuses. There is no fallback to the legacy read.
+
+`SessionStart` answers with `memory.brief`, `memory.checkpoints` and
+`memory.restore` in that order; `UserPromptSubmit` answers only
+`memory.counts` when a workspace counts digest changed. Sections that do not
+fit `max_bytes` are dropped whole, never truncated, and counted with `dropped`
+under an `over_budget` code. Skipped or approximated sections add diagnostic
+counters (`skipped_capture`, `skipped_checkpoints` or a restore counter); an
+`ok` reply becomes `partial`, so a comparison never counts partial evidence as
+parity.
+
+Counts digests travel in the Bridge cookie under `m1:`, not in the legacy
+session state file. A cookie is used only with
+`last_delivered.same_context: true`; stale, unknown or malformed cookies mean
+nothing was shown. Delivered items with no dropped section replace the cookie;
+a dropped section or over-budget reply keeps it unchanged, as do rejections
+and unchanged prompts. A `SessionStart` with no sections to deliver (`empty`)
+clears the cookie, and an oversized cookie encoding is cleared rather than
+truncated. The request's `deadline_ms` bounds the answer after a 150 ms margin;
+a slow source returns `unavailable` (`timeout`). Rejected and unavailable
+replies carry no items and keep the cookie.
+
+Synthetic write-free shadow request:
+
+```sh
+printf '%s\n' '{"protocol":"bridge.pull.v1","request_id":"example-1","mode":"shadow","deadline_ms":2500,"max_bytes":16384,"event":{"name":"SessionStart","source":"startup"},"actor":{"address":"local/claude-code/example/session-1","harness":"claude-code","role":"root","context_gen":1},"native":{"hook_event_name":"SessionStart","source":"startup","session_id":"session-1","cwd":"/example/project"}}' |
+  agent-memory hook bridge-pull --host claude
+```
+
 ### Enroll a Run or Pool projection
 
 A trusted integration can submit independently verified and pinned rows. Enroll
