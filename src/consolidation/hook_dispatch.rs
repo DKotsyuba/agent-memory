@@ -45,20 +45,49 @@ pub(crate) fn on_context(host: &str, payload: &Value) -> Option<String> {
 /// operation. The evidence covers only captures committed before this call, never the
 /// current event. `Ok(None)` means the session has no enrolled capability or evidence, as
 /// for [`on_context`]; any refusal, including a pending archive recovery, is an error and
-/// never falls back to the capturing read. The caller bounds the wait.
-pub(crate) fn restore_evidence(host: &str, payload: &Value) -> anyhow::Result<Option<String>> {
+/// never falls back to the capturing read.
+///
+/// The read waits at most `wait`, and never longer than [`on_context`] waits for its
+/// capture. No time left, or a read still running at the bound, is an error; a late result
+/// is dropped unread.
+pub(crate) fn restore_evidence(
+    host: &str,
+    payload: &Value,
+    wait: Duration,
+) -> anyhow::Result<Option<String>> {
     if hermetic() || payload["hook_event_name"] != "SessionStart" {
         return Ok(None);
     }
-    let Some((c, payload)) = enrolled(host, payload.clone()) else {
-        return Ok(None);
-    };
-    let Some((root, transcripts)) = roots(&c, host) else {
-        return Ok(None);
-    };
-    let result =
-        client::restore_read(root, transcripts, host, &payload, |request| c.send(request))?;
-    Ok(result.as_ref().and_then(session_start_evidence))
+    let host = host.to_owned();
+    let payload = payload.clone();
+    bounded(wait.min(CONTEXT_DEADLINE), move || {
+        let Some((c, payload)) = enrolled(&host, payload) else {
+            return Ok(None);
+        };
+        let Some((root, transcripts)) = roots(&c, &host) else {
+            return Ok(None);
+        };
+        let result = client::restore_read(root, transcripts, &host, &payload, |request| {
+            c.send(request)
+        })?;
+        Ok(result.as_ref().and_then(session_start_evidence))
+    })
+}
+
+/// Run `read` on a worker and wait at most `wait` for its result. A zero wait starts
+/// nothing; a result arriving after the bound is dropped unread.
+fn bounded<T: Send + 'static>(
+    wait: Duration,
+    read: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    anyhow::ensure!(!wait.is_zero(), "no time left for the read");
+    let (send, receive) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let _ = send.send(read());
+    });
+    receive
+        .recv_timeout(wait)
+        .map_err(|_| anyhow::anyhow!("the read did not finish within {} ms", wait.as_millis()))?
 }
 
 /// Extract `SessionStart` context from a formatted hook result.
@@ -264,7 +293,7 @@ mod tests {
                 "agent_transcript_path": "/sessions/child.jsonl"}),
             json!({"hook_event_name": "SessionStart", "session_id": "../escape"}),
         ] {
-            assert_eq!(restore_evidence("codex", &payload)?, None);
+            assert_eq!(restore_evidence("codex", &payload, CONTEXT_DEADLINE)?, None);
         }
         assert_eq!(
             session_start_evidence(&json!({"hookSpecificOutput": {
@@ -276,6 +305,32 @@ mod tests {
                 "hookEventName": "UserPromptSubmit", "additionalContext": "evidence"}})),
             None
         );
+        Ok(())
+    }
+
+    /// The restore read is bounded: no time starts nothing, a slow read is an error at the
+    /// bound, and a fast read returns its result.
+    #[test]
+    fn bounded_reads_fail_at_the_bound_without_late_results() -> anyhow::Result<()> {
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = started.clone();
+        let refused = bounded(Duration::ZERO, move || {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(refused.is_err());
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!started.load(std::sync::atomic::Ordering::SeqCst));
+
+        let begin = std::time::Instant::now();
+        let slow = bounded(Duration::from_millis(100), || {
+            std::thread::sleep(Duration::from_secs(5));
+            Ok("late")
+        });
+        assert!(slow.is_err());
+        assert!(begin.elapsed() < Duration::from_secs(2));
+        assert_eq!(bounded(Duration::from_secs(5), || Ok("fast"))?, "fast");
+        assert!(bounded::<()>(Duration::from_secs(5), || anyhow::bail!("refused")).is_err());
         Ok(())
     }
 
