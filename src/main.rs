@@ -617,6 +617,33 @@ fn main() -> ExitCode {
             nudge::hook(&cli, *host);
             return ExitCode::SUCCESS;
         }
+        // A Bridge producer: its exit status tells Bridge whether a reply was written.
+        Operation::Hook {
+            command:
+                brief::HookCommand::BridgePull {
+                    host,
+                    task,
+                    repo,
+                    path,
+                    archive_restore_read,
+                    deliver_side_effects,
+                },
+        } => {
+            return brief::pull::serve(
+                &cli,
+                *host,
+                agent_memory_mcp::BriefArgs {
+                    task: task.clone(),
+                    repo: repo.clone(),
+                    path: path.clone(),
+                    ..Default::default()
+                },
+                brief::pull::Options {
+                    archive_restore_read: *archive_restore_read,
+                    deliver_side_effects: *deliver_side_effects,
+                },
+            );
+        }
         _ => {}
     }
     // The async MCP writer must acquire stdout on its own thread.

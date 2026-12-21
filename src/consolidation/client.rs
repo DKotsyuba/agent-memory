@@ -123,11 +123,58 @@ where
                 "tool": "memory_restore",
                 "args": {"limit": 4, "session": hint.session},
             }))?;
-            let text = restore.as_str().context("invalid restore response")?;
-            return hooks::context(host, payload, &redactor.text(text));
+            return restore_context(host, payload, &redactor, &restore);
         }
     }
     Ok(None)
+}
+
+/// Read committed restore evidence for a primary context hook without capturing.
+///
+/// The hint, session and approved-root checks match [`capture`], but no checkpoint or ingest
+/// request is sent. The single `restore_read` request is answered from a read-only archive
+/// snapshot, which the service refuses while a recovery is pending. A refusal is an error and
+/// never falls back to the legacy read. Only send it to a daemon known to support it: an older
+/// daemon runs its writer guard and cleanup before denying the unknown operation.
+pub(crate) fn restore_read<F>(
+    root: &Path,
+    transcript_root: &Path,
+    host: &str,
+    payload: &Value,
+    send: F,
+) -> Result<Option<Value>>
+where
+    F: FnOnce(Value) -> Result<Value>,
+{
+    let Some(hint) = hooks::resolve(payload, host, root)?
+        .into_iter()
+        .find(|hint| hint.restore && hint.origin == "primary")
+    else {
+        return Ok(None);
+    };
+    let redactor = Redactor::with_key(None)?;
+    ensure!(
+        valid(&redactor, &hint.session),
+        "invalid transcript session"
+    );
+    let relative = hint
+        .file
+        .strip_prefix(transcript_root)
+        .context("transcript outside approved root")?;
+    collector::open_transcript(transcript_root, relative)?;
+    let reply = send(json!({"op": "restore_read", "session": hint.session}))?;
+    restore_context(host, payload, &redactor, &reply)
+}
+
+/// Quote one restore page as bounded, untrusted hook evidence.
+fn restore_context(
+    host: &str,
+    payload: &Value,
+    redactor: &Redactor,
+    reply: &Value,
+) -> Result<Option<Value>> {
+    let text = reply.as_str().context("invalid restore response")?;
+    hooks::context(host, payload, &redactor.text(text))
 }
 
 /// Hash the host, native session, and opened inode into an opaque stream namespace.
@@ -511,6 +558,65 @@ mod tests {
                 .as_str()
                 .is_some_and(|text| text.contains("\n> Committed evidence"))
         );
+        Ok(())
+    }
+
+    /// The write-free restore sends one `restore_read` and nothing else, frames its reply
+    /// exactly like the capturing read, and sends nothing for a child or unscoped hint.
+    #[test]
+    fn restore_read_sends_only_the_read_only_request() -> Result<()> {
+        let (_temp, root, _path, mut payload) = fixture()?;
+        payload["hook_event_name"] = json!("SessionStart");
+        let reply = json!("## Restore evidence\n\nAuthorization: Bearer synthetic-token\n");
+        let mut requests = Vec::new();
+        let context = restore_read(&root, &root, "codex", &payload, |request| {
+            requests.push(request);
+            Ok(reply.clone())
+        })?
+        .context("missing restore context")?;
+        assert_eq!(
+            requests,
+            [json!({"op": "restore_read", "session": "session"})]
+        );
+        let redactor = Redactor::with_key(None)?;
+        assert_eq!(
+            Some(context),
+            restore_context("codex", &payload, &redactor, &reply)?
+        );
+        assert!(
+            restore_context("codex", &payload, &redactor, &reply)?
+                .is_some_and(|value| !value.to_string().contains("synthetic-token"))
+        );
+        assert!(restore_read(&root, &root, "codex", &payload, |_| Ok(json!(1))).is_err());
+        assert!(
+            restore_read(&root, &root, "codex", &payload, |_| anyhow::bail!(
+                "refused"
+            ))
+            .is_err()
+        );
+
+        let outside = root.join("missing-root");
+        let mut child = payload.clone();
+        child["agent_id"] = json!("child");
+        child["agent_transcript_path"] = json!(root.join("child.jsonl"));
+        let mut transcript_only = payload.clone();
+        transcript_only["agent_transcript_path"] = json!(root.join("child.jsonl"));
+        let mut stop = payload.clone();
+        stop["hook_event_name"] = json!("Stop");
+        for (hook, transcripts) in [
+            (&child, root.as_path()),
+            (&transcript_only, root.as_path()),
+            (&stop, root.as_path()),
+            (&payload, outside.as_path()),
+        ] {
+            let mut sent = 0;
+            let result = restore_read(&root, transcripts, "codex", hook, |_| {
+                sent += 1;
+                Ok(reply.clone())
+            });
+            assert_eq!(sent, 0);
+            assert!(result.is_err() || result.is_ok_and(|context| context.is_none()));
+        }
         Ok(())
     }
 

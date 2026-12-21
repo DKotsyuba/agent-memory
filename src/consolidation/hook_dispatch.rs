@@ -32,7 +32,38 @@ pub(crate) fn on_context(host: &str, payload: &Value) -> Option<String> {
         let _ = send.send(capture(&host, payload));
     });
     let result = receive.recv_timeout(CONTEXT_DEADLINE).ok()??;
-    if !restore || result["hookSpecificOutput"]["hookEventName"] != "SessionStart" {
+    if !restore {
+        return None;
+    }
+    session_start_evidence(&result)
+}
+
+/// Return the evidence a primary `SessionStart` would receive from [`on_context`], read
+/// without capture through the archive's read-only restore operation.
+///
+/// Call it only when the archive daemon is independently confirmed to support that
+/// operation. The evidence covers only captures committed before this call, never the
+/// current event. `Ok(None)` means the session has no enrolled capability or evidence, as
+/// for [`on_context`]; any refusal, including a pending archive recovery, is an error and
+/// never falls back to the capturing read. The caller bounds the wait.
+pub(crate) fn restore_evidence(host: &str, payload: &Value) -> anyhow::Result<Option<String>> {
+    if hermetic() || payload["hook_event_name"] != "SessionStart" {
+        return Ok(None);
+    }
+    let Some((c, payload)) = enrolled(host, payload.clone()) else {
+        return Ok(None);
+    };
+    let Some((root, transcripts)) = roots(&c, host) else {
+        return Ok(None);
+    };
+    let result =
+        client::restore_read(root, transcripts, host, &payload, |request| c.send(request))?;
+    Ok(result.as_ref().and_then(session_start_evidence))
+}
+
+/// Extract `SessionStart` context from a formatted hook result.
+fn session_start_evidence(result: &Value) -> Option<String> {
+    if result["hookSpecificOutput"]["hookEventName"] != "SessionStart" {
         return None;
     }
     result["hookSpecificOutput"]["additionalContext"]
@@ -84,28 +115,39 @@ fn read_payload(input: impl Read) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn capture(host: &str, mut payload: Value) -> Option<Value> {
+fn capture(host: &str, payload: Value) -> Option<Value> {
+    let (c, payload) = enrolled(host, payload)?;
+    let (root, transcripts) = roots(&c, host)?;
+    client::capture(root, transcripts, host, &payload, |request| c.send(request))
+        .ok()
+        .flatten()
+}
+
+/// Load the capability enrolled for the target session and apply its transcript fallback.
+fn enrolled(host: &str, mut payload: Value) -> Option<(Client, Value)> {
     let session = target_session(host, &payload)?;
     let uid = rustix::process::geteuid().as_raw();
     let config = PathBuf::from(format!(
         "/etc/agent-memory-conversations/clients/{uid}/{session}.toml"
     ));
     let c: Client = settings(&config).ok()?;
-    let root = c.root.as_deref()?;
-    let transcripts = match host {
-        "codex" => c.codex.as_deref()?,
-        "claude" => c.claude.as_deref()?,
-        _ => return None,
-    };
     if payload["transcript_path"].is_null()
         && !child_event(&payload)
         && let Some(file) = &c.transcript
     {
         payload["transcript_path"] = serde_json::to_value(file).ok()?;
     }
-    client::capture(root, transcripts, host, &payload, |request| c.send(request))
-        .ok()
-        .flatten()
+    Some((c, payload))
+}
+
+/// The workspace root and the approved transcript root for the host.
+fn roots<'a>(c: &'a Client, host: &str) -> Option<(&'a Path, &'a Path)> {
+    let transcripts = match host {
+        "codex" => c.codex.as_deref()?,
+        "claude" => c.claude.as_deref()?,
+        _ => return None,
+    };
+    Some((c.root.as_deref()?, transcripts))
 }
 
 fn child_event(payload: &Value) -> bool {
@@ -209,6 +251,32 @@ mod tests {
             payload["agent_transcript_path"] = json!("/sessions/child.jsonl");
             assert_eq!(target_session("codex", &payload), None);
         }
+    }
+
+    /// Only a primary `SessionStart` can reach the archive; everything else reads nothing.
+    #[test]
+    fn restore_evidence_is_primary_session_start_only() -> anyhow::Result<()> {
+        for payload in [
+            json!({"hook_event_name": "UserPromptSubmit", "session_id": "session"}),
+            json!({"hook_event_name": "SessionStart", "session_id": "session",
+                "agent_id": "child"}),
+            json!({"hook_event_name": "SessionStart", "session_id": "session",
+                "agent_transcript_path": "/sessions/child.jsonl"}),
+            json!({"hook_event_name": "SessionStart", "session_id": "../escape"}),
+        ] {
+            assert_eq!(restore_evidence("codex", &payload)?, None);
+        }
+        assert_eq!(
+            session_start_evidence(&json!({"hookSpecificOutput": {
+                "hookEventName": "SessionStart", "additionalContext": "evidence"}})),
+            Some("evidence".into())
+        );
+        assert_eq!(
+            session_start_evidence(&json!({"hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit", "additionalContext": "evidence"}})),
+            None
+        );
+        Ok(())
     }
 
     #[test]

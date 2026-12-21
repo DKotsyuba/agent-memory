@@ -28,6 +28,8 @@ use crate::{
     notes, resident,
 };
 
+pub(crate) mod pull;
+
 /// Budget used when `--budget` is omitted.
 pub(crate) const DEFAULT: u32 = DEFAULT_BUDGET as u32;
 
@@ -98,6 +100,33 @@ pub(crate) enum HookCommand {
         #[arg(long, value_enum, default_value = "claude")]
         host: Host,
     },
+    /// Answer one Agent Bridge `bridge.pull.v1` request for a primary `SessionStart` or
+    /// `UserPromptSubmit`. Reads one request line from stdin and writes one reply line to
+    /// stdout; Bridge alone delivers the items. Shadow requests write nothing.
+    BridgePull {
+        /// Host harness of the actor; must match the request's harness.
+        #[arg(long, value_enum)]
+        host: Host,
+        /// Task or experiment note reference configured for this hook.
+        #[arg(long)]
+        task: Option<String>,
+        /// Member repository to focus.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Repository-relative file or directory to focus.
+        #[arg(long)]
+        path: Option<String>,
+        /// The archive daemon is confirmed to serve the read-only restore operation, so a
+        /// write-free `SessionStart` may read restore evidence. Off by default; never probed.
+        #[arg(long)]
+        archive_restore_read: bool,
+        /// Let a `deliver` request run today's context-hook effects: transcript capture with
+        /// same-event restore evidence, checkpoint lifecycle captures and the brief read that
+        /// may upgrade the notes store or use the resident. Off by default, which answers
+        /// every request write-free. Not a cutover switch: passive collection stays required.
+        #[arg(long)]
+        deliver_side_effects: bool,
+    },
 }
 
 /// The caller's workspace selection, owned so a hook worker thread can hold it.
@@ -123,6 +152,38 @@ impl Select {
 /// Read the brief page for `cwd`, locally or through the resident when the index is private.
 /// `None` means there is nothing to show: no workspace, or the resident does not serve it.
 pub(crate) fn fetch(select: &Select, cwd: &Path, args: &BriefArgs) -> Result<Option<Page>> {
+    fetch_with(select, cwd, args, false)
+}
+
+/// Why a write-free brief read was refused instead of risking a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteFreeRefusal {
+    /// The local notes store has an older schema that a read would upgrade in place.
+    NotesUpgrade,
+    /// Only the resident can read this workspace, and its read is not verified write-free.
+    Resident,
+}
+
+impl std::fmt::Display for WriteFreeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotesUpgrade => "the notes store needs a schema upgrade",
+            Self::Resident => "the brief is served only through the resident",
+        })
+    }
+}
+
+impl std::error::Error for WriteFreeRefusal {}
+
+/// [`fetch`], optionally without writes. With `read_only`, a route through the resident and
+/// a local notes store that the read would upgrade in place both fail with
+/// [`WriteFreeRefusal`] instead.
+fn fetch_with(
+    select: &Select,
+    cwd: &Path,
+    args: &BriefArgs,
+    read_only: bool,
+) -> Result<Option<Page>> {
     let Ok(cwd) = cwd.canonicalize() else {
         return Ok(None);
     };
@@ -131,7 +192,12 @@ pub(crate) fn fetch(select: &Select, cwd: &Path, args: &BriefArgs) -> Result<Opt
         .as_ref()
         .and(select.root.as_deref())
         .unwrap_or(&cwd);
-    let through_resident = || resident::brief(select, &cwd, args);
+    let through_resident = || {
+        if read_only {
+            return Err(WriteFreeRefusal::Resident.into());
+        }
+        resident::brief(select, &cwd, args)
+    };
     let workspace = match config::discover(
         Some(start),
         select.index_dir.as_deref(),
@@ -141,6 +207,9 @@ pub(crate) fn fetch(select: &Select, cwd: &Path, args: &BriefArgs) -> Result<Opt
         // Above the served workspaces (an orchestrator's directory): the resident answers with
         // an overview of the workspaces below. Without one, there is nothing to show.
         Err(error) if error.downcast_ref::<NoWorkspace>().is_some() => {
+            if read_only {
+                return Err(WriteFreeRefusal::Resident.into());
+            }
             return Ok(through_resident().ok().flatten());
         }
         Err(error)
@@ -159,9 +228,34 @@ pub(crate) fn fetch(select: &Select, cwd: &Path, args: &BriefArgs) -> Result<Opt
         return through_resident();
     }
     resident::verify_notes_workspace(&workspace)?;
+    if read_only {
+        current_notes_schema(&agent_memory_core::notes::path_for(&workspace.db))?;
+    }
     // The read-only hook needs only the configured enable flag, never private write quotas.
     let (limits, _) = config::notes_limits_defaults(&workspace, select.service_config.as_deref())?;
     notes::brief_method(args, Some(&cwd), &workspace, limits.enabled).map(Some)
+}
+
+/// Fail with [`WriteFreeRefusal::NotesUpgrade`] when opening the store for reading would
+/// migrate it. A missing or pristine store is read without a write.
+fn current_notes_schema(path: &Path) -> Result<()> {
+    use rusqlite::{Connection, OpenFlags};
+
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => {
+            result?;
+        }
+    }
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version != 0 && version != agent_memory_core::notes::SCHEMA_VERSION {
+        return Err(WriteFreeRefusal::NotesUpgrade.into());
+    }
+    Ok(())
 }
 
 /// `agent-memory brief`: print the brief, or its JSON with `--json`; nothing when empty.
@@ -559,6 +653,75 @@ mod tests {
             Cli::try_parse_from(["agent-memory", "hook", "lifecycle", "--host", "unsupported"])
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bridge_pull_requires_a_host_and_keeps_effects_opt_in() -> anyhow::Result<()> {
+        use clap::Parser;
+
+        let parse = |args: &[&str]| -> anyhow::Result<(Host, bool, bool)> {
+            let cli = Cli::try_parse_from(
+                ["agent-memory", "hook", "bridge-pull"]
+                    .iter()
+                    .chain(args)
+                    .copied(),
+            )?;
+            let crate::Operation::Hook {
+                command:
+                    HookCommand::BridgePull {
+                        host,
+                        archive_restore_read,
+                        deliver_side_effects,
+                        ..
+                    },
+            } = cli.command
+            else {
+                anyhow::bail!("expected the bridge-pull hook");
+            };
+            Ok((host, archive_restore_read, deliver_side_effects))
+        };
+        assert_eq!(parse(&["--host", "codex"])?, (Host::Codex, false, false));
+        assert_eq!(
+            parse(&[
+                "--host",
+                "claude",
+                "--archive-restore-read",
+                "--deliver-side-effects"
+            ])?,
+            (Host::Claude, true, true)
+        );
+        assert!(parse(&[]).is_err());
+        Ok(())
+    }
+
+    /// A write-free brief refuses a store the read would upgrade and never changes it.
+    #[test]
+    fn write_free_reads_refuse_notes_upgrades() -> anyhow::Result<()> {
+        let base = tempfile::tempdir()?;
+        let path = base.path().join("notes.sqlite");
+        assert!(current_notes_schema(&path).is_ok());
+        assert!(!path.exists());
+        for (version, accepted) in [
+            (0, true),
+            (agent_memory_core::notes::SCHEMA_VERSION, true),
+            (agent_memory_core::notes::SCHEMA_VERSION - 1, false),
+            (1, false),
+        ] {
+            let conn = rusqlite::Connection::open(&path)?;
+            conn.pragma_update(None, "user_version", version)?;
+            drop(conn);
+            let before = fs::read(&path)?;
+            let result = current_notes_schema(&path);
+            assert_eq!(result.is_ok(), accepted, "{version}");
+            if let Err(error) = result {
+                assert_eq!(
+                    error.downcast_ref::<WriteFreeRefusal>(),
+                    Some(&WriteFreeRefusal::NotesUpgrade)
+                );
+            }
+            assert_eq!(fs::read(&path)?, before);
+        }
         Ok(())
     }
 
