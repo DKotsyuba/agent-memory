@@ -1033,12 +1033,35 @@ fn list(path: &Path, query: &ListQuery, cursor: Option<&str>, workspace: &str) -
 
 /// `memory_brief`: the project memory brief, or its one-line counts. Pure reads of the
 /// notes store, so the in-process fallback answers it too. The page is empty (and `data`
-/// absent) when notes are disabled, were never written, or hold nothing live.
+/// absent) when notes are disabled, were never written, or hold nothing live. A store of an
+/// older schema is upgraded in place first.
 pub(crate) fn brief_method(
     args: &BriefArgs,
     cwd: Option<&Path>,
     workspace: &Workspace,
     enabled: bool,
+) -> Result<Page> {
+    brief_page(args, cwd, workspace, enabled, notes::open_readable)
+}
+
+/// `brief_read`: [`brief_method`] without any write. A store of an older schema fails with
+/// [`notes::UpgradeRequired`] instead of being upgraded; any other page is the same.
+pub(crate) fn brief_read_method(
+    args: &BriefArgs,
+    cwd: Option<&Path>,
+    workspace: &Workspace,
+    enabled: bool,
+) -> Result<Page> {
+    brief_page(args, cwd, workspace, enabled, notes::open_current)
+}
+
+/// The brief page read through `open`, which decides whether an older store is upgraded.
+fn brief_page(
+    args: &BriefArgs,
+    cwd: Option<&Path>,
+    workspace: &Workspace,
+    enabled: bool,
+    open: fn(&Path) -> Result<Option<Connection>>,
 ) -> Result<Page> {
     let empty = || Page {
         text: String::new(),
@@ -1048,7 +1071,7 @@ pub(crate) fn brief_method(
     if !enabled {
         return Ok(empty());
     }
-    let Some(conn) = notes::open_readable(&notes::path_for(&workspace.db))? else {
+    let Some(conn) = open(&notes::path_for(&workspace.db))? else {
         return Ok(empty());
     };
     let budget = args.budget.map_or(brief::DEFAULT_BUDGET, brief_budget);
@@ -1110,10 +1133,28 @@ fn brief_budget(budget: u64) -> usize {
 /// The brief for a directory above the served workspaces: one counts line per workspace
 /// with notes, then a pointer to the per-workspace brief. `data.digest` covers all lines, so a
 /// hook can show the overview only when a count changed. The page is empty when no workspace
-/// has live notes.
+/// has live notes. Stores of an older schema are upgraded in place first.
 pub(crate) fn overview_method(
     workspaces: &[(&Workspace, bool)],
     budget: Option<u64>,
+) -> Result<Page> {
+    overview_page(workspaces, budget, brief_method)
+}
+
+/// [`overview_method`] without any write: any store of an older schema fails the overview
+/// with [`notes::UpgradeRequired`] instead of being upgraded.
+pub(crate) fn overview_read_method(
+    workspaces: &[(&Workspace, bool)],
+    budget: Option<u64>,
+) -> Result<Page> {
+    overview_page(workspaces, budget, brief_read_method)
+}
+
+/// The overview page from the counts pages that `read` returns.
+fn overview_page(
+    workspaces: &[(&Workspace, bool)],
+    budget: Option<u64>,
+    read: fn(&BriefArgs, Option<&Path>, &Workspace, bool) -> Result<Page>,
 ) -> Result<Page> {
     const POINTER: &str = "More: memory_brief(workspace=<name>)\n";
     let budget = budget.map_or(usize::MAX, brief_budget);
@@ -1127,7 +1168,7 @@ pub(crate) fn overview_method(
     let mut entries = Vec::new();
     let mut digests = String::new();
     for (workspace, enabled) in workspaces {
-        let page = brief_method(&counts, None, workspace, *enabled)?;
+        let page = read(&counts, None, workspace, *enabled)?;
         let Some(data) = page.data else {
             continue;
         };

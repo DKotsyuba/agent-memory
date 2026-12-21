@@ -1769,6 +1769,54 @@ fn experiment_compares_corrective_reruns_and_explains_incomparable_periods() -> 
     Ok(())
 }
 
+/// The non-upgrading reader leaves an older store, and its directory, byte for byte as it
+/// was and refuses it; a missing store stays missing; a current store opens.
+#[test]
+fn current_reader_refuses_older_stores_without_writing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("notes.sqlite");
+    assert!(super::open_current(&path)?.is_none());
+    assert!(!path.exists());
+    {
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.write(true).create_new(true).open(&path)?;
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(include_str!("schema.sql"))?;
+        conn.execute_batch(include_str!("v2.sql"))?;
+        conn.execute_batch(include_str!("v3.sql"))?;
+        conn.execute_batch(include_str!("v4.sql"))?;
+        conn.execute_batch("PRAGMA application_id=1095585364; PRAGMA user_version=4;")?;
+    }
+    let files = || -> Result<Vec<(std::ffi::OsString, Vec<u8>)>> {
+        let mut files = std::fs::read_dir(dir.path())?
+            .map(|entry| {
+                let entry = entry?;
+                Ok((entry.file_name(), std::fs::read(entry.path())?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        files.sort();
+        Ok(files)
+    };
+    let before = files()?;
+    let refused = super::open_current(&path)
+        .err()
+        .context("older store opened")?;
+    assert_eq!(
+        refused.downcast_ref::<super::UpgradeRequired>(),
+        Some(&super::UpgradeRequired)
+    );
+    assert_eq!(files()?, before);
+    drop(super::open_readable(&path)?.context("upgraded store")?);
+    let conn = super::open_current(&path)?.context("current store")?;
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?,
+        super::SCHEMA_VERSION
+    );
+    Ok(())
+}
+
 #[test]
 fn v4_upgrade_preserves_notes_and_registers_experiments() -> Result<()> {
     let dir = tempfile::tempdir()?;

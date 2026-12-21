@@ -38,7 +38,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-pub use db::{VERSION as SCHEMA_VERSION, open_readable, open_writable, path_for};
+pub use db::{
+    UpgradeRequired, VERSION as SCHEMA_VERSION, open_current, open_readable, open_writable,
+    path_for,
+};
 
 /// Field value types accepted in a category's `fields` object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

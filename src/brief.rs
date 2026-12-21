@@ -161,7 +161,7 @@ pub(crate) fn fetch(select: &Select, cwd: &Path, args: &BriefArgs) -> Result<Opt
 pub(crate) enum WriteFreeRefusal {
     /// The local notes store has an older schema that a read would upgrade in place.
     NotesUpgrade,
-    /// Only the resident can read this workspace, and its read is not verified write-free.
+    /// Only the resident can read this workspace, and it offers no write-free read.
     Resident,
 }
 
@@ -169,15 +169,16 @@ impl std::fmt::Display for WriteFreeRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::NotesUpgrade => "the notes store needs a schema upgrade",
-            Self::Resident => "the brief is served only through the resident",
+            Self::Resident => "the resident offers no write-free brief",
         })
     }
 }
 
 impl std::error::Error for WriteFreeRefusal {}
 
-/// [`fetch`], optionally without writes. With `read_only`, a route through the resident and
-/// a local notes store that the read would upgrade in place both fail with
+/// [`fetch`], optionally without writes. With `read_only`, the resident is asked through its
+/// write-free `brief_read` method and the local store is read without a schema upgrade, so
+/// a store that only a write would upgrade, or a resident without that method, fails with
 /// [`WriteFreeRefusal`] instead.
 fn fetch_with(
     select: &Select,
@@ -195,7 +196,7 @@ fn fetch_with(
         .unwrap_or(&cwd);
     let through_resident = || {
         if read_only {
-            return Err(WriteFreeRefusal::Resident.into());
+            return resident::brief_read(select, &cwd, args);
         }
         resident::brief(select, &cwd, args)
     };
@@ -208,10 +209,12 @@ fn fetch_with(
         // Above the served workspaces (an orchestrator's directory): the resident answers with
         // an overview of the workspaces below. Without one, there is nothing to show.
         Err(error) if error.downcast_ref::<NoWorkspace>().is_some() => {
-            if read_only {
-                return Err(WriteFreeRefusal::Resident.into());
-            }
-            return Ok(through_resident().ok().flatten());
+            return match through_resident() {
+                Ok(page) => Ok(page),
+                // A write-free read reports its refusal rather than an empty overview.
+                Err(error) if error.downcast_ref::<WriteFreeRefusal>().is_some() => Err(error),
+                Err(_) => Ok(None),
+            };
         }
         Err(error)
             if select.index_dir.is_none() && error.downcast_ref::<PrivateState>().is_some() =>
@@ -229,34 +232,32 @@ fn fetch_with(
         return through_resident();
     }
     resident::verify_notes_workspace(&workspace)?;
-    if read_only {
-        current_notes_schema(&agent_memory_core::notes::path_for(&workspace.db))?;
-    }
     // The read-only hook needs only the configured enable flag, never private write quotas.
     let (limits, _) = config::notes_limits_defaults(&workspace, select.service_config.as_deref())?;
+    if read_only {
+        return local_brief_read(args, &cwd, &workspace, limits.enabled).map(Some);
+    }
     notes::brief_method(args, Some(&cwd), &workspace, limits.enabled).map(Some)
 }
 
-/// Fail with [`WriteFreeRefusal::NotesUpgrade`] when opening the store for reading would
-/// migrate it. A missing or pristine store is read without a write.
-fn current_notes_schema(path: &Path) -> Result<()> {
-    use rusqlite::{Connection, OpenFlags};
-
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        result => {
-            result?;
+/// The local brief without any write: a store that only a write would upgrade fails with
+/// [`WriteFreeRefusal::NotesUpgrade`].
+fn local_brief_read(
+    args: &BriefArgs,
+    cwd: &Path,
+    workspace: &config::Workspace,
+    enabled: bool,
+) -> Result<Page> {
+    notes::brief_read_method(args, Some(cwd), workspace, enabled).map_err(|error| {
+        if error
+            .downcast_ref::<agent_memory_core::notes::UpgradeRequired>()
+            .is_some()
+        {
+            WriteFreeRefusal::NotesUpgrade.into()
+        } else {
+            error
         }
-    }
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
-    let version: i32 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version != 0 && version != agent_memory_core::notes::SCHEMA_VERSION {
-        return Err(WriteFreeRefusal::NotesUpgrade.into());
-    }
-    Ok(())
+    })
 }
 
 /// `agent-memory brief`: print the brief, or its JSON with `--json`; nothing when empty.
@@ -696,32 +697,74 @@ mod tests {
         Ok(())
     }
 
-    /// A write-free brief refuses a store the read would upgrade and never changes it.
+    /// A write-free local brief refuses a store the read would upgrade and never changes its
+    /// directory; a missing store stays missing; a current store reads like the brief.
     #[test]
     fn write_free_reads_refuse_notes_upgrades() -> anyhow::Result<()> {
         let base = tempfile::tempdir()?;
-        let path = base.path().join("notes.sqlite");
-        assert!(current_notes_schema(&path).is_ok());
-        assert!(!path.exists());
-        for (version, accepted) in [
-            (0, true),
-            (agent_memory_core::notes::SCHEMA_VERSION, true),
-            (agent_memory_core::notes::SCHEMA_VERSION - 1, false),
-            (1, false),
-        ] {
-            let conn = rusqlite::Connection::open(&path)?;
-            conn.pragma_update(None, "user_version", version)?;
-            drop(conn);
-            let before = fs::read(&path)?;
-            let result = current_notes_schema(&path);
-            assert_eq!(result.is_ok(), accepted, "{version}");
-            if let Err(error) = result {
-                assert_eq!(
-                    error.downcast_ref::<WriteFreeRefusal>(),
-                    Some(&WriteFreeRefusal::NotesUpgrade)
-                );
+        let root = base.path().join("demo");
+        fs::create_dir_all(&root)?;
+        config::init(
+            Some(&root),
+            None,
+            config::InitOptions {
+                name: Some("demo"),
+                embeddings: Some(false),
+                exclude: false,
+            },
+        )?;
+        let workspace = config::discover(Some(&root), None, None)?;
+        let path = agent_memory_core::notes::path_for(&workspace.db);
+        let state = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let files = || -> anyhow::Result<Vec<(std::ffi::OsString, Vec<u8>)>> {
+            let mut files = Vec::new();
+            for entry in fs::read_dir(&state)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    files.push((entry.file_name(), fs::read(entry.path())?));
+                }
             }
-            assert_eq!(fs::read(&path)?, before);
+            files.sort();
+            Ok(files)
+        };
+        for args in [
+            BriefArgs::default(),
+            BriefArgs {
+                counts: Some(true),
+                ..BriefArgs::default()
+            },
+        ] {
+            let read = local_brief_read(&args, &root, &workspace, true)?;
+            assert!(read.text.is_empty() && read.data.is_none());
+            assert!(!path.exists());
+        }
+
+        drop(agent_memory_core::notes::open_writable(&path)?);
+        let args = BriefArgs::default();
+        let read = local_brief_read(&args, &root, &workspace, true)?;
+        let brief = notes::brief_method(&args, Some(&root), &workspace, true)?;
+        assert_eq!(
+            (read.text, read.data, read.cursor),
+            (brief.text, brief.data, brief.cursor)
+        );
+
+        let conn = rusqlite::Connection::open(&path)?;
+        conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA user_version=5;")?;
+        drop(conn);
+        let before = files()?;
+        for counts in [None, Some(true)] {
+            let args = BriefArgs {
+                counts,
+                ..BriefArgs::default()
+            };
+            let refused = local_brief_read(&args, &root, &workspace, true)
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("an older store was read"))?;
+            assert_eq!(
+                refused.downcast_ref::<WriteFreeRefusal>(),
+                Some(&WriteFreeRefusal::NotesUpgrade)
+            );
+            assert_eq!(files()?, before);
         }
         Ok(())
     }
