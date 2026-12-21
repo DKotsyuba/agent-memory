@@ -22,7 +22,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use agent_memory_mcp::{BriefArgs, Page};
@@ -47,6 +47,9 @@ use crate::{
 /// Time kept back from `deadline_ms` so a slow source yields `unavailable` before the
 /// protocol watchdog ends the process.
 const MARGIN: Duration = Duration::from_millis(150);
+/// Time kept back from the answer's own deadline for assembling the reply after the last
+/// bounded read, so a slow restore read cannot cost the brief.
+const ASSEMBLY: Duration = Duration::from_millis(100);
 /// Version prefix of the cookie, which holds the shown counts digests per workspace.
 const COOKIE_PREFIX: &str = "m1:";
 /// Prefix of a cookie carrying only the dedicated opaque nudge state.
@@ -98,8 +101,9 @@ trait Sources {
     fn capture(&self, payload: &Value) -> Option<String>;
     /// Today's checkpoint lifecycle, which persists capture snapshots.
     fn checkpoints(&self, cwd: &Path, input: &Input) -> Option<String>;
-    /// Committed restore evidence through the archive's read-only restore operation.
-    fn restore(&self, payload: &Value) -> Result<Option<String>>;
+    /// Committed restore evidence through the archive's read-only restore operation, read
+    /// within `wait`; a read still running at the bound is an error.
+    fn restore(&self, payload: &Value, wait: Duration) -> Result<Option<String>>;
     /// The existing grep nudge for a tool event, or its static refusal code.
     fn nudge(&self, cwd: &Path, input: &Input) -> Result<Nudge, &'static str>;
     /// Record one delivered nudge miss in the existing private log.
@@ -150,8 +154,8 @@ impl Sources for Live {
         crate::checkpoint::hook::context(&self.select, cwd, input)
     }
 
-    fn restore(&self, payload: &Value) -> Result<Option<String>> {
-        hook_dispatch::restore_evidence(self.host.name(), payload)
+    fn restore(&self, payload: &Value, wait: Duration) -> Result<Option<String>> {
+        hook_dispatch::restore_evidence(self.host.name(), payload, wait)
     }
 
     fn nudge(&self, cwd: &Path, input: &Input) -> Result<Nudge, &'static str> {
@@ -182,6 +186,8 @@ struct Pulled {
     /// The projected native fields, as the context hook receives them.
     payload: Value,
     input: Input,
+    /// When the worker's answer is no longer awaited.
+    until: Instant,
 }
 
 /// Admitted native event kinds.
@@ -201,11 +207,11 @@ fn answer<S: Sources + Send + 'static>(
     options: Options,
     request: &PullRequestV1,
 ) -> PullAnswer {
-    let pulled = match admit(request, sources.host()) {
+    let budget = Duration::from_millis(u64::from(request.deadline_ms)).saturating_sub(MARGIN);
+    let pulled = match admit(request, sources.host(), Instant::now() + budget) {
         Ok(pulled) => pulled,
         Err(refusal) => return refusal,
     };
-    let budget = Duration::from_millis(u64::from(request.deadline_ms)).saturating_sub(MARGIN);
     let (send, receive) = mpsc::sync_channel(1);
     std::thread::spawn(move || {
         let _ = send.send(produce(&sources, options, &pulled));
@@ -226,7 +232,7 @@ fn harness(host: Host) -> &'static str {
 /// Accept only a primary root actor whose native fields name the same event and session.
 /// Request fields identify the actor but never grant authority: the account is the
 /// process's own, and the workspace comes only from an absolute `native.cwd`.
-fn admit(request: &PullRequestV1, host: Host) -> Result<Pulled, PullAnswer> {
+fn admit(request: &PullRequestV1, host: Host, until: Instant) -> Result<Pulled, PullAnswer> {
     if request.actor.harness != harness(host) {
         return Err(PullAnswer::unavailable("unsupported_harness"));
     }
@@ -309,6 +315,7 @@ fn admit(request: &PullRequestV1, host: Host) -> Result<Pulled, PullAnswer> {
         session,
         payload,
         input,
+        until,
     })
 }
 
@@ -320,7 +327,7 @@ enum RestoreGap {
     None,
     /// Not read: the archive is not confirmed to serve the read-only restore operation.
     Skipped,
-    /// The read-only restore read failed or was refused.
+    /// The read-only restore read failed, was refused, or had no time left.
     Failed,
     /// Read from captures committed before this event, without the same-event capture.
     CommittedOnly,
@@ -403,6 +410,10 @@ fn tool(sources: &impl Sources, options: Options, pulled: &Pulled) -> PullAnswer
 }
 
 /// `SessionStart`: the brief, checkpoints and restore evidence, in today's order.
+///
+/// A brief refused as possibly writing costs only the brief: the other sections are still
+/// answered, under the refusal's code and without a cookie update. With nothing else to
+/// answer the refusal is `unavailable`.
 fn start(
     sources: &impl Sources,
     options: Options,
@@ -412,19 +423,25 @@ fn start(
     mut skipped: Skipped,
 ) -> PullAnswer {
     let effects = pulled.deliver && options.deliver_side_effects;
-    let page = match sources.brief(cwd, sources.focus(), !effects) {
-        Ok(page) => page,
-        Err(refusal) => return finish(unavailable(refusal), &skipped, 0),
+    let (page, refused) = match sources.brief(cwd, sources.focus(), !effects) {
+        Ok(page) => (page, None),
+        Err(refusal) => (None, Some(refusal)),
     };
     let restore = if effects {
         captured
     } else if options.archive_restore_read {
-        match sources.restore(&pulled.payload) {
-            Ok(evidence) => {
+        // Only the time left before the answer's deadline: a late read must not cost the
+        // brief, and no time left starts no read.
+        let wait = pulled
+            .until
+            .saturating_duration_since(Instant::now())
+            .saturating_sub(ASSEMBLY);
+        match (!wait.is_zero()).then(|| sources.restore(&pulled.payload, wait)) {
+            Some(Ok(evidence)) => {
                 skipped.restore = RestoreGap::CommittedOnly;
                 evidence
             }
-            Err(_) => {
+            _ => {
                 skipped.restore = RestoreGap::Failed;
                 None
             }
@@ -443,17 +460,20 @@ fn start(
         ],
         pulled.max_bytes,
     );
-    let answer = match (items.is_empty(), dropped) {
-        (true, 0) => PullAnswer::empty("empty")
+    let answer = match (refused, items.is_empty(), dropped) {
+        (Some(refusal), true, _) => PullAnswer::unavailable(refused_code(refusal)),
+        // Without the brief no counts lines are shown, so the stored cookie stays.
+        (Some(refusal), false, _) => PullAnswer::ok(items, refused_code(refusal)),
+        (None, true, 0) => PullAnswer::empty("empty")
             .with_cookie(empty_state_cookie(&pulled.session, &pulled.nudged)),
-        (true, _) => PullAnswer::empty("over_budget"),
+        (None, true, _) => PullAnswer::empty("over_budget"),
         // A partly delivered answer keeps the stored cookie.
-        (false, 0) => PullAnswer::ok(items, "ok").with_cookie(encode_state_cookie(
+        (None, false, 0) => PullAnswer::ok(items, "ok").with_cookie(encode_state_cookie(
             &shown,
             &pulled.session,
             &pulled.nudged,
         )),
-        (false, _) => PullAnswer::ok(items, "over_budget"),
+        (None, false, _) => PullAnswer::ok(items, "over_budget"),
     };
     finish(answer, &skipped, dropped)
 }
@@ -474,7 +494,7 @@ fn prompt(
     let page = match sources.brief(cwd, &args, !effects) {
         Ok(Some(page)) if !page.text.is_empty() => page,
         Ok(_) => return finish(PullAnswer::empty("empty"), skipped, 0),
-        Err(refusal) => return finish(unavailable(refusal), skipped, 0),
+        Err(refusal) => return finish(PullAnswer::unavailable(refused_code(refusal)), skipped, 0),
     };
     let Some((text, state)) = changed(&page, &pulled.shown) else {
         return finish(PullAnswer::empty("unchanged"), skipped, 0);
@@ -492,12 +512,14 @@ fn prompt(
     finish(answer, skipped, dropped)
 }
 
-/// The answer for a brief that cannot be read without a possible write.
-fn unavailable(refusal: WriteFreeRefusal) -> PullAnswer {
-    PullAnswer::unavailable(match refusal {
+/// The diagnostic code for a brief that cannot be read without a possible write. The
+/// refusal is a code, not a counter, because the protocol allows at most four counters and
+/// a write-free `deliver` can already set four.
+fn refused_code(refusal: WriteFreeRefusal) -> &'static str {
+    match refusal {
         WriteFreeRefusal::NotesUpgrade => "notes_upgrade",
         WriteFreeRefusal::Resident => "resident_only",
-    })
+    }
 }
 
 /// Keep nonempty sections in order while their total stays within `max_bytes`. A section
@@ -734,6 +756,10 @@ mod tests {
         captured: Option<String>,
         restored: Option<String>,
         restore_fails: bool,
+        /// How long the restore read would take; past its wait it fails like the bound.
+        restore_takes: Duration,
+        /// Waits granted to restore reads.
+        restore_waits: Arc<Mutex<Vec<Duration>>>,
         delay: Duration,
         nudge: Option<Result<Nudge, &'static str>>,
         ledger: Arc<Mutex<Vec<Value>>>,
@@ -764,6 +790,13 @@ mod tests {
             self.ledger
                 .lock()
                 .map(|records| records.clone())
+                .unwrap_or_default()
+        }
+
+        fn restore_waits(&self) -> Vec<Duration> {
+            self.restore_waits
+                .lock()
+                .map(|waits| waits.clone())
                 .unwrap_or_default()
         }
     }
@@ -811,9 +844,13 @@ mod tests {
             self.checkpoints.clone()
         }
 
-        fn restore(&self, _: &Value) -> Result<Option<String>> {
+        fn restore(&self, _: &Value, wait: Duration) -> Result<Option<String>> {
             self.record("restore");
+            if let Ok(mut waits) = self.restore_waits.lock() {
+                waits.push(wait);
+            }
             anyhow::ensure!(!self.restore_fails, "synthetic refusal");
+            anyhow::ensure!(self.restore_takes <= wait, "synthetic timeout");
             Ok(self.restored.clone())
         }
 
@@ -1118,6 +1155,94 @@ mod tests {
                 assert_eq!(opted.status, PullStatus::Ok, "{event}");
             }
         }
+        Ok(())
+    }
+
+    /// A refused brief keeps the independent sections: restore evidence is still answered,
+    /// under the refusal's code, with the counters and without a cookie update.
+    #[test]
+    fn refused_brief_keeps_restore_evidence() -> Result<()> {
+        let gate = Options {
+            archive_restore_read: true,
+            deliver_side_effects: false,
+        };
+        for (refusal, code) in [
+            (WriteFreeRefusal::NotesUpgrade, "notes_upgrade"),
+            (WriteFreeRefusal::Resident, "resident_only"),
+        ] {
+            for mode in ["shadow", "deliver"] {
+                let fake = Fake {
+                    refusal: Some(refusal),
+                    ..sources()
+                };
+                let answer = run(&fake, gate, &request("SessionStart", mode))?;
+                assert_eq!(fake.calls(), ["cwd", "brief", "restore"], "{mode}");
+                assert_eq!(
+                    (answer.status, answer.code.as_str()),
+                    (PullStatus::Ok, code),
+                    "{mode}"
+                );
+                assert_eq!(kinds(&answer), ["memory.restore"]);
+                assert_eq!(answer.cookie, PullCookieUpdate::Keep);
+                assert_eq!(counter(&answer, "restore_committed_only"), 1);
+                assert_eq!(counter(&answer, "skipped_checkpoints"), 1);
+                assert_eq!(
+                    counter(&answer, "skipped_capture"),
+                    u64::from(mode == "deliver")
+                );
+
+                // Refused, and the restore read fails: nothing is left, so it refuses.
+                let failing = Fake {
+                    refusal: Some(refusal),
+                    restore_fails: true,
+                    ..sources()
+                };
+                let answer = run(&failing, gate, &request("SessionStart", mode))?;
+                assert_eq!(
+                    (answer.status, answer.code.as_str()),
+                    (PullStatus::Unavailable, code)
+                );
+                assert!(answer.items.is_empty());
+                assert_eq!(answer.cookie, PullCookieUpdate::Keep);
+                assert_eq!(counter(&answer, "restore_failed"), 1);
+            }
+        }
+        Ok(())
+    }
+
+    /// The restore read gets only the time left before the answer's deadline and never
+    /// starts without time; a slow read fails alone and the brief is still answered.
+    #[test]
+    fn slow_restore_reads_cost_only_the_restore() -> Result<()> {
+        let gate = Options {
+            archive_restore_read: true,
+            deliver_side_effects: false,
+        };
+        let slow = Fake {
+            restore_takes: Duration::from_secs(10),
+            ..sources()
+        };
+        let answer = run(&slow, gate, &request("SessionStart", "shadow"))?;
+        assert_eq!(slow.calls(), ["cwd", "brief", "restore"]);
+        let budget = Duration::from_millis(2500) - MARGIN - ASSEMBLY;
+        assert!(slow.restore_waits().iter().all(|wait| *wait <= budget));
+        assert_eq!(answer.code, "partial");
+        assert_eq!(kinds(&answer), ["memory.brief"]);
+        assert_eq!(counter(&answer, "restore_failed"), 1);
+        assert_eq!(counter(&answer, "restore_committed_only"), 0);
+
+        // The brief left less than the assembly reserve: no read starts.
+        let late = Fake {
+            delay: Duration::from_millis(560),
+            ..sources()
+        };
+        let mut short = request("SessionStart", "shadow");
+        short["deadline_ms"] = json!(800);
+        let answer = run(&late, gate, &short)?;
+        assert_eq!(late.calls(), ["cwd", "brief"]);
+        assert_eq!(answer.code, "partial");
+        assert_eq!(kinds(&answer), ["memory.brief"]);
+        assert_eq!(counter(&answer, "restore_failed"), 1);
         Ok(())
     }
 
