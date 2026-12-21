@@ -13,7 +13,7 @@ future sessions.
 - Save decisions, conventions, and handoffs with source anchors. Refresh can flag notes whose evidence has changed.
 - Search verified Run reports and authorized Pool records alongside the code they concern.
 - Use local BM25 and graph search by default, or opt in to hybrid search with a configured embedding provider.
-- Serve project briefs and changed task counts to Agent Bridge through the opt-in `hook bridge-pull` producer; default and shadow replies are write-free.
+- Serve project briefs, changed task counts and indexed-grep nudges to Agent Bridge through the opt-in `hook bridge-pull` producer; default and shadow replies are write-free.
 
 ## Quick start
 
