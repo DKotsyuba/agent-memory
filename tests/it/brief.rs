@@ -692,13 +692,17 @@ fn over_budget(reply: &PullReplyV1) -> Result<()> {
     Ok(())
 }
 
-/// Assert a reply is rejected with `status`/`code` and carries no items.
+/// Assert a reply is rejected with `status`/`code`, keeps the cookie, and carries no items.
 fn denied(reply: &PullReplyV1, status: PullStatus, code: &str) -> Result<()> {
     ensure!(
         reply.status == status && reply.diag.code == code,
         "expected {status:?}/{code}: {reply:?}"
     );
     ensure!(reply.items.is_empty(), "items on rejection: {reply:?}");
+    ensure!(
+        reply.cookie == PullCookieUpdate::Keep,
+        "cookie on rejection: {reply:?}"
+    );
     Ok(())
 }
 
@@ -1035,6 +1039,12 @@ fn bridge_pull_isolates_sessions_and_rejects_child_events() -> Result<()> {
     let counts = run(p.memory().args(["brief", "--counts"]))?;
     let cwd = p.root.clone();
     let st = p.base.join("st");
+    let notes = fs::read(p.store())?;
+    let untouched = |step: &str| -> Result<()> {
+        ensure!(!st.exists(), "{step} wrote hook state");
+        assert_eq!(fs::read(p.store())?, notes, "{step} changed notes");
+        Ok(())
+    };
     let base = |host: &str, event: &str, source: Option<&str>, session: &str| {
         request(host, event, source, session, &cwd)
     };
@@ -1045,6 +1055,8 @@ fn bridge_pull_isolates_sessions_and_rejects_child_events() -> Result<()> {
     wrong_event["native"]["hook_event_name"] = "UserPromptSubmit".into();
     let mut cross = base("claude", "SessionStart", Some("startup"), "s-1");
     cross["native"]["session_id"] = "s-2".into();
+    // An unsupported event name is unqualified; a supported event whose native identity
+    // differs from event.name is an event mismatch.
     for (host, req, status, code) in [
         (
             "codex",
@@ -1055,8 +1067,8 @@ fn bridge_pull_isolates_sessions_and_rejects_child_events() -> Result<()> {
         (
             "claude",
             wrong_event,
-            PullStatus::Empty,
-            "unqualified_event",
+            PullStatus::Unavailable,
+            "event_mismatch",
         ),
         (
             "claude",
@@ -1068,6 +1080,7 @@ fn bridge_pull_isolates_sessions_and_rejects_child_events() -> Result<()> {
     ] {
         denied(&pull(&p, host, &st, &req)?, status, code)?;
     }
+    untouched("rejection")?;
     // A root-role event with either child marker alone receives no primary context.
     for event in ["SessionStart", "UserPromptSubmit"] {
         for (field, value) in [
@@ -1084,6 +1097,7 @@ fn bridge_pull_isolates_sessions_and_rejects_child_events() -> Result<()> {
             )?;
         }
     }
+    untouched("child control")?;
     // Each session gets its own first counts line with no shared producer-side ledger.
     for session in ["s-1", "s-2"] {
         let req = base("claude", "UserPromptSubmit", None, session);
@@ -1093,6 +1107,7 @@ fn bridge_pull_isolates_sessions_and_rejects_child_events() -> Result<()> {
             Some(counts.trim_end()),
         )?;
     }
+    untouched("session")?;
     Ok(())
 }
 
