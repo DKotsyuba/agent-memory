@@ -37,10 +37,6 @@ pub(crate) fn restore(
 }
 
 /// Capture observations for `SessionStart` and `UserPromptSubmit`. Never prints.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "passive hooks are wired by a later slice")
-)]
 pub(crate) fn persist(select: &crate::brief::Select, cwd: &Path, input: &crate::brief::Input) {
     let _ = context(select, cwd, input);
 }

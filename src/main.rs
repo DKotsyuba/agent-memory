@@ -608,7 +608,7 @@ fn main() -> ExitCode {
         Operation::Hook {
             command: brief::HookCommand::Lifecycle { host },
         } => {
-            consolidation::hook_dispatch::lifecycle(host.name(), brief::Select::of(&cli));
+            consolidation::hook_dispatch::lifecycle(*host, brief::Select::of(&cli));
             return ExitCode::SUCCESS;
         }
         Operation::Hook {

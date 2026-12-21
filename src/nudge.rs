@@ -120,15 +120,11 @@ pub(crate) fn hook(cli: &Cli, host: Host) {
     let _ = writeln!(stdout, "{envelope}").and_then(|()| stdout.flush());
 }
 
-/// Record the nudge state and miss log for one tool event without printing anything.
-/// Runs the same observation as [`hook`], for a caller such as Bridge that delivers the
-/// nudge text itself; it returns no text and never writes to stdout.
-#[allow(
-    dead_code,
-    reason = "called by the hook dispatch path when Bridge delivers the nudge"
-)]
-pub(crate) fn collect(select: &Select, host: Host) {
-    let _ = observe_and_record(select, host, read_input, state_dir, Delivery::Collect);
+/// Record the nudge state and miss log for one already parsed tool event without printing
+/// anything. Runs the same observation as [`hook`], for the passive lifecycle hook while
+/// Bridge delivers the nudge text; it returns no text and never writes to stdout.
+pub(crate) fn collect(select: &Select, host: Host, input: Input) {
+    let _ = observe_and_record(select, host, move || input, state_dir, Delivery::Collect);
 }
 
 /// Observe one event on a worker within [`DEADLINE`] and record its misses. Only the

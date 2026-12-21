@@ -18,14 +18,39 @@ const GENERATION_DOMAIN: &str = "agent-memory:consolidation:native-generation:v1
 
 /// Capture up to four batches of complete observations and return optional restore context.
 ///
-/// A rewrite detected against a committed fingerprint starts a new generation
-/// and records an omission with its first batch. A concurrent file change
-/// aborts the current batch. Another capture can continue from any committed batch.
+/// Equivalent to [`capture_with`] with restore requested.
 pub(crate) fn capture<F>(
     root: &Path,
     transcript_root: &Path,
     host: &str,
     payload: &Value,
+    send: F,
+) -> Result<Option<Value>>
+where
+    F: FnMut(Value) -> Result<Value>,
+{
+    capture_with(root, transcript_root, host, payload, true, send)
+}
+
+/// Capture up to four batches and, when `restore` is set and the hook can deliver it, read
+/// committed restore evidence.
+///
+/// A rewrite detected against a committed fingerprint starts a new generation
+/// and records an omission with its first batch. A concurrent file change
+/// aborts the current batch. Another capture can continue from any committed batch.
+///
+/// The hint, approved root and transcript open must succeed before anything is sent. With a
+/// restore to read, the batches are best effort: after a failed one, such as a capture that
+/// lost a race with another, the transcript's native identity is verified and the evidence is
+/// still read. A transcript that fails that verification is refused without a read.
+/// Without a restore to read no `memory_restore` request is sent and a failed batch is an
+/// error.
+pub(crate) fn capture_with<F>(
+    root: &Path,
+    transcript_root: &Path,
+    host: &str,
+    payload: &Value,
+    restore: bool,
     mut send: F,
 ) -> Result<Option<Value>>
 where
@@ -46,87 +71,127 @@ where
             .strip_prefix(transcript_root)
             .context("transcript outside approved root")?;
         let file = collector::open_transcript(transcript_root, relative)?;
-        let initial = file.metadata()?;
-        let base = stream_id(host, &hint.session, &initial);
-        let (mut ordinal, checkpoint) = latest_checkpoint(&base, &mut send)?;
-        unchanged(
-            &initial,
-            &collector::open_transcript(transcript_root, relative)?.metadata()?,
-        )?;
-
-        let mut expected = checkpoint.offset;
-        let mut fingerprint = PrefixFingerprint::default();
-        let mut gap = expected > 0
-            && !fingerprint.matches(&file, initial.len(), &checkpoint, ordinal == 0)?;
-        if gap {
-            ordinal = ordinal
-                .checked_add(1)
-                .context("transcript generation limit")?;
-            expected = 0;
-            fingerprint = PrefixFingerprint::default();
+        let captured = capture_batches(
+            root,
+            transcript_root,
+            host,
+            &hint,
+            &file,
+            &redactor,
+            &mut send,
+        );
+        if !(restore && hint.restore) {
+            captured?;
+            continue;
         }
-        let stream = Stream::new(&base, ordinal);
-        for _ in 0..MAX_BATCHES_PER_CAPTURE {
-            unchanged(
-                &initial,
-                &collector::open_transcript(transcript_root, relative)?.metadata()?,
-            )?;
-            let (events, next, skipped) = collector::collect(
+        if captured.is_err() {
+            // The batch may have failed before the collector checked whose transcript this is.
+            collector::collect(
                 root,
                 transcript_root,
                 &hint.file,
                 host,
                 &hint.session,
                 &hint.origin,
-                expected,
+                0,
             )?;
-            let end = u64::try_from(next).context("negative transcript batch offset")?;
-            ensure!(
-                next >= expected && end <= initial.len(),
-                "transcript batch exceeds the captured snapshot"
-            );
-            let request = if next > expected {
-                let digest = fingerprint.advance(&file, end)?;
-                Some(ingest_request(
-                    &stream,
-                    expected,
-                    next,
-                    digest,
-                    events,
-                    skipped + gap as usize,
-                    &redactor,
-                )?)
-            } else {
-                None
-            };
-            unchanged(
-                &initial,
-                &collector::open_transcript(transcript_root, relative)?.metadata()?,
-            )?;
-            let Some(request) = request else {
-                break;
-            };
-            let response = send(request)?;
-            ensure!(
-                response["inserted"].as_u64().is_some(),
-                "invalid transcript ingest response"
-            );
-            expected = next;
-            gap = false;
-            if end == initial.len() {
-                break;
-            }
         }
-        if hint.restore {
-            let restore = send(json!({
-                "op": "read",
-                "tool": "memory_restore",
-                "args": {"limit": 4, "session": hint.session},
-            }))?;
-            return restore_context(host, payload, &redactor, &restore);
-        }
+        let reply = send(json!({
+            "op": "read",
+            "tool": "memory_restore",
+            "args": {"limit": 4, "session": hint.session},
+        }))?;
+        return restore_context(host, payload, &redactor, &reply);
     }
     Ok(None)
+}
+
+/// Ingest the uncommitted complete records of one opened transcript.
+fn capture_batches(
+    root: &Path,
+    transcript_root: &Path,
+    host: &str,
+    hint: &hooks::Hint,
+    file: &File,
+    redactor: &Redactor,
+    send: &mut impl FnMut(Value) -> Result<Value>,
+) -> Result<()> {
+    let relative = hint
+        .file
+        .strip_prefix(transcript_root)
+        .context("transcript outside approved root")?;
+    let initial = file.metadata()?;
+    let base = stream_id(host, &hint.session, &initial);
+    let (mut ordinal, checkpoint) = latest_checkpoint(&base, send)?;
+    unchanged(
+        &initial,
+        &collector::open_transcript(transcript_root, relative)?.metadata()?,
+    )?;
+
+    let mut expected = checkpoint.offset;
+    let mut fingerprint = PrefixFingerprint::default();
+    let mut gap =
+        expected > 0 && !fingerprint.matches(file, initial.len(), &checkpoint, ordinal == 0)?;
+    if gap {
+        ordinal = ordinal
+            .checked_add(1)
+            .context("transcript generation limit")?;
+        expected = 0;
+        fingerprint = PrefixFingerprint::default();
+    }
+    let stream = Stream::new(&base, ordinal);
+    for _ in 0..MAX_BATCHES_PER_CAPTURE {
+        unchanged(
+            &initial,
+            &collector::open_transcript(transcript_root, relative)?.metadata()?,
+        )?;
+        let (events, next, skipped) = collector::collect(
+            root,
+            transcript_root,
+            &hint.file,
+            host,
+            &hint.session,
+            &hint.origin,
+            expected,
+        )?;
+        let end = u64::try_from(next).context("negative transcript batch offset")?;
+        ensure!(
+            next >= expected && end <= initial.len(),
+            "transcript batch exceeds the captured snapshot"
+        );
+        let request = if next > expected {
+            let digest = fingerprint.advance(file, end)?;
+            Some(ingest_request(
+                &stream,
+                expected,
+                next,
+                digest,
+                events,
+                skipped + gap as usize,
+                redactor,
+            )?)
+        } else {
+            None
+        };
+        unchanged(
+            &initial,
+            &collector::open_transcript(transcript_root, relative)?.metadata()?,
+        )?;
+        let Some(request) = request else {
+            break;
+        };
+        let response = send(request)?;
+        ensure!(
+            response["inserted"].as_u64().is_some(),
+            "invalid transcript ingest response"
+        );
+        expected = next;
+        gap = false;
+        if end == initial.len() {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Read committed restore evidence for a primary context hook without capturing.
@@ -429,7 +494,7 @@ mod tests {
         })
     }
 
-    /// Simulate committed checkpoints and enforce compare-and-swap and unique IDs.
+    /// Simulate committed checkpoints, idempotent batch replay, compare-and-swap and unique IDs.
     #[derive(Default)]
     struct Archive {
         checkpoints: BTreeMap<String, Value>,
@@ -465,7 +530,14 @@ mod tests {
             match request["op"].as_str() {
                 Some("checkpoint") => Ok(previous),
                 Some("ingest") => {
-                    assert_eq!(request["expected"], previous["offset"]);
+                    // The service accepts an identical batch again and stores nothing.
+                    if self.batches.contains(&request) {
+                        return Ok(json!({"inserted": 0}));
+                    }
+                    ensure!(
+                        request["expected"] == previous["offset"],
+                        "stale archive checkpoint"
+                    );
                     let events = request["events"].as_array().context("missing events")?;
                     for event in events {
                         let id = event["id"].as_str().context("missing event ID")?;
@@ -616,6 +688,168 @@ mod tests {
             });
             assert_eq!(sent, 0);
             assert!(result.is_err() || result.is_ok_and(|context| context.is_none()));
+        }
+        Ok(())
+    }
+
+    /// Append one complete message record to the rollout.
+    fn append(path: &Path, text: &str) -> Result<()> {
+        let mut file = OpenOptions::new().append(true).open(path)?;
+        writeln!(file, "{}", message(text))?;
+        Ok(())
+    }
+
+    /// The quoted evidence of a restore context.
+    fn evidence(context: Option<Value>) -> Result<String> {
+        context
+            .and_then(|value| {
+                value["hookSpecificOutput"]["additionalContext"]
+                    .as_str()
+                    .map(str::to_owned)
+            })
+            .context("missing restore context")
+    }
+
+    /// A capture that loses the ingest race still reads the committed evidence.
+    #[test]
+    fn a_stale_ingest_still_restores() -> Result<()> {
+        let (_temp, root, path, mut payload) = fixture()?;
+        payload["hook_event_name"] = json!("SessionStart");
+        append(&path, "first")?;
+        let mut ops = Vec::new();
+        let context = capture(&root, &root, "codex", &payload, |request| {
+            let op = request["op"].as_str().context("missing operation")?;
+            ops.push(op.to_owned());
+            match op {
+                "checkpoint" => Ok(json!({"offset": 0, "boundary": ""})),
+                "ingest" => anyhow::bail!("stale archive checkpoint"),
+                _ => Ok(json!("Committed evidence")),
+            }
+        })?;
+        assert!(evidence(context)?.contains("> Committed evidence"));
+        assert_eq!(ops, ["checkpoint", "ingest", "read"]);
+        Ok(())
+    }
+
+    /// A transcript that grows during the checkpoint lookup aborts the batch, not the read.
+    #[test]
+    fn a_changed_transcript_still_restores() -> Result<()> {
+        let (_temp, root, path, mut payload) = fixture()?;
+        payload["hook_event_name"] = json!("SessionStart");
+        let mut ops = Vec::new();
+        let context = capture(&root, &root, "codex", &payload, |request| {
+            let op = request["op"].as_str().context("missing operation")?;
+            ops.push(op.to_owned());
+            if op == "checkpoint" {
+                append(&path, "concurrent")?;
+                Ok(json!({"offset": 0, "boundary": ""}))
+            } else {
+                Ok(json!("Committed evidence"))
+            }
+        })?;
+        assert!(evidence(context)?.contains("> Committed evidence"));
+        assert_eq!(ops, ["checkpoint", "read"]);
+        Ok(())
+    }
+
+    /// No restore read starts from an invalid hint, a foreign workspace, an unopenable
+    /// transcript or a transcript of another session, even when the batch fails first.
+    #[test]
+    fn refused_identity_or_transcript_sends_no_restore() -> Result<()> {
+        let (_temp, root, path, mut payload) = fixture()?;
+        payload["hook_event_name"] = json!("SessionStart");
+        let other = tempfile::tempdir()?;
+        let mut unnamed = payload.clone();
+        unnamed["session_id"] = json!("../escape");
+        let mut foreign = payload.clone();
+        foreign["cwd"] = json!(other.path());
+        let mut missing = payload.clone();
+        missing["transcript_path"] = json!(root.join("missing.jsonl"));
+        let outside = root.join("approved");
+        for (hook, transcripts) in [
+            (&unnamed, &root),
+            (&foreign, &root),
+            (&missing, &root),
+            (&payload, &outside),
+        ] {
+            let mut sent = 0;
+            let result = capture(&root, transcripts, "codex", hook, |_| {
+                sent += 1;
+                anyhow::bail!("unexpected operation")
+            });
+            assert_eq!(sent, 0);
+            assert!(result.is_err() || result.is_ok_and(|context| context.is_none()));
+        }
+
+        let mut wrong = payload.clone();
+        wrong["session_id"] = json!("other-session");
+        for grow in [false, true] {
+            let mut ops = Vec::new();
+            let result = capture(&root, &root, "codex", &wrong, |request| {
+                ops.push(request["op"].clone());
+                if grow {
+                    append(&path, "concurrent")?;
+                }
+                Ok(json!({"offset": 0, "boundary": ""}))
+            });
+            assert!(result.is_err());
+            assert_eq!(ops, ["checkpoint"]);
+        }
+        Ok(())
+    }
+
+    /// A passive capture ingests and never sends `memory_restore`, and reports a failed batch.
+    #[test]
+    fn a_passive_capture_sends_no_restore() -> Result<()> {
+        for event in ["SessionStart", "UserPromptSubmit"] {
+            let (_temp, root, path, mut payload) = fixture()?;
+            payload["hook_event_name"] = json!(event);
+            append(&path, "first")?;
+            let mut archive = Archive::default();
+            let context = capture_with(&root, &root, "codex", &payload, false, |request| {
+                assert_ne!(request["op"], "read");
+                archive.send(request)
+            })?;
+            assert_eq!(context, None);
+            assert_eq!(archive.ids.len(), 1);
+            assert!(
+                capture_with(&root, &root, "codex", &payload, false, |request| {
+                    assert_ne!(request["op"], "read");
+                    anyhow::bail!("unavailable")
+                })
+                .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    /// Two captures of the same bytes that interleave at the ingest store each event once,
+    /// and a loser whose peer saw a longer file is refused as stale but still restores.
+    #[test]
+    fn interleaved_captures_store_each_event_once() -> Result<()> {
+        for grow in [false, true] {
+            let (_temp, root, path, mut payload) = fixture()?;
+            payload["hook_event_name"] = json!("SessionStart");
+            append(&path, "first")?;
+            let archive = std::cell::RefCell::new(Archive::default());
+            let context = capture(&root, &root, "codex", &payload, |request| {
+                if request["op"] == "read" {
+                    return Ok(json!("Committed evidence"));
+                }
+                if request["op"] == "ingest" {
+                    if grow {
+                        append(&path, "second")?;
+                    }
+                    capture_with(&root, &root, "codex", &payload, false, |request| {
+                        archive.borrow_mut().send(request)
+                    })?;
+                }
+                archive.borrow_mut().send(request)
+            })?;
+            assert!(evidence(context)?.contains("> Committed evidence"));
+            let archive = archive.into_inner();
+            assert_eq!(archive.batches.len(), 1);
+            assert_eq!(archive.ids.len(), if grow { 2 } else { 1 });
         }
         Ok(())
     }
