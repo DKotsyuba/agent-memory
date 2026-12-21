@@ -268,7 +268,11 @@ fn open_directory(path: &Path) -> Result<File> {
         let flags = if parts.peek().is_none() {
             DIRECTORY_FLAGS
         } else {
-            DIRECTORY_FLAGS | OFlags::PATH
+            #[cfg(target_os = "linux")]
+            let access = OFlags::PATH;
+            #[cfg(not(target_os = "linux"))]
+            let access = OFlags::RDONLY;
+            DIRECTORY_FLAGS | access
         };
         directory = openat(&directory, part.as_os_str(), flags, Mode::empty())
             .context("open replica directory without following symlinks")?;

@@ -211,7 +211,7 @@ pub struct CommitSource {
 /// Open a blocking Unix stream authenticated by the kernel's peer UID.
 ///
 /// A service outside the client's PID namespace has no visible peer PID.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn connect_peer(path: &std::path::Path, uid: u32) -> Result<std::os::unix::net::UnixStream> {
     use std::{os::unix::net::UnixStream, sync::LazyLock};
 

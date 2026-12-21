@@ -278,6 +278,11 @@ fn authorize_snapshot(
     Ok((request, bytes))
 }
 
+#[cfg(not(target_os = "linux"))]
+pub(super) fn read_trusted(_path: &Path) -> Result<Vec<u8>> {
+    bail!("persistent archive policy requires Linux")
+}
+
 /// Open each component relative to a verified directory descriptor. Inspect
 /// the opened file and cap reads even if root updates it concurrently.
 #[cfg(target_os = "linux")]
