@@ -21,7 +21,7 @@ use agent_memory_core::{
 };
 use agent_memory_mcp::{
     AuthorHint, BriefArgs, MAX_DOCUMENT_FRAME, Method, NoteAddArgs, NoteLink, NoteListArgs,
-    NoteUpdateArgs, NoteVacuumArgs, Page, ResidentError, ReviewDigestArgs,
+    NoteUpdateArgs, NoteVacuumArgs, Page, ReviewDigestArgs,
 };
 use anyhow::{Context as _, Result, bail};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -1047,7 +1047,8 @@ pub(crate) fn brief_method(
 /// `brief_read`: [`brief_method`] that never upgrades or repairs a store. The schema check,
 /// workspace binding check and page come from one read-only transaction. A store of an older
 /// schema fails with [`notes::UpgradeRequired`], a store bound to another workspace with
-/// [`ResidentError::NotesWorkspaceMismatch`], and a busy store fails without waiting.
+/// [`ResidentError::NotesWorkspaceMismatch`](agent_memory_mcp::ResidentError::NotesWorkspaceMismatch),
+/// and a busy store fails without waiting.
 pub(crate) fn brief_read_method(
     args: &BriefArgs,
     cwd: Option<&Path>,
@@ -1057,23 +1058,9 @@ pub(crate) fn brief_read_method(
     brief_page(args, cwd, workspace, enabled, |path| {
         let conn = notes::open_current(path)?;
         if let Some(conn) = &conn {
-            verify_pinned_binding(conn, &workspace.name)?;
+            crate::registration::verify_notes_binding(conn, &workspace.name)?;
         }
         Ok(conn)
-    })
-}
-
-/// Check the binding in the caller's snapshot, keeping the safe resident error.
-fn verify_pinned_binding(conn: &Connection, workspace: &str) -> Result<()> {
-    notes::spaces_v1::verify_workspace_binding(conn, workspace).map_err(|error| {
-        if error
-            .downcast_ref::<NoteError>()
-            .is_some_and(|note| note.code == "note_forbidden")
-        {
-            error.context(ResidentError::NotesWorkspaceMismatch)
-        } else {
-            error
-        }
     })
 }
 
@@ -1640,6 +1627,7 @@ pub(crate) fn add_work_drafts(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_memory_mcp::ResidentError;
 
     /// Exercise legacy reads against the same committed work notes before and
     /// after projection, including repeated queries on each fresh reader.

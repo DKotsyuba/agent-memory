@@ -805,14 +805,8 @@ fn bridge_request(
 }
 
 /// Run `hook bridge-pull` as a synthetic paired CLI exchange and validate both frames.
-fn bridge(
-    project: &Project,
-    host: &str,
-    request: &Value,
-    state: &Path,
-    effects: bool,
-) -> Result<Value> {
-    bridge_from(project, &project.base, host, request, state, effects)
+fn bridge(project: &Project, host: &str, request: &Value, state: &Path) -> Result<Value> {
+    bridge_from(project, &project.base, host, request, state)
 }
 
 /// [`bridge`] with an explicit producer working directory.
@@ -822,7 +816,6 @@ fn bridge_from(
     host: &str,
     request: &Value,
     state: &Path,
-    effects: bool,
 ) -> Result<Value> {
     let line = request.to_string();
     let decoded = decode_pull_request(line.as_bytes())?;
@@ -833,9 +826,6 @@ fn bridge_from(
         .arg("--service-config")
         .arg(&project.service)
         .args(["hook", "bridge-pull", "--host", host]);
-    if effects {
-        command.arg("--deliver-side-effects");
-    }
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -877,7 +867,7 @@ fn bridge_pull_nudges_pre_tool_use_once_per_workspace_and_session() -> Result<()
 
     // Default read-only delivery returns the existing hint as a protocol item, not a native
     // envelope, with a bounded opaque nudge cookie and no log or state file.
-    let first = bridge(&project, "claude", &pre, &state, false)?;
+    let first = bridge(&project, "claude", &pre, &state)?;
     ensure!(first["status"] == "ok", "{first}");
     let items = first["items"]
         .as_array()
@@ -911,7 +901,7 @@ fn bridge_pull_nudges_pre_tool_use_once_per_workspace_and_session() -> Result<()
         .as_str()
         .ok_or_else(|| anyhow::anyhow!("missing nudge cookie: {first}"))?;
     ensure!(
-        cookie.starts_with("n1:")
+        cookie.starts_with("p1:")
             && cookie.len() <= 2048
             && !cookie.contains("atlas")
             && !cookie.contains("evaluate")
@@ -929,7 +919,7 @@ fn bridge_pull_nudges_pre_tool_use_once_per_workspace_and_session() -> Result<()
     for same_context in [true, false] {
         let mut repeat = pre.clone();
         repeat["last_delivered"] = json!({"cookie": cookie, "same_context": same_context});
-        let reply = bridge(&project, "claude", &repeat, &state, false)?;
+        let reply = bridge(&project, "claude", &repeat, &state)?;
         ensure!(
             reply["status"] == "empty" && reply["diag"]["code"] == "unchanged",
             "{reply}"
@@ -945,17 +935,18 @@ fn bridge_pull_nudges_pre_tool_use_once_per_workspace_and_session() -> Result<()
     start["event"]["source"] = json!("compact");
     start["native"]["source"] = json!("compact");
     start["last_delivered"] = json!({"cookie": cookie, "same_context": false});
-    let reset = bridge(&project, "claude", &start, &state, false)?;
+    let reset = bridge(&project, "claude", &start, &state)?;
+    // No resident answers the checkpoint restore and there is nothing else to show: the
+    // answer is not empty, and Bridge keeps the stored cookie.
     ensure!(
-        reset["status"] == "empty" || reset["status"] == "ok",
+        reset["status"] == "unavailable"
+            && reset["diag"]["code"] == "checkpoints_skipped"
+            && reset.get("cookie").is_none(),
         "{reset}"
     );
-    let reset_cookie = reset["cookie"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("reset lost nudge cookie: {reset}"))?;
     let mut after_reset = pre.clone();
-    after_reset["last_delivered"] = json!({"cookie": reset_cookie, "same_context": false});
-    let reply = bridge(&project, "claude", &after_reset, &state, false)?;
+    after_reset["last_delivered"] = json!({"cookie": cookie, "same_context": false});
+    let reply = bridge(&project, "claude", &after_reset, &state)?;
     ensure!(
         reply["status"] == "empty" && reply["diag"]["code"] == "unchanged",
         "{reply}"
@@ -966,7 +957,7 @@ fn bridge_pull_nudges_pre_tool_use_once_per_workspace_and_session() -> Result<()
     other["actor"]["address"] = json!("local/claude-code/store-a/s-2");
     other["native"]["session_id"] = json!("s-2");
     other["last_delivered"] = json!({"cookie": cookie, "same_context": false});
-    let reply = bridge(&project, "claude", &other, &state, false)?;
+    let reply = bridge(&project, "claude", &other, &state)?;
     ensure!(
         reply["status"] == "ok" && reply["items"][0]["kind"] == "memory.nudge",
         "{reply}"
@@ -978,19 +969,20 @@ fn bridge_pull_nudges_pre_tool_use_once_per_workspace_and_session() -> Result<()
     grep["native"]["tool_name"] = json!("Grep");
     grep["native"]["tool_input"] =
         json!({"pattern": "LIMIT", "path": "src/lib.rs", "output_mode": "content"});
-    let reply = bridge(&project, "claude", &grep, &state, false)?;
+    let reply = bridge(&project, "claude", &grep, &state)?;
     ensure!(
         reply["status"] == "ok" && reply["items"][0]["kind"] == "memory.nudge",
         "{reply}"
     );
 
-    // Paths outside local indexed repositories would need the resident probe; write-free
-    // Pull refuses that fallback, and unsupported tools stay quiet with no cookie.
+    // Paths outside local indexed repositories would need the resident probe; shadow
+    // refuses that fallback, and unsupported tools stay quiet with no cookie.
     let mut outside_grep = pre.clone();
     outside_grep["native"]["tool_input"] = json!({
         "command": format!("grep -n LIMIT '{}'", outside.join("x.log").display())
     });
-    let reply = bridge(&project, "claude", &outside_grep, &state, false)?;
+    outside_grep["mode"] = json!("shadow");
+    let reply = bridge(&project, "claude", &outside_grep, &state)?;
     ensure!(
         reply["status"] == "unavailable" && reply["diag"]["code"] == "resident_only",
         "{reply}"
@@ -999,7 +991,7 @@ fn bridge_pull_nudges_pre_tool_use_once_per_workspace_and_session() -> Result<()
     let mut read = pre.clone();
     read["native"]["tool_name"] = json!("Read");
     read["native"]["tool_input"] = json!({"file_path": "src/lib.rs"});
-    let reply = bridge(&project, "claude", &read, &state, false)?;
+    let reply = bridge(&project, "claude", &read, &state)?;
     ensure!(
         reply["status"] == "empty" && reply["diag"]["code"] == "not_grep",
         "{reply}"
@@ -1011,7 +1003,7 @@ fn bridge_pull_nudges_pre_tool_use_once_per_workspace_and_session() -> Result<()
     opencode["actor"]["address"] = json!("local/opencode/store-a/s-1");
     opencode["actor"]["harness"] = json!("opencode");
     opencode["last_delivered"] = json!({"cookie": cookie, "same_context": true});
-    let reply = bridge(&project, "claude", &opencode, &state, false)?;
+    let reply = bridge(&project, "claude", &opencode, &state)?;
     ensure!(
         reply["status"] == "unavailable" && reply["diag"]["code"] == "unsupported_harness",
         "{reply}"
@@ -1021,14 +1013,13 @@ fn bridge_pull_nudges_pre_tool_use_once_per_workspace_and_session() -> Result<()
     Ok(())
 }
 
-/// Only an opted-in delivered nudge writes the existing miss record; shadow, read-only,
-/// budget, projection and child refusals write nothing.
+/// Pull records nothing: no nudge in either mode writes the miss log, and budget, projection
+/// and child cases behave as before.
 #[test]
-fn bridge_pull_records_nudge_miss_only_for_opted_in_delivery() -> Result<()> {
+fn bridge_pull_never_records_a_nudge_miss() -> Result<()> {
     let (project, _outside) = indexed()?;
     let state = project.base.join("state");
     let root = project.root.as_path();
-    let log = state.join("agent-memory/hooks/misses.jsonl");
     let grep_input = json!({"pattern": "LIMIT", "path": "src/lib.rs", "output_mode": "content"});
     let tool_request = |mode: &str, session: &str| -> Result<Value> {
         let mut value = bridge_request("claude", "PreToolUse", mode, root, session)?;
@@ -1037,64 +1028,26 @@ fn bridge_pull_records_nudge_miss_only_for_opted_in_delivery() -> Result<()> {
         Ok(value)
     };
 
-    // Shadow answers exactly like deliver but never records the miss.
-    let shadow = bridge(
-        &project,
-        "claude",
-        &tool_request("shadow", "s-shadow")?,
-        &state,
-        true,
-    )?;
-    ensure!(
-        shadow["status"] == "ok" && shadow["items"][0]["kind"] == "memory.nudge",
-        "{shadow}"
-    );
-    ensure!(shadow["cookie"].is_string(), "{shadow}");
-    ensure!(!log.exists(), "shadow delivery writes no miss log");
-
-    // Read-only deliver (no opt-in) also never records.
-    let read_only = bridge(
-        &project,
-        "claude",
-        &tool_request("deliver", "s-readonly")?,
-        &state,
-        false,
-    )?;
-    ensure!(read_only["status"] == "ok", "{read_only}");
-    ensure!(!log.exists(), "read-only delivery writes no miss log");
-
-    // Opted-in delivery records one existing miss record.
-    let delivered = bridge(
-        &project,
-        "claude",
-        &tool_request("deliver", "s-live")?,
-        &state,
-        true,
-    )?;
-    ensure!(delivered["status"] == "ok", "{delivered}");
-    let records = misses(&state)?;
-    ensure!(records.len() == 1, "{records:?}");
-    ensure!(
-        records[0]["kind"] == "nudge"
-            && records[0]["workspace"] == "atlas"
-            && records[0]["indexed"] == true
-            && records[0]["tool"] == "Grep"
-            && records[0]["pattern"] == "LIMIT"
-            && records[0]["path"] == json!([root.join("src/lib.rs")]),
-        "{records:?}"
-    );
+    for (mode, session) in [("shadow", "s-shadow"), ("deliver", "s-live")] {
+        let reply = bridge(&project, "claude", &tool_request(mode, session)?, &state)?;
+        ensure!(
+            reply["status"] == "ok" && reply["items"][0]["kind"] == "memory.nudge",
+            "{reply}"
+        );
+        ensure!(reply["cookie"].is_string(), "{reply}");
+    }
+    ensure!(!state.exists(), "pull wrote hook state");
 
     // Budget failure fails closed without items, cookie or miss.
     let mut tight = tool_request("deliver", "s-tight")?;
     tight["max_bytes"] = json!(4);
-    let reply = bridge(&project, "claude", &tight, &state, true)?;
+    let reply = bridge(&project, "claude", &tight, &state)?;
     ensure!(
         reply["status"] == "empty"
             && reply["diag"]["code"] == "over_budget"
             && reply.get("cookie").is_none(),
         "{reply}"
     );
-    ensure!(misses(&state)?.len() == 1, "budget failure writes no miss");
 
     // Missing projection fails closed before any source or log.
     let mut missing = tool_request("deliver", "s-missing")?;
@@ -1102,35 +1055,29 @@ fn bridge_pull_records_nudge_miss_only_for_opted_in_delivery() -> Result<()> {
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("native object"))?
         .remove("tool_input");
-    let reply = bridge(&project, "claude", &missing, &state, true)?;
+    let reply = bridge(&project, "claude", &missing, &state)?;
     ensure!(
         reply["status"] == "unavailable"
             && reply["diag"]["code"] == "missing_projection"
             && reply.get("cookie").is_none(),
         "{reply}"
     );
-    ensure!(
-        misses(&state)?.len() == 1,
-        "projection failure writes no miss"
-    );
 
-    // A child session never gets a nudge or a miss.
+    // A child gets its own nudge.
     let mut child = tool_request("deliver", "s-child")?;
     child["native"]["agent_id"] = json!("child-1");
-    let reply = bridge(&project, "claude", &child, &state, true)?;
+    let reply = bridge(&project, "claude", &child, &state)?;
     ensure!(
-        reply["status"] == "empty"
-            && reply["diag"]["code"] == "child"
-            && reply.get("cookie").is_none(),
+        reply["status"] == "ok" && reply["items"][0]["kind"] == "memory.nudge",
         "{reply}"
     );
-    ensure!(misses(&state)?.len() == 1, "child refusal writes no miss");
+    ensure!(!state.exists(), "pull wrote hook state");
     Ok(())
 }
 
-/// Write-free Pull never probes a private resident; legacy search and opted-in delivery do.
+/// Shadow Pull never probes a private resident; delivery and legacy search do.
 #[test]
-fn bridge_pull_write_free_never_probes_a_private_resident() -> Result<()> {
+fn bridge_pull_shadow_never_probes_a_private_resident() -> Result<()> {
     let (project, _outside) = indexed()?;
     let state = project.base.join("state");
     let root = project.root.as_path();
@@ -1162,10 +1109,9 @@ fn bridge_pull_write_free_never_probes_a_private_resident() -> Result<()> {
     pre["native"]["tool_name"] = json!("Bash");
     pre["native"]["tool_input"] = json!({"command": "rg -n 'LIMIT' src"});
 
-    // Shadow with the side-effects flag is still write-free: no probe, no cookie.
     let mut shadow = pre.clone();
     shadow["mode"] = json!("shadow");
-    let reply = bridge(&project, "claude", &shadow, &state, true)?;
+    let reply = bridge(&project, "claude", &shadow, &state)?;
     ensure!(
         reply["status"] == "unavailable"
             && reply["diag"]["code"] == "resident_only"
@@ -1180,24 +1126,8 @@ fn bridge_pull_write_free_never_probes_a_private_resident() -> Result<()> {
         resident.connections()
     );
 
-    // Deliver without the side-effects flag is write-free too.
-    let reply = bridge(&project, "claude", &pre, &state, false)?;
-    ensure!(
-        reply["status"] == "unavailable"
-            && reply["diag"]["code"] == "resident_only"
-            && reply.get("items").is_none()
-            && reply.get("cookie").is_none(),
-        "{reply}"
-    );
-    std::thread::sleep(Duration::from_millis(100));
-    ensure!(
-        resident.connections() == 0,
-        "read-only deliver probed the resident: {}",
-        resident.connections()
-    );
-
-    // Explicitly authorized deliver and the ordinary legacy hook still probe the resident.
-    let reply = bridge(&project, "claude", &pre, &state, true)?;
+    // Deliver and the ordinary legacy hook probe the resident.
+    let reply = bridge(&project, "claude", &pre, &state)?;
     ensure!(
         reply["status"] == "ok" && reply["items"][0]["kind"] == "memory.nudge",
         "{reply}"
@@ -1233,7 +1163,7 @@ fn bridge_pull_refuses_wrong_typed_input_without_cwd_fallback() -> Result<()> {
     for event in ["SessionStart", "UserPromptSubmit"] {
         let mut bad = bridge_request("claude", event, "deliver", &outside, "s-bad")?;
         bad["native"]["tool_name"] = json!(7);
-        let reply = bridge_from(&project, root, "claude", &bad, &state, false)?;
+        let reply = bridge_from(&project, root, "claude", &bad, &state)?;
         ensure!(
             reply["status"] == "unavailable"
                 && reply["diag"]["code"] == "invalid_input"
@@ -1247,7 +1177,7 @@ fn bridge_pull_refuses_wrong_typed_input_without_cwd_fallback() -> Result<()> {
     let mut pre = bridge_request("claude", "PreToolUse", "deliver", root, "s-pre")?;
     pre["native"]["tool_name"] = json!(7);
     pre["native"]["tool_input"] = json!({"command": "rg -n 'LIMIT' src"});
-    let reply = bridge_from(&project, root, "claude", &pre, &state, false)?;
+    let reply = bridge_from(&project, root, "claude", &pre, &state)?;
     ensure!(
         reply["status"] == "unavailable"
             && reply["diag"]["code"] == "missing_projection"

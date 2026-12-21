@@ -1031,9 +1031,9 @@ fn bridge_pull_shadow_matches_deliver_without_mutating_the_legacy_ledger() -> Re
     Ok(())
 }
 
-/// Bridge pull rejects other sessions, children and unsupported requests without context.
+/// Bridge pull rejects other sessions and unsupported requests without context.
 #[test]
-fn bridge_pull_isolates_sessions_and_rejects_child_events() -> Result<()> {
+fn bridge_pull_isolates_sessions_and_admits_child_events() -> Result<()> {
     let p = Project::new()?;
     p.populate()?;
     let counts = run(p.memory().args(["brief", "--counts"]))?;
@@ -1081,20 +1081,18 @@ fn bridge_pull_isolates_sessions_and_rejects_child_events() -> Result<()> {
         denied(&pull(&p, host, &st, &req)?, status, code)?;
     }
     untouched("rejection")?;
-    // A root-role event with either child marker alone receives no primary context.
-    for event in ["SessionStart", "UserPromptSubmit"] {
-        for (field, value) in [
-            ("agent_id", json!("child-1")),
-            ("agent_transcript_path", json!("/synthetic/child.jsonl")),
+    // A child, here marked by either native field alone, receives the brief and counts.
+    for (field, value) in [
+        ("agent_id", json!("child-1")),
+        ("agent_transcript_path", json!("/synthetic/child.jsonl")),
+    ] {
+        for (event, kind) in [
+            ("SessionStart", "memory.brief"),
+            ("UserPromptSubmit", "memory.counts"),
         ] {
             let mut child = base("claude", event, None, "s-1");
-            assert_eq!(child["actor"]["role"], "root", "{child}");
-            child["native"][field] = value;
-            denied(
-                &pull(&p, "claude", &st, &child)?,
-                PullStatus::Empty,
-                "child",
-            )?;
+            child["native"][field] = value.clone();
+            ok_item(&pull(&p, "claude", &st, &child)?, Some(kind), None)?;
         }
     }
     untouched("child control")?;

@@ -191,7 +191,12 @@ pub(crate) fn verify_notes_workspace(path: &Path, workspace: &str) -> Result<()>
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )?;
     conn.busy_timeout(Duration::from_secs(5))?;
-    notes::spaces_v1::verify_workspace_binding(&conn, workspace).map_err(|error| {
+    verify_notes_binding(&conn, workspace)
+}
+
+/// Check the binding in the caller's snapshot, keeping the safe resident error.
+pub(crate) fn verify_notes_binding(conn: &Connection, workspace: &str) -> Result<()> {
+    notes::spaces_v1::verify_workspace_binding(conn, workspace).map_err(|error| {
         if error
             .downcast_ref::<notes::NoteError>()
             .is_some_and(|note| note.code == "note_forbidden")

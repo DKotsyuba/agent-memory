@@ -84,10 +84,6 @@ pub(crate) fn restore_evidence(
 /// `Ok(None)` means there is no evidence: an ineligible event, no enrolled capability or an
 /// empty restore. `Err` means it failed, including a read refused or still running at the
 /// bound, which is `wait` and never longer than 650 ms; a late result is dropped unread.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Bridge Pull is wired by a later slice")
-)]
 pub(crate) fn capture_and_restore(
     host: &str,
     payload: &Value,

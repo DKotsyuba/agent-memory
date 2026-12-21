@@ -56,8 +56,6 @@ pub(crate) struct Nudge {
     pub(crate) workspace: String,
     /// The one-line suggestion `hook search` prints.
     pub(crate) hint: String,
-    /// The nudge miss record `hook search` logs when side effects are allowed.
-    pub(crate) miss: serde_json::Value,
 }
 
 /// A grep observed in a tool event.
@@ -277,16 +275,8 @@ pub(crate) fn detect(
     };
     Ok(Nudge {
         hint: nudge_hint(&found),
-        miss: miss(&grep, cwd, &found, "nudge", &Seen::default()),
         workspace: found.workspace,
     })
-}
-
-/// Append one miss record through the hook's private bounded log, ignoring failures.
-pub(crate) fn record_miss(record: &serde_json::Value) {
-    if let Some(dir) = state_dir() {
-        record_misses(&dir, std::slice::from_ref(record));
-    }
 }
 
 /// Append miss records to the private bounded log of `dir`, ignoring failures.

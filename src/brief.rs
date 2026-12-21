@@ -85,8 +85,9 @@ pub(crate) enum HookCommand {
         #[arg(long)]
         path: Option<String>,
     },
-    /// Capture native child and compaction lifecycle events. Reads JSON from stdin and exits
-    /// successfully without hook output.
+    /// Record the state of one native hook event: `SessionStart`, `UserPromptSubmit`,
+    /// `PreToolUse`, `PostToolUse`, `PreCompact`, `PostCompact`, `Stop`, `SubagentStart` or
+    /// `SubagentStop`. Reads JSON from stdin, never prints and exits successfully.
     Lifecycle {
         /// Host harness that produced the event.
         #[arg(long, value_enum)]
@@ -100,10 +101,10 @@ pub(crate) enum HookCommand {
         #[arg(long, value_enum, default_value = "claude")]
         host: Host,
     },
-    /// Answer one Agent Bridge `bridge.pull.v1` request for a primary `SessionStart`,
-    /// `UserPromptSubmit` or `PreToolUse`. Reads one request line from stdin and writes one
-    /// reply line to stdout; Bridge alone delivers the items, including the grep
-    /// `PreToolUse` nudge. Shadow and default read-only requests write nothing.
+    /// Answer one Agent Bridge `bridge.pull.v1` request for a `SessionStart`,
+    /// `UserPromptSubmit` or `PreToolUse` of a primary or child actor. Reads one request line
+    /// from stdin and writes one reply line to stdout; Bridge alone delivers the items. Shadow
+    /// requests write nothing; a delivered primary `SessionStart` captures the transcript.
     BridgePull {
         /// Host harness of the actor; must match the request's harness.
         #[arg(long, value_enum)]
@@ -118,15 +119,9 @@ pub(crate) enum HookCommand {
         #[arg(long)]
         path: Option<String>,
         /// The archive daemon is confirmed to serve the read-only restore operation, so a
-        /// write-free `SessionStart` may read restore evidence. Off by default; never probed.
+        /// shadow `SessionStart` may read restore evidence. Off by default; never probed.
         #[arg(long)]
         archive_restore_read: bool,
-        /// Let a `deliver` request run today's context-hook effects: transcript capture with
-        /// same-event restore evidence, checkpoint lifecycle captures and the brief read that
-        /// may upgrade the notes store or use the resident. Off by default, which answers
-        /// every request write-free. Not a cutover switch: passive collection stays required.
-        #[arg(long)]
-        deliver_side_effects: bool,
     },
 }
 
@@ -153,7 +148,19 @@ impl Select {
 /// Read the brief page for `cwd`, locally or through the resident when the index is private.
 /// `None` means there is nothing to show: no workspace, or the resident does not serve it.
 pub(crate) fn fetch(select: &Select, cwd: &Path, args: &BriefArgs) -> Result<Option<Page>> {
-    fetch_with(select, cwd, args, false)
+    fetch_with(select, cwd, args, Reading::Direct)
+}
+
+/// Who a brief is read for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// `hook context` and `brief`: above the served workspaces, a failed overview is nothing
+    /// to show.
+    Direct,
+    /// A delivered Bridge pull: the same reads, but every failure is reported.
+    Deliver,
+    /// A shadow Bridge pull: every failure is reported and nothing may write.
+    Shadow,
 }
 
 /// Why a write-free brief read was refused instead of risking a write.
@@ -176,16 +183,17 @@ impl std::fmt::Display for WriteFreeRefusal {
 
 impl std::error::Error for WriteFreeRefusal {}
 
-/// [`fetch`], optionally without writes. With `read_only`, the resident is asked through its
-/// write-free `brief_read` method and the local store is read without a schema upgrade, so
-/// a store that only a write would upgrade, or a resident without that method, fails with
+/// [`fetch`] for one kind of reader. [`Reading::Shadow`] asks the resident through its
+/// write-free `brief_read` method and reads the local store without a schema upgrade, so a
+/// store that only a write would upgrade, or a resident without that method, fails with
 /// [`WriteFreeRefusal`] instead.
 fn fetch_with(
     select: &Select,
     cwd: &Path,
     args: &BriefArgs,
-    read_only: bool,
+    reading: Reading,
 ) -> Result<Option<Page>> {
+    let read_only = reading == Reading::Shadow;
     let Ok(cwd) = cwd.canonicalize() else {
         return Ok(None);
     };
@@ -210,10 +218,8 @@ fn fetch_with(
         // an overview of the workspaces below. Without one, there is nothing to show.
         Err(error) if error.downcast_ref::<NoWorkspace>().is_some() => {
             return match through_resident() {
-                Ok(page) => Ok(page),
-                // A write-free read reports its refusal rather than an empty overview.
-                Err(error) if error.downcast_ref::<WriteFreeRefusal>().is_some() => Err(error),
-                Err(_) => Ok(None),
+                Err(_) if reading == Reading::Direct => Ok(None),
+                page => page,
             };
         }
         Err(error)
@@ -231,7 +237,11 @@ fn fetch_with(
     {
         return through_resident();
     }
-    resident::verify_notes_workspace(&workspace)?;
+    // The strict reader checks the binding in the same snapshot as the page. A separate
+    // open here could initialize WAL files even with notes disabled.
+    if !read_only {
+        resident::verify_notes_workspace(&workspace)?;
+    }
     // The read-only hook needs only the configured enable flag, never private write quotas.
     let (limits, _) = config::notes_limits_defaults(&workspace, select.service_config.as_deref())?;
     if read_only {
@@ -659,10 +669,10 @@ mod tests {
     }
 
     #[test]
-    fn bridge_pull_requires_a_host_and_keeps_effects_opt_in() -> anyhow::Result<()> {
+    fn bridge_pull_requires_a_host_and_has_no_effect_switch() -> anyhow::Result<()> {
         use clap::Parser;
 
-        let parse = |args: &[&str]| -> anyhow::Result<(Host, bool, bool)> {
+        let parse = |args: &[&str]| -> anyhow::Result<(Host, bool)> {
             let cli = Cli::try_parse_from(
                 ["agent-memory", "hook", "bridge-pull"]
                     .iter()
@@ -674,25 +684,20 @@ mod tests {
                     HookCommand::BridgePull {
                         host,
                         archive_restore_read,
-                        deliver_side_effects,
                         ..
                     },
             } = cli.command
             else {
                 anyhow::bail!("expected the bridge-pull hook");
             };
-            Ok((host, archive_restore_read, deliver_side_effects))
+            Ok((host, archive_restore_read))
         };
-        assert_eq!(parse(&["--host", "codex"])?, (Host::Codex, false, false));
+        assert_eq!(parse(&["--host", "codex"])?, (Host::Codex, false));
         assert_eq!(
-            parse(&[
-                "--host",
-                "claude",
-                "--archive-restore-read",
-                "--deliver-side-effects"
-            ])?,
-            (Host::Claude, true, true)
+            parse(&["--host", "claude", "--archive-restore-read"])?,
+            (Host::Claude, true)
         );
+        assert!(parse(&["--host", "codex", "--deliver-side-effects"]).is_err());
         assert!(parse(&[]).is_err());
         Ok(())
     }

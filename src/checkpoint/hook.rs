@@ -6,10 +6,6 @@ use std::{path::Path, time::Duration};
 use agent_memory_mcp::{CheckpointEvent, Method};
 
 /// Outcome of the write-free restore read.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Bridge Pull is wired by a later slice")
-)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Restore {
     /// The resident's answer. Empty when this caller has nothing to restore.
@@ -19,20 +15,18 @@ pub(crate) enum Restore {
     Skipped,
 }
 
-/// Read the `SessionStart` restore text without writing anything.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "Bridge Pull is wired by a later slice")
-)]
+/// Read the `SessionStart` restore text without writing anything, within `wait` and never
+/// longer than the hook's own bound. No time left reads nothing.
 pub(crate) fn restore(
     select: &crate::brief::Select,
     cwd: &Path,
     input: &crate::brief::Input,
+    wait: Duration,
 ) -> Restore {
-    if event(input) != Some(CheckpointEvent::SessionStart) {
+    if wait.is_zero() || event(input) != Some(CheckpointEvent::SessionStart) {
         return Restore::Skipped;
     }
-    let budget = Duration::from_millis(350);
+    let budget = wait.min(Duration::from_millis(350));
     send(select, cwd, Method::CheckpointRestore, budget).map_or(Restore::Skipped, Restore::Text)
 }
 
@@ -178,7 +172,12 @@ mod tests {
     fn restore_returns_the_resident_text_including_empty() -> Result<()> {
         for text in ["restore", ""] {
             let (restored, requests) = against(Some(text), |select, cwd| {
-                restore(select, cwd, &input("SessionStart", Some("s")))
+                restore(
+                    select,
+                    cwd,
+                    &input("SessionStart", Some("s")),
+                    Duration::from_secs(1),
+                )
             })?;
             assert_eq!(restored, Restore::Text(text.into()));
             assert_eq!(methods(&requests), [Some("checkpoint_restore")]);
@@ -190,7 +189,12 @@ mod tests {
     #[test]
     fn restore_skips_an_older_resident_without_fallback() -> Result<()> {
         let (restored, requests) = against(None, |select, cwd| {
-            restore(select, cwd, &input("SessionStart", Some("s")))
+            restore(
+                select,
+                cwd,
+                &input("SessionStart", Some("s")),
+                Duration::from_secs(1),
+            )
         })?;
         assert_eq!(restored, Restore::Skipped);
         assert_eq!(methods(&requests), [Some("checkpoint_restore")]);
@@ -201,11 +205,21 @@ mod tests {
     fn restore_reads_only_for_a_named_session_start() -> Result<()> {
         for (event, session) in [("UserPromptSubmit", Some("s")), ("SessionStart", None)] {
             let (restored, requests) = against(Some("restore"), |select, cwd| {
-                restore(select, cwd, &input(event, session))
+                restore(select, cwd, &input(event, session), Duration::from_secs(1))
             })?;
             assert_eq!(restored, Restore::Skipped);
             assert!(requests.is_empty());
         }
+        let (restored, requests) = against(Some("restore"), |select, cwd| {
+            restore(
+                select,
+                cwd,
+                &input("SessionStart", Some("s")),
+                Duration::ZERO,
+            )
+        })?;
+        assert_eq!(restored, Restore::Skipped);
+        assert!(requests.is_empty());
         Ok(())
     }
 

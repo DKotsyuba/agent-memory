@@ -626,11 +626,10 @@ fn main() -> ExitCode {
                     repo,
                     path,
                     archive_restore_read,
-                    deliver_side_effects,
                 },
         } => {
             return brief::pull::serve(
-                &cli,
+                brief::Select::of(&cli),
                 *host,
                 agent_memory_mcp::BriefArgs {
                     task: task.clone(),
@@ -638,10 +637,7 @@ fn main() -> ExitCode {
                     path: path.clone(),
                     ..Default::default()
                 },
-                brief::pull::Options {
-                    archive_restore_read: *archive_restore_read,
-                    deliver_side_effects: *deliver_side_effects,
-                },
+                *archive_restore_read,
             );
         }
         _ => {}
