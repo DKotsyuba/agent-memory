@@ -276,6 +276,21 @@ async fn call(
     agent_memory_mcp::exchange(socket, owner, request).await
 }
 
+/// Classify a failed `brief_read`. The resident's upgrade refusal becomes
+/// [`WriteFreeRefusal::NotesUpgrade`](crate::brief::WriteFreeRefusal::NotesUpgrade), and any
+/// other safe resident error stays as it is. A failure without a resident error, such as the
+/// closed connection of a resident that cannot parse the method, means the resident offers
+/// no write-free read: [`WriteFreeRefusal::Resident`](crate::brief::WriteFreeRefusal::Resident).
+fn write_free_failure(error: anyhow::Error) -> anyhow::Error {
+    use crate::brief::WriteFreeRefusal;
+
+    match error.downcast_ref::<ResidentError>() {
+        Some(ResidentError::NotesUpgrade) => WriteFreeRefusal::NotesUpgrade.into(),
+        Some(_) => error,
+        None => WriteFreeRefusal::Resident.into(),
+    }
+}
+
 /// Turn a registration failure into an actionable message naming the project paths.
 fn explain(error: ExchangeError, root: &Path, socket: &Path) -> anyhow::Error {
     let state = root.join(config::DIR);
@@ -696,6 +711,26 @@ pub(super) fn brief(
     cwd: &Path,
     args: &agent_memory_mcp::BriefArgs,
 ) -> Result<Option<Page>> {
+    ask_brief(select, cwd, Method::Brief(args.clone()))
+}
+
+/// [`brief`] through the resident's write-free `brief_read` method, never the possibly
+/// writing `brief`. A notes store that only a write would upgrade fails with
+/// [`WriteFreeRefusal::NotesUpgrade`](crate::brief::WriteFreeRefusal::NotesUpgrade). A
+/// resident that predates the method closes the connection without a reply, which fails
+/// with [`WriteFreeRefusal::Resident`](crate::brief::WriteFreeRefusal::Resident).
+pub(super) fn brief_read(
+    select: &crate::brief::Select,
+    cwd: &Path,
+    args: &agent_memory_mcp::BriefArgs,
+) -> Result<Option<Page>> {
+    ask_brief(select, cwd, Method::BriefRead(args.clone()))
+}
+
+/// Ask the resident for a brief page with `method`, [`Method::Brief`] or
+/// [`Method::BriefRead`].
+fn ask_brief(select: &crate::brief::Select, cwd: &Path, method: Method) -> Result<Option<Page>> {
+    let write_free = matches!(method, Method::BriefRead(_));
     let settings = config::resident_settings(select.service_config.as_deref())?;
     let socket = settings.socket.clone().unwrap_or_else(default_socket);
     ensure!(
@@ -710,7 +745,7 @@ pub(super) fn brief(
         },
         client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
         cursor: None,
-        method: Method::Brief(args.clone()),
+        method,
     };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -735,6 +770,7 @@ pub(super) fn brief(
                      answers at {}. Start the service, or run this as the service user",
                     socket.display()
                 ),
+                Err(ExchangeError::Failed(error)) if write_free => Err(write_free_failure(error)),
                 Err(other) => Err(explain(other, cwd, &socket)),
             }
         })
@@ -1759,8 +1795,14 @@ impl Served {
 
     /// The brief of a directory above the served workspaces: counts lines for the workspaces
     /// under it. `None` when a workspace was named, a workspace contains the directory, or none
-    /// lies below it.
-    async fn overview(&self, selection: &Selection, budget: Option<u64>) -> Result<Option<Page>> {
+    /// lies below it. With `write_free`, a notes store of an older schema fails the overview
+    /// with [`ResidentError::NotesUpgrade`] instead of being upgraded.
+    async fn overview(
+        &self,
+        selection: &Selection,
+        budget: Option<u64>,
+        write_free: bool,
+    ) -> Result<Option<Page>> {
         let Some(cwd) = selection
             .cwd
             .as_ref()
@@ -1799,7 +1841,11 @@ impl Served {
                     config::notes_limits(&target.workspace, target.service_config.as_deref())?;
                 enabled.push((&target.workspace, limits.enabled));
             }
-            crate::notes::overview_method(&enabled, budget)
+            if write_free {
+                refuse_upgrade(crate::notes::overview_read_method(&enabled, budget))
+            } else {
+                crate::notes::overview_method(&enabled, budget)
+            }
         })
         .await??;
         Ok(Some(page))
@@ -3388,8 +3434,15 @@ async fn handle(
             .await?;
         }
         if request.method.is_note_method() {
-            if let Method::Brief(args) = &request.method
-                && let Some(page) = served.overview(&request.selection, args.budget).await?
+            let brief = match &request.method {
+                Method::Brief(args) => Some((args.budget, false)),
+                Method::BriefRead(args) => Some((args.budget, true)),
+                _ => None,
+            };
+            if let Some((budget, write_free)) = brief
+                && let Some(page) = served
+                    .overview(&request.selection, budget, write_free)
+                    .await?
             {
                 return Ok(page);
             }
@@ -3672,6 +3725,21 @@ struct ReadInputs<'a, 'b> {
     notes: Option<&'b rusqlite::Connection>,
 }
 
+/// Report a write-free read of a notes store that only a write would upgrade with the safe
+/// [`ResidentError::NotesUpgrade`] code.
+fn refuse_upgrade(page: Result<Page>) -> Result<Page> {
+    page.map_err(|error| {
+        if error
+            .downcast_ref::<agent_memory_core::notes::UpgradeRequired>()
+            .is_some()
+        {
+            ResidentError::NotesUpgrade.into()
+        } else {
+            error
+        }
+    })
+}
+
 /// Run one note method for a peer: writes as the attributed author, lists read-only.
 fn note_method(
     target: &Target,
@@ -3689,6 +3757,15 @@ fn note_method(
             &target.workspace,
             limits.enabled,
         );
+    }
+    if let Method::BriefRead(args) = &request.method {
+        let limits = config::notes_limits(&target.workspace, target.service_config.as_deref())?;
+        return refuse_upgrade(crate::notes::brief_read_method(
+            args,
+            request.selection.cwd.as_deref(),
+            &target.workspace,
+            limits.enabled,
+        ));
     }
     if let Method::NoteList(args) = request.method {
         return crate::notes::list_method(args, request.cursor.as_deref(), &target.workspace);
@@ -4152,6 +4229,15 @@ fn render<'a>(
                 workspace,
                 limits.enabled,
             );
+        }
+        Method::BriefRead(args) => {
+            let limits = config::notes_limits(workspace, target.service_config.as_deref())?;
+            return refuse_upgrade(crate::notes::brief_read_method(
+                &args,
+                request.selection.cwd.as_deref(),
+                workspace,
+                limits.enabled,
+            ));
         }
         Method::NoteAdd(_)
         | Method::NoteUpdate(_)
@@ -6480,6 +6566,156 @@ mod tests {
         let loaded = registered_targets(&settings, None, &records, &[]);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].workspace.name, "healthy");
+        Ok(())
+    }
+
+    /// `brief_read` answers exactly what `brief` does, for a workspace and for an overview
+    /// above it, and refuses a notes store of an older schema without changing any file. The
+    /// entry's index readers never run, so the route cannot reach `status` or any other
+    /// index read.
+    #[tokio::test]
+    async fn brief_read_matches_brief_and_refuses_upgrades_without_writing() -> Result<()> {
+        use serde_json::json;
+
+        let policy = Ingress {
+            owner: rustix::process::geteuid().as_raw(),
+            allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
+            check_uid: None,
+        };
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("demo");
+        let served = Served::default();
+        served.insert(listed_entry(&root, "demo")?);
+        for title in ["Seed fact", "Second fact"] {
+            let wire = json!({"version":1,"method":"note_add","selection":{"workspace":"demo"},
+                "arguments":{"category":"fact","title":title,"body":"General note."}});
+            let seeded = raw_exchange(&policy, &served, &wire.to_string()).await?;
+            ensure!(seeded.error.is_none(), "{:?}", seeded.error);
+        }
+        // Close the seeding writer, so that only the reads below open the store.
+        let entry = served.snapshot()[0].clone();
+        drop(served.remove(&entry.target.workspace.root));
+        let path = notes::path_for(&entry.target.workspace.db);
+        drop(entry);
+        served.insert(listed_entry(&root, "demo")?);
+
+        let ask = |method: &str, selection: &serde_json::Value, arguments: &serde_json::Value| {
+            let wire = json!({"version":1,"method":method,"selection":selection,
+                "arguments":arguments})
+            .to_string();
+            let served = &served;
+            let policy = &policy;
+            async move { raw_exchange(policy, served, &wire).await }
+        };
+        let selections = [
+            json!({"workspace":"demo"}),
+            json!({"cwd":root}),
+            json!({"cwd":temp.path()}),
+        ];
+        let arguments = [json!({}), json!({"counts":true}), json!({"budget":420})];
+        for selection in &selections {
+            for args in &arguments {
+                let brief = ask("brief", selection, args).await?;
+                let read = ask("brief_read", selection, args).await?;
+                ensure!(
+                    brief.error.is_none(),
+                    "{selection} {args}: {:?}",
+                    brief.error
+                );
+                let page = brief.result.as_ref().context("brief page")?;
+                ensure!(!page.page.text.is_empty(), "{selection} {args}");
+                assert_eq!(
+                    serde_json::to_value(&read)?,
+                    serde_json::to_value(&brief)?,
+                    "{selection} {args}"
+                );
+            }
+        }
+        let overview = ask("brief_read", &selections[2], &arguments[0]).await?;
+        let data = overview.result.and_then(|result| result.page.data);
+        assert_eq!(data.context("overview data")?["overview"], true);
+
+        // Claim an older schema. A write-free read must refuse it rather than migrate it.
+        let conn = rusqlite::Connection::open(&path)?;
+        conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA user_version=5;")?;
+        drop(conn);
+        let state = path.parent().context("notes directory")?.to_path_buf();
+        let files = || -> Result<Vec<(std::ffi::OsString, Vec<u8>)>> {
+            let mut files = Vec::new();
+            for entry in fs::read_dir(&state)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    files.push((entry.file_name(), fs::read(entry.path())?));
+                }
+            }
+            files.sort();
+            Ok(files)
+        };
+        let before = files()?;
+        for selection in &selections {
+            for args in &arguments {
+                let read = ask("brief_read", selection, args).await?;
+                assert!(read.result.is_none(), "{selection} {args}");
+                assert_eq!(
+                    read.error.as_deref(),
+                    Some("notes_upgrade_required"),
+                    "{selection} {args}"
+                );
+                assert_eq!(files()?, before, "{selection} {args}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A failed `brief_read` maps the resident's upgrade refusal and an old resident's
+    /// closed connection to write-free refusals, and keeps other safe errors.
+    #[tokio::test]
+    async fn write_free_brief_failures_name_the_refusal() -> Result<()> {
+        use crate::brief::WriteFreeRefusal;
+
+        let refusal = |error| {
+            write_free_failure(error)
+                .downcast_ref::<WriteFreeRefusal>()
+                .copied()
+        };
+        assert_eq!(
+            refusal(ResidentError::NotesUpgrade.into()),
+            Some(WriteFreeRefusal::NotesUpgrade)
+        );
+        let kept = write_free_failure(ResidentError::Unauthorized.into());
+        assert!(matches!(
+            kept.downcast_ref::<ResidentError>(),
+            Some(ResidentError::Unauthorized)
+        ));
+
+        // A resident that predates `brief_read` cannot parse it and closes without a reply.
+        let temp = tempfile::tempdir()?;
+        let socket = temp.path().join("s");
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let old = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let frame = agent_memory_mcp::read_frame(&mut stream).await?;
+            anyhow::Ok(serde_json::from_slice::<serde_json::Value>(&frame)?)
+        });
+        let request = Request {
+            version: VERSION,
+            selection: Selection {
+                workspace: None,
+                cwd: Some(temp.path().to_path_buf()),
+            },
+            client: None,
+            cursor: None,
+            method: Method::BriefRead(agent_memory_mcp::BriefArgs::default()),
+        };
+        let uid = rustix::process::geteuid().as_raw();
+        let Err(ExchangeError::Failed(error)) =
+            agent_memory_mcp::exchange(&socket, uid, &request).await
+        else {
+            bail!("an old resident answered");
+        };
+        assert_eq!(refusal(error), Some(WriteFreeRefusal::Resident));
+        assert_eq!(old.await??["method"], "brief_read");
         Ok(())
     }
 

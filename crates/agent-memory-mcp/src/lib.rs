@@ -896,6 +896,11 @@ pub enum Method {
     NoteList(NoteListArgs),
     /// The project memory brief. Reads `notes.sqlite` only.
     Brief(BriefArgs),
+    /// [`Method::Brief`] without any write: a notes store of an older schema fails with
+    /// [`ResidentError::NotesUpgrade`] instead of being upgraded. A separate method, so a
+    /// resident that predates it refuses the request rather than answering with a possibly
+    /// writing [`Method::Brief`]. Never exposed through MCP.
+    BriefRead(BriefArgs),
     /// Restore one checkpoint with current workspace evidence.
     CheckpointGet(CheckpointGetArgs),
     /// Save a revision of a task checkpoint.
@@ -986,6 +991,7 @@ impl Method {
                 Self::NoteList(_)
                     | Self::ReviewDigest(_)
                     | Self::Brief(_)
+                    | Self::BriefRead(_)
                     | Self::DocumentList(_)
                     | Self::DocumentGet(_)
                     | Self::DocumentRevision(_)
@@ -1263,6 +1269,8 @@ pub enum ResidentError {
     SettingsConflict,
     /// Workspace settings could not be read or changed.
     SettingsUnavailable,
+    /// A write-free read found a notes store of an older schema that only a write upgrades.
+    NotesUpgrade,
 }
 
 impl ResidentError {
@@ -1306,6 +1314,7 @@ impl ResidentError {
             Self::LegacySpaceSelection,
             Self::SettingsConflict,
             Self::SettingsUnavailable,
+            Self::NotesUpgrade,
         ]
         .into_iter()
         .find(|error| error.code() == code)
@@ -1442,6 +1451,10 @@ impl ResidentError {
             Self::SettingsUnavailable => (
                 "settings_unavailable",
                 "Workspace settings are unavailable.",
+            ),
+            Self::NotesUpgrade => (
+                "notes_upgrade_required",
+                "The notes store needs a schema upgrade, which this write-free read does not perform.",
             ),
         }
     }
@@ -4232,6 +4245,42 @@ mod tests {
         };
         assert_eq!(args, BriefArgs::default());
         assert!(Profile::Default.offers("memory_brief"));
+        Ok(())
+    }
+
+    /// The write-free brief is its own read-only note-lane method with the brief's arguments
+    /// and reply limit, and its refusal code round-trips.
+    #[test]
+    fn brief_read_wire_shape() -> Result<()> {
+        let arguments = serde_json::json!({"budget": 900, "counts": true, "repo": "app"});
+        let read: Method = serde_json::from_value(serde_json::json!({
+            "method": "brief_read", "arguments": arguments
+        }))?;
+        assert!(!read.writes_notes() && read.is_note_method());
+        assert_eq!(read.reply_limit(), MAX_FRAME);
+        let Method::BriefRead(args) = &read else {
+            anyhow::bail!("wrong method");
+        };
+        let brief: Method = serde_json::from_value(serde_json::json!({
+            "method": "brief", "arguments": arguments
+        }))?;
+        assert!(matches!(&brief, Method::Brief(same) if same == args));
+        assert_eq!(read.reply_limit(), brief.reply_limit());
+        assert_eq!(
+            serde_json::to_value(&read)?,
+            serde_json::json!({"method": "brief_read", "arguments": arguments})
+        );
+        // The closed method set rejects a name it does not know at parse, which is how a
+        // resident that predates `brief_read` refuses it.
+        assert!(
+            serde_json::from_value::<Method>(serde_json::json!({
+                "method": "brief_read_next", "arguments": arguments
+            }))
+            .is_err()
+        );
+        let code = ResidentError::NotesUpgrade.code();
+        assert_eq!(code, "notes_upgrade_required");
+        assert_eq!(ResidentError::from_code(code).code(), code);
         Ok(())
     }
 
