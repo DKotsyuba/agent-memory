@@ -372,6 +372,38 @@ and raw JSON requests take a numeric `offset`. MCP takes a decimal string
 `cursor` from the last page. Structured replies add `text` and, when there is
 another page, `cursor` and `next_arguments`.
 
+### Shadow restore read
+
+`{"op":"restore_read","session":"demo"}` returns the same restore page text
+that a primary SessionStart capture receives from
+`{"op":"read","tool":"memory_restore","args":{"limit":4,"session":"demo"}}`.
+It exists for shadow comparisons that must not capture or write. The request
+takes exactly these two fields inside the usual three-field envelope.
+
+- **Authorization.** The service applies the existing `read` startup
+  permission and the current policy grant to that legacy request. The policy
+  is reloaded under the shared lease. A session grant must name the exact
+  session. No new permission or grant form exists, and a `read_v1` grant does
+  not authorize it.
+- **No side effects.** The service takes the shared operation lease without
+  creating the lock file. It skips the writer guard, staging cleanup and
+  forget recovery, and reads one SQLite snapshot.
+- **Refusals.** Any failure returns the transport's generic `{"ok":false}`.
+  This includes a held writer lease, a missing lock file, and a pending
+  forget recovery. It also includes a ledger-bound archive served without its
+  ledger. Callers must treat a refusal as no evidence. They must not fall back
+  to the legacy `read`, because that path takes the writer guard and can run
+  cleanup and recovery.
+- **Caller duties.** The service returns unframed page text. A caller that
+  compares it with hook output applies the hook's redaction, untrusted-evidence
+  warning, line quoting and 2 KiB bound. It requests only a primary
+  SessionStart session and never a child hint.
+
+An older daemon also refuses `restore_read` as an unknown operation, but only
+after it has taken the writer guard and run staging cleanup. Enable shadow
+reads only after confirming the upgraded daemon by another means, such as the
+deployed version. Never send a trial request to probe the daemon version.
+
 ## Owner-approved note changes
 
 List reviewable cycles with `pending` and accept the intended cycle with

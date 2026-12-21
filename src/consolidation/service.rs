@@ -3,6 +3,7 @@ use super::*;
 #[cfg(test)]
 mod cold_scenario;
 mod maintenance;
+mod restore_read;
 mod v1;
 use anyhow::bail;
 use rusqlite::{OptionalExtension, params};
@@ -401,7 +402,8 @@ fn stdin() -> Result<Value> {
 }
 
 /// Isolate the MCP runtime from stdout locking and keep hook failures non-fatal.
-/// Route structured archive reads before any writer lease, cleanup or recovery.
+/// Route structured archive reads and the shadow restore read before any writer
+/// lease, cleanup or recovery.
 pub(crate) fn run(action: &Action) -> Result<()> {
     match action {
         Action::ArchivePilot { config } | Action::ArchiveUpgrade { config } => {
@@ -474,6 +476,23 @@ pub(crate) fn run(action: &Action) -> Result<()> {
                         &envelope,
                         policy::read_trusted,
                     ));
+                }
+                if restore_read::requested(&envelope) {
+                    return restore_read::handle(
+                        &cfg,
+                        &state,
+                        uid,
+                        &envelope,
+                        |request, digest| {
+                            policy::authorize_with_policy(
+                                &cfg.policy,
+                                &cfg.scope,
+                                uid,
+                                digest,
+                                request,
+                            )
+                        },
+                    );
                 }
                 let mut state = state
                     .lock()
