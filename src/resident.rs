@@ -776,12 +776,14 @@ fn ask_brief(select: &crate::brief::Select, cwd: &Path, method: Method) -> Resul
         })
 }
 
-/// Send a bounded lifecycle hint. Neither a session capability nor a claimed execution is
-/// forwarded from the host event. The resident derives the execution from the socket peer.
-pub(super) fn checkpoint_lifecycle(
+/// Send a bounded checkpoint hook request. Neither a session capability nor a claimed execution
+/// is forwarded from the host event. The resident derives the execution from the socket peer.
+/// `None` means no answer, including from a resident that cannot parse the method; there is no
+/// other attempt.
+pub(super) fn checkpoint_hook(
     select: &crate::brief::Select,
     cwd: &Path,
-    event: agent_memory_mcp::CheckpointEvent,
+    method: Method,
     budget: Duration,
 ) -> Option<String> {
     let settings = config::resident_settings(select.service_config.as_deref()).ok()?;
@@ -797,7 +799,7 @@ pub(super) fn checkpoint_lifecycle(
         },
         client: Some(PACKAGE_VERSION.into()),
         cursor: None,
-        method: Method::CheckpointLifecycle(event),
+        method,
     };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -4251,7 +4253,10 @@ fn render<'a>(
         | Method::NoteUndo(_)
         | Method::NoteVacuum(_)
         | Method::ReviewDigest(_) => bail!(ResidentError::NotesUnavailable),
-        Method::CheckpointGet(_) | Method::CheckpointSave(_) | Method::CheckpointLifecycle(_) => {
+        Method::CheckpointGet(_)
+        | Method::CheckpointSave(_)
+        | Method::CheckpointLifecycle(_)
+        | Method::CheckpointRestore => {
             bail!(ResidentError::NotesUnavailable)
         }
         Method::Refresh => bail!("read-only backend cannot refresh"),
@@ -7377,5 +7382,47 @@ mod tests {
             hinted.contains("`agent-memory init --embeddings on`"),
             "{hinted}"
         );
+    }
+
+    /// The socket handler routes `checkpoint_restore` as a checkpoint method: a caller that
+    /// is not an Agent Run process gets an empty page and no store is created.
+    #[tokio::test]
+    async fn checkpoint_restore_is_empty_for_an_unmanaged_caller() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let entry = listed_entry(&temp.path().join("demo"), "demo")?;
+        let store = entry
+            .target
+            .workspace
+            .db
+            .with_file_name(crate::checkpoint::STORE_FILES[0]);
+        let served = Served::default();
+        served.insert(entry);
+        let policy = Ingress {
+            owner: rustix::process::geteuid().as_raw(),
+            allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
+            check_uid: None,
+        };
+        let (mut client, server) = UnixStream::pair()?;
+        let mut request = serde_json::to_vec(&Request {
+            version: VERSION,
+            selection: Selection {
+                workspace: Some("demo".into()),
+                cwd: None,
+            },
+            client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
+            cursor: None,
+            method: Method::CheckpointRestore,
+        })?;
+        request.push(b'\n');
+        client.write_all(&request).await?;
+        handle(server, &served, &policy, None).await?;
+        let response: Response =
+            serde_json::from_slice(&agent_memory_mcp::read_frame(&mut client).await?)?;
+        assert_eq!(response.error, None);
+        let page = response.result.context("missing page")?.page;
+        assert!(page.text.is_empty());
+        assert!(!store.exists());
+        Ok(())
     }
 }

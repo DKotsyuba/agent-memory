@@ -907,6 +907,10 @@ pub enum Method {
     CheckpointSave(CheckpointSaveArgs),
     /// Capture checkpoint metadata for the live socket peer. Hook-only.
     CheckpointLifecycle(CheckpointEvent),
+    /// The `SessionStart` restore text of [`Method::CheckpointLifecycle`] without any write.
+    /// A separate method, so a resident that predates it refuses the request rather than
+    /// capturing observations. Hook-only.
+    CheckpointRestore,
     /// Duplicate code blocks across files and repositories. Report only; the CLI's tool, not
     /// offered through MCP.
     Duplicates(DuplicatesArgs),
@@ -960,7 +964,10 @@ impl Method {
     pub fn is_checkpoint_method(&self) -> bool {
         matches!(
             self,
-            Self::CheckpointGet(_) | Self::CheckpointSave(_) | Self::CheckpointLifecycle(_)
+            Self::CheckpointGet(_)
+                | Self::CheckpointSave(_)
+                | Self::CheckpointLifecycle(_)
+                | Self::CheckpointRestore
         )
     }
 
@@ -4443,5 +4450,18 @@ mod tests {
                 "{action}"
             );
         }
+    }
+
+    /// The restore read is its own wire method and stays on the authenticated resident.
+    #[test]
+    fn checkpoint_restore_is_a_checkpoint_method() -> anyhow::Result<()> {
+        let method = Method::CheckpointRestore;
+        assert!(method.is_checkpoint_method());
+        assert!(!method.writes_notes());
+        assert_eq!(
+            serde_json::to_value(&method)?,
+            serde_json::json!({"method": "checkpoint_restore"})
+        );
+        Ok(())
     }
 }
