@@ -6,6 +6,8 @@
 //! stay quiet. A memory search followed by a grep is a miss: the hook appends it, and every
 //! nudge, to a bounded local log in the hook's own private state directory. The workspace's
 //! `.agent-memory` belongs to the memory service, so nothing is written there. No network.
+//! Bridge pull reuses the same detection and suggestion line for `PreToolUse` without the
+//! native envelope, with workspaces remembered in its own cookie.
 
 use std::{
     collections::BTreeSet,
@@ -45,6 +47,17 @@ const MEMORY_TOOLS: [(&str, [&str; 2]); 3] = [
     ("memory_show", ["reference", "query"]),
     ("memory_pack", ["refs", "query"]),
 ];
+
+/// A grep observed in a tool event that targets an indexed workspace.
+#[derive(Clone)]
+pub(crate) struct Nudge {
+    /// Workspace that indexes the target.
+    pub(crate) workspace: String,
+    /// The one-line suggestion `hook search` prints.
+    pub(crate) hint: String,
+    /// The nudge miss record `hook search` logs when side effects are allowed.
+    pub(crate) miss: serde_json::Value,
+}
 
 /// A grep observed in a tool event.
 struct Grep {
@@ -151,13 +164,7 @@ fn observe(select: &Select, host: Host) -> Option<Outcome> {
     match &indexed {
         Some(found) if !seen.nudged.contains(&found.workspace) => {
             seen.nudged.insert(found.workspace.clone());
-            hint = Some(format!(
-                "Memory \u{b7} {}: this grep targets {}, which agent-memory indexes; `memory_search` \
-                 finds the same code with numbered lines and `memory_show` reads nearby ones \
-                 (grep stays right for logs and uncommitted files).",
-                found.workspace,
-                found.repo.as_deref().unwrap_or("an indexed repository")
-            ));
+            hint = Some(nudge_hint(found));
             misses.push(miss(&grep, &cwd, found, "nudge", &seen));
             save(&state_path, &seen);
         }
@@ -195,6 +202,47 @@ fn observe(select: &Select, host: Host) -> Option<Outcome> {
         hint,
         misses,
     })
+}
+
+/// The suggestion line for a grep inside an indexed workspace.
+fn nudge_hint(found: &Hit) -> String {
+    format!(
+        "Memory \u{b7} {}: this grep targets {}, which agent-memory indexes; `memory_search` \
+         finds the same code with numbered lines and `memory_show` reads nearby ones \
+         (grep stays right for logs and uncommitted files).",
+        found.workspace,
+        found.repo.as_deref().unwrap_or("an indexed repository")
+    )
+}
+
+/// Detect the nudge for a tool event, reusing the hook's grep parsing and indexed hit.
+/// `Err` carries a static diagnostic code: `not_grep` or `not_indexed`.
+pub(crate) fn detect(
+    select: &Select,
+    cwd: &Path,
+    tool: &str,
+    args: Option<&serde_json::Value>,
+) -> Result<Nudge, &'static str> {
+    let grep = grep(tool, args).ok_or("not_grep")?;
+    let found = grep
+        .paths
+        .iter()
+        .find_map(|path| hit(select, cwd, Path::new(path)))
+        .ok_or("not_indexed")?;
+    Ok(Nudge {
+        hint: nudge_hint(&found),
+        miss: miss(&grep, cwd, &found, "nudge", &Seen::default()),
+        workspace: found.workspace,
+    })
+}
+
+/// Append one miss record through the hook's private bounded log, ignoring failures.
+pub(crate) fn record_miss(record: &serde_json::Value) {
+    if let Some(dir) = state_dir()
+        && let Ok(mut log) = open_miss_log(&dir)
+    {
+        let _ = append_miss(&mut log, record);
+    }
 }
 
 /// The memory tool called by the event, with the text that names what it looks for.

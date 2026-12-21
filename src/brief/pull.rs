@@ -1,19 +1,24 @@
-//! Agent Bridge Pull v1 producer for primary `SessionStart` and `UserPromptSubmit` events.
+//! Agent Bridge Pull v1 producer for primary `SessionStart`, `UserPromptSubmit` and
+//! `PreToolUse` events.
 //!
 //! The producer answers with the sections that `hook context` prints today, as separate
 //! items, and keeps the shown counts in the Bridge cookie instead of the session state
-//! file. It never prints hook output itself; Bridge alone delivers.
+//! file. `PreToolUse` answers a grep over an indexed workspace with the same suggestion
+//! line as `hook search`, as a `memory.nudge` item, tracking nudged workspaces in its own
+//! opaque section of the cookie; it never prints hook output itself, Bridge alone delivers.
 //!
 //! By default every request, including `deliver`, is answered write-free: no transcript
-//! capture, checkpoint lifecycle, session state file, notes schema upgrade or resident
-//! brief. Skipped sections are reported in `diag` counters with the code `partial`, so a
-//! comparison never counts them as parity. `--deliver-side-effects` restores today's
-//! capture, same-event restore, checkpoint lifecycle and brief read for `deliver` only.
-//! That flag is not a cutover decision: passive `SessionStart` and `UserPromptSubmit`
-//! collection that keeps working while Bridge is down remains required, with proven
-//! deduplication against this path, before any switch.
+//! capture, checkpoint lifecycle, session state file, notes schema upgrade, resident
+//! brief or miss log. Skipped sections are reported in `diag` counters with the code
+//! `partial`, so a comparison never counts them as parity. `--deliver-side-effects`
+//! restores today's capture, same-event restore, checkpoint lifecycle and brief read for
+//! `deliver` only, and lets a delivered `PreToolUse` nudge record its miss. That flag is
+//! not a cutover decision: passive `SessionStart` and `UserPromptSubmit` collection that
+//! keeps working while Bridge is down remains required, with proven deduplication against
+//! this path, before any switch.
 
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
     process::ExitCode,
     sync::mpsc,
@@ -26,18 +31,30 @@ use bridge_protocol::{
     NativeAddress,
     pull::{PullAnswer, PullCookie, PullCookieUpdate, PullItem, PullMode, PullRequestV1},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::{
     Host, Input, Select, Shown, WriteFreeRefusal, changed, fetch_with, input_cwd, overview_shown,
 };
-use crate::{Cli, consolidation::hook_dispatch};
+use crate::{
+    Cli,
+    consolidation::hook_dispatch,
+    nudge::{self, Nudge},
+};
 
 /// Time kept back from `deadline_ms` so a slow source yields `unavailable` before the
 /// protocol watchdog ends the process.
 const MARGIN: Duration = Duration::from_millis(150);
 /// Version prefix of the cookie, which holds the shown counts digests per workspace.
 const COOKIE_PREFIX: &str = "m1:";
+/// Prefix of a cookie carrying only the dedicated opaque nudge state.
+const NUDGE_PREFIX: &str = "n1:";
+/// Prefix of a cookie carrying separate brief and nudge sections.
+const PAIR_PREFIX: &str = "j1:";
+/// Hex characters in each opaque session or workspace digest.
+const OPAQUE_HEX: usize = 16;
 
 /// Operator choices from the producer's command line.
 #[derive(Clone, Copy, Debug, Default)]
@@ -83,6 +100,10 @@ trait Sources {
     fn checkpoints(&self, cwd: &Path, input: &Input) -> Option<String>;
     /// Committed restore evidence through the archive's read-only restore operation.
     fn restore(&self, payload: &Value) -> Result<Option<String>>;
+    /// The existing grep nudge for a tool event, or its static refusal code.
+    fn nudge(&self, cwd: &Path, input: &Input) -> Result<Nudge, &'static str>;
+    /// Record one delivered nudge miss in the existing private log.
+    fn record_miss(&self, record: &Value);
 }
 
 /// The production sources for one host and workspace selection.
@@ -132,19 +153,46 @@ impl Sources for Live {
     fn restore(&self, payload: &Value) -> Result<Option<String>> {
         hook_dispatch::restore_evidence(self.host.name(), payload)
     }
+
+    fn nudge(&self, cwd: &Path, input: &Input) -> Result<Nudge, &'static str> {
+        nudge::detect(
+            &self.select,
+            cwd,
+            input.tool_name.as_deref().unwrap_or_default(),
+            input.tool_input.as_ref(),
+        )
+    }
+
+    fn record_miss(&self, record: &Value) {
+        nudge::record_miss(record);
+    }
 }
 
 /// One admitted primary event.
 struct Pulled {
-    /// `SessionStart`; otherwise `UserPromptSubmit`.
-    start: bool,
+    event: Event,
     deliver: bool,
     max_bytes: usize,
     /// Counts digests still in the actor's context, from the cookie.
     shown: Shown,
+    /// Opaque workspace digests already nudged in this session; kept across compaction.
+    nudged: BTreeSet<String>,
+    /// Opaque digest binding the nudge cookie to this host and session.
+    session: String,
     /// The projected native fields, as the context hook receives them.
     payload: Value,
     input: Input,
+}
+
+/// Admitted native event kinds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Event {
+    /// `SessionStart`.
+    Start,
+    /// `UserPromptSubmit`.
+    Prompt,
+    /// `PreToolUse`.
+    Tool,
 }
 
 /// Admit the request, then answer on a worker so a slow source cannot outlast the deadline.
@@ -185,9 +233,10 @@ fn admit(request: &PullRequestV1, host: Host) -> Result<Pulled, PullAnswer> {
     if request.actor.role != "root" {
         return Err(PullAnswer::empty("non_root"));
     }
-    let start = match request.event.name.as_str() {
-        "SessionStart" => true,
-        "UserPromptSubmit" => false,
+    let event = match request.event.name.as_str() {
+        "SessionStart" => Event::Start,
+        "UserPromptSubmit" => Event::Prompt,
+        "PreToolUse" => Event::Tool,
         _ => return Err(PullAnswer::empty("unqualified_event")),
     };
     let native = &request.native;
@@ -214,21 +263,50 @@ fn admit(request: &PullRequestV1, host: Host) -> Result<Pulled, PullAnswer> {
     if session.is_none() || native.get("session_id").and_then(Value::as_str) != session.as_deref() {
         return Err(PullAnswer::unavailable("session_mismatch"));
     }
+    if event == Event::Tool
+        && (native
+            .get("tool_name")
+            .and_then(Value::as_str)
+            .is_none_or(|name| name.is_empty())
+            || !native.get("tool_input").is_some_and(Value::is_object))
+    {
+        return Err(PullAnswer::unavailable("missing_projection"));
+    }
     let payload = Value::Object(native.clone());
     let input = serde_json::from_value(payload.clone()).unwrap_or_default();
-    // A cookie from an earlier context generation describes lines no longer shown.
-    let shown = request
-        .last_delivered
-        .as_ref()
-        .filter(|last| last.same_context)
-        .and_then(|last| last.cookie.as_ref())
-        .map(|cookie| decode_cookie(cookie.as_str()))
-        .unwrap_or_default();
+    let session = opaque(
+        "session",
+        &format!(
+            "{}\0{}",
+            host.name(),
+            session.as_deref().unwrap_or_default()
+        ),
+    );
+    // A brief cookie from an earlier context generation describes lines no longer shown,
+    // while the dedicated nudge section stays valid across resets and compaction.
+    let (shown, nudged) = match request.last_delivered.as_ref() {
+        Some(last) => {
+            let stored = last
+                .cookie
+                .as_ref()
+                .map(|cookie| decode_state(cookie.as_str(), &session))
+                .unwrap_or_default();
+            let shown = if last.same_context {
+                stored.shown
+            } else {
+                Shown::new()
+            };
+            (shown, stored.nudged)
+        }
+        None => (Shown::new(), BTreeSet::new()),
+    };
     Ok(Pulled {
-        start,
+        event,
         deliver: request.mode == PullMode::Deliver,
         max_bytes: request.max_bytes as usize,
         shown,
+        nudged,
+        session,
         payload,
         input,
     })
@@ -259,6 +337,9 @@ struct Skipped {
 
 /// Compute the answer. Only a `deliver` request with `--deliver-side-effects` may write.
 fn produce(sources: &impl Sources, options: Options, pulled: &Pulled) -> PullAnswer {
+    if pulled.event == Event::Tool {
+        return tool(sources, options, pulled);
+    }
     let effects = pulled.deliver && options.deliver_side_effects;
     let mut skipped = Skipped {
         capture: pulled.deliver && !effects,
@@ -273,10 +354,10 @@ fn produce(sources: &impl Sources, options: Options, pulled: &Pulled) -> PullAns
         sources.checkpoints(&cwd, &pulled.input)
     } else {
         // A prompt's periodic capture contributes no text, so only `SessionStart` loses one.
-        skipped.checkpoints = pulled.start;
+        skipped.checkpoints = pulled.event == Event::Start;
         None
     };
-    if pulled.start {
+    if pulled.event == Event::Start {
         start(
             sources,
             options,
@@ -288,6 +369,37 @@ fn produce(sources: &impl Sources, options: Options, pulled: &Pulled) -> PullAns
     } else {
         prompt(sources, pulled, &cwd, effects, &skipped)
     }
+}
+
+/// `PreToolUse`: the existing grep nudge, with nudged workspaces remembered in the cookie.
+/// The nudge is delivered at most once per workspace and session; a missing detection,
+/// tiny budget or unbounded cookie fails closed without changing the stored cookie.
+fn tool(sources: &impl Sources, options: Options, pulled: &Pulled) -> PullAnswer {
+    let Some(cwd) = sources.cwd(&pulled.input) else {
+        return PullAnswer::empty("no_workspace");
+    };
+    let found = match sources.nudge(&cwd, &pulled.input) {
+        Ok(found) => found,
+        Err(code) => return PullAnswer::empty(code),
+    };
+    let id = opaque("workspace", &found.workspace);
+    if pulled.nudged.contains(&id) {
+        return PullAnswer::empty("unchanged");
+    }
+    let (items, dropped) = fit([("memory.nudge", Some(found.hint))], pulled.max_bytes);
+    if items.is_empty() || dropped > 0 {
+        return PullAnswer::empty("over_budget");
+    }
+    let mut nudged = pulled.nudged.clone();
+    nudged.insert(id);
+    let Some(cookie) = strict_state_cookie(&pulled.shown, &pulled.session, &nudged) else {
+        return PullAnswer::empty("over_budget");
+    };
+    // Only an opted-in delivery records the miss; shadow and read-only paths stay write-free.
+    if pulled.deliver && options.deliver_side_effects {
+        sources.record_miss(&found.miss);
+    }
+    PullAnswer::ok(items, "ok").with_cookie(PullCookieUpdate::Replace(cookie))
 }
 
 /// `SessionStart`: the brief, checkpoints and restore evidence, in today's order.
@@ -332,10 +444,15 @@ fn start(
         pulled.max_bytes,
     );
     let answer = match (items.is_empty(), dropped) {
-        (true, 0) => PullAnswer::empty("empty").with_cookie(PullCookieUpdate::Clear),
+        (true, 0) => PullAnswer::empty("empty")
+            .with_cookie(empty_state_cookie(&pulled.session, &pulled.nudged)),
         (true, _) => PullAnswer::empty("over_budget"),
         // A partly delivered answer keeps the stored cookie.
-        (false, 0) => PullAnswer::ok(items, "ok").with_cookie(encode_cookie(&shown)),
+        (false, 0) => PullAnswer::ok(items, "ok").with_cookie(encode_state_cookie(
+            &shown,
+            &pulled.session,
+            &pulled.nudged,
+        )),
         (false, _) => PullAnswer::ok(items, "over_budget"),
     };
     finish(answer, &skipped, dropped)
@@ -366,7 +483,11 @@ fn prompt(
     let answer = if items.is_empty() {
         PullAnswer::empty("over_budget")
     } else {
-        PullAnswer::ok(items, "ok").with_cookie(encode_cookie(&state))
+        PullAnswer::ok(items, "ok").with_cookie(encode_state_cookie(
+            &state,
+            &pulled.session,
+            &pulled.nudged,
+        ))
     };
     finish(answer, skipped, dropped)
 }
@@ -428,21 +549,165 @@ fn finish(mut answer: PullAnswer, skipped: &Skipped, dropped: u64) -> PullAnswer
     answer
 }
 
-/// Encode the shown digests. A cookie over the protocol bound is cleared, so the next
-/// prompt shows its lines again rather than losing them.
-fn encode_cookie(shown: &Shown) -> PullCookieUpdate {
+/// Producer state carried by the cookie: brief counts and the dedicated nudge digests.
+#[derive(Default)]
+struct Stored {
+    shown: Shown,
+    nudged: BTreeSet<String>,
+}
+
+/// Separate brief and nudge sections in one bounded cookie.
+#[derive(Default, Serialize, Deserialize)]
+struct Paired {
+    #[serde(default)]
+    brief: Shown,
+    #[serde(default)]
+    nudge: String,
+}
+
+/// Domain-separated, cookie-safe opaque digest. Workspace names and session ids never
+/// appear in the nudge cookie.
+fn opaque(domain: &str, value: &str) -> String {
+    let digest = Sha256::digest(format!("{domain}\0{value}"));
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    hex[..OPAQUE_HEX].to_owned()
+}
+
+/// Encode the nudge section as `<session digest>:<sorted workspace digests>`.
+fn encode_nudge(session: &str, nudged: &BTreeSet<String>) -> String {
+    let entries = nudged
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{session}:{entries}")
+}
+
+/// Decode nudged workspace digests only for the same session; malformed entries are ignored.
+fn decode_nudge(raw: &str, session: &str) -> BTreeSet<String> {
+    let Some((stored, entries)) = raw.split_once(':') else {
+        return BTreeSet::new();
+    };
+    if stored != session {
+        return BTreeSet::new();
+    }
+    entries
+        .split(',')
+        .filter(|entry| {
+            entry.len() == OPAQUE_HEX
+                && entry
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Build the legacy brief-only cookie, or `None` when it exceeds the protocol bound.
+fn brief_cookie(shown: &Shown) -> Option<PullCookie> {
     serde_json::to_string(shown)
         .ok()
         .and_then(|json| PullCookie::new(format!("{COOKIE_PREFIX}{json}")).ok())
+}
+
+/// Build the dedicated nudge cookie, or `None` when it is empty or exceeds the bound.
+fn nudge_cookie(session: &str, nudged: &BTreeSet<String>) -> Option<PullCookie> {
+    if nudged.is_empty() {
+        return None;
+    }
+    PullCookie::new(format!("{NUDGE_PREFIX}{}", encode_nudge(session, nudged))).ok()
+}
+
+/// Build a cookie carrying both the brief counts and the dedicated nudge section.
+fn paired_cookie(shown: &Shown, session: &str, nudged: &BTreeSet<String>) -> Option<PullCookie> {
+    let paired = Paired {
+        brief: shown.clone(),
+        nudge: encode_nudge(session, nudged),
+    };
+    serde_json::to_string(&paired)
+        .ok()
+        .and_then(|json| PullCookie::new(format!("{PAIR_PREFIX}{json}")).ok())
+}
+
+/// Encode the shown digests. A cookie over the protocol bound is cleared, so the next
+/// prompt shows its lines again rather than losing them.
+fn encode_cookie(shown: &Shown) -> PullCookieUpdate {
+    brief_cookie(shown).map_or(PullCookieUpdate::Clear, PullCookieUpdate::Replace)
+}
+
+/// Encode brief counts while keeping any nudged workspaces; if both do not fit, the
+/// dedicated nudge section survives so a reset cannot repeat a delivered nudge.
+fn encode_state_cookie(
+    shown: &Shown,
+    session: &str,
+    nudged: &BTreeSet<String>,
+) -> PullCookieUpdate {
+    if nudged.is_empty() {
+        return encode_cookie(shown);
+    }
+    if shown.is_empty() {
+        return nudge_cookie(session, nudged)
+            .map_or(PullCookieUpdate::Clear, PullCookieUpdate::Replace);
+    }
+    paired_cookie(shown, session, nudged)
+        .or_else(|| nudge_cookie(session, nudged))
         .map_or(PullCookieUpdate::Clear, PullCookieUpdate::Replace)
 }
 
+/// Cookie for a delivered nudge; `None` fails closed without dropping brief or nudge state.
+fn strict_state_cookie(
+    shown: &Shown,
+    session: &str,
+    nudged: &BTreeSet<String>,
+) -> Option<PullCookie> {
+    if nudged.is_empty() {
+        return brief_cookie(shown);
+    }
+    if shown.is_empty() {
+        nudge_cookie(session, nudged)
+    } else {
+        paired_cookie(shown, session, nudged)
+    }
+}
+
+/// Cookie update when a brief event has nothing to show: clear only when no nudge state
+/// exists, otherwise keep the dedicated nudge section.
+fn empty_state_cookie(session: &str, nudged: &BTreeSet<String>) -> PullCookieUpdate {
+    if nudged.is_empty() {
+        PullCookieUpdate::Clear
+    } else {
+        nudge_cookie(session, nudged).map_or(PullCookieUpdate::Clear, PullCookieUpdate::Replace)
+    }
+}
+
+/// Decode brief and nudge state; unknown or malformed cookies mean fresh state.
+fn decode_state(cookie: &str, session: &str) -> Stored {
+    if let Some(json) = cookie.strip_prefix(COOKIE_PREFIX) {
+        Stored {
+            shown: serde_json::from_str(json).unwrap_or_default(),
+            nudged: BTreeSet::new(),
+        }
+    } else if let Some(raw) = cookie.strip_prefix(NUDGE_PREFIX) {
+        Stored {
+            shown: Shown::new(),
+            nudged: decode_nudge(raw, session),
+        }
+    } else if let Some(json) = cookie.strip_prefix(PAIR_PREFIX) {
+        serde_json::from_str::<Paired>(json)
+            .map(|paired| Stored {
+                shown: paired.brief,
+                nudged: decode_nudge(&paired.nudge, session),
+            })
+            .unwrap_or_default()
+    } else {
+        Stored::default()
+    }
+}
+
 /// Decode the shown digests; an unknown or malformed cookie means nothing was shown.
+#[cfg(test)]
 fn decode_cookie(cookie: &str) -> Shown {
-    cookie
-        .strip_prefix(COOKIE_PREFIX)
-        .and_then(|json| serde_json::from_str(json).ok())
-        .unwrap_or_default()
+    decode_state(cookie, "").shown
 }
 
 #[cfg(test)]
@@ -470,6 +735,8 @@ mod tests {
         restored: Option<String>,
         restore_fails: bool,
         delay: Duration,
+        nudge: Option<Result<Nudge, &'static str>>,
+        ledger: Arc<Mutex<Vec<Value>>>,
     }
 
     impl Fake {
@@ -490,6 +757,13 @@ mod tests {
             self.write_free
                 .lock()
                 .map(|modes| modes.clone())
+                .unwrap_or_default()
+        }
+
+        fn ledger(&self) -> Vec<Value> {
+            self.ledger
+                .lock()
+                .map(|records| records.clone())
                 .unwrap_or_default()
         }
     }
@@ -542,6 +816,22 @@ mod tests {
             anyhow::ensure!(!self.restore_fails, "synthetic refusal");
             Ok(self.restored.clone())
         }
+
+        fn nudge(&self, _: &Path, _: &Input) -> Result<Nudge, &'static str> {
+            self.record("nudge");
+            match &self.nudge {
+                Some(Ok(found)) => Ok(found.clone()),
+                Some(Err(code)) => Err(code),
+                None => Err("not_grep"),
+            }
+        }
+
+        fn record_miss(&self, record: &Value) {
+            self.record("record_miss");
+            if let Ok(mut ledger) = self.ledger.lock() {
+                ledger.push(record.clone());
+            }
+        }
     }
 
     /// A fake with an overview brief, one counts line and every `SessionStart` section.
@@ -577,6 +867,40 @@ mod tests {
             "native": {"session_id": "session-1", "hook_event_name": event, "source": "startup",
                 "cwd": "/work/project", "transcript_path": "/work/native/rollout-1.jsonl"}
         })
+    }
+
+    fn tool_request(mode: &str, tool: &str, input: Value) -> Value {
+        let mut value = request("PreToolUse", mode);
+        value["native"]["tool_name"] = json!(tool);
+        value["native"]["tool_input"] = input;
+        value
+    }
+
+    fn with_session(mut value: Value, session: &str) -> Value {
+        value["actor"]["address"] = json!(format!("local/codex/store-a/{session}"));
+        value["native"]["session_id"] = json!(session);
+        value
+    }
+
+    fn found(workspace: &str) -> Nudge {
+        Nudge {
+            workspace: workspace.to_owned(),
+            hint: format!(
+                "Memory \u{b7} {workspace}: this grep targets an indexed repository; \
+                 `memory_search` finds the same code."
+            ),
+            miss: json!({
+                "kind": "nudge", "workspace": workspace, "tool": "rg",
+                "pattern": "synthetic-command", "path": ["/synthetic/private"]
+            }),
+        }
+    }
+
+    fn cookie(answer: &PullAnswer) -> Result<String> {
+        match &answer.cookie {
+            PullCookieUpdate::Replace(cookie) => Ok(cookie.as_str().to_owned()),
+            other => anyhow::bail!("expected cookie replace, got {other:?}"),
+        }
     }
 
     fn decode(value: &Value) -> Result<PullRequestV1> {
@@ -660,7 +984,7 @@ mod tests {
             ),
             (
                 "/event/name",
-                json!("PreToolUse"),
+                json!("PostToolUse"),
                 PullStatus::Empty,
                 "unqualified_event",
             ),
@@ -948,6 +1272,438 @@ mod tests {
         let reply = decode_pull_reply(line, &decode(&value)?)?;
         assert_eq!(reply.diag.code, "partial");
         assert_eq!(reply.items[0].kind, "memory.brief");
+        Ok(())
+    }
+
+    /// PreToolUse admits only matching root sessions with projected tool fields; missing
+    /// projection, child markers and mismatched actors never reach a source.
+    #[test]
+    fn pre_tool_use_admission_requires_root_session_and_projection() -> Result<()> {
+        let good = tool_request(
+            "deliver",
+            "Bash",
+            json!({"command":"rg -n 'fn evaluate' src"}),
+        );
+        let fake = Fake {
+            nudge: Some(Ok(found("atlas"))),
+            ..Fake::default()
+        };
+        let answer = run(&fake, Options::default(), &good)?;
+        assert_eq!(answer.status, PullStatus::Ok);
+        assert_eq!(fake.calls(), ["cwd", "nudge"]);
+
+        let mut missing_name = good.clone();
+        missing_name["native"]
+            .as_object_mut()
+            .context("native object")?
+            .remove("tool_name");
+        let mut missing_input = good.clone();
+        missing_input["native"]
+            .as_object_mut()
+            .context("native object")?
+            .remove("tool_input");
+        let mut scalar_input = good.clone();
+        scalar_input["native"]["tool_input"] = json!("rg -n evaluate src");
+        for (label, value, status, code) in [
+            (
+                "missing tool_name",
+                missing_name,
+                PullStatus::Unavailable,
+                "missing_projection",
+            ),
+            (
+                "missing tool_input",
+                missing_input,
+                PullStatus::Unavailable,
+                "missing_projection",
+            ),
+            (
+                "non-object tool_input",
+                scalar_input,
+                PullStatus::Unavailable,
+                "missing_projection",
+            ),
+        ] {
+            let fake = Fake {
+                nudge: Some(Ok(found("atlas"))),
+                ..Fake::default()
+            };
+            let answer = run(&fake, EFFECTS, &value)?;
+            assert_eq!(
+                (answer.status, answer.code.as_str()),
+                (status, code),
+                "{label}"
+            );
+            assert!(answer.items.is_empty(), "{label}");
+            assert_eq!(answer.cookie, PullCookieUpdate::Keep, "{label}");
+            assert!(fake.calls().is_empty(), "{label}");
+            assert!(fake.ledger().is_empty(), "{label}");
+        }
+
+        let mut child = good.clone();
+        child["native"]["agent_id"] = json!("child-1");
+        let mut role = good.clone();
+        role["actor"]["role"] = json!("child");
+        let mut harness = good.clone();
+        harness["actor"]["address"] = json!("local/claude-code/store-a/session-1");
+        harness["actor"]["harness"] = json!("claude-code");
+        let mut session = good.clone();
+        session["native"]["session_id"] = json!("session-2");
+        for (label, value, status, code) in [
+            ("child marker", child, PullStatus::Empty, "child"),
+            ("non-root role", role, PullStatus::Empty, "non_root"),
+            (
+                "other harness",
+                harness,
+                PullStatus::Unavailable,
+                "unsupported_harness",
+            ),
+            (
+                "session mismatch",
+                session,
+                PullStatus::Unavailable,
+                "session_mismatch",
+            ),
+        ] {
+            let fake = Fake {
+                nudge: Some(Ok(found("atlas"))),
+                ..Fake::default()
+            };
+            let answer = run(&fake, EFFECTS, &value)?;
+            assert_eq!(
+                (answer.status, answer.code.as_str()),
+                (status, code),
+                "{label}"
+            );
+            assert!(answer.items.is_empty(), "{label}");
+            assert_eq!(answer.cookie, PullCookieUpdate::Keep, "{label}");
+            assert!(fake.calls().is_empty(), "{label}");
+        }
+        Ok(())
+    }
+
+    /// A delivered nudge uses a dedicated opaque cookie scoped to session and workspace;
+    /// it never borrows brief state and still suppresses after compaction.
+    #[test]
+    fn pre_tool_use_nudge_is_once_per_workspace_and_session_across_resets() -> Result<()> {
+        let pre = tool_request(
+            "deliver",
+            "Bash",
+            json!({"command":"rg -n 'fn evaluate' src"}),
+        );
+        let fake = Fake {
+            nudge: Some(Ok(found("atlas"))),
+            ..Fake::default()
+        };
+        let first = run(&fake, Options::default(), &pre)?;
+        assert_eq!((first.status, first.code.as_str()), (PullStatus::Ok, "ok"));
+        assert_eq!(kinds(&first), ["memory.nudge"]);
+        assert_eq!(texts(&first), [found("atlas").hint]);
+        assert!(first.counters.is_empty());
+        assert_eq!(fake.calls(), ["cwd", "nudge"]);
+        assert!(fake.ledger().is_empty());
+        let stored_cookie = cookie(&first)?;
+        assert!(stored_cookie.starts_with("n1:"), "{stored_cookie}");
+        assert!(stored_cookie.len() <= bridge_protocol::pull::MAX_PULL_COOKIE_BYTES);
+        assert!(!stored_cookie.contains("atlas"), "{stored_cookie}");
+        assert!(!stored_cookie.contains("evaluate"), "{stored_cookie}");
+        assert!(!stored_cookie.contains("/work"), "{stored_cookie}");
+
+        for same_context in [true, false] {
+            let mut repeat = pre.clone();
+            repeat["last_delivered"] = json!({"cookie":stored_cookie, "same_context":same_context});
+            let answer = run(&fake, Options::default(), &repeat)?;
+            assert_eq!(
+                (answer.status, answer.code.as_str()),
+                (PullStatus::Empty, "unchanged"),
+                "same_context={same_context}"
+            );
+            assert!(answer.items.is_empty());
+            assert_eq!(answer.cookie, PullCookieUpdate::Keep);
+            assert!(fake.ledger().is_empty());
+        }
+
+        let mut other_session = with_session(pre.clone(), "session-2");
+        other_session["last_delivered"] = json!({"cookie":stored_cookie, "same_context":true});
+        let other = run(&fake, Options::default(), &other_session)?;
+        assert_eq!(other.status, PullStatus::Ok);
+        assert_eq!(kinds(&other), ["memory.nudge"]);
+        assert_ne!(cookie(&other)?, stored_cookie);
+
+        let other_workspace = Fake {
+            nudge: Some(Ok(found("zephyr"))),
+            ..Fake::default()
+        };
+        let mut workspace = pre.clone();
+        workspace["last_delivered"] = json!({"cookie":stored_cookie, "same_context":true});
+        let answer = run(&other_workspace, Options::default(), &workspace)?;
+        assert_eq!(answer.status, PullStatus::Ok);
+        assert_eq!(kinds(&answer), ["memory.nudge"]);
+
+        let legacy: Shown = [("atlas".to_owned(), "digest".to_owned())].into();
+        let legacy_cookie = brief_cookie(&legacy).context("legacy brief cookie")?;
+        let mut with_brief = pre.clone();
+        with_brief["last_delivered"] =
+            json!({"cookie":legacy_cookie.as_str(), "same_context":true});
+        let answer = run(&fake, Options::default(), &with_brief)?;
+        assert_eq!(answer.status, PullStatus::Ok);
+        assert_eq!(kinds(&answer), ["memory.nudge"]);
+        let combined = cookie(&answer)?;
+        assert!(combined.starts_with("j1:"), "{combined}");
+        let session = opaque("session", "codex\0session-1");
+        let state = decode_state(&combined, &session);
+        assert_eq!(state.shown, legacy);
+        assert_eq!(state.nudged.len(), 1);
+        Ok(())
+    }
+
+    /// Only a deliver request with the side-effect opt-in records the existing miss, and
+    /// never on shadow, read-only, over-budget or silent outcomes.
+    #[test]
+    fn pre_tool_use_records_miss_only_for_opted_in_delivery() -> Result<()> {
+        let pre = tool_request(
+            "deliver",
+            "Bash",
+            json!({"command":"rg -n 'synthetic pattern' szz/private"}),
+        );
+        let read_only = Fake {
+            nudge: Some(Ok(found("atlas"))),
+            ..Fake::default()
+        };
+        let answer = run(&read_only, Options::default(), &pre)?;
+        assert_eq!(answer.status, PullStatus::Ok);
+        assert!(read_only.ledger().is_empty());
+        assert!(!read_only.calls().contains(&"record_miss"));
+
+        let shadow = tool_request(
+            "shadow",
+            "Bash",
+            json!({"command":"rg -n 'synthetic pattern' szz/private"}),
+        );
+        let shadowed = Fake {
+            nudge: Some(Ok(found("atlas"))),
+            ..Fake::default()
+        };
+        let answer = run(&shadowed, EFFECTS, &shadow)?;
+        assert_eq!(answer.status, PullStatus::Ok);
+        assert_eq!(kinds(&answer), ["memory.nudge"]);
+        assert!(shadowed.ledger().is_empty());
+        assert!(!shadowed.calls().contains(&"record_miss"));
+
+        let delivered = Fake {
+            nudge: Some(Ok(found("atlas"))),
+            ..Fake::default()
+        };
+        let answer = run(&delivered, EFFECTS, &pre)?;
+        assert_eq!(answer.status, PullStatus::Ok);
+        assert_eq!(delivered.ledger(), vec![found("atlas").miss]);
+        assert!(delivered.calls().contains(&"record_miss"));
+
+        let mut tight = pre.clone();
+        tight["max_bytes"] = json!(4);
+        let tight_fake = Fake {
+            nudge: Some(Ok(found("atlas"))),
+            ..Fake::default()
+        };
+        let answer = run(&tight_fake, EFFECTS, &tight)?;
+        assert_eq!(
+            (answer.status, answer.code.as_str()),
+            (PullStatus::Empty, "over_budget")
+        );
+        assert!(answer.items.is_empty());
+        assert_eq!(answer.cookie, PullCookieUpdate::Keep);
+        assert!(tight_fake.ledger().is_empty());
+        assert!(!tight_fake.calls().contains(&"record_miss"));
+
+        let session = opaque("session", "codex\0session-1");
+        let nudged: BTreeSet<String> = [opaque("workspace", "atlas")].into_iter().collect();
+        let mut shown = Shown::new();
+        let mut bounded = false;
+        for index in 0..200 {
+            shown.insert(
+                format!("workspace-{index}"),
+                "0123456789abcdef0123456789abcdef".to_owned(),
+            );
+            if brief_cookie(&shown).is_some() && paired_cookie(&shown, &session, &nudged).is_none()
+            {
+                bounded = true;
+                break;
+            }
+        }
+        assert!(
+            bounded,
+            "found a brief cookie whose paired form is too large"
+        );
+        let near = brief_cookie(&shown).context("near-bound brief cookie")?;
+        let mut overflow = pre.clone();
+        overflow["last_delivered"] = json!({"cookie":near.as_str(), "same_context":true});
+        let overflow_fake = Fake {
+            nudge: Some(Ok(found("atlas"))),
+            ..Fake::default()
+        };
+        let answer = run(&overflow_fake, EFFECTS, &overflow)?;
+        assert_eq!(
+            (answer.status, answer.code.as_str()),
+            (PullStatus::Empty, "over_budget")
+        );
+        assert_eq!(answer.cookie, PullCookieUpdate::Keep);
+        assert!(overflow_fake.ledger().is_empty());
+        assert!(!overflow_fake.calls().contains(&"record_miss"));
+
+        for (nudge, code) in [
+            (None, "not_grep"),
+            (Some(Err("not_indexed")), "not_indexed"),
+        ] {
+            let fake = Fake {
+                nudge,
+                ..Fake::default()
+            };
+            let answer = run(&fake, EFFECTS, &pre)?;
+            assert_eq!(
+                (answer.status, answer.code.as_str()),
+                (PullStatus::Empty, code)
+            );
+            assert_eq!(answer.cookie, PullCookieUpdate::Keep);
+            assert!(fake.ledger().is_empty());
+        }
+
+        let stored = nudge_cookie(&session, &nudged).context("nudge cookie")?;
+        let mut repeat = pre.clone();
+        repeat["last_delivered"] = json!({"cookie":stored.as_str(), "same_context":false});
+        let repeated = Fake {
+            nudge: Some(Ok(found("atlas"))),
+            ..Fake::default()
+        };
+        let answer = run(&repeated, EFFECTS, &repeat)?;
+        assert_eq!(
+            (answer.status, answer.code.as_str()),
+            (PullStatus::Empty, "unchanged")
+        );
+        assert!(repeated.ledger().is_empty());
+        assert!(!repeated.calls().contains(&"record_miss"));
+        Ok(())
+    }
+
+    /// The nudge cookie is dedicated, opaque, session-bound and bounded; brief events keep
+    /// both sections while legacy brief-only cookies keep their historical encoding.
+    #[test]
+    fn nudge_and_brief_cookie_state_stay_separate_and_bounded() -> Result<()> {
+        let session = opaque("session", "codex\0session-1");
+        assert_eq!(session.len(), OPAQUE_HEX);
+        let workspace = opaque("workspace", "atlas");
+        let nudged: BTreeSet<String> = [workspace].into_iter().collect();
+        let nudge = strict_state_cookie(&Shown::new(), &session, &nudged)
+            .context("dedicated nudge cookie")?;
+        let raw = nudge.as_str();
+        assert!(raw.starts_with("n1:"), "{raw}");
+        assert!(!raw.contains("atlas"), "{raw}");
+        let decoded = decode_state(raw, &session);
+        assert!(decoded.shown.is_empty());
+        assert_eq!(decoded.nudged, nudged);
+        let other = opaque("session", "codex\0session-2");
+        assert!(decode_state(raw, &other).nudged.is_empty());
+
+        let shown: Shown = [("atlas".to_owned(), "a1".to_owned())].into();
+        let paired = strict_state_cookie(&shown, &session, &nudged).context("combined cookie")?;
+        assert!(paired.as_str().starts_with("j1:"), "{}", paired.as_str());
+        let decoded = decode_state(paired.as_str(), &session);
+        assert_eq!(decoded.shown, shown);
+        assert_eq!(decoded.nudged, nudged);
+
+        let legacy = brief_cookie(&shown).context("legacy brief cookie")?;
+        let decoded = decode_state(legacy.as_str(), &session);
+        assert_eq!(decoded.shown, shown);
+        assert!(decoded.nudged.is_empty());
+        assert_eq!(decode_cookie(legacy.as_str()), shown);
+
+        let mut many = BTreeSet::new();
+        let mut accepted = 0;
+        for index in 0..500 {
+            many.insert(opaque("workspace", &format!("w{index}")));
+            if strict_state_cookie(&Shown::new(), &session, &many).is_none() {
+                break;
+            }
+            accepted += 1;
+        }
+        assert!(accepted > 10 && accepted < 500, "{accepted}");
+        assert!(strict_state_cookie(&Shown::new(), &session, &many).is_none());
+
+        let mut huge = Shown::new();
+        for index in 0..100 {
+            huge.insert(format!("workspace-{index}"), "0123456789abcdef".to_owned());
+        }
+        let five: BTreeSet<String> = (0..5)
+            .map(|index| opaque("workspace", &format!("w{index}")))
+            .collect();
+        let PullCookieUpdate::Replace(fallback) = encode_state_cookie(&huge, &session, &five)
+        else {
+            anyhow::bail!("expected nudge fallback cookie");
+        };
+        assert_eq!(decode_state(fallback.as_str(), &session).nudged, five);
+        assert!(fallback.as_str().len() <= bridge_protocol::pull::MAX_PULL_COOKIE_BYTES);
+        assert_eq!(
+            encode_state_cookie(&shown, &session, &BTreeSet::new()),
+            encode_cookie(&shown)
+        );
+        Ok(())
+    }
+
+    /// Brief events preserve the dedicated nudge state and never let a nudge cookie suppress
+    /// counts; a compacted brief still suppresses the already-nudged workspace.
+    #[test]
+    fn brief_events_preserve_nudge_state_without_borrowing_brief_state() -> Result<()> {
+        let session = opaque("session", "codex\0session-1");
+        let nudged: BTreeSet<String> = [opaque("workspace", "atlas")].into_iter().collect();
+        let stored = nudge_cookie(&session, &nudged).context("nudge cookie")?;
+
+        let mut start = request("SessionStart", "deliver");
+        start["last_delivered"] = json!({"cookie":stored.as_str(), "same_context":true});
+        let empty = Fake::default();
+        let answer = run(&empty, Options::default(), &start)?;
+        assert_eq!(
+            (answer.status, answer.code.as_str()),
+            (PullStatus::Empty, "empty")
+        );
+        let preserved = cookie(&answer)?;
+        assert_eq!(decode_state(&preserved, &session).nudged, nudged);
+
+        let mut prompt = request("UserPromptSubmit", "shadow");
+        prompt["last_delivered"] = json!({"cookie":stored.as_str(), "same_context":true});
+        let counts = sources();
+        let answer = run(&counts, Options::default(), &prompt)?;
+        assert_eq!(kinds(&answer), ["memory.counts"]);
+        assert_eq!(texts(&answer), ["Memory \u{b7} atlas: 2 tasks"]);
+        let combined = cookie(&answer)?;
+        let state = decode_state(&combined, &session);
+        assert_eq!(state.shown, [("atlas".to_owned(), "a2".to_owned())].into());
+        assert_eq!(state.nudged, nudged);
+
+        let mut start = request("SessionStart", "shadow");
+        start["last_delivered"] = json!({"cookie":stored.as_str(), "same_context":true});
+        let full = sources();
+        let answer = run(&full, Options::default(), &start)?;
+        assert_eq!(answer.status, PullStatus::Ok);
+        let combined = cookie(&answer)?;
+        let state = decode_state(&combined, &session);
+        assert_eq!(state.shown, [("atlas".to_owned(), "a1".to_owned())].into());
+        assert_eq!(state.nudged, nudged);
+
+        let mut pre = tool_request(
+            "shadow",
+            "Bash",
+            json!({"command":"rg -n 'fn evaluate' src"}),
+        );
+        pre["last_delivered"] = json!({"cookie":combined, "same_context":false});
+        let fake = Fake {
+            nudge: Some(Ok(found("atlas"))),
+            ..Fake::default()
+        };
+        let answer = run(&fake, Options::default(), &pre)?;
+        assert_eq!(
+            (answer.status, answer.code.as_str()),
+            (PullStatus::Empty, "unchanged")
+        );
+        assert!(fake.ledger().is_empty());
         Ok(())
     }
 }

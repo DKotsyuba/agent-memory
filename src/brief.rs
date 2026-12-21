@@ -100,9 +100,10 @@ pub(crate) enum HookCommand {
         #[arg(long, value_enum, default_value = "claude")]
         host: Host,
     },
-    /// Answer one Agent Bridge `bridge.pull.v1` request for a primary `SessionStart` or
-    /// `UserPromptSubmit`. Reads one request line from stdin and writes one reply line to
-    /// stdout; Bridge alone delivers the items. Shadow requests write nothing.
+    /// Answer one Agent Bridge `bridge.pull.v1` request for a primary `SessionStart`,
+    /// `UserPromptSubmit` or `PreToolUse`. Reads one request line from stdin and writes one
+    /// reply line to stdout; Bridge alone delivers the items, including the grep
+    /// `PreToolUse` nudge. Shadow and default read-only requests write nothing.
     BridgePull {
         /// Host harness of the actor; must match the request's harness.
         #[arg(long, value_enum)]

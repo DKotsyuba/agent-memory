@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
+use bridge_protocol::pull::{decode_pull_reply, decode_pull_request};
 use serde_json::{Value, json};
 
 use super::{brief::Project, execute, git, memory_bin};
@@ -702,5 +703,346 @@ fn without_a_session_or_an_index_the_hook_stays_silent() -> Result<()> {
         )?,
         ""
     );
+    Ok(())
+}
+
+/// One synthetic `bridge.pull.v1` request for a root native session.
+fn bridge_request(
+    host: &str,
+    event: &str,
+    mode: &str,
+    root: &Path,
+    session: &str,
+) -> Result<Value> {
+    let harness = match host {
+        "claude" => "claude-code",
+        "codex" => "codex",
+        other => anyhow::bail!("unsupported synthetic host {other}"),
+    };
+    Ok(json!({
+        "protocol": "bridge.pull.v1",
+        "request_id": "ev-1:agent-memory",
+        "mode": mode,
+        "deadline_ms": 2500,
+        "max_bytes": 16384,
+        "event": {"name": event},
+        "actor": {
+            "address": format!("local/{harness}/store-a/{session}"),
+            "harness": harness,
+            "role": "root",
+            "context_gen": 1,
+        },
+        "native": {"session_id": session, "hook_event_name": event, "cwd": root},
+    }))
+}
+
+/// Run `hook bridge-pull` as a synthetic paired CLI exchange and validate both frames.
+fn bridge(
+    project: &Project,
+    host: &str,
+    request: &Value,
+    state: &Path,
+    effects: bool,
+) -> Result<Value> {
+    let line = request.to_string();
+    let decoded = decode_pull_request(line.as_bytes())?;
+    let mut command = memory_bin();
+    command
+        .current_dir(&project.base)
+        .env("XDG_STATE_HOME", state)
+        .arg("--service-config")
+        .arg(&project.service)
+        .args(["hook", "bridge-pull", "--host", host]);
+    if effects {
+        command.arg("--deliver-side-effects");
+    }
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    {
+        let mut stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("stdin"))?;
+        stdin.write_all(line.as_bytes())?;
+        stdin.write_all(b"\n")?;
+    }
+    let started = Instant::now();
+    let output = child.wait_with_output()?;
+    ensure!(output.status.success(), "bridge-pull failed: {output:?}");
+    ensure!(output.stderr.is_empty(), "bridge-pull is quiet: {output:?}");
+    ensure!(
+        started.elapsed() < Duration::from_secs(2),
+        "bridge-pull took too long"
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    ensure!(
+        stdout.ends_with('\n') && stdout.matches('\n').count() == 1,
+        "one reply line: {stdout}"
+    );
+    let raw = stdout.trim_end_matches('\n');
+    decode_pull_reply(raw.as_bytes(), &decoded)?;
+    Ok(serde_json::from_str(raw)?)
+}
+
+/// A pull producer answers a root session's indexed grep with one `memory.nudge` item and
+/// a dedicated opaque cookie; reset, compact and repeat suppress, other sessions nudge.
+#[test]
+fn bridge_pull_nudges_pre_tool_use_once_per_workspace_and_session() -> Result<()> {
+    let (project, outside) = indexed()?;
+    let state = project.base.join("state");
+    let root = project.root.as_path();
+    let mut pre = bridge_request("claude", "PreToolUse", "deliver", root, "s-1")?;
+    pre["native"]["tool_name"] = json!("Bash");
+    pre["native"]["tool_input"] = json!({"command": "rg -n 'fn evaluate' src"});
+
+    // Default read-only delivery returns the existing hint as a protocol item, not a native
+    // envelope, with a bounded opaque nudge cookie and no log or state file.
+    let first = bridge(&project, "claude", &pre, &state, false)?;
+    ensure!(first["status"] == "ok", "{first}");
+    let items = first["items"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing items: {first}"))?;
+    ensure!(
+        items.len() == 1 && items[0]["kind"] == "memory.nudge",
+        "{first}"
+    );
+    let text = items[0]["text"].as_str().unwrap_or_default();
+    ensure!(
+        text.starts_with("Memory \u{b7} atlas:")
+            && text.contains("memory_search")
+            && text.contains("memory_show")
+            && !text.contains("fn evaluate")
+            && !text.contains("src"),
+        "{text}"
+    );
+    ensure!(
+        first.get("hookSpecificOutput").is_none(),
+        "no native envelope: {first}"
+    );
+    let diag = first["diag"].to_string();
+    ensure!(
+        !diag.contains("rg")
+            && !diag.contains("fn evaluate")
+            && !diag.contains("src")
+            && !diag.contains("atlas"),
+        "no raw command, pattern, path or workspace in diagnostics: {diag}"
+    );
+    let cookie = first["cookie"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing nudge cookie: {first}"))?;
+    ensure!(
+        cookie.starts_with("n1:")
+            && cookie.len() <= 2048
+            && !cookie.contains("atlas")
+            && !cookie.contains("evaluate")
+            && !cookie.contains("src"),
+        "{cookie}"
+    );
+    let log = state.join("agent-memory/hooks/misses.jsonl");
+    ensure!(!log.exists(), "read-only delivery writes no miss log");
+    ensure!(
+        !state.join("agent-memory/hooks/n-s-1").exists(),
+        "bridge pull writes no legacy state file"
+    );
+
+    // Same session: suppressed even when same_context is false after a compaction.
+    for same_context in [true, false] {
+        let mut repeat = pre.clone();
+        repeat["last_delivered"] = json!({"cookie": cookie, "same_context": same_context});
+        let reply = bridge(&project, "claude", &repeat, &state, false)?;
+        ensure!(
+            reply["status"] == "empty" && reply["diag"]["code"] == "unchanged",
+            "{reply}"
+        );
+        ensure!(
+            reply.get("items").is_none() && reply.get("cookie").is_none(),
+            "{reply}"
+        );
+    }
+
+    // A SessionStart compaction keeps the dedicated nudge state in the cookie.
+    let mut start = bridge_request("claude", "SessionStart", "deliver", root, "s-1")?;
+    start["event"]["source"] = json!("compact");
+    start["native"]["source"] = json!("compact");
+    start["last_delivered"] = json!({"cookie": cookie, "same_context": false});
+    let reset = bridge(&project, "claude", &start, &state, false)?;
+    ensure!(
+        reset["status"] == "empty" || reset["status"] == "ok",
+        "{reset}"
+    );
+    let reset_cookie = reset["cookie"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("reset lost nudge cookie: {reset}"))?;
+    let mut after_reset = pre.clone();
+    after_reset["last_delivered"] = json!({"cookie": reset_cookie, "same_context": false});
+    let reply = bridge(&project, "claude", &after_reset, &state, false)?;
+    ensure!(
+        reply["status"] == "empty" && reply["diag"]["code"] == "unchanged",
+        "{reply}"
+    );
+
+    // Another session gets its own nudge even when the old cookie is carried along.
+    let mut other = pre.clone();
+    other["actor"]["address"] = json!("local/claude-code/store-a/s-2");
+    other["native"]["session_id"] = json!("s-2");
+    other["last_delivered"] = json!({"cookie": cookie, "same_context": false});
+    let reply = bridge(&project, "claude", &other, &state, false)?;
+    ensure!(
+        reply["status"] == "ok" && reply["items"][0]["kind"] == "memory.nudge",
+        "{reply}"
+    );
+    ensure!(reply["cookie"].as_str() != Some(cookie), "{reply}");
+
+    // A supported Grep tool is detected as well.
+    let mut grep = pre.clone();
+    grep["native"]["tool_name"] = json!("Grep");
+    grep["native"]["tool_input"] =
+        json!({"pattern": "LIMIT", "path": "src/lib.rs", "output_mode": "content"});
+    let reply = bridge(&project, "claude", &grep, &state, false)?;
+    ensure!(
+        reply["status"] == "ok" && reply["items"][0]["kind"] == "memory.nudge",
+        "{reply}"
+    );
+
+    // Paths outside indexed repositories and unsupported tools stay quiet with no cookie.
+    let mut outside_grep = pre.clone();
+    outside_grep["native"]["tool_input"] = json!({
+        "command": format!("grep -n LIMIT '{}'", outside.join("x.log").display())
+    });
+    let reply = bridge(&project, "claude", &outside_grep, &state, false)?;
+    ensure!(
+        reply["status"] == "empty" && reply["diag"]["code"] == "not_indexed",
+        "{reply}"
+    );
+    ensure!(reply.get("cookie").is_none(), "{reply}");
+    let mut read = pre.clone();
+    read["native"]["tool_name"] = json!("Read");
+    read["native"]["tool_input"] = json!({"file_path": "src/lib.rs"});
+    let reply = bridge(&project, "claude", &read, &state, false)?;
+    ensure!(
+        reply["status"] == "empty" && reply["diag"]["code"] == "not_grep",
+        "{reply}"
+    );
+    ensure!(reply.get("cookie").is_none(), "{reply}");
+
+    // An unsupported harness name is refused before any source is consulted.
+    let mut opencode = pre.clone();
+    opencode["actor"]["address"] = json!("local/opencode/store-a/s-1");
+    opencode["actor"]["harness"] = json!("opencode");
+    opencode["last_delivered"] = json!({"cookie": cookie, "same_context": true});
+    let reply = bridge(&project, "claude", &opencode, &state, false)?;
+    ensure!(
+        reply["status"] == "unavailable" && reply["diag"]["code"] == "unsupported_harness",
+        "{reply}"
+    );
+    ensure!(reply.get("cookie").is_none(), "{reply}");
+    ensure!(!log.exists(), "no path wrote the miss log");
+    Ok(())
+}
+
+/// Only an opted-in delivered nudge writes the existing miss record; shadow, read-only,
+/// budget, projection and child refusals write nothing.
+#[test]
+fn bridge_pull_records_nudge_miss_only_for_opted_in_delivery() -> Result<()> {
+    let (project, _outside) = indexed()?;
+    let state = project.base.join("state");
+    let root = project.root.as_path();
+    let log = state.join("agent-memory/hooks/misses.jsonl");
+    let grep_input = json!({"pattern": "LIMIT", "path": "src/lib.rs", "output_mode": "content"});
+    let tool_request = |mode: &str, session: &str| -> Result<Value> {
+        let mut value = bridge_request("claude", "PreToolUse", mode, root, session)?;
+        value["native"]["tool_name"] = json!("Grep");
+        value["native"]["tool_input"] = grep_input.clone();
+        Ok(value)
+    };
+
+    // Shadow answers exactly like deliver but never records the miss.
+    let shadow = bridge(
+        &project,
+        "claude",
+        &tool_request("shadow", "s-shadow")?,
+        &state,
+        true,
+    )?;
+    ensure!(
+        shadow["status"] == "ok" && shadow["items"][0]["kind"] == "memory.nudge",
+        "{shadow}"
+    );
+    ensure!(shadow["cookie"].is_string(), "{shadow}");
+    ensure!(!log.exists(), "shadow delivery writes no miss log");
+
+    // Read-only deliver (no opt-in) also never records.
+    let read_only = bridge(
+        &project,
+        "claude",
+        &tool_request("deliver", "s-readonly")?,
+        &state,
+        false,
+    )?;
+    ensure!(read_only["status"] == "ok", "{read_only}");
+    ensure!(!log.exists(), "read-only delivery writes no miss log");
+
+    // Opted-in delivery records one existing miss record.
+    let delivered = bridge(
+        &project,
+        "claude",
+        &tool_request("deliver", "s-live")?,
+        &state,
+        true,
+    )?;
+    ensure!(delivered["status"] == "ok", "{delivered}");
+    let records = misses(&state)?;
+    ensure!(records.len() == 1, "{records:?}");
+    ensure!(
+        records[0]["kind"] == "nudge"
+            && records[0]["workspace"] == "atlas"
+            && records[0]["indexed"] == true
+            && records[0]["tool"] == "Grep"
+            && records[0]["pattern"] == "LIMIT"
+            && records[0]["path"] == json!([root.join("src/lib.rs")]),
+        "{records:?}"
+    );
+
+    // Budget failure fails closed without items, cookie or miss.
+    let mut tight = tool_request("deliver", "s-tight")?;
+    tight["max_bytes"] = json!(4);
+    let reply = bridge(&project, "claude", &tight, &state, true)?;
+    ensure!(
+        reply["status"] == "empty"
+            && reply["diag"]["code"] == "over_budget"
+            && reply.get("cookie").is_none(),
+        "{reply}"
+    );
+    ensure!(misses(&state)?.len() == 1, "budget failure writes no miss");
+
+    // Missing projection fails closed before any source or log.
+    let mut missing = tool_request("deliver", "s-missing")?;
+    missing["native"]
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("native object"))?
+        .remove("tool_input");
+    let reply = bridge(&project, "claude", &missing, &state, true)?;
+    ensure!(
+        reply["status"] == "unavailable"
+            && reply["diag"]["code"] == "missing_projection"
+            && reply.get("cookie").is_none(),
+        "{reply}"
+    );
+    ensure!(
+        misses(&state)?.len() == 1,
+        "projection failure writes no miss"
+    );
+
+    // A child session never gets a nudge or a miss.
+    let mut child = tool_request("deliver", "s-child")?;
+    child["native"]["agent_id"] = json!("child-1");
+    let reply = bridge(&project, "claude", &child, &state, true)?;
+    ensure!(
+        reply["status"] == "empty"
+            && reply["diag"]["code"] == "child"
+            && reply.get("cookie").is_none(),
+        "{reply}"
+    );
+    ensure!(misses(&state)?.len() == 1, "child refusal writes no miss");
     Ok(())
 }
