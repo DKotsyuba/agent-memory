@@ -1769,6 +1769,68 @@ fn experiment_compares_corrective_reruns_and_explains_incomparable_periods() -> 
     Ok(())
 }
 
+/// A WAL commit between schema inspection and authorization is visible only to the
+/// next reader. The original binding and the data it authorizes stay together.
+#[test]
+fn current_reader_pins_binding_and_data_across_a_wal_commit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("notes.sqlite");
+    let writer = super::open_writable(&path)?;
+    let reader = super::open_current(&path)?.context("missing reader")?;
+    writer.execute_batch(
+        "INSERT INTO note_meta(key,value) VALUES ('spaces_workspace','other'),('marker','new')",
+    )?;
+    super::spaces_v1::verify_workspace_binding(&reader, "ws")?;
+    let visible = |conn: &Connection| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM note_meta WHERE key='marker')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    assert!(!visible(&reader)?);
+    let next = super::open_current(&path)?.context("missing next reader")?;
+    assert!(super::spaces_v1::verify_workspace_binding(&next, "ws").is_err());
+    assert!(visible(&next)?);
+    Ok(())
+}
+
+/// A store held exclusively by a writer refuses the strict reader instead of waiting, and an
+/// opened reader carries no busy wait into its later queries.
+#[test]
+fn current_reader_refuses_a_busy_store_without_waiting() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("notes.sqlite");
+    let writer = super::open_writable(&path)?;
+    let reader = super::open_current(&path)?.context("missing reader")?;
+    assert_eq!(
+        reader.pragma_query_value(None, "busy_timeout", |r| r.get::<_, i64>(0))?,
+        0
+    );
+    drop(reader);
+    drop(writer);
+    let holder = Connection::open(&path)?;
+    holder.execute_batch(
+        "PRAGMA locking_mode=EXCLUSIVE;
+         BEGIN EXCLUSIVE;
+         INSERT INTO note_meta(key,value) VALUES ('marker','held');
+         COMMIT;",
+    )?;
+    let started = std::time::Instant::now();
+    let refused = super::open_current(&path)
+        .err()
+        .context("busy store opened")?;
+    // Below the five-second default wait that an ordinary connection would spend here.
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    assert_eq!(
+        refused
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(rusqlite::ErrorCode::DatabaseBusy)
+    );
+    Ok(())
+}
+
 /// The non-upgrading reader leaves an older store, and its directory, byte for byte as it
 /// was and refuses it; a missing store stays missing; a current store opens.
 #[test]
