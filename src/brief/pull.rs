@@ -9,13 +9,15 @@
 //!
 //! By default every request, including `deliver`, is answered write-free: no transcript
 //! capture, checkpoint lifecycle, session state file, notes schema upgrade, resident
-//! brief or miss log. Skipped sections are reported in `diag` counters with the code
-//! `partial`, so a comparison never counts them as parity. `--deliver-side-effects`
-//! restores today's capture, same-event restore, checkpoint lifecycle and brief read for
-//! `deliver` only, and lets a delivered `PreToolUse` nudge record its miss. That flag is
-//! not a cutover decision: passive `SessionStart` and `UserPromptSubmit` collection that
-//! keeps working while Bridge is down remains required, with proven deduplication against
-//! this path, before any switch.
+//! brief, resident probe or miss log. A write-free `PreToolUse` nudge that would need the
+//! resident probe answers `unavailable` with `resident_only` and no cookie update.
+//! Skipped sections are reported in `diag` counters with the code `partial`, so a
+//! comparison never counts them as parity. `--deliver-side-effects` restores today's
+//! capture, same-event restore, checkpoint lifecycle and brief read for `deliver` only,
+//! and lets a delivered `PreToolUse` nudge probe the resident and record its miss. That
+//! flag is not a cutover decision: passive `SessionStart` and `UserPromptSubmit`
+//! collection that keeps working while Bridge is down remains required, with proven
+//! deduplication against this path, before any switch.
 
 use std::{
     collections::BTreeSet,
@@ -104,8 +106,9 @@ trait Sources {
     /// Committed restore evidence through the archive's read-only restore operation, read
     /// within `wait`; a read still running at the bound is an error.
     fn restore(&self, payload: &Value, wait: Duration) -> Result<Option<String>>;
-    /// The existing grep nudge for a tool event, or its static refusal code.
-    fn nudge(&self, cwd: &Path, input: &Input) -> Result<Nudge, &'static str>;
+    /// The existing grep nudge for a tool event, or its static refusal code. `write_free`
+    /// forbids the resident probe and any other fallback that may write.
+    fn nudge(&self, cwd: &Path, input: &Input, write_free: bool) -> Result<Nudge, &'static str>;
     /// Record one delivered nudge miss in the existing private log.
     fn record_miss(&self, record: &Value);
 }
@@ -158,12 +161,13 @@ impl Sources for Live {
         hook_dispatch::restore_evidence(self.host.name(), payload, wait)
     }
 
-    fn nudge(&self, cwd: &Path, input: &Input) -> Result<Nudge, &'static str> {
+    fn nudge(&self, cwd: &Path, input: &Input, write_free: bool) -> Result<Nudge, &'static str> {
         nudge::detect(
             &self.select,
             cwd,
             input.tool_name.as_deref().unwrap_or_default(),
             input.tool_input.as_ref(),
+            write_free,
         )
     }
 
@@ -279,7 +283,8 @@ fn admit(request: &PullRequestV1, host: Host, until: Instant) -> Result<Pulled, 
         return Err(PullAnswer::unavailable("missing_projection"));
     }
     let payload = Value::Object(native.clone());
-    let input = serde_json::from_value(payload.clone()).unwrap_or_default();
+    let input = serde_json::from_value(payload.clone())
+        .map_err(|_| PullAnswer::unavailable("invalid_input"))?;
     let session = opaque(
         "session",
         &format!(
@@ -380,13 +385,16 @@ fn produce(sources: &impl Sources, options: Options, pulled: &Pulled) -> PullAns
 
 /// `PreToolUse`: the existing grep nudge, with nudged workspaces remembered in the cookie.
 /// The nudge is delivered at most once per workspace and session; a missing detection,
-/// tiny budget or unbounded cookie fails closed without changing the stored cookie.
+/// tiny budget, resident-only write-free refusal or unbounded cookie fails closed without
+/// changing the stored cookie.
 fn tool(sources: &impl Sources, options: Options, pulled: &Pulled) -> PullAnswer {
+    let effects = pulled.deliver && options.deliver_side_effects;
     let Some(cwd) = sources.cwd(&pulled.input) else {
         return PullAnswer::empty("no_workspace");
     };
-    let found = match sources.nudge(&cwd, &pulled.input) {
+    let found = match sources.nudge(&cwd, &pulled.input, !effects) {
         Ok(found) => found,
+        Err("resident_only") => return PullAnswer::unavailable("resident_only"),
         Err(code) => return PullAnswer::empty(code),
     };
     let id = opaque("workspace", &found.workspace);
@@ -403,7 +411,7 @@ fn tool(sources: &impl Sources, options: Options, pulled: &Pulled) -> PullAnswer
         return PullAnswer::empty("over_budget");
     };
     // Only an opted-in delivery records the miss; shadow and read-only paths stay write-free.
-    if pulled.deliver && options.deliver_side_effects {
+    if effects {
         sources.record_miss(&found.miss);
     }
     PullAnswer::ok(items, "ok").with_cookie(PullCookieUpdate::Replace(cookie))
@@ -762,6 +770,7 @@ mod tests {
         restore_waits: Arc<Mutex<Vec<Duration>>>,
         delay: Duration,
         nudge: Option<Result<Nudge, &'static str>>,
+        nudge_write_free: Arc<Mutex<Vec<bool>>>,
         ledger: Arc<Mutex<Vec<Value>>>,
     }
 
@@ -797,6 +806,13 @@ mod tests {
             self.restore_waits
                 .lock()
                 .map(|waits| waits.clone())
+                .unwrap_or_default()
+        }
+
+        fn nudge_write_free(&self) -> Vec<bool> {
+            self.nudge_write_free
+                .lock()
+                .map(|modes| modes.clone())
                 .unwrap_or_default()
         }
     }
@@ -854,8 +870,11 @@ mod tests {
             Ok(self.restored.clone())
         }
 
-        fn nudge(&self, _: &Path, _: &Input) -> Result<Nudge, &'static str> {
+        fn nudge(&self, _: &Path, _: &Input, write_free: bool) -> Result<Nudge, &'static str> {
             self.record("nudge");
+            if let Ok(mut modes) = self.nudge_write_free.lock() {
+                modes.push(write_free);
+            }
             match &self.nudge {
                 Some(Ok(found)) => Ok(found.clone()),
                 Some(Err(code)) => Err(code),
@@ -969,7 +988,7 @@ mod tests {
     /// session and no child marker, reaches any source.
     #[test]
     fn admission_refuses_other_actors_before_any_source() -> Result<()> {
-        let mutations: [(&str, Value, PullStatus, &str); 11] = [
+        let mutations: [(&str, Value, PullStatus, &str); 12] = [
             (
                 "/native/cwd",
                 json!("relative/project"),
@@ -1018,6 +1037,12 @@ mod tests {
                 json!(7),
                 PullStatus::Unavailable,
                 "session_mismatch",
+            ),
+            (
+                "/native/tool_name",
+                json!(7),
+                PullStatus::Unavailable,
+                "invalid_input",
             ),
             (
                 "/event/name",
@@ -1597,6 +1622,7 @@ mod tests {
         };
         let answer = run(&read_only, Options::default(), &pre)?;
         assert_eq!(answer.status, PullStatus::Ok);
+        assert_eq!(read_only.nudge_write_free(), [true]);
         assert!(read_only.ledger().is_empty());
         assert!(!read_only.calls().contains(&"record_miss"));
 
@@ -1612,6 +1638,7 @@ mod tests {
         let answer = run(&shadowed, EFFECTS, &shadow)?;
         assert_eq!(answer.status, PullStatus::Ok);
         assert_eq!(kinds(&answer), ["memory.nudge"]);
+        assert_eq!(shadowed.nudge_write_free(), [true]);
         assert!(shadowed.ledger().is_empty());
         assert!(!shadowed.calls().contains(&"record_miss"));
 
@@ -1621,8 +1648,31 @@ mod tests {
         };
         let answer = run(&delivered, EFFECTS, &pre)?;
         assert_eq!(answer.status, PullStatus::Ok);
+        assert_eq!(delivered.nudge_write_free(), [false]);
         assert_eq!(delivered.ledger(), vec![found("atlas").miss]);
         assert!(delivered.calls().contains(&"record_miss"));
+
+        for (mode, options) in [("deliver", Options::default()), ("shadow", EFFECTS)] {
+            let resident = Fake {
+                nudge: Some(Err("resident_only")),
+                ..Fake::default()
+            };
+            let answer = run(
+                &resident,
+                options,
+                &tool_request(mode, "Bash", json!({"command":"rg -n 'LIMIT' src"})),
+            )?;
+            assert_eq!(
+                (answer.status, answer.code.as_str()),
+                (PullStatus::Unavailable, "resident_only"),
+                "{mode}"
+            );
+            assert!(answer.items.is_empty(), "{mode}");
+            assert_eq!(answer.cookie, PullCookieUpdate::Keep, "{mode}");
+            assert_eq!(resident.nudge_write_free(), [true], "{mode}");
+            assert!(resident.ledger().is_empty(), "{mode}");
+            assert!(!resident.calls().contains(&"record_miss"), "{mode}");
+        }
 
         let mut tight = pre.clone();
         tight["max_bytes"] = json!(4);
