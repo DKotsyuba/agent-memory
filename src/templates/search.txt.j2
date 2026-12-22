@@ -10,5 +10,5 @@ Related
 {% endif %}
 {% if chain %}{{ chain }}{{ "\n" }}{% endif %}
 {% if weak %}Weak evidence: no listed text contains the question's words.{{ "\n" }}{% endif %}
-{% if hits %}{{ top_only }}{{ "\n" }}{% if mcp %}Next: memory_show ⟨{{ hits[0].reference }}⟩ with query{% else %}Next: show ⟨{{ hits[0].reference }}⟩ --query QUESTION{% endif %}
+{% if hits %}{{ top_only }}{{ "\n" }}{% if mcp %}Next: memory_show ⟨{{ hits[0].reference }}⟩ with query{% else %}Next: agent-memory show {{ first }} --query QUESTION{% endif %}
 {% endif %}

@@ -98,7 +98,8 @@ pub(crate) fn search(
             .iter()
             .map(|row| (row.edges.join(", "), row.reference))
             .collect();
-        template.render(minijinja::context! {hits=>hits,related=>links,chain=>chain,mcp=>mcp,weak=>weak,top_only=>TOP_ONLY})
+        let first = hits.first().map(|hit| shell(hit.reference));
+        template.render(minijinja::context! {hits=>hits,related=>links,chain=>chain,mcp=>mcp,weak=>weak,top_only=>TOP_ONLY,first=>first})
     };
     let mut output = render(&hits, &related, chain.as_deref())?;
     if hits.len() <= 5 && output.len() > DEFAULT_BYTES {
@@ -370,9 +371,27 @@ pub(crate) fn show_navigation(
     Ok(())
 }
 
-/// Name the shell command wherever a page printed by the CLI points at an MCP tool. This is
-/// the one place that translates: pages are built for agents and rewritten as they are
-/// printed. Source lines are numbered or indented, so none starts like a pointer.
+/// Name the shell command in the outline line of a note page. Only its header, which ends
+/// at the first empty line, is generated: the body below is the author's text and may quote
+/// any pointer.
+pub(crate) fn cli_note_pointers(page: &str) -> std::borrow::Cow<'_, str> {
+    const OUTLINE: &str = "\nOutline (memory_show ";
+    let header = page.find("\n\n").unwrap_or(page.len());
+    match page[..header].find(OUTLINE) {
+        Some(at) => format!(
+            "{}\nOutline (agent-memory show {}",
+            &page[..at],
+            &page[at + OUTLINE.len()..]
+        )
+        .into(),
+        None => page.into(),
+    }
+}
+
+/// Name the shell command wherever a search or pack page printed by the CLI points at an
+/// MCP tool. Pages are built for agents and rewritten as they are printed. Source lines are
+/// numbered or indented there, so none starts like a pointer. Note pages print their body
+/// as written and use [`cli_note_pointers`].
 pub(crate) fn cli_pointers(page: &str) -> String {
     let mut lines = page.lines().peekable();
     let mut out = String::new();
@@ -439,8 +458,6 @@ pub(crate) fn cli_pointers(page: &str) -> String {
             .flatten()
         {
             let _ = writeln!(out, "{lead} (agent-memory show {id})");
-        } else if let Some(rest) = line.strip_prefix("Outline (memory_show ") {
-            let _ = writeln!(out, "Outline (agent-memory show {rest}");
         } else if line.trim_start() == CUT_SHOW_HINT {
             let _ = writeln!(out, "{}", line.replace("full=true", "--full"));
         } else {
@@ -2161,5 +2178,20 @@ mod tests {
         assert!(page.starts_with("   5  Next `memory_pack`\n"), "{page}");
         assert_eq!(page.matches("memory_").count(), 1, "{page}");
         Ok(())
+    }
+
+    /// Only the header of a note page is generated; its body stays as the author wrote it.
+    #[test]
+    fn note_bodies_keep_quoted_pointers() {
+        let body = "\n\nNext `memory_pack`\n\n- `refs`: ` a `\n- `rollback`: keep\n\
+                    Outline (memory_show note-9#<slug> reads one section):\n";
+        let head =
+            "note-3 · document\nOutline (memory_show note-3#<slug> reads one section):\n  #a A";
+        assert_eq!(
+            cli_note_pointers(&format!("{head}{body}")),
+            format!("{}{body}", head.replace("memory_show", "agent-memory show"))
+        );
+        let plain = format!("note-3 · fact{body}");
+        assert_eq!(cli_note_pointers(&plain), plain);
     }
 }

@@ -1907,7 +1907,7 @@ fn search_text_matches_the_golden_page() -> Result<()> {
    /// Verifies a ledger entry against its ledgerproof.
    pub fn verify_ledger(entry: u32) -> bool {
 Best matches only, not every occurrence; use rg for a complete list.
-Next: show ⟨ledger@origin/main:src/lib.rs:1-1⟩ --query QUESTION
+Next: agent-memory show 'ledger@origin/main:src/lib.rs:1-1' --query QUESTION
 ";
     assert_eq!(page, golden);
     Ok(())

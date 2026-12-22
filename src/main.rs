@@ -1165,8 +1165,8 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             )?;
             let mut shown = String::from_utf8(shown)?;
             // A note page points at its sections; file text is printed exactly.
-            if reference.starts_with("note-") {
-                shown = presentation::cli_pointers(&shown);
+            if is_note_ref(&copied) {
+                shown = presentation::cli_note_pointers(&shown).into_owned();
             }
             match index.as_ref() {
                 Some(conn) => write_marked(out, &workspace, conn, &shown, &[&reference])?,
