@@ -322,9 +322,13 @@ fn cli_writes_notes_through_the_resident() -> Result<()> {
         listed.contains("Journal") && listed.contains("Timing again"),
         "{listed}"
     );
-    // The stored note is what an MCP write would store: attributed, with the body verbatim.
-    let shown = run(cli(&project, &project.root).args(["show", "note-1"]))?;
-    assert!(shown.contains(body), "{shown}");
+    // The body is stored verbatim, as an MCP write would store it.
+    let stored: String = rusqlite::Connection::open_with_flags(
+        project.store(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?
+    .query_row("SELECT body FROM notes WHERE id=1", [], |row| row.get(0))?;
+    assert!(stored.contains(body), "{stored}");
 
     // A private workspace the resident does not serve keeps its config message apart.
     let private = project.sibling("private")?;
@@ -386,6 +390,8 @@ fn an_unconfirmed_write_is_not_resent() -> Result<()> {
     });
     let output = feed(
         cli(&project, &project.root).args([
+            "--workspace",
+            "atlas",
             "notes",
             "add",
             "--category",
@@ -406,5 +412,186 @@ fn an_unconfirmed_write_is_not_resent() -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("fake resident panicked"))??;
     assert_eq!(requests, 1);
+    Ok(())
+}
+
+/// The notes of a project, as its own local read sees them.
+fn stored(project: &Project) -> Result<Vec<(i64, i64, String)>> {
+    let conn = rusqlite::Connection::open_with_flags(
+        project.store(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let mut rows = conn.prepare("SELECT id, revision, title FROM notes ORDER BY id")?;
+    let rows = rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Writes reach only the workspace of the directory: not an enclosing served project, not a
+/// namesake of a private workspace, and not the served store when `--index-dir` picks another.
+#[test]
+fn a_write_never_lands_in_another_workspace() -> Result<()> {
+    let alpha = Project::new()?;
+    let beta = alpha.sibling("beta")?;
+    alpha.add(&[("task", "Alpha open", json!({"status":"open"}))])?;
+    beta.add(&[("task", "Beta open", json!({"status":"open"}))])?;
+    let child = alpha.root.join("child");
+    let namesake = alpha.root.join("nested/beta");
+    let index = alpha.base.join("index");
+    for dir in [&child, &namesake, &index] {
+        fs::create_dir_all(dir)?;
+    }
+    for dir in [&child, &namesake] {
+        run(cli(&alpha, dir)
+            .arg("--root")
+            .arg(dir)
+            .args(["init", "--local"]))?;
+        ensure!(
+            dir.join(".agent-memory/config.toml").is_file(),
+            "no private config"
+        );
+    }
+    let (_server, _) = serve(&alpha, &[&alpha, &beta])?;
+    let before = (stored(&alpha)?, stored(&beta)?);
+    let body = alpha.base.join("body.md");
+    fs::write(&body, "Body.")?;
+    let body = body.to_str().unwrap_or_default();
+    let add = [
+        "notes",
+        "add",
+        "--category",
+        "fact",
+        "--title",
+        "Stray",
+        "--body-file",
+        body,
+    ];
+    let update = ["notes", "update", "note-1", "--title", "Stray"];
+    let supersede = [
+        "notes",
+        "supersede",
+        "note-1",
+        "--title",
+        "Stray",
+        "--body-file",
+        body,
+    ];
+    for command in [&add[..], &update, &supersede] {
+        for (dir, expected) in [
+            (&child, "does not serve the workspace of this directory"),
+            (&namesake, "serves another directory as workspace `beta`"),
+        ] {
+            let message = refused(cli(&alpha, dir).args(command))?;
+            assert!(
+                message.contains(expected) && message.contains("nothing was written"),
+                "{message}"
+            );
+        }
+        // A state directory this user cannot read says nothing about its workspace.
+        let state = child.join(".agent-memory");
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o000))?;
+        let message = refused(cli(&alpha, &child).args(command));
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700))?;
+        let message = message?;
+        assert!(message.contains("nothing was written"), "{message}");
+
+        let message = refused(
+            cli(&alpha, &alpha.base)
+                .arg("--root")
+                .arg(&alpha.root)
+                .arg("--index-dir")
+                .arg(&index)
+                .args(command),
+        )?;
+        assert!(
+            message.contains("--index-dir does not apply to note writes"),
+            "{message}"
+        );
+    }
+    assert_eq!((stored(&alpha)?, stored(&beta)?), before);
+
+    // The same commands from a served root, or a directory inside it, name their target.
+    let added = run(cli(&alpha, &beta.root).args(add))?;
+    assert!(
+        added.starts_with("Added note-2") && added.ends_with("Workspace: beta\n"),
+        "{added}"
+    );
+    let inside = alpha.root.join("nested");
+    let updated = run(cli(&alpha, &inside).args(update))?;
+    assert!(updated.ends_with("Workspace: atlas\n"), "{updated}");
+    let data: serde_json::Value =
+        serde_json::from_str(&run(cli(&alpha, &beta.root).arg("--json").args(update))?)?;
+    assert_eq!(data["workspace"], "beta", "{data}");
+    Ok(())
+}
+
+/// Run a CLI command against a socket that answers one request with `reply`.
+fn answered(project: &Project, command: &mut Command, reply: &str) -> Result<String> {
+    let socket = project.base.join("fake");
+    let _ = fs::remove_file(&socket);
+    fs::write(
+        &project.service,
+        format!(
+            "[service]\nsocket = {:?}\n",
+            socket.to_str().unwrap_or_default()
+        ),
+    )?;
+    let listener = UnixListener::bind(&socket)?;
+    let reply = format!("{reply}\n");
+    let resident = std::thread::spawn(move || -> std::io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        BufReader::new(&stream).read_line(&mut String::new())?;
+        stream.write_all(reply.as_bytes())
+    });
+    let message = refused(command)?;
+    resident
+        .join()
+        .map_err(|_| anyhow::anyhow!("fake resident panicked"))??;
+    Ok(message)
+}
+
+#[test]
+fn refusals_from_the_resident_are_worded_exactly() -> Result<()> {
+    let project = Project::new()?;
+    let message = answered(
+        &project,
+        cli(&project, &project.base).args(["show", "note-1"]),
+        r#"{"version":1,"error":"unauthorized"}"#,
+    )?;
+    assert_eq!(
+        message,
+        "no .agent-memory/config.toml found from this directory upward. Add `--workspace NAME` \
+         to read a workspace the memory service serves; this account may not list the served \
+         workspaces; use the `name` from the project's .agent-memory/config.toml, by default \
+         its directory name. `agent-memory init` creates a workspace here.\n"
+    );
+
+    let body = project.base.join("body.md");
+    fs::write(&body, "Body.")?;
+    let add = |cwd: &Path, workspace: &[&str]| {
+        let mut command = cli(&project, cwd);
+        command
+            .args(workspace)
+            .args(["notes", "add", "--category", "fact", "--title", "T"])
+            .arg("--body-file")
+            .arg(&body);
+        command
+    };
+    // A failure reported after sending a write may follow the commit.
+    let message = answered(
+        &project,
+        &mut add(&project.root, &["--workspace", "atlas"]),
+        r#"{"version":1,"error":"request_unavailable"}"#,
+    )?;
+    assert!(message.contains("may have been saved"), "{message}");
+    // A resident that cannot confirm the root of a local config is not written to.
+    let message = answered(
+        &project,
+        &mut add(&project.root, &[]),
+        r#"{"version":1,"result":{"text":"","data":{"workspace":"atlas"}}}"#,
+    )?;
+    assert!(
+        message.contains("older than this command") && message.contains("Nothing was written"),
+        "{message}"
+    );
     Ok(())
 }

@@ -151,7 +151,13 @@ pub(super) fn run(mut cli: Cli) -> Result<()> {
                 Operation::Mcp { .. } => mcp(cli, settings, socket).await,
                 Operation::Notes { command } => {
                     if let Some(method) = command.write_method()? {
-                        return notes_call(&cli, &settings, &socket, method).await;
+                        ensure!(
+                            cli.index_dir.is_none(),
+                            "--index-dir does not apply to note writes, which go to the workspace \
+                             the resident serves; nothing was written"
+                        );
+                        let target = write_target(&cli, &settings, &socket).await?;
+                        return notes_call(&cli, &settings, &socket, method, Some(target)).await;
                     }
                     let method = match command {
                         NotesCommand::Vacuum { action, .. } => {
@@ -184,20 +190,98 @@ pub(super) fn run(mut cli: Cli) -> Result<()> {
                         }
                         _ => unreachable!(),
                     };
-                    notes_call(&cli, &settings, &socket, method).await
+                    notes_call(&cli, &settings, &socket, method, None).await
                 }
                 _ => unreachable!(),
             }
         })
 }
 
-/// Send a notes maintenance method to the resident and print its page: the JSON result
-/// with `--json`, else the text. A refused call (`data.error`) exits nonzero.
+/// The workspace a CLI note write goes to: the one `--workspace` names, else the one the
+/// resident says serves this directory. A directory with its own config is accepted only
+/// when that workspace has the very same root, so a note never lands in an enclosing
+/// project or a namesake elsewhere.
+async fn write_target(
+    cli: &Cli,
+    settings: &config::ResidentSettings,
+    socket: &Path,
+) -> Result<String> {
+    if let Some(name) = &cli.workspace {
+        return Ok(name.clone());
+    }
+    let cwd = cli.cwd()?;
+    // The root of the directory's own config, with its name when this user can read it.
+    let local = match config::discover(Some(&cwd), None, None) {
+        Ok(workspace) => Some((Some(workspace.name), workspace.root)),
+        Err(error) => match error.downcast_ref::<config::PrivateState>() {
+            Some(config::PrivateState(state)) => {
+                let root = state.parent().context("state directory has no parent")?;
+                Some((None, root.to_owned()))
+            }
+            None if error.is::<config::NoWorkspace>() => None,
+            None => return Err(error.context("nothing was written")),
+        },
+    };
+    let (name, root) = match &local {
+        Some((name, root)) => (name.clone(), Some(root.clone())),
+        None => (None, None),
+    };
+    let request = Request {
+        version: VERSION,
+        selection: Selection {
+            workspace: name,
+            cwd: Some(root.unwrap_or(cwd)),
+        },
+        client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
+        cursor: None,
+        method: Method::Status,
+    };
+    let unserved = "the resident does not serve the workspace of this directory; nothing was \
+                    written";
+    let data = match call(settings, socket, &request).await {
+        Ok(page) => page.data.unwrap_or_default(),
+        Err(ExchangeError::Absent) => {
+            bail!("agent-memory resident is not running; nothing was written")
+        }
+        Err(ExchangeError::Failed(error)) => match error.downcast_ref::<ResidentError>() {
+            Some(ResidentError::Workspace | ResidentError::Cwd | ResidentError::Selection) => {
+                if local.is_some() {
+                    bail!(unserved);
+                }
+                return Err(unserved_at(cli, settings, socket).await);
+            }
+            _ => return Err(error.context("nothing was written")),
+        },
+    };
+    let name = data["workspace"]
+        .as_str()
+        .context("the resident named no workspace; nothing was written")?;
+    if local.is_some() {
+        match data["root_match"].as_bool() {
+            Some(true) => {}
+            Some(false) => bail!(
+                "the resident serves another directory as workspace `{name}`: {unserved}. \
+                 Add `--workspace NAME` to write to a served workspace on purpose"
+            ),
+            None => bail!(
+                "the running resident is older than this command and cannot confirm which \
+                 workspace serves this directory; add `--workspace {name}` if that is the one. \
+                 Nothing was written"
+            ),
+        }
+    }
+    Ok(name.to_owned())
+}
+
+/// Send a notes method to the resident and print its page: the JSON result with `--json`,
+/// else the text. A note write names its `target` workspace and the reply repeats it. A
+/// refused call (`data.error`) exits nonzero.
 async fn notes_call(
     cli: &Cli,
     settings: &config::ResidentSettings,
     socket: &Path,
     method: Method,
+    target: Option<String>,
 ) -> Result<()> {
     let writes = method.writes_notes();
     let page = call(
@@ -206,7 +290,7 @@ async fn notes_call(
         &Request {
             version: VERSION,
             selection: Selection {
-                workspace: cli.workspace.clone(),
+                workspace: target.clone().or_else(|| cli.workspace.clone()),
                 cwd: Some(cli.cwd()?),
             },
             client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
@@ -221,19 +305,13 @@ async fn notes_call(
             bail!("agent-memory resident is not running; nothing was written")
         }
         Err(ExchangeError::Failed(error)) => match error.downcast_ref::<ResidentError>() {
-            Some(ResidentError::Workspace | ResidentError::Cwd | ResidentError::Selection) => {
-                // A private workspace that was never registered has a config but no server.
-                if cli.workspace.is_none()
-                    && config::discover(Some(&cli.cwd()?), None, None).is_ok()
-                {
-                    bail!(
-                        "the resident does not serve the workspace of this directory; \
-                         nothing was written"
-                    );
-                }
+            Some(ResidentError::Workspace | ResidentError::Cwd | ResidentError::Selection)
+                if target.is_some() =>
+            {
                 return Err(unserved_at(cli, settings, socket).await);
             }
-            None if writes => {
+            // `request_unavailable` is also what a failure after the commit reports.
+            None | Some(ResidentError::RequestFailed) if writes => {
                 return Err(error.context(
                     "the resident did not confirm the write, which may have been saved; check \
                      `agent-memory notes list --state all` before repeating it",
@@ -247,12 +325,20 @@ async fn notes_call(
         .as_ref()
         .and_then(|data| data.get("error"))
         .map(ToString::to_string);
+    let written = target.filter(|_| error.is_none());
     let mut out = io::stdout().lock();
     if cli.json {
-        serde_json::to_writer_pretty(&mut out, &page.data.unwrap_or_default())?;
+        let mut data = page.data.unwrap_or_default();
+        if let Some(name) = written {
+            data["workspace"] = name.into();
+        }
+        serde_json::to_writer_pretty(&mut out, &data)?;
         writeln!(out)?;
     } else {
         out.write_all(page.text.as_bytes())?;
+        if let Some(name) = written {
+            writeln!(out, "Workspace: {name}")?;
+        }
     }
     if let Some(error) = error {
         bail!("refused: {error}");
@@ -616,8 +702,8 @@ async fn unserved_at(
             "the memory service is not answering at {}",
             socket.display()
         )),
-        Err(ExchangeError::Failed(_)) => Err("this account may not list the served \\
-             workspaces; use the `name` from the project's .agent-memory/config.toml, by \\
+        Err(ExchangeError::Failed(_)) => Err("this account may not list the served \
+             workspaces; use the `name` from the project's .agent-memory/config.toml, by \
              default its directory name"
             .into()),
     };
@@ -2628,6 +2714,13 @@ fn read_worker(
     }
 }
 
+/// Whether `directory` is the root of `workspace`, not merely inside it.
+fn is_root(workspace: &Workspace, directory: &Path) -> bool {
+    directory
+        .canonicalize()
+        .is_ok_and(|directory| directory == workspace.root)
+}
+
 /// Status page for a workspace whose index has no completed build yet.
 fn unbuilt_status(target: &Target, state: &WorkspaceState, cwd: Option<&Path>) -> Result<Page> {
     let service = state.report();
@@ -2641,6 +2734,9 @@ fn unbuilt_status(target: &Target, state: &WorkspaceState, cwd: Option<&Path>) -
     let mut data = serde_json::json!({"workspace": target.workspace.name, "service": service});
     if let Some(repo) = cwd.and_then(|cwd| target.workspace.repo_of(cwd)) {
         data["repo"] = repo.into();
+    }
+    if let Some(cwd) = cwd {
+        data["root_match"] = is_root(&target.workspace, cwd).into();
     }
     let notes = agent_memory_core::notes::open_readable(&agent_memory_core::notes::path_for(
         &target.workspace.db,
@@ -4462,6 +4558,10 @@ fn render_method<'a>(
                 && let Some(repo) = workspace.repo_of(cwd)
             {
                 data["repo"] = repo.into();
+            }
+            // Lets a CLI write confirm its target without the reply naming any path.
+            if let Some(cwd) = request.selection.cwd.as_deref() {
+                data["root_match"] = is_root(workspace, cwd).into();
             }
             match store::meta(conn, "last_build")? {
                 Some(report) => {
