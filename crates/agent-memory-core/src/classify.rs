@@ -50,12 +50,18 @@ pub struct FileRules {
     pub skip: Vec<String>,
 }
 
+/// Default code and script extensions.
+const CODE_GLOB: &str = "**/*.{rs,ts,tsx,mts,cts,js,mjs,cjs,jsx,py,pyi,go,java,kt,c,h,cc,cpp,hpp,cs,swift,rb,php,scala,sh,bash,sql,html,htm,jinja,jinja2,hbs,css,scss,svelte,vue,ps1}";
+
+/// The default extension list of earlier releases. `init` writes the whole list into the
+/// workspace config, so an untouched copy follows the current default instead of pinning it.
+const EARLIER_CODE_GLOB: &str = "**/*.{rs,ts,tsx,js,mjs,cjs,jsx,py,go,c,h,cpp,hpp,sh,bash,sql,html,htm,jinja,jinja2,hbs,css,scss,svelte,vue,ps1}";
+
 impl Default for FileRules {
     fn default() -> Self {
         Self {
             docs: vec!["**/*.md".into()],
-            code: vec!["**/*.{rs,ts,tsx,js,mjs,cjs,jsx,py,go,c,h,cpp,hpp,sh,bash,sql,html,htm,jinja,jinja2,hbs,css,scss,svelte,vue,ps1}".into(),
-                "**/{Makefile,Dockerfile}".into()],
+            code: vec![CODE_GLOB.into(), "**/{Makefile,Dockerfile}".into()],
             config: vec!["**/*.{toml,json,yml,yaml,service,conf,ini}".into(), "**/go.mod".into()],
             migrations: vec!["**/migrations/**/*.sql".into(), "**/migration/**/*.sql".into()],
             schemas: vec!["**/schemas/**/*.{json,yml,yaml,sql}".into(), "**/*.schema.json".into()],
@@ -88,7 +94,7 @@ impl Classifier {
                 ),
                 (FileKind::Doc, compile("docs", &rules.docs)?),
                 (FileKind::Config, compile("config", &rules.config)?),
-                (FileKind::Code, compile("code", &rules.code)?),
+                (FileKind::Code, compile("code", &current_code(&rules.code))?),
             ],
         })
     }
@@ -102,6 +108,17 @@ impl Classifier {
             .iter()
             .find_map(|(kind, set)| set.is_match(path).then_some(*kind))
     }
+}
+
+/// Replace an untouched earlier default in a stored code list. An edited list is kept.
+fn current_code(patterns: &[String]) -> Vec<String> {
+    patterns
+        .iter()
+        .map(|pattern| match pattern.as_str() {
+            EARLIER_CODE_GLOB => CODE_GLOB.to_owned(),
+            _ => pattern.clone(),
+        })
+        .collect()
 }
 
 /// Compile slash-separated, case-insensitive globs without exposing user values on errors.
@@ -163,6 +180,30 @@ mod tests {
             Some(FileKind::Doc)
         );
         assert_eq!(Classifier::new(&custom)?.kind("README.md"), None);
+        Ok(())
+    }
+
+    /// Every mainstream language is searchable, also in a config written by an earlier release.
+    #[test]
+    fn default_code_languages_reach_stored_configs() -> Result<()> {
+        let stored = FileRules {
+            code: vec![EARLIER_CODE_GLOB.into()],
+            ..FileRules::default()
+        };
+        for rules in [FileRules::default(), stored] {
+            let classifier = Classifier::new(&rules)?;
+            for extension in [
+                "swift", "java", "kt", "cc", "cs", "rb", "php", "scala", "mts", "cts", "pyi",
+            ] {
+                let path = format!("app/main.{extension}");
+                assert_eq!(classifier.kind(&path), Some(FileKind::Code), "{path}");
+            }
+        }
+        let edited = FileRules {
+            code: vec!["**/*.rs".into()],
+            ..FileRules::default()
+        };
+        assert_eq!(Classifier::new(&edited)?.kind("app/main.swift"), None);
         Ok(())
     }
 }
