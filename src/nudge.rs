@@ -248,9 +248,8 @@ fn nudge_hint(found: &Hit) -> String {
 }
 
 /// Detect the nudge for a tool event, reusing the hook's grep parsing and indexed hit.
-/// With `write_free`, the resident probe is forbidden and a local miss that would need it
-/// returns `resident_only`. Without it, a miss whose resident probe failed returns
-/// `probe_failed`. Other `Err` static codes are `not_grep` or `not_indexed`.
+/// With `write_free`, a resident probe uses only its write-free method. A miss whose probe
+/// failed returns `probe_failed`. Other `Err` static codes are `not_grep` or `not_indexed`.
 pub(crate) fn detect(
     select: &Select,
     cwd: &Path,
@@ -457,9 +456,8 @@ fn hit(select: &Select, cwd: &Path, path: &Path) -> Option<Hit> {
     hit_for(select, cwd, path, false).ok().flatten()
 }
 
-/// [`hit`], optionally without the resident fallback. In write-free mode a local miss that
-/// would need the resident's status probe returns `Err("resident_only")` instead. A probe
-/// that fails returns `Err("probe_failed")`.
+/// [`hit`], reporting a resident probe that fails as `Err("probe_failed")`. With
+/// `write_free`, the probe writes nothing in the resident.
 fn hit_for(
     select: &Select,
     cwd: &Path,
@@ -470,13 +468,7 @@ fn hit_for(
     if let Some(hit) = local_hit(select, cwd, &path) {
         return Ok(Some(hit));
     }
-    if select.index_dir.is_some() {
-        return Ok(None);
-    }
-    if write_free {
-        return Err("resident_only");
-    }
-    resident_hit(select, &path)
+    resident_hit(select, &path, write_free)
 }
 
 /// The decision of a caller who can read the workspace: its configuration and the index file.
@@ -517,7 +509,11 @@ fn local_hit(select: &Select, cwd: &Path, path: &Path) -> Option<Hit> {
 /// service on a shared host: the resident answers as it does for `hook context`, selecting
 /// the directory among the workspaces it serves. Serving nothing there is `None`; no answer
 /// is `Err("probe_failed")`, which `hook search` keeps silent. No private file is read.
-fn resident_hit(select: &Select, path: &Path) -> Result<Option<Hit>, &'static str> {
+fn resident_hit(
+    select: &Select,
+    path: &Path,
+    write_free: bool,
+) -> Result<Option<Hit>, &'static str> {
     if select.index_dir.is_some() {
         return Ok(None);
     }
@@ -529,7 +525,7 @@ fn resident_hit(select: &Select, path: &Path) -> Result<Option<Hit>, &'static st
     }) else {
         return Ok(None);
     };
-    probed(crate::resident::serves(select, dir))
+    probed(crate::resident::serves(select, dir, write_free))
 }
 
 /// A resident's definite refusal to select a workspace is a miss, not a failed probe.
@@ -1125,7 +1121,7 @@ mod tests {
                 .err()
         };
         assert_eq!(detected(false), Some("probe_failed"));
-        assert_eq!(detected(true), Some("resident_only"));
+        assert_eq!(detected(true), Some("probe_failed"));
         assert!(hit(&select, &base, Path::new(".")).is_none());
 
         for refusal in [

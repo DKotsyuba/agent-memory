@@ -1212,9 +1212,13 @@ pub(super) fn checkpoint_hook(
 /// For a caller who cannot read `.agent-memory`: the resident selects the directory as it
 /// does for every read, so the answer tells whether memory indexes it. `None` means no
 /// resident answers, it does not serve the directory, or the reply is unusable.
+///
+/// With `write_free`, asks through `locate`, never the possibly writing `status`. A resident
+/// that predates `locate` closes the connection without a reply, which is an error.
 pub(super) fn serves(
     select: &crate::brief::Select,
     path: &Path,
+    write_free: bool,
 ) -> Result<Option<(String, Option<String>)>> {
     let settings = config::resident_settings(select.service_config.as_deref())?;
     let socket = settings.socket.clone().unwrap_or_else(default_socket);
@@ -1230,7 +1234,11 @@ pub(super) fn serves(
         },
         client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
         cursor: None,
-        method: Method::Status,
+        method: if write_free {
+            Method::Locate
+        } else {
+            Method::Status
+        },
     };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2228,6 +2236,26 @@ impl Served {
         let entry = matching.next().context(ResidentError::Workspace)?;
         ensure!(matching.next().is_none(), ResidentError::Selection);
         Ok(Arc::clone(entry))
+    }
+
+    /// Answer `locate`: the selected workspace and the member repository that contains the
+    /// directory, chosen as for every read. Opens no store and queues no work.
+    fn locate(&self, selection: &Selection) -> Result<Page> {
+        let entry = self.select(selection)?;
+        let workspace = &entry.target.workspace;
+        let mut data = serde_json::json!({"workspace": workspace.name});
+        if let Some(repo) = selection
+            .cwd
+            .as_deref()
+            .and_then(|cwd| workspace.repo_of(cwd))
+        {
+            data["repo"] = repo.into();
+        }
+        Ok(Page {
+            text: String::new(),
+            cursor: None,
+            data: Some(data),
+        })
     }
 
     /// The brief of a directory above the served workspaces: counts lines for the workspaces
@@ -3944,6 +3972,8 @@ async fn handle(
                     .duplicate_check(request, may_start_check)
                     .await
             }
+            // Answered from the served list: no reader, so no store is opened.
+            Method::Locate => served.locate(&request.selection),
             // Spans every served workspace, so the selection is not resolved.
             Method::WorkspaceList => served.workspace_list(request.cursor.as_deref()),
             Method::WorkspaceSettings(args) => {
@@ -4806,6 +4836,7 @@ fn render_method<'a>(
             bail!("read-only backend cannot change registrations")
         }
         // The socket handler answers it from the served list, never a workspace reader.
+        Method::Locate => bail!("locate is not a workspace read"),
         Method::WorkspaceList => bail!("workspace_list is not a workspace read"),
         Method::WorkspaceSettings(_) => bail!(ResidentError::SettingsUnavailable),
         Method::SpacesV1(_) => bail!(ResidentError::Unavailable),
@@ -7119,7 +7150,8 @@ mod tests {
     /// `brief_read` answers exactly what `brief` does, for a workspace and for an overview
     /// above it, and refuses a notes store of an older schema without changing any file. The
     /// entry's index readers never run, so the route cannot reach `status` or any other
-    /// index read.
+    /// index read. `locate` names the workspace and member on that older store, again without
+    /// changing any file.
     #[tokio::test]
     async fn brief_read_matches_brief_and_refuses_upgrades_without_writing() -> Result<()> {
         use serde_json::json;
@@ -7212,6 +7244,19 @@ mod tests {
                 assert_eq!(files()?, before, "{selection} {args}");
             }
         }
+        for selection in &selections[..2] {
+            let located = ask("locate", selection, &json!(null)).await?;
+            let data = located.result.and_then(|result| result.page.data);
+            assert_eq!(
+                data.context("locate data")?["workspace"],
+                "demo",
+                "{selection}"
+            );
+        }
+        // Above every served workspace nothing is selected.
+        let above = ask("locate", &selections[2], &json!(null)).await?;
+        assert_eq!(above.error.as_deref(), Some("invalid_cwd"));
+        assert_eq!(files()?, before);
         Ok(())
     }
 

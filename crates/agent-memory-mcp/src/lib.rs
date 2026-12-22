@@ -963,6 +963,11 @@ pub enum Method {
     /// resident that predates it refuses the request rather than answering with a possibly
     /// writing [`Method::Brief`]. Never exposed through MCP.
     BriefRead(BriefArgs),
+    /// The workspace that serves the selected directory and the member repository containing
+    /// it, as `data: {"workspace": name, "repo": name?}`. Answered from the served list
+    /// without opening any store, so nothing is written: [`Method::Status`] may upgrade a
+    /// notes store. A resident that predates it refuses the request. Never exposed through MCP.
+    Locate,
     /// Restore one checkpoint with current workspace evidence.
     CheckpointGet(CheckpointGetArgs),
     /// Save a revision of a task checkpoint.
@@ -4378,6 +4383,18 @@ mod tests {
         let code = ResidentError::NotesUpgrade.code();
         assert_eq!(code, "notes_upgrade_required");
         assert_eq!(ResidentError::from_code(code).code(), code);
+        Ok(())
+    }
+
+    /// `locate` takes no arguments and is neither a note nor a checkpoint method.
+    #[test]
+    fn locate_wire_shape() -> Result<()> {
+        let wire = serde_json::json!({"method": "locate"});
+        let locate: Method = serde_json::from_value(wire.clone())?;
+        assert!(matches!(locate, Method::Locate));
+        assert!(!locate.writes_notes() && !locate.is_note_method());
+        assert!(!locate.is_checkpoint_method());
+        assert_eq!(serde_json::to_value(&locate)?, wire);
         Ok(())
     }
 
