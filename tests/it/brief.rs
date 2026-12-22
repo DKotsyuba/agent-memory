@@ -945,6 +945,87 @@ fn hooks_deliver_the_brief_at_session_start_and_counts_once_per_context() -> Res
     Ok(())
 }
 
+/// The `SessionStart` contract with Bridge and Run in a crowded workspace: the general brief
+/// keeps the 1800-byte default, both routes give the same bytes including the last line, and
+/// the counts line is due again after every kind of context reset. With checkpoint restore
+/// (under 1.3 KB) and archive evidence (at most 2 KB) the whole answer stays far below 9,900.
+#[test]
+fn session_start_contract_holds_for_every_source() -> Result<()> {
+    const LAST: &str = "For your task: memory_brief(query=\"…\", files=[…]) or \
+                        `agent-memory brief \"…\" --file <path>`.";
+    let p = Project::new()?;
+    p.populate()?;
+    let titles: Vec<String> = (0..30)
+        .map(|n| format!("Entry {n:02} {}", "with long wording ".repeat(5)))
+        .collect();
+    let crowd: Vec<_> = titles
+        .iter()
+        .enumerate()
+        .map(|(n, title)| match n % 3 {
+            0 => ("convention", title.as_str(), json!({"strength": "must"})),
+            1 => ("task", title.as_str(), json!({"status": "in_progress"})),
+            _ => ("decision", title.as_str(), json!({"status": "accepted"})),
+        })
+        .collect();
+    p.add(&crowd)?;
+    let cwd = p.root.clone();
+    for h in ["claude", "codex"] {
+        let (old, new) = (
+            p.base.join(format!("old-{h}")),
+            p.base.join(format!("new-{h}")),
+        );
+        let mut cookie = None;
+        for (generation, source) in ["startup", "resume", "compact", "clear"]
+            .into_iter()
+            .enumerate()
+        {
+            let generation = u64::try_from(generation)? + 1;
+            let direct = hook(
+                &p,
+                h,
+                &hook_input(&cwd, "SessionStart", Some(source), "s-1"),
+                &old,
+            )?;
+            let brief = envelope(&direct, "SessionStart")?;
+            assert!(brief.len() <= 1800, "{h} {source}: {}", brief.len());
+            assert!(brief.ends_with(LAST), "{h} {source}: {brief}");
+            assert!(
+                brief.contains("more: memory_note_list(category=convention)"),
+                "{brief}"
+            );
+            // Byte for byte what `agent-memory brief` prints, and what Bridge pull returns.
+            assert_eq!(brief, run(p.memory().arg("brief"))?.trim_end());
+            let start = replay(
+                request(h, "SessionStart", Some(source), "s-1", &cwd),
+                cookie.as_deref(),
+                true,
+                generation,
+            );
+            let reply = pull(&p, h, &new, &start)?;
+            ok_item(&reply, Some("memory.brief"), Some(&brief))?;
+            cookie = carry(&reply, cookie.as_deref());
+            // The counts line returns after this reset, once, on both routes.
+            let counts = run(p.memory().args(["brief", "--counts"]))?;
+            let prompt = hook_input(&cwd, "UserPromptSubmit", None, "s-1");
+            assert_eq!(
+                envelope(&hook(&p, h, &prompt, &old)?, "UserPromptSubmit")?,
+                counts.trim_end(),
+                "{h} {source}"
+            );
+            assert_eq!(hook(&p, h, &prompt, &old)?, "", "{h} {source}");
+            let ask = |cookie: Option<&str>| {
+                let request = request(h, "UserPromptSubmit", None, "s-1", &cwd);
+                pull(&p, h, &new, &replay(request, cookie, true, generation))
+            };
+            let reply = ask(cookie.as_deref())?;
+            ok_item(&reply, None, Some(counts.trim_end()))?;
+            cookie = carry(&reply, cookie.as_deref());
+            quiet(&ask(cookie.as_deref())?)?;
+        }
+    }
+    Ok(())
+}
+
 /// The hook never fails the host: garbage input, no workspace, a missing or unusable state
 /// directory and unknown events all print nothing (or the counts) and exit 0.
 #[test]
