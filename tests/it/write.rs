@@ -361,7 +361,7 @@ fn cli_writes_notes_through_the_resident() -> Result<()> {
 }
 
 /// Add a linked worktree of `project` inside `other` and let `project` follow it there.
-fn member_worktree(project: &Project, other: &Project) -> Result<PathBuf> {
+fn member_worktree(project: &Project, parent: &Path) -> Result<PathBuf> {
     let config = project.root.join(".agent-memory/config.toml");
     let text = fs::read_to_string(&config)?;
     ensure!(!text.contains("[branches]"), "{text}");
@@ -374,7 +374,7 @@ roots = [\"../other\"]
 "
         ),
     )?;
-    let worktree = other.root.join("wt");
+    let worktree = parent.join("wt");
     let target = worktree.to_str().unwrap_or_default();
     git(
         &project.root,
@@ -390,7 +390,7 @@ fn a_member_worktree_inside_another_workspace_takes_no_unnamed_write() -> Result
     let project = Project::new()?;
     let other = project.sibling("other")?;
     member(&project)?;
-    let worktree = member_worktree(&project, &other)?;
+    let worktree = member_worktree(&project, &other.root)?;
     let (_server, _) = serve(&project, &[&project, &other])?;
     let add = [
         "notes",
@@ -463,6 +463,15 @@ fn an_unserved_nested_workspace_takes_no_unnamed_mcp_write() -> Result<()> {
     );
     let listed = run(cli(&project, &project.root).args(["notes", "list"]))?;
     assert!(!listed.contains("note-1"), "{listed}");
+    let checkpoint = json!({
+        "task":"t","expect_revision":0,
+        "checkpoint":{"goal":"g","assignee":"ag-1","stage":"s"}
+    });
+    let response = mcp.raw("memory_checkpoint_save", checkpoint)?;
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(text.contains("Nothing was written"), "{text}");
 
     // A named workspace, or a directory of the served one, is a deliberate target.
     let (named, _) = mcp.call("memory_note_add", add(json!({"workspace":"atlas"})))?;
@@ -483,7 +492,7 @@ fn an_mcp_write_follows_the_member_worktree() -> Result<()> {
     let project = Project::new()?;
     let other = project.sibling("other")?;
     member(&project)?;
-    let worktree = member_worktree(&project, &other)?;
+    let worktree = member_worktree(&project, &other.root)?;
     let (_server, socket) = serve(&project, &[&project, &other])?;
     let mut mcp = Client::start(
         cli(&project, &worktree)
@@ -494,6 +503,58 @@ fn an_mcp_write_follows_the_member_worktree() -> Result<()> {
     mcp.call("memory_note_add", note)?;
     let listed = run(cli(&project, &project.root).args(["notes", "list"]))?;
     assert!(listed.contains("From the worktree"), "{listed}");
+    Ok(())
+}
+
+/// The member's worktree is nearer than an unserved workspace around it, so the write goes
+/// to the member's workspace.
+#[test]
+fn an_mcp_write_follows_the_member_worktree_in_an_unserved_workspace() -> Result<()> {
+    let project = Project::new()?;
+    let other = project.sibling("other")?;
+    member(&project)?;
+    let worktree = member_worktree(&project, &nested(&other)?)?;
+    let (_server, socket) = serve(&project, &[&project, &other])?;
+    let mut mcp = Client::start(
+        cli(&project, &worktree)
+            .args(["mcp", "--socket"])
+            .arg(&socket),
+    )?;
+    let note = json!({"category":"fact","title":"From the worktree","body":"b"});
+    mcp.call("memory_note_add", note)?;
+    let listed = run(cli(&project, &project.root).args(["notes", "list"]))?;
+    assert!(listed.contains("From the worktree"), "{listed}");
+    Ok(())
+}
+
+/// A resident that does not report `root_match` still takes unnamed MCP writes.
+#[test]
+fn an_older_resident_takes_an_unnamed_mcp_write() -> Result<()> {
+    let project = Project::new()?;
+    let socket = project.base.join("fake");
+    let listener = UnixListener::bind(&socket)?;
+    std::thread::spawn(move || -> std::io::Result<()> {
+        loop {
+            let (mut stream, _) = listener.accept()?;
+            let mut request = String::new();
+            BufReader::new(&stream).read_line(&mut request)?;
+            let text = if request.contains("From an older service") {
+                "Added note-1"
+            } else {
+                "status"
+            };
+            let reply = json!({"version":1,"result":{"text":text,"data":{"workspace":"atlas"}}});
+            stream.write_all(format!("{reply}\n").as_bytes())?;
+        }
+    });
+    let mut mcp = Client::start(
+        cli(&project, &project.root)
+            .args(["mcp", "--socket"])
+            .arg(&socket),
+    )?;
+    let note = json!({"category":"fact","title":"From an older service","body":"b"});
+    let (added, _) = mcp.call("memory_note_add", note)?;
+    assert!(added.contains("Added note-1"), "{added}");
     Ok(())
 }
 

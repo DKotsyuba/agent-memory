@@ -298,58 +298,76 @@ async fn write_target(
     Ok(name.to_owned())
 }
 
-/// Refuse an MCP note write that names no workspace when the nearest workspace around its
+/// Refuse an MCP write that names no workspace when the nearest workspace around its
 /// directory is not the served one: the resident would write to the enclosing project. It
-/// cannot see this itself, because it knows only the workspaces it serves. A directory of a
-/// member's linked worktree inside another served workspace passes, as for every other tool.
+/// cannot see this itself, because it knows only the workspaces it serves. A member's linked
+/// worktree passes wherever it lies, as for every other tool.
 async fn check_mcp_write(
     settings: &config::ResidentSettings,
     socket: &Path,
     selection: &Selection,
 ) -> Result<()> {
-    let Some(root) = selection
+    let Some(cwd) = selection
         .cwd
         .as_deref()
         .filter(|_| selection.workspace.is_none())
-        .and_then(config::nearest_root)
     else {
         return Ok(());
     };
+    let Some(root) = config::nearest_root(cwd) else {
+        return Ok(());
+    };
+    let Some(around) = serving(settings, socket, &root).await? else {
+        return Ok(());
+    };
+    // A resident without `root_match` predates the check.
+    if around["root_match"].as_bool() != Some(false) {
+        return Ok(());
+    }
+    // Below the unserved root the resident may know something nearer: a member's worktree.
+    let Some(target) = serving(settings, socket, cwd).await? else {
+        return Ok(());
+    };
+    if target["workspace"] != around["workspace"] {
+        return Ok(());
+    }
+    let name = target["workspace"].as_str().unwrap_or_default();
+    Err(
+        anyhow::Error::from(ResidentError::Selection).context(Notice(format!(
+            "This directory has its own workspace, which the memory service does not serve; the \
+             service would write to the enclosing workspace `{name}`. Nothing was written. Set \
+             workspace to `{name}` to write there on purpose."
+        ))),
+    )
+}
+
+/// What the resident's status says about `cwd`; nothing when it is absent or serves no
+/// workspace there, which the write itself reports.
+async fn serving(
+    settings: &config::ResidentSettings,
+    socket: &Path,
+    cwd: &Path,
+) -> Result<Option<serde_json::Value>> {
     let request = Request {
         version: VERSION,
         selection: Selection {
             workspace: None,
-            cwd: Some(root),
+            cwd: Some(cwd.to_path_buf()),
         },
         client: Some(PACKAGE_VERSION.into()),
         cursor: None,
         method: Method::Status,
     };
-    let data = match call(settings, socket, &request).await {
-        Ok(page) => page.data.unwrap_or_default(),
-        // The write itself reports an absent resident or a directory nobody serves.
-        Err(ExchangeError::Absent) => return Ok(()),
-        Err(ExchangeError::Failed(error)) => {
-            return match error.downcast_ref() {
-                Some(ResidentError::Workspace | ResidentError::Cwd | ResidentError::Selection) => {
-                    Ok(())
-                }
-                _ => Err(error),
-            };
-        }
-    };
-    // A resident without `root_match` predates the check.
-    if data["root_match"].as_bool() == Some(false) {
-        let name = data["workspace"].as_str().unwrap_or_default();
-        return Err(
-            anyhow::Error::from(ResidentError::Selection).context(Notice(format!(
-                "This directory has its own workspace, which the memory service does not serve; \
-                 the service would write to the enclosing workspace `{name}`. Nothing was \
-                 written. Set workspace to `{name}` to write there on purpose."
-            ))),
-        );
+    match call(settings, socket, &request).await {
+        Ok(page) => Ok(Some(page.data.unwrap_or_default())),
+        Err(ExchangeError::Absent) => Ok(None),
+        Err(ExchangeError::Failed(error)) => match error.downcast_ref() {
+            Some(ResidentError::Workspace | ResidentError::Cwd | ResidentError::Selection) => {
+                Ok(None)
+            }
+            _ => Err(error),
+        },
     }
-    Ok(())
 }
 
 /// Send a notes method to the resident and print its page: the JSON result with `--json`,
@@ -1627,7 +1645,8 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
             if request.selection.workspace.is_none() {
                 request.selection.workspace.clone_from(&cli.workspace);
             }
-            if request.method.writes_notes() {
+            if request.method.writes_notes() || matches!(request.method, Method::CheckpointSave(_))
+            {
                 check_mcp_write(&settings, &socket, &request.selection).await?;
             }
             let status = matches!(request.method, Method::Status);
