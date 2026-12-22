@@ -7,8 +7,8 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -467,28 +467,37 @@ impl Drop for Unlock {
     }
 }
 
-/// A synthetic resident socket that counts connections and answers status queries.
+/// A synthetic resident socket that records each method and answers it. An `old` one
+/// predates `locate`: it closes such a request without a reply.
 struct MockResident {
     stop: Arc<AtomicBool>,
-    connections: Arc<AtomicUsize>,
+    methods: Arc<Mutex<Vec<String>>>,
     thread: Option<JoinHandle<Result<()>>>,
 }
 
 impl MockResident {
-    fn start(socket: &Path) -> Result<Self> {
+    fn start(socket: &Path, old: bool) -> Result<Self> {
         let listener = UnixListener::bind(socket)?;
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
-        let connections = Arc::new(AtomicUsize::new(0));
+        let methods = Arc::new(Mutex::new(Vec::new()));
         let worker_stop = Arc::clone(&stop);
-        let worker_connections = Arc::clone(&connections);
+        let worker_methods = Arc::clone(&methods);
         let thread = std::thread::spawn(move || -> Result<()> {
             while !worker_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        worker_connections.fetch_add(1, Ordering::SeqCst);
                         let mut line = String::new();
                         BufReader::new(&stream).read_line(&mut line)?;
+                        let request: Value = serde_json::from_str(&line)?;
+                        let method = request["method"].as_str().unwrap_or_default();
+                        worker_methods
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("mock methods"))?
+                            .push(method.to_owned());
+                        if old && method == "locate" {
+                            continue;
+                        }
                         writeln!(
                             stream,
                             "{}",
@@ -506,22 +515,18 @@ impl MockResident {
         });
         Ok(Self {
             stop,
-            connections,
+            methods,
             thread: Some(thread),
         })
     }
 
-    fn connections(&self) -> usize {
-        self.connections.load(Ordering::SeqCst)
-    }
-
-    fn wait_for(&self, expected: usize) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while self.connections() < expected {
-            ensure!(Instant::now() < deadline, "resident probe did not arrive");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        Ok(())
+    /// The methods received so far; a request is recorded before its reply is written.
+    fn methods(&self) -> Result<Vec<String>> {
+        Ok(self
+            .methods
+            .lock()
+            .map_err(|_| anyhow::anyhow!("mock methods"))?
+            .clone())
     }
 }
 
@@ -994,8 +999,8 @@ fn bridge_pull_nudges_pre_tool_use_once_per_workspace_and_session() -> Result<()
         "{reply}"
     );
 
-    // Paths outside local indexed repositories would need the resident probe; shadow
-    // refuses that fallback, and unsupported tools stay quiet with no cookie.
+    // Paths outside local indexed repositories need the resident probe, which fails without
+    // a resident, and unsupported tools stay quiet with no cookie.
     let mut outside_grep = pre.clone();
     outside_grep["native"]["tool_input"] = json!({
         "command": format!("grep -n LIMIT '{}'", outside.join("x.log").display())
@@ -1003,7 +1008,7 @@ fn bridge_pull_nudges_pre_tool_use_once_per_workspace_and_session() -> Result<()
     outside_grep["mode"] = json!("shadow");
     let reply = bridge(&project, "claude", &outside_grep, &state)?;
     ensure!(
-        reply["status"] == "unavailable" && reply["diag"]["code"] == "resident_only",
+        reply["status"] == "unavailable" && reply["diag"]["code"] == "probe_failed",
         "{reply}"
     );
     ensure!(reply.get("cookie").is_none(), "{reply}");
@@ -1094,70 +1099,104 @@ fn bridge_pull_never_records_a_nudge_miss() -> Result<()> {
     Ok(())
 }
 
-/// Shadow Pull never probes a private resident; delivery and legacy search do.
+/// Against a resident-owned index, shadow answers the same nudge as deliver through
+/// `locate`. A failed probe, including a resident without `locate`, is `unavailable`, and
+/// shadow never falls back to `status`.
 #[test]
-fn bridge_pull_shadow_never_probes_a_private_resident() -> Result<()> {
+fn bridge_pull_shadow_decides_a_private_nudge_like_deliver() -> Result<()> {
     let (project, _outside) = indexed()?;
     let state = project.base.join("state");
     let root = project.root.as_path();
     let socket_dir = project.base.join("socket");
     fs::create_dir(&socket_dir)?;
     fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let serve_at = |socket: &Path| {
+        fs::write(
+            &project.service,
+            format!(
+                "[service]\nsocket = {:?}\n",
+                socket.to_str().unwrap_or_default()
+            ),
+        )
+    };
     let socket = socket_dir.join("s");
-    fs::write(
-        &project.service,
-        format!(
-            "[service]\nsocket = {:?}\n",
-            socket.to_str().unwrap_or_default()
-        ),
-    )?;
+    serve_at(&socket)?;
+    let server = super::brief::Server(
+        project
+            .memory()
+            .args(["serve", "--refresh-seconds", "3600", "--socket"])
+            .arg(&socket)
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+        ensure!(Instant::now() < deadline, "resident did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
     let private = project.root.join(".agent-memory");
     let _unlock = Unlock(private.clone());
     fs::set_permissions(&private, fs::Permissions::from_mode(0o000))?;
     ensure!(
-        project
-            .root
-            .join(".agent-memory/config.toml")
-            .metadata()
-            .is_err(),
+        private.join("config.toml").metadata().is_err(),
         "fixture hides the workspace"
     );
-    let resident = MockResident::start(&socket)?;
 
     let mut pre = bridge_request("claude", "PreToolUse", "deliver", root, "s-1")?;
     pre["native"]["tool_name"] = json!("Bash");
     pre["native"]["tool_input"] = json!({"command": "rg -n 'LIMIT' src"});
-
     let mut shadow = pre.clone();
     shadow["mode"] = json!("shadow");
-    let reply = bridge(&project, "claude", &shadow, &state)?;
-    ensure!(
-        reply["status"] == "unavailable"
-            && reply["diag"]["code"] == "resident_only"
-            && reply.get("items").is_none()
-            && reply.get("cookie").is_none(),
-        "{reply}"
-    );
-    std::thread::sleep(Duration::from_millis(100));
-    ensure!(
-        resident.connections() == 0,
-        "shadow probed the resident: {}",
-        resident.connections()
-    );
 
-    // Deliver and the ordinary legacy hook probe the resident.
+    // The real resident.
+    let delivered = bridge(&project, "claude", &pre, &state)?;
+    let shadowed = bridge(&project, "claude", &shadow, &state)?;
+    ensure!(
+        delivered["status"] == "ok" && delivered["items"][0]["kind"] == "memory.nudge",
+        "{delivered}"
+    );
+    for field in ["/status", "/items", "/diag/code", "/cookie"] {
+        assert_eq!(
+            shadowed.pointer(field),
+            delivered.pointer(field),
+            "{field}: {shadowed}"
+        );
+    }
+    drop(server);
+
+    // A resident without `locate`, and no resident at all.
+    let old_socket = socket_dir.join("o");
+    serve_at(&old_socket)?;
+    let old = MockResident::start(&old_socket, true)?;
+    let failed = |reply: Value| -> Result<()> {
+        ensure!(
+            reply["status"] == "unavailable"
+                && reply["diag"]["code"] == "probe_failed"
+                && reply.get("items").is_none()
+                && reply.get("cookie").is_none(),
+            "{reply}"
+        );
+        Ok(())
+    };
+    failed(bridge(&project, "claude", &shadow, &state)?)?;
+    assert_eq!(old.methods()?, ["locate"]);
+    serve_at(&socket_dir.join("gone"))?;
+    failed(bridge(&project, "claude", &shadow, &state)?)?;
+    ensure!(!state.exists(), "pull wrote hook state");
+
+    // Deliver and the ordinary hook keep asking `status`, which the older resident answers.
+    serve_at(&old_socket)?;
     let reply = bridge(&project, "claude", &pre, &state)?;
     ensure!(
         reply["status"] == "ok" && reply["items"][0]["kind"] == "memory.nudge",
         "{reply}"
     );
-    resident.wait_for(1)?;
     let out = search(
         &project,
         "claude",
         &event(
             root,
-            "s-legacy",
+            "s-hook",
             "PreToolUse",
             "Bash",
             json!({"command":"rg -n 'LIMIT' src"}),
@@ -1168,7 +1207,7 @@ fn bridge_pull_shadow_never_probes_a_private_resident() -> Result<()> {
         hint(&out, "PreToolUse")?.contains("targets lib, which"),
         "{out}"
     );
-    resident.wait_for(2)?;
+    assert_eq!(old.methods()?, ["locate", "status", "status"]);
     Ok(())
 }
 

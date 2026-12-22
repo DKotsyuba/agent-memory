@@ -238,7 +238,11 @@ A `shadow` request computes an answer and writes nothing:
   A notes store that needs a schema upgrade is refused, not upgraded.
 - Checkpoints come from the resident's read-only restore.
 - Restore evidence is read only with `--archive-restore-read`.
-- The nudge is decided from local files. It never probes the resident.
+- The nudge is decided as in `deliver`: from local files, else by asking the
+  resident. `shadow` asks only the resident's `locate`, which answers from the
+  served workspace list and opens no store. `deliver` asks `status`, which may
+  upgrade a notes store. A resident without `locate` gives `probe_failed`, so
+  upgrade the resident before comparing nudges.
 
 The guarantee: no hook state, miss log, transcript capture, checkpoint write
 or notes change. One exception: next to a closed WAL notes store, SQLite may
@@ -311,8 +315,8 @@ come at a later prompt.
 | `empty` | `empty` | new on `SessionStart`, else kept | Nothing to show. |
 | `unchanged` | `empty` | kept | Counts or nudge already shown. |
 | `no_workspace`, `unqualified_event`, `not_grep`, `not_indexed` | `empty` | kept | Not applicable. `not_indexed` includes a resident that serves nothing there. |
-| `notes_upgrade`, `notes_mismatch`, `notes_read`, `resident_only` | `unavailable`; on `SessionStart` `ok` if other sections exist | kept; new if `ok` | Notes or the nudge could not be read without risk. |
-| `probe_failed` | `unavailable` | kept | A delivered nudge's resident probe failed. |
+| `notes_upgrade`, `notes_mismatch`, `notes_read`, `resident_only` | `unavailable`; on `SessionStart` `ok` if other sections exist | kept; new if `ok` | Notes could not be read without risk. |
+| `probe_failed` | `unavailable` | kept | A nudge's resident probe failed. |
 | `restore_failed`, `checkpoints_skipped` | `unavailable` | kept | Nothing else to show and a read failed. |
 | `timeout` | `unavailable` | kept | The answer missed the deadline. |
 | `unsupported_harness`, `event_mismatch`, `session_mismatch`, `missing_cwd`, `missing_projection`, `invalid_input` | `unavailable` | kept | The request was refused. |

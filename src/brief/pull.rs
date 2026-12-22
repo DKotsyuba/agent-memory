@@ -9,7 +9,8 @@
 //!
 //! A `shadow` request writes nothing: it reads notes from a pinned write-free snapshot (or
 //! the resident's `brief_read`), checkpoints through the write-free restore, archive
-//! evidence only with `--archive-restore-read`, and detects the nudge without the resident.
+//! evidence only with `--archive-restore-read`, and asks the resident about the nudge only
+//! through its write-free `locate`.
 //! A `deliver` request reads the brief like `hook context` (which may upgrade a notes store
 //! or ask the resident), may probe the resident for the nudge, and on a primary
 //! `SessionStart` captures the transcript idempotently to read its restore evidence, which
@@ -114,8 +115,8 @@ trait Sources {
     fn restore(&self, payload: &Value, wait: Duration) -> Result<Option<String>>;
     /// Idempotent transcript capture with its restore evidence, within `wait`.
     fn capture(&self, payload: &Value, wait: Duration) -> Result<Option<String>>;
-    /// The grep nudge for a tool event, or its static refusal code. `shadow` forbids the
-    /// resident probe.
+    /// The grep nudge for a tool event, or its static refusal code. `shadow` allows only a
+    /// write-free resident probe.
     fn nudge(&self, cwd: &Path, input: &Input, shadow: bool) -> Result<Nudge, &'static str>;
 }
 
@@ -380,7 +381,7 @@ fn produce(sources: &impl Sources, archive_restore_read: bool, pulled: &Pulled) 
 fn tool(sources: &impl Sources, pulled: &Pulled, cwd: &Path) -> PullAnswer {
     let found = match sources.nudge(cwd, &pulled.input, pulled.shadow) {
         Ok(found) => found,
-        Err(code @ ("resident_only" | "probe_failed")) => return PullAnswer::unavailable(code),
+        Err(code @ "probe_failed") => return PullAnswer::unavailable(code),
         Err(code) => return PullAnswer::empty(code),
     };
     let key = opaque("workspace", &found.workspace);
@@ -1565,11 +1566,6 @@ mod tests {
 
         // Failed or silent detection changes nothing.
         for (nudge, status, code) in [
-            (
-                Err("resident_only"),
-                PullStatus::Unavailable,
-                "resident_only",
-            ),
             (Err("not_indexed"), PullStatus::Empty, "not_indexed"),
             (Err("probe_failed"), PullStatus::Unavailable, "probe_failed"),
             (Err("not_grep"), PullStatus::Empty, "not_grep"),
