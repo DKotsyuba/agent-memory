@@ -240,6 +240,8 @@ impl Sources for IndexSources<'_> {
 pub struct Checked {
     /// Note id.
     pub id: i64,
+    /// Time of the note's last author change as read for the check.
+    pub updated_at: i64,
     /// Links as read for the check.
     pub before: Vec<LinkRow>,
     /// Links with new revisions, positions and statuses.
@@ -825,6 +827,7 @@ pub fn check_note(
     }
     Ok(Checked {
         id: note.id,
+        updated_at: note.updated_at,
         before: note.links.clone(),
         after,
         stale,
@@ -976,7 +979,11 @@ pub fn write_back(
         let Some(current) = write::snapshot(&tx, result.id)? else {
             continue;
         };
-        if !current.state().live() || current.links != result.before {
+        // An edit since the check also voids a hint judged against the older note.
+        if !current.state().live()
+            || current.updated_at != result.updated_at
+            || current.links != result.before
+        {
             summary.skipped += 1;
             continue;
         }

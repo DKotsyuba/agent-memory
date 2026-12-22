@@ -1027,7 +1027,35 @@ fn possibly_done_tasks_are_listed_until_closed() -> Result<()> {
         &Limits::default(),
         NOW,
     )?;
-    stale::write_back(&mut store.notes, &checked, &[], NOW)?;
+    // A refresh that judged the task before an edit does not write the hint over it.
+    store.update(
+        &index,
+        id,
+        &Change {
+            add_labels: vec!["upload".into()],
+            ..Change::default()
+        },
+        NOW + 1,
+    )?;
+    let summary = stale::write_back(&mut store.notes, &checked, &[], NOW)?;
+    assert_eq!((summary.skipped, summary.hinted), (1, 0));
+    let checked = stale::check(
+        &[render(&store.snapshot(id)?, 1)],
+        &revisions(Some(OLD), &[], Labels::default()),
+        &IndexSources {
+            conn: &index.conn,
+            reachable: &none,
+            merged: &none,
+            base_commits: &[base_commit(OLD, NOW + 2, "fix: AB-12")],
+            last_change: &|_, _| None,
+        },
+        &Limits::default(),
+        NOW + 2,
+    )?;
+    assert_eq!(
+        stale::write_back(&mut store.notes, &checked, &[], NOW + 2)?.hinted,
+        1
+    );
     let listed = |store: &Store| {
         super::read::list(
             &store.notes,
@@ -1072,9 +1100,10 @@ fn possibly_done_tasks_are_listed_until_closed() -> Result<()> {
             append: Some("Only step one is merged.".into()),
             ..Change::default()
         },
-        NOW + 2,
+        NOW + 3,
     )?;
     assert_eq!(listed(&store)?.total, 0);
+    let commits = [base_commit(OLD, NOW + 2, "fix: AB-12")];
     let checked = stale::check(
         &[render(&store.snapshot(id)?, 1)],
         &revisions(Some(OLD), &[], Labels::default()),
@@ -1086,7 +1115,7 @@ fn possibly_done_tasks_are_listed_until_closed() -> Result<()> {
             last_change: &|_, _| None,
         },
         &Limits::default(),
-        NOW + 3,
+        NOW + 4,
     )?;
     assert_eq!(checked[0].stale, None);
     store.update(
@@ -1096,7 +1125,7 @@ fn possibly_done_tasks_are_listed_until_closed() -> Result<()> {
             fields: json!({"status": "done"}).as_object().cloned(),
             ..Change::default()
         },
-        NOW + 4,
+        NOW + 5,
     )?;
     assert_eq!(listed(&store)?.total, 0);
     Ok(())
