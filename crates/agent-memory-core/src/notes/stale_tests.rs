@@ -9,10 +9,13 @@ use sha2::{Digest, Sha256};
 use super::{
     Author, Limits, State, TargetType,
     project::{NoteMeta, Projection, render},
-    stale::{self, BaseCommit, Checked, IndexSources, Revisions},
+    stale::{self, BaseCommit, Checked, IndexSources, Outdating, Revisions, Shown},
     write::{self, Change, Context, Draft, LinkInput, LinkRow, UndoTarget, anchor_digest},
 };
-use crate::{redact::Redactor, reference::Labels};
+use crate::{
+    redact::Redactor,
+    reference::{Labels, Lines},
+};
 
 const NOW: i64 = 1_796_000_000_000;
 const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1060,5 +1063,161 @@ fn possibly_done_tasks_are_listed_until_closed() -> Result<()> {
         NOW + 2,
     )?;
     assert_eq!(listed(&store)?.total, 0);
+    Ok(())
+}
+
+/// Add an accepted decision at `now` that affects `targets`.
+fn decide(
+    store: &mut Store,
+    index: &Index,
+    title: &str,
+    decided_at: Option<&str>,
+    targets: &[&str],
+    now: i64,
+) -> Result<i64> {
+    let ctx = Context {
+        redactor: &index.redactor,
+        index: Some(&index.conn),
+        limits: &store.limits,
+        now,
+        workspace: "ws",
+        batch: None,
+    };
+    let mut draft = Draft {
+        category: "decision".into(),
+        title: title.into(),
+        body: format!("{title}."),
+        links: targets
+            .iter()
+            .map(|target| LinkInput {
+                kind: "affects".into(),
+                target: (*target).to_owned(),
+            })
+            .collect(),
+        ..Draft::default()
+    };
+    if let Some(day) = decided_at {
+        draft.fields.insert("decided_at".into(), day.into());
+    }
+    let tx = write::begin(&mut store.notes)?;
+    let outcome = write::add(&tx, &ctx, &Author::cli(0), &draft)?;
+    tx.commit()?;
+    Ok(outcome.id)
+}
+
+/// Only a decision made after the note was last changed warns; editing the note ends it.
+#[test]
+fn newer_decisions_outdate_notes_by_date() -> Result<()> {
+    const DAY: i64 = 86_400_000;
+    let index = Index::new()?;
+    index.publish(OLD, json!({}))?;
+    let mut store = Store::new()?;
+    let earlier = decide(&mut store, &index, "Stand is stopped", None, &[], NOW - DAY)?;
+    let guide = store.add(
+        &index,
+        &Draft {
+            category: "fact".into(),
+            title: "The test stand works".into(),
+            body: "Run tests on the stand.".into(),
+            ..Draft::default()
+        },
+    )?;
+    let link = format!("note-{guide}");
+    let shown = |store: &Store| stale::outdated_by(&store.notes, Shown::Note(guide));
+    assert_eq!(shown(&store)?, None);
+    // Recorded before the note was written: not newer.
+    store.update(
+        &index,
+        earlier,
+        &Change {
+            add_links: vec![LinkInput {
+                kind: "affects".into(),
+                target: link.clone(),
+            }],
+            ..Change::default()
+        },
+        NOW + 1,
+    )?;
+    assert_eq!(shown(&store)?, None);
+    // Recorded later but decided before the note was written: not newer either.
+    decide(
+        &mut store,
+        &index,
+        "Old ruling",
+        Some("2000-01-01"),
+        &[&link],
+        NOW + 2,
+    )?;
+    assert_eq!(shown(&store)?, None);
+    let newer = decide(
+        &mut store,
+        &index,
+        "Stop the stand",
+        None,
+        &[&link],
+        NOW + 3,
+    )?;
+    assert_eq!(
+        shown(&store)?,
+        Some(Outdating {
+            decision: newer,
+            date: super::date(NOW + 3)
+        })
+    );
+    store.update(
+        &index,
+        guide,
+        &Change {
+            body: Some("The stand is stopped.".into()),
+            ..Change::default()
+        },
+        NOW + 4,
+    )?;
+    assert_eq!(shown(&store)?, None);
+    Ok(())
+}
+
+/// A file or glob link warns for the linked lines while their text is unchanged.
+#[test]
+fn newer_decisions_outdate_linked_files_until_edited() -> Result<()> {
+    let index = Index::new()?;
+    index.publish(OLD, json!({}))?;
+    index.file(OLD, "docs/stand.md", "# Stand\nIt works.\n")?;
+    let mut store = Store::new()?;
+    let target = format!("repo@{OLD}:docs/stand.md:1-2");
+    let id = decide(&mut store, &index, "Stop the stand", None, &[&target], NOW)?;
+    let file = |store: &Store, path: &str, lines: Option<Lines>| {
+        stale::outdated_by(
+            &store.notes,
+            Shown::File {
+                repo: "repo",
+                path,
+                lines,
+            },
+        )
+    };
+    let found = file(&store, "docs/stand.md", None)?;
+    assert_eq!(found.map(|found| found.decision), Some(id));
+    assert_eq!(file(&store, "docs/other.md", None)?, None);
+    let apart = Lines {
+        first: 40,
+        last: 50,
+    };
+    assert_eq!(file(&store, "docs/stand.md", Some(apart))?, None);
+    index.file(NEW, "docs/stand.md", "# Stand\nIt is stopped.\n")?;
+    store.refresh(&index, id, NEW, NOW + 1)?;
+    assert_eq!(file(&store, "docs/stand.md", None)?, None);
+
+    let glob = decide(
+        &mut store,
+        &index,
+        "Guides moved",
+        None,
+        &["repo:docs/*.md"],
+        NOW,
+    )?;
+    let found = file(&store, "docs/other.md", None)?;
+    assert_eq!(found.map(|found| found.decision), Some(glob));
+    assert_eq!(file(&store, "src/lib.rs", None)?, None);
     Ok(())
 }

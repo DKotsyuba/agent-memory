@@ -208,6 +208,8 @@ impl Category {
 }
 
 const ABOUT: &[TargetType] = &[Code, File, Symbol, PathGlob];
+/// What a decision governs, including notes and documents it makes outdated.
+const AFFECTS: &[TargetType] = &[Code, File, Symbol, PathGlob, Note];
 /// Where something was decided or came from: an archived Run report or Pool record, or a
 /// repository document such as an ADR or a report file (`repo@rev:path[:A-B]`).
 const RECORD: &[TargetType] = &[Report, Pool, Code, File];
@@ -243,7 +245,7 @@ pub const CATEGORIES: &[Category] = &[
             text("alternatives", true),
         ],
         links: &[
-            ("affects", ABOUT),
+            ("affects", AFFECTS),
             ("decided_in", RECORD),
             ("implemented_by", &[Commit]),
             ("see", SEE),
@@ -492,8 +494,13 @@ pub fn shape_help() -> String {
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
+            let advice = if category.name == "decision" {
+                " Link each document or note this decision makes outdated with affects."
+            } else {
+                ""
+            };
             format!(
-                "{name}: {fields}; links {links}.",
+                "{name}: {fields}; links {links}.{advice}",
                 name = category.name,
                 fields = if fields.is_empty() {
                     "no fields"

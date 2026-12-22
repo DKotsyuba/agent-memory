@@ -17,6 +17,7 @@ mod limit_settings;
 mod limit_usage;
 mod notes;
 mod nudge;
+mod outdated;
 mod presentation;
 mod progress;
 mod reclaim;
@@ -544,6 +545,11 @@ struct QueryResult {
 }
 
 impl QueryResult {
+    /// The refs of the shown hits.
+    fn references(&self) -> impl Iterator<Item = &str> {
+        self.hits.iter().map(|hit| hit.hit.reference.as_str())
+    }
+
     /// Omit inactive recommendations before attaching live dependency warnings.
     fn annotate_dependencies(&mut self, notes: Option<&rusqlite::Connection>) -> Result<()> {
         agent_memory_core::search::retain_live_notes(
@@ -955,7 +961,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                         })
                         .collect();
                     let mut blobs = SourceCache::default();
-                    let page = presentation::evidence_search(
+                    let mut page = presentation::evidence_search(
                         &db_snapshot,
                         &result,
                         &views,
@@ -965,9 +971,13 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                             load_sources(&workspace, &db_snapshot, &redactor, refs, &mut blobs)
                         },
                     )?;
+                    outdated::Warnings::find(note_store.as_ref(), result.references())
+                        .insert(&mut page);
                     out.write_all(page.as_bytes())?;
                 } else {
-                    let page = presentation::search(&result, false)?;
+                    let mut page = presentation::search(&result, false)?;
+                    outdated::Warnings::find(note_store.as_ref(), result.references())
+                        .insert(&mut page);
                     out.write_all(page.as_bytes())?;
                     if !page.is_empty() && !page.ends_with('\n') {
                         writeln!(out)?;
@@ -1129,6 +1139,10 @@ fn render_show(
     let copied = agent_memory_core::reference::normalize_copy(reference);
     let reference = copied.as_ref();
     ensure!(reference.len() <= 8192, "reference exceeds size limit");
+    let mut warned = String::new();
+    let notes = index.and_then(|conn| index_notes(conn).ok().flatten());
+    outdated::Warnings::find(notes.as_ref(), [reference]).insert(&mut warned);
+    out.write_all(warned.as_bytes())?;
     let labels = index
         .map(Labels::from_snapshot)
         .transpose()?

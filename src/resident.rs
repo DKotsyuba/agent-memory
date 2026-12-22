@@ -3974,17 +3974,17 @@ fn render<'a>(
                 })
                 .collect();
             let blobs = backend.blobs;
-            text.extend_from_slice(
-                crate::presentation::evidence_search(
-                    conn,
-                    &result,
-                    &views,
-                    &redactor.text(&args.query),
-                    search.labels(),
-                    &mut |refs| crate::load_sources(workspace, conn, redactor, refs, blobs),
-                )?
-                .as_bytes(),
-            );
+            let mut evidence = crate::presentation::evidence_search(
+                conn,
+                &result,
+                &views,
+                &redactor.text(&args.query),
+                search.labels(),
+                &mut |refs| crate::load_sources(workspace, conn, redactor, refs, blobs),
+            )?;
+            crate::outdated::Warnings::find(backend.notes, result.references())
+                .insert(&mut evidence);
+            text.extend_from_slice(evidence.as_bytes());
             let shown: Vec<String> = result
                 .hits
                 .iter()
@@ -4109,6 +4109,10 @@ fn render<'a>(
                 .collect();
             ensure!(!refs.is_empty(), ResidentError::References);
             let explicit = refs.len();
+            // Warnings share the reply bound, so the pack gets correspondingly less room.
+            let warnings =
+                crate::outdated::Warnings::find(backend.notes, refs.iter().map(String::as_str));
+            let budget = budget.min(PAGE_BYTES - warnings.bytes()).max(128);
             let query = redactor.text(&args.query);
             let refs = crate::pack_sources(conn, refs, &query, true)?;
             crate::check_pack_notes(backend.notes, &refs).context(ResidentError::References)?;
@@ -4134,8 +4138,10 @@ fn render<'a>(
                     error
                 }
             })?;
+            let mut text = page.text;
+            warnings.insert(&mut text);
             return Ok(Page {
-                text: page.text,
+                text,
                 cursor: page.next,
                 data: None,
             });
