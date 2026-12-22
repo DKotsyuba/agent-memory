@@ -1101,7 +1101,8 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
     Ok(())
 }
 
-/// Write an in-process read, first marking what the caller's checkout no longer matches.
+/// Write an in-process read and report on stderr what the caller's checkout no longer
+/// matches, so that stdout stays exactly the indexed evidence.
 fn write_marked(
     out: &mut impl Write,
     workspace: &config::Workspace,
@@ -1120,8 +1121,7 @@ fn write_marked(
                 }
                 report
             });
-        let marker = scan.finish(facts.as_ref());
-        out.write_all(marker.lines(usize::MAX).as_bytes())?;
+        eprint!("{}", scan.finish(facts.as_ref()).lines(usize::MAX));
     }
     out.write_all(page.as_bytes())?;
     Ok(())
@@ -1177,10 +1177,13 @@ fn render_show(
     let copied = agent_memory_core::reference::normalize_copy(reference);
     let reference = copied.as_ref();
     ensure!(reference.len() <= 8192, "reference exceeds size limit");
-    let mut warned = String::new();
-    let notes = index.and_then(|conn| index_notes(conn).ok().flatten());
-    outdated::Warnings::find(notes.as_ref(), [reference]).insert(&mut warned);
-    out.write_all(warned.as_bytes())?;
+    // A full CLI dump stays the exact source.
+    if !(full && mode == LinkMode::Verbose) {
+        let mut warned = String::new();
+        let notes = index.and_then(|conn| index_notes(conn).ok().flatten());
+        outdated::Warnings::find(notes.as_ref(), [reference]).insert(&mut warned);
+        out.write_all(warned.as_bytes())?;
+    }
     let labels = index
         .map(Labels::from_snapshot)
         .transpose()?

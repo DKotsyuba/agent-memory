@@ -712,7 +712,7 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
                             .ok()
                             .and_then(|page| page.data);
                         let marker = scan.finish(facts.as_ref());
-                        out.write_all(marker.lines(usize::MAX).as_bytes())?;
+                        eprint!("{}", marker.lines(usize::MAX));
                     }
                 }
                 out.write_all(page.text.as_bytes())?;
@@ -1396,7 +1396,9 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
                         Err(ExchangeError::Failed(_)) => None,
                     }
                 };
-                crate::local_changes::mark_page(&mut page, requested, checkout, facts).await;
+                let reserved = notice.as_ref().map_or(0, |notice| notice.len() + 1);
+                crate::local_changes::mark_page(&mut page, requested, checkout, reserved, facts)
+                    .await;
             }
             Ok(match notice {
                 Some(notice) => page.with_notice(&notice),

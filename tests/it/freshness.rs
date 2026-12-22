@@ -126,7 +126,7 @@ fn answers_say_what_is_outdated_for_the_caller() -> Result<()> {
 
     // An uncommitted edit marks search, show and pack; the content is not sent or indexed.
     fs::write(task.join("release.md"), "# Release\ndirtymarker\n")?;
-    let marked = format!("read the local file: atlas@{short}:release.md");
+    let marked = format!("check the local file: atlas@{short}:release.md");
     for (tool, arguments) in [
         ("memory_search", query.clone()),
         (
@@ -148,8 +148,10 @@ fn answers_say_what_is_outdated_for_the_caller() -> Result<()> {
         "--evidence",
         "releaseterm explains",
     ]))?;
-    let found = String::from_utf8_lossy(&found.stdout);
-    ensure!(found.contains(&marked), "{found}");
+    // The CLI reports it on stderr and leaves stdout as indexed.
+    let said = String::from_utf8_lossy(&found.stderr);
+    ensure!(said.contains(&marked), "{said}");
+    ensure!(!String::from_utf8_lossy(&found.stdout).contains("your checkout"));
     git(&task, &["checkout", "-q", "--", "release.md"])?;
 
     // A decision that affects the guide warns next to it, naming the decision and date.

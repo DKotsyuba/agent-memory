@@ -463,6 +463,7 @@ pub(crate) async fn mark_page(
     page: &mut Page,
     requested: Vec<String>,
     cwd: PathBuf,
+    reserved: usize,
     facts: impl Future<Output = Option<serde_json::Value>>,
 ) {
     let text = page.text.clone();
@@ -477,7 +478,7 @@ pub(crate) async fn mark_page(
     let facts = tokio::time::timeout(FACTS_DEADLINE, facts).await;
     let facts = facts.ok().flatten();
     if let Ok(marker) = tokio::task::spawn_blocking(move || scan.finish(facts.as_ref())).await {
-        marker.mark(page);
+        marker.mark(page, reserved);
     }
 }
 
@@ -486,7 +487,11 @@ pub(crate) async fn mark_page(
 pub(crate) fn requested(method: &Method) -> Option<Vec<String>> {
     match method {
         Method::Search(_) => Some(Vec::new()),
-        Method::Show(args) => Some(vec![args.reference.clone()]),
+        // A note or report shows no file.
+        Method::Show(args) => args
+            .reference
+            .contains('@')
+            .then(|| vec![args.reference.clone()]),
         Method::ShowBatch(args) => Some(args.refs.clone()),
         Method::Pack(args) => Some(args.refs.clone()),
         _ => None,
@@ -494,14 +499,14 @@ pub(crate) fn requested(method: &Method) -> Option<Vec<String>> {
 }
 
 impl Marker {
-    /// Put the marker first in a page when it fits the reply bound. The page itself is
-    /// never shortened, so its cursor stays valid.
-    pub(crate) fn mark(&self, page: &mut Page) {
+    /// Put the marker first in a page when it fits the reply bound, leaving `reserved`
+    /// bytes for a notice. The page itself is never shortened, so its cursor stays valid.
+    pub(crate) fn mark(&self, page: &mut Page, reserved: usize) {
         let cursor = page
             .cursor
             .as_ref()
             .map_or(0, |cursor| NEXT_CURSOR.len() + cursor.len() + 2);
-        let room = MAX_TEXT.saturating_sub(page.text.len() + cursor);
+        let room = MAX_TEXT.saturating_sub(page.text.len() + cursor + reserved);
         page.text.insert_str(0, &self.lines(room));
     }
 
@@ -512,7 +517,7 @@ impl Marker {
         if !self.changed.is_empty() {
             let _ = write!(
                 full,
-                "Differs in your checkout, read the local file: {}",
+                "Differs in your checkout, check the local file: {}",
                 self.changed[..self.changed.len().min(NAMED)].join(", ")
             );
             if self.changed.len() > NAMED {
@@ -524,7 +529,7 @@ impl Marker {
         if !self.changed.is_empty() {
             let _ = writeln!(
                 short,
-                "{} shown files differ locally; read them.",
+                "{} shown files differ locally; check them.",
                 self.changed.len()
             );
         }

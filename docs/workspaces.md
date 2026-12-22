@@ -97,11 +97,11 @@ Active work branches are found without configuration. These are the linked workt
 Search, show and pack compare the files they show with the caller's checkout and say when they differ:
 
 ```text
-Differs in your checkout, read the local file: atlas@origin/main:src/lib.rs (missing), atlas@origin/main:README.md
+Differs in your checkout, check the local file: atlas@origin/main:src/lib.rs (missing), atlas@origin/main:README.md
 HEAD 3c67f4409371 of your checkout is not indexed (over the limit of 8 overlays); results show the base and other branches.
 ```
 
-The checkout is the one that contains the working directory, linked worktrees included. When the working directory is a project directory, the member checkouts directly under it are compared instead, and no HEAD line is given. A file differs when its local content is not the indexed content of the shown revision: uncommitted or staged edits, deletion, rename, or a checkout on another commit. Only the marker is added; local content is never indexed or sent.
+The checkout is the one that contains the working directory, linked worktrees included. When the working directory is a project directory, the member checkouts directly under it are compared instead, and no HEAD line is given. A file differs when its local content is not the indexed content of the shown revision: uncommitted or staged edits, deletion, rename, or a checkout on another commit. Only the marker is added; local content is never indexed or sent. MCP answers carry the lines first; the CLI writes them to stderr, so its stdout stays the indexed evidence.
 
 The CLI or MCP process does the comparison, as the caller. It reads Git objects and hashes files with filters, hooks, fsmonitor and lazy fetching disabled, and gives up after 1.5 seconds. A check that fails or times out says `Local changes were not checked`. The absence of a line is not proof that a file is unchanged: at most 40 shown files are compared, and a path with spaces is found only when the answer gives its line range. With a resident, the index facts come from one extra status request.
 

@@ -127,10 +127,10 @@ fn local_edits_of_shown_files_are_marked() -> Result<()> {
         ]
     );
     let lines = found.lines(1000);
-    assert!(lines.contains("read the local file: member@"), "{lines}");
+    assert!(lines.contains("check the local file: member@"), "{lines}");
     assert_eq!(
         found.lines(60),
-        "3 shown files differ locally; read them.\n"
+        "3 shown files differ locally; check them.\n"
     );
     assert_eq!(found.lines(5), "");
 
