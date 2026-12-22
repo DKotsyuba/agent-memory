@@ -434,7 +434,7 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         )
     };
     let tail = if focused {
-        "More: memory_show(note-N) / memory_search / larger brief budget.\n".to_owned()
+        "More: memory_show(note-N) or `agent-memory show note-N`.\n".to_owned()
     } else {
         format!("{MORE}\n")
     };

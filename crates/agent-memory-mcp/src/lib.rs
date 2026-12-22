@@ -2191,7 +2191,7 @@ impl Memory {
                 "Before changing code, call once with query (a phrase naming the task) or files: up to 5 relevant notes with their text, date and file, or a statement that none are recorded. After a context reset, call without arguments for the general brief of conventions, gotchas, tasks and decisions. counts returns only task counts. An unmatched repo or path focus says so and returns the general brief.",
                 &[],
                 json!({
-                    "budget":{"type":"integer","minimum":256,"maximum":16384,"default":1800},
+                    "budget":{"type":"integer","minimum":256,"maximum":16384,"description":"Text bytes; 1800 when omitted, 4000 with query, files or task"},
                     "counts":{"type":"boolean","default":false},
                     "task":{"type":"string","description":"Task or experiment: note-N or its external_id. Alone, returns it with its latest entry and related notes"},
                     "repo":{"type":"string","description":"Member repository name"},
@@ -4234,6 +4234,19 @@ mod tests {
         let supersede = vacuum_description("memory_note_supersede")?;
         assert!(supersede.contains("memory_note_update"));
         assert!(!supersede.contains("Limits:"));
+        // A schema default would be filled in by some clients and shrink a task brief.
+        let brief_budget = tools
+            .iter()
+            .find(|tool| tool.name == "memory_brief")
+            .map(|tool| tool.input_schema["properties"]["budget"].clone())
+            .context("memory_brief budget")?;
+        assert!(brief_budget.get("default").is_none(), "{brief_budget}");
+        assert!(
+            brief_budget["description"]
+                .as_str()
+                .is_some_and(|text| text.contains("1800") && text.contains("4000")),
+            "{brief_budget}"
+        );
         // Count every description and serialized schema for the default tool set.
         let total: usize = tools
             .iter()

@@ -1821,3 +1821,21 @@ fn the_general_brief_keeps_mandatory_rules_and_counts_what_it_omits() -> Result<
     );
     Ok(())
 }
+
+/// The focused brief's last line works with or without MCP tools.
+#[test]
+fn a_focused_brief_points_to_the_shell_command_too() -> Result<()> {
+    let l = large(20)?;
+    let task = note(l.task);
+    let mut options = options(None, 1800);
+    options.focus.task = Some(&task);
+    let brief = brief::build(&l.fixture.notes, &options)?.context("brief")?;
+    assert!(
+        brief
+            .text
+            .ends_with("More: memory_show(note-N) or `agent-memory show note-N`.\n"),
+        "{}",
+        brief.text
+    );
+    Ok(())
+}
