@@ -11,7 +11,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -251,6 +251,27 @@ pub(crate) struct Options<'a> {
     pub notes: &'a agent_memory_core::notes::Limits,
 }
 
+/// Check whether an index can be rebuilt with a mismatched notes store excluded.
+/// Refuse before opening a writable index when a live snapshot includes note projections.
+fn ensure_code_only_index(path: &std::path::Path) -> Result<()> {
+    if path.try_exists()? {
+        let index = store::readable(path).context(
+            "verify that the previous index contains only code and other non-note sources",
+        )?;
+        let has_notes: bool = index.query_row(
+            "SELECT EXISTS(SELECT 1 FROM chunks WHERE source='note' UNION ALL
+                           SELECT 1 FROM nodes WHERE kind GLOB 'note:*')",
+            [],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            !has_notes,
+            "the previous index contains notes from a different workspace"
+        );
+    }
+    Ok(())
+}
+
 /// Publish a coherent replacement snapshot. Source failures roll back the index update.
 pub(crate) fn build(
     workspace: &Workspace,
@@ -271,11 +292,22 @@ pub(crate) fn build(
             progress.phase(phase);
         }
     };
+    let notes_path = notes::path_for(&workspace.db);
+    let binding = crate::registration::verify_notes_workspace(&notes_path, &workspace.name);
+    let foreign_notes = binding.as_ref().is_err_and(|error| {
+        matches!(
+            error.downcast_ref::<agent_memory_mcp::ResidentError>(),
+            Some(agent_memory_mcp::ResidentError::NotesWorkspaceMismatch)
+        )
+    });
+    if foreign_notes {
+        ensure_code_only_index(&workspace.db)
+            .context("cannot publish an index for a different notes workspace")?;
+    }
     let mut store = store::writable(&workspace.db)?;
     let excluded = workspace.excluded_runs()?;
-    let notes_path = notes::path_for(&workspace.db);
-    let note_store = notes::open_readable(&notes_path);
-    let mut coverage_complete = note_store.is_ok();
+    let note_store = binding.and_then(|()| notes::open_readable(&notes_path));
+    let mut coverage_complete = note_store.is_ok() || foreign_notes;
     let note_store = note_store.unwrap_or_else(|error| {
         eprintln!("workspace {} notes unavailable: {error:#}", workspace.name);
         None
@@ -983,7 +1015,10 @@ fn current_coverage_stamp(workspace: &Workspace, enabled: bool) -> Result<Option
     if !enabled {
         return Ok(None);
     }
-    let conn = match notes::open_readable(&notes::path_for(&workspace.db)) {
+    let notes_path = notes::path_for(&workspace.db);
+    let conn = match crate::registration::verify_notes_workspace(&notes_path, &workspace.name)
+        .and_then(|()| notes::open_readable(&notes_path))
+    {
         Ok(conn) => conn,
         Err(error) => {
             eprintln!("workspace {} notes unavailable: {error:#}", workspace.name);
@@ -1226,6 +1261,105 @@ fn spool_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mismatched notes store is left alone. A prior notes projection prevents
+    /// publication, but a fresh code-only index can still be published.
+    #[test]
+    fn spaces_v1_build_workspace_binding() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        crate::config::init(
+            Some(temp.path()),
+            None,
+            crate::config::InitOptions {
+                name: Some("original"),
+                ..crate::config::InitOptions::default()
+            },
+        )?;
+        let mut workspace = crate::config::discover(Some(temp.path()), None, None)?;
+        let redactor = Redactor::with_key(None)?;
+        let limits = notes::Limits::default();
+        let author = notes::Author::cli(1000);
+        {
+            let mut store = notes::open_writable(&notes::path_for(&workspace.db))?;
+            let context = notes::write::Context {
+                redactor: &redactor,
+                index: None,
+                limits: &limits,
+                now: notes::now_ms(),
+                workspace: &workspace.name,
+                batch: None,
+            };
+            let tx = notes::write::begin(&mut store)?;
+            notes::write::add(
+                &tx,
+                &context,
+                &author,
+                &notes::write::Draft {
+                    category: "fact".into(),
+                    title: "Bound note".into(),
+                    body: "This note belongs to its original workspace.".into(),
+                    ..Default::default()
+                },
+            )?;
+            tx.commit()?;
+            let response = notes::spaces_v1::execute(
+                &mut store,
+                &context,
+                &author,
+                "memory_v1_capabilities",
+                serde_json::json!({"workspace":"original"}),
+            );
+            ensure!(response.ok(), "{response:?}");
+        }
+        let provider = Provider {
+            base_url: "https://example.invalid".into(),
+            host: "example.invalid".into(),
+            model: "synthetic".into(),
+            dimensions: 1,
+        };
+        let build = |workspace: &Workspace| {
+            build(
+                workspace,
+                &redactor,
+                &provider,
+                None,
+                &[],
+                Options {
+                    preserve_vectors: false,
+                    progress: None,
+                    notes: &limits,
+                },
+            )
+        };
+        build(&workspace)?;
+        let index = store::readable(&workspace.db)?;
+        let previous = store::meta(&index, "last_build")?.context("missing initial build")?;
+        assert!(ensure_code_only_index(&workspace.db).is_err());
+        workspace.name = "renamed".into();
+        let error = build(&workspace)
+            .err()
+            .context("unexpectedly published renamed index")?;
+        assert!(
+            error
+                .to_string()
+                .contains("cannot publish an index for a different notes workspace")
+        );
+        assert_eq!(
+            store::meta(&index, "last_build")?.as_deref(),
+            Some(previous.as_str())
+        );
+        drop(index);
+
+        workspace.db.set_file_name("clean-index.sqlite");
+        let report = build(&workspace)?;
+        assert_eq!(report.workspace, "renamed");
+        ensure_code_only_index(&workspace.db)?;
+        assert!(
+            crate::registration::verify_notes_workspace(&notes::path_for(&workspace.db), "renamed")
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn legacy_coverage_suppresses_only_exact_git_bytes_and_restores_files() -> Result<()> {

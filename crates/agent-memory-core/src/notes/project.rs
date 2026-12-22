@@ -1,4 +1,4 @@
-//! Projection of live notes into the main index: one chunk, one `note:<category>` node and
+//! Projection of live general notes into the main index: one chunk, one `note:<category>` node and
 //! one `note_<kind>` edge per resolved link. Runs inside full refreshes and as a short
 //! notes-only fast path after writes.
 
@@ -245,18 +245,18 @@ pub fn render(snap: &Snapshot, seq: i64) -> Projection {
 pub struct Plan {
     /// Live notes to (re)project.
     pub live: Vec<Projection>,
-    /// Every dirty note, live or not, at the sequence read.
+    /// Every dirty general note, live or not, at the sequence read.
     pub marks: Vec<(i64, i64)>,
 }
 
-/// Read a consistent plan: all live notes for a full refresh, or only dirty ones.
+/// Plan a full or dirty refresh from one snapshot of general notes.
 pub fn plan(notes: &Connection, dirty_only: bool) -> Result<Plan> {
     let tx = notes.unchecked_transaction()?;
     let sql = if dirty_only {
-        "SELECT id,seq,state,projected_seq<seq FROM notes WHERE projected_seq<seq ORDER BY id"
+        "SELECT id,seq,state,projected_seq<seq FROM notes WHERE space_slot=1 AND projected_seq<seq ORDER BY id"
     } else {
         "SELECT id,seq,state,projected_seq<seq FROM notes
-         WHERE projected_seq<seq OR state IN ('active','unverified') ORDER BY id"
+         WHERE space_slot=1 AND (projected_seq<seq OR state IN ('active','unverified')) ORDER BY id"
     };
     let rows: Vec<(i64, i64, String, bool)> = tx
         .prepare(sql)?
@@ -277,7 +277,7 @@ pub fn plan(notes: &Connection, dirty_only: bool) -> Result<Plan> {
     Ok(plan)
 }
 
-/// Record projected sequences; a note changed meanwhile stays dirty.
+/// Record projected sequences only for unchanged general notes.
 pub fn mark(notes: &Connection, marks: &[(i64, i64)]) -> Result<()> {
     if marks.is_empty() {
         return Ok(());
@@ -285,7 +285,7 @@ pub fn mark(notes: &Connection, marks: &[(i64, i64)]) -> Result<()> {
     let tx = notes.unchecked_transaction()?;
     {
         let mut update = tx.prepare_cached(
-            "UPDATE notes SET projected_seq=?2 WHERE id=?1 AND seq=?2 AND projected_seq<?2",
+            "UPDATE notes SET projected_seq=?2 WHERE id=?1 AND space_slot=1 AND seq=?2 AND projected_seq<?2",
         )?;
         for (id, seq) in marks {
             update.execute(params![id, seq])?;
@@ -568,12 +568,39 @@ pub fn fast_path(
     Ok(report)
 }
 
-/// The "Notes on shown code" footer: at most two notes linked to the shown refs (gotchas,
-/// conventions, accepted decisions), within 300 bytes.
+/// Render the index snapshot's footer. Resident requests must use
+/// [`attached_live`] to check for withdrawals since publication.
 pub fn attached(
     index: &Connection,
     shown: &[String],
     exclude: &BTreeSet<String>,
+) -> Result<Option<String>> {
+    attached_if(index, shown, exclude, |_| Ok(true))
+}
+
+/// Return at most two active General recommendations on shown code. Missing
+/// notes storage disables the footer while leaving code evidence available.
+pub fn attached_live(
+    index: &Connection,
+    notes: Option<&Connection>,
+    shown: &[String],
+    exclude: &BTreeSet<String>,
+) -> Result<Option<String>> {
+    let Some(notes) = notes else {
+        return Ok(None);
+    };
+    attached_if(index, shown, exclude, |reference| {
+        super::read::recommendable(Some(notes), reference, false)
+    })
+}
+
+/// Check bounded graph and glob candidates before spending the two footer
+/// slots or the 300-byte budget.
+fn attached_if(
+    index: &Connection,
+    shown: &[String],
+    exclude: &BTreeSet<String>,
+    eligible: impl Fn(&str) -> Result<bool>,
 ) -> Result<Option<String>> {
     let mut found: Vec<(String, String, NoteMeta)> = Vec::new();
     let mut add = |reference: String, title: String, meta: NoteMeta| {
@@ -653,7 +680,10 @@ pub fn attached(
     }
     let mut parts = Vec::new();
     let mut used = "Notes on shown code: ".len();
-    for (reference, title, meta) in found.into_iter().take(2) {
+    for (reference, title, meta) in found {
+        if !eligible(&reference)? {
+            continue;
+        }
         let kind = match (&meta.category[..], &meta.strength) {
             ("convention", Some(strength)) => format!("convention ({strength})"),
             (category, _) => category.to_owned(),
@@ -671,6 +701,9 @@ pub fn attached(
         }
         used += part.len() + 3;
         parts.push(part);
+        if parts.len() == 2 {
+            break;
+        }
     }
     Ok((!parts.is_empty()).then(|| format!("Notes on shown code: {}\n", parts.join(" · "))))
 }

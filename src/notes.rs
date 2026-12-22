@@ -462,6 +462,7 @@ fn join_batch(
 }
 
 /// Run one note mutation in the caller's transaction and render its outcome.
+/// The caller rolls back errors, including a capacity refusal after staging undo.
 fn mutate(
     tx: &rusqlite::Transaction<'_>,
     ctx: &Context<'_>,
@@ -622,7 +623,21 @@ fn mutate(
                 )
                 .into());
             }
+            // A replacement may temporarily restore both notes. Check net growth
+            // across all spaces after the complete undo, including any conflicts.
+            let before = (!author.exempt)
+                .then(|| write::live_note_count(tx))
+                .transpose()?;
             let report = write::undo(tx, author, &target, ctx.now)?;
+            if let Some(before) = before
+                && write::live_note_count(tx)? > before.max(ctx.limits.max_live)
+            {
+                return Err(NoteError::quota(format!(
+                    "undo would exceed the workspace limit of {} live notes",
+                    ctx.limits.max_live
+                ))
+                .into());
+            }
             // An undo is not rate-limited, but its rows count toward the hourly window.
             if batch::unmetered(ctx.limits, author) {
                 batch::mark_unmetered(tx, &report.batch)?;
@@ -642,14 +657,17 @@ fn mutate(
     })
 }
 
-/// The batch an undo target belongs to.
+/// Resolve journal IDs in general before checking batch ownership.
 fn undo_batch(conn: &Connection, target: &UndoTarget) -> Result<Option<String>> {
     Ok(match target {
         UndoTarget::Batch(batch) => Some(batch.clone()),
         UndoTarget::Journal(id) => conn
-            .query_row("SELECT batch_id FROM note_journal WHERE id=?", [id], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT j.batch_id FROM note_journal j JOIN notes n ON n.id=j.note_id
+                 WHERE j.id=? AND n.space_slot=1",
+                [id],
+                |r| r.get(0),
+            )
             .optional()?,
     })
 }
@@ -1015,12 +1033,44 @@ fn list(path: &Path, query: &ListQuery, cursor: Option<&str>, workspace: &str) -
 
 /// `memory_brief`: the project memory brief, or its one-line counts. Pure reads of the
 /// notes store, so the in-process fallback answers it too. The page is empty (and `data`
-/// absent) when notes are disabled, were never written, or hold nothing live.
+/// absent) when notes are disabled, were never written, or hold nothing live. A store of an
+/// older schema is upgraded in place first.
 pub(crate) fn brief_method(
     args: &BriefArgs,
     cwd: Option<&Path>,
     workspace: &Workspace,
     enabled: bool,
+) -> Result<Page> {
+    brief_page(args, cwd, workspace, enabled, notes::open_readable)
+}
+
+/// `brief_read`: [`brief_method`] that never upgrades or repairs a store. The schema check,
+/// workspace binding check and page come from one read-only transaction. A store of an older
+/// schema fails with [`notes::UpgradeRequired`], a store bound to another workspace with
+/// [`ResidentError::NotesWorkspaceMismatch`](agent_memory_mcp::ResidentError::NotesWorkspaceMismatch),
+/// and a busy store fails without waiting.
+pub(crate) fn brief_read_method(
+    args: &BriefArgs,
+    cwd: Option<&Path>,
+    workspace: &Workspace,
+    enabled: bool,
+) -> Result<Page> {
+    brief_page(args, cwd, workspace, enabled, |path| {
+        let conn = notes::open_current(path)?;
+        if let Some(conn) = &conn {
+            crate::registration::verify_notes_binding(conn, &workspace.name)?;
+        }
+        Ok(conn)
+    })
+}
+
+/// Render from the reader that `open` returns; disabled notes skip the open entirely.
+fn brief_page(
+    args: &BriefArgs,
+    cwd: Option<&Path>,
+    workspace: &Workspace,
+    enabled: bool,
+    open: impl FnOnce(&Path) -> Result<Option<Connection>>,
 ) -> Result<Page> {
     let empty = || Page {
         text: String::new(),
@@ -1030,7 +1080,7 @@ pub(crate) fn brief_method(
     if !enabled {
         return Ok(empty());
     }
-    let Some(conn) = notes::open_readable(&notes::path_for(&workspace.db))? else {
+    let Some(conn) = open(&notes::path_for(&workspace.db))? else {
         return Ok(empty());
     };
     let budget = args.budget.map_or(brief::DEFAULT_BUDGET, brief_budget);
@@ -1092,10 +1142,29 @@ fn brief_budget(budget: u64) -> usize {
 /// The brief for a directory above the served workspaces: one counts line per workspace
 /// with notes, then a pointer to the per-workspace brief. `data.digest` covers all lines, so a
 /// hook can show the overview only when a count changed. The page is empty when no workspace
-/// has live notes.
+/// has live notes. Stores of an older schema are upgraded in place first.
 pub(crate) fn overview_method(
     workspaces: &[(&Workspace, bool)],
     budget: Option<u64>,
+) -> Result<Page> {
+    overview_page(workspaces, budget, brief_method)
+}
+
+/// [`overview_method`] over [`brief_read_method`]: one pinned counts page per enabled
+/// workspace. A refused page fails the whole overview, so its digest never covers a partially
+/// read workspace list. Snapshots are per store, not across workspaces.
+pub(crate) fn overview_read_method(
+    workspaces: &[(&Workspace, bool)],
+    budget: Option<u64>,
+) -> Result<Page> {
+    overview_page(workspaces, budget, brief_read_method)
+}
+
+/// The overview page from the counts pages that `read` returns.
+fn overview_page(
+    workspaces: &[(&Workspace, bool)],
+    budget: Option<u64>,
+    read: fn(&BriefArgs, Option<&Path>, &Workspace, bool) -> Result<Page>,
 ) -> Result<Page> {
     const POINTER: &str = "More: memory_brief(workspace=<name>)\n";
     let budget = budget.map_or(usize::MAX, brief_budget);
@@ -1109,7 +1178,7 @@ pub(crate) fn overview_method(
     let mut entries = Vec::new();
     let mut digests = String::new();
     for (workspace, enabled) in workspaces {
-        let page = brief_method(&counts, None, workspace, *enabled)?;
+        let page = read(&counts, None, workspace, *enabled)?;
         let Some(data) = page.data else {
             continue;
         };
@@ -1509,9 +1578,252 @@ fn undo_target(text: &str) -> Result<UndoTarget> {
     }
 }
 
+/// Create a real work space and commit its drafts in a fresh test store.
+/// Return the new notes' IDs in item order for legacy and scheduler tests.
+#[cfg(test)]
+pub(crate) fn add_work_drafts(
+    db: &mut Connection,
+    ctx: &Context<'_>,
+    author: &Author,
+    items: Value,
+) -> Result<Vec<i64>> {
+    let mut call = |method, args| {
+        let response = notes::spaces_v1::execute_with_access(db, ctx, author, true, method, args);
+        assert!(response.ok(), "{method} failed: {response:?}");
+        assert!(
+            !response.changed(),
+            "work writes must not request projection"
+        );
+        json!(response)["data"].take()
+    };
+    let caps = call(
+        "memory_v1_capabilities",
+        json!({"workspace": ctx.workspace}),
+    );
+    let space = call(
+        "memory_v1_space_create",
+        json!({"workspace":ctx.workspace, "store_id":caps["store_id"],
+            "client_key":"scratch", "kind":"work", "name":"Scratch",
+            "idempotency_key":"00000000-0000-4000-8000-000000000001"}),
+    );
+    let batch = call(
+        "memory_v1_note_add_batch",
+        json!({"workspace":ctx.workspace, "store_id":caps["store_id"],
+            "space_id":space["space_id"], "items":items,
+            "idempotency_key":"00000000-0000-4000-8000-000000000002"}),
+    );
+    batch["items"]
+        .as_array()
+        .context("missing receipt items")?
+        .iter()
+        .map(|item| {
+            Ok(notes::note_id(
+                item["note_id"].as_str().context("missing note ID")?,
+            )?)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_memory_mcp::ResidentError;
+
+    /// Exercise legacy reads against the same committed work notes before and
+    /// after projection, including repeated queries on each fresh reader.
+    #[test]
+    fn legacy_reads_and_projection_stay_in_general() -> Result<()> {
+        use agent_memory_core::notes::{document, project};
+
+        let root = tempfile::tempdir()?;
+        let path = root.path().join("notes.sqlite");
+        let mut db = notes::open_writable(&path)?;
+        let mut index = store::writable(&root.path().join("index.sqlite"))?;
+        let redactor = Redactor::with_key(None)?;
+        let limits = Limits::default();
+        let ctx = Context {
+            redactor: &redactor,
+            index: None,
+            limits: &limits,
+            now: notes::now_ms(),
+            workspace: "demo",
+            batch: None,
+        };
+        let author = Author::cli(123);
+        let ids = add_work_drafts(
+            &mut db,
+            &ctx,
+            &author,
+            json!([
+                {"key":"t","note":{"category":"task","title":"draftmarker task",
+                    "body":"draftmarker evidence","external_id":"WORK-17",
+                    "fields":{"status":"in_progress","priority":"p0"}}},
+                {"key":"d","note":{"category":"document","title":"draftmarker plan",
+                    "body":"# draftmarker\n[Draft task](mem:note-1)",
+                    "fields":{"doc_kind":"plan","summary":"draftmarker summary"}}}
+            ]),
+        )?;
+        let task = format!("note-{}", ids[0]);
+        assert_eq!(task, "note-1");
+        assert!(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM note_links WHERE note_id=? AND target='note-1')",
+            [ids[1]],
+            |row| row.get::<_, bool>(0)
+        )?);
+        assert!(document::backlinks(&db, ids[0], 10)?.is_empty());
+        let options = brief::Options {
+            workspace: ctx.workspace,
+            repo: None,
+            budget: brief::DEFAULT_BUDGET,
+            now: ctx.now,
+            focus: brief::Focus::default(),
+        };
+        assert_eq!(write::live_note_count(&db)?, 2);
+        assert!(brief::counts(&db, ctx.workspace)?.is_none());
+        assert!(brief::build(&db, &options)?.is_none());
+        assert!(vacuum::work(&db, &limits.vacuum, ctx.now)?.is_empty());
+        assert_eq!(
+            project::fast_path(&mut index, &db, None)?,
+            Default::default()
+        );
+
+        // A missing anchor must not suggest headings from another space.
+        {
+            let tx = write::begin(&mut db)?;
+            let target = dependencies::Target::Note(dependencies::NoteVersion {
+                id: ids[1],
+                revision: 1,
+            });
+            assert!(
+                dependencies::register_issue(
+                    &tx,
+                    ctx.workspace,
+                    &redactor,
+                    &target,
+                    "Check the plan",
+                    ctx.now
+                )
+                .is_err()
+            );
+            let invalid = write::add(
+                &tx,
+                &ctx,
+                &author,
+                &Draft {
+                    category: "document".into(),
+                    title: "General plan".into(),
+                    body: format!("[link](mem:note-{}#missing)", ids[1]),
+                    fields: serde_json::from_value(
+                        json!({"doc_kind":"plan","summary":"General plan"}),
+                    )?,
+                    ..Default::default()
+                },
+            )
+            .err()
+            .context("foreign document link accepted")?;
+            assert!(invalid.to_string().contains("does not exist"));
+            assert!(!invalid.to_string().contains("draftmarker"));
+        }
+        let tx = write::begin(&mut db)?;
+        let general = write::add(
+            &tx,
+            &ctx,
+            &author,
+            &Draft {
+                category: "task".into(),
+                title: "generalmarker task".into(),
+                body: "generalmarker evidence".into(),
+                fields: serde_json::from_value(json!({"priority":"p1"}))?,
+                ..Default::default()
+            },
+        )?;
+        tx.commit()?;
+        let general_ref = format!("note-{}", general.id);
+        for projected in [false, true] {
+            if projected {
+                assert_eq!(project::fast_path(&mut index, &db, None)?.projected, 1);
+            }
+            let conn = notes::open_readable(&path)?.context("missing notes store")?;
+            for _ in 0..2 {
+                let page = read::list(
+                    &conn,
+                    &ListQuery {
+                        state: Some("all".into()),
+                        include_detail: true,
+                        limit: Some(1),
+                        ..Default::default()
+                    },
+                    None,
+                    ctx.workspace,
+                )?;
+                assert_eq!(page.total, 1);
+                assert_eq!(page.items[0].id, general_ref);
+                assert!(page.cursor.is_none());
+                assert!(!json!(page).to_string().contains("draftmarker"));
+                let search = ListQuery {
+                    query: Some("draftmarker".into()),
+                    ..Default::default()
+                };
+                assert_eq!(read::list(&conn, &search, None, ctx.workspace)?.total, 0);
+                assert!(read::by_external_id(&conn, ctx.workspace, "work-17")?.is_empty());
+                assert!(!read::exists(&conn, ids[0])?);
+                assert!(read::show(&conn, ids[0], None).is_err());
+                assert!(document::get(&conn, ids[1]).is_err());
+                assert!(document::revision(&conn, ids[1], 1).is_err());
+                assert!(document::show_section(&conn, ids[1], "draftmarker").is_err());
+                assert_eq!(document::list(&conn, &Default::default(), None)?.total, 0);
+                assert_eq!(
+                    read::journal(&conn, None, Some(ids[0]), 1)?,
+                    "No journal entries.\n"
+                );
+                assert!(read::journal(&conn, None, None, 1)?.contains(&general_ref));
+                let (_, status) = read::status(&conn)?;
+                assert_eq!(status["live"], 1);
+                assert_eq!(status["openTasks"], 1);
+                assert_eq!(status["pending"], i64::from(!projected));
+                let counts = brief::counts(&conn, ctx.workspace)?.context("missing counts")?;
+                assert_eq!((counts.open, counts.in_progress), (1, 0));
+                for focus in [None, Some(task.as_str()), Some(general_ref.as_str())] {
+                    let result = brief::build(
+                        &conn,
+                        &brief::Options {
+                            focus: brief::Focus {
+                                task: focus,
+                                ..Default::default()
+                            },
+                            ..options
+                        },
+                    )?
+                    .context("missing general brief")?;
+                    assert!(result.text.contains("generalmarker"));
+                    assert!(!json!(result).to_string().contains("draftmarker"));
+                }
+                let fresh = read::fresh(&conn, "draftmarker")?;
+                assert!(fresh.hits.is_empty());
+                assert!(!fresh.hidden.contains(&task));
+                assert_eq!(
+                    read::fresh(&conn, "generalmarker")?.hits.len(),
+                    usize::from(!projected)
+                );
+                let full = project::plan(&conn, false)?;
+                assert_eq!(full.live.len(), 1);
+                assert_eq!(full.live[0].id, general.id);
+                assert_eq!(full.marks.len(), usize::from(!projected));
+                assert!(store::lexical(&index, "draftmarker", 10)?.is_empty());
+                assert_eq!(
+                    store::lexical(&index, "generalmarker", 10)?.len(),
+                    usize::from(projected)
+                );
+                let nodes: i64 = index.query_row(
+                    "SELECT count(*) FROM nodes WHERE kind LIKE 'note:%'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(nodes, i64::from(projected));
+            }
+        }
+        Ok(())
+    }
 
     /// The ordinary note list and scheduler close cite the reports from both experiments.
     #[test]
@@ -1741,6 +2053,68 @@ mod tests {
             }
         }
         assert!(cursor.is_none() && expected.is_empty());
+        Ok(())
+    }
+
+    /// The strict overview matches the ordinary one on a valid store, and refuses a store
+    /// that a writer bound to another workspace since the previous read.
+    #[test]
+    fn strict_overview_matches_ordinary_and_rechecks_binding() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        crate::config::init(
+            Some(root.path()),
+            None,
+            crate::config::InitOptions {
+                name: Some("strict-read-test"),
+                embeddings: Some(false),
+                exclude: false,
+            },
+        )?;
+        let workspace = crate::config::discover(Some(root.path()), None, None)?;
+        let mut conn = notes::open_writable(&notes::path_for(&workspace.db))?;
+        let tx = write::begin(&mut conn)?;
+        let redactor = Redactor::with_key(None)?;
+        let limits = Limits::default();
+        let ctx = Context {
+            redactor: &redactor,
+            index: None,
+            limits: &limits,
+            now: notes::now_ms(),
+            workspace: &workspace.name,
+            batch: None,
+        };
+        write::add(
+            &tx,
+            &ctx,
+            &Author::cli(0),
+            &Draft {
+                category: "fact".into(),
+                title: "Strict read".into(),
+                body: "Counted by both overview paths".into(),
+                ..Default::default()
+            },
+        )?;
+        tx.commit()?;
+
+        let workspaces = [(&workspace, true)];
+        let strict = overview_read_method(&workspaces, None)?;
+        assert!(strict.data.is_some());
+        assert_eq!(
+            serde_json::to_value(&strict)?,
+            serde_json::to_value(overview_method(&workspaces, None)?)?
+        );
+
+        conn.execute(
+            "INSERT OR REPLACE INTO note_meta(key,value) VALUES ('spaces_workspace','other')",
+            [],
+        )?;
+        let refused = overview_read_method(&workspaces, None)
+            .err()
+            .context("foreign store read")?;
+        assert!(matches!(
+            refused.downcast_ref::<ResidentError>(),
+            Some(ResidentError::NotesWorkspaceMismatch)
+        ));
         Ok(())
     }
 
@@ -1991,6 +2365,95 @@ mod batch_tests {
         let late = fixture.call(request(false))?;
         assert_eq!(late["items"], replay["items"]);
         assert_eq!(fixture.counts()?, (1, 4, 1));
+        Ok(())
+    }
+
+    /// A forgotten General note cannot reclaim capacity consumed by a work draft.
+    /// Both forms of undo roll back cleanly and can retry when capacity returns.
+    #[test]
+    fn undo_counts_work_drafts_against_live_capacity() -> Result<()> {
+        let mut f = Fixture::new(10)?;
+        f.limits.max_live = 1;
+        f.call(add_request(
+            "seed",
+            vec![add_item("general", "Original")],
+            false,
+        ))?;
+        let forgotten = f.call(json!({"method":"note_forget",
+            "arguments":{"id":"note-1","reason":"obsolete"}}))?;
+        let batch = forgotten["batch"].as_str().context("forget batch")?;
+        let mut db = notes::open_writable(&notes::path_for(&f.workspace.db))?;
+        let ctx = Context {
+            workspace: &f.workspace.name,
+            now: notes::now_ms(),
+            redactor: &Redactor::with_key(None)?,
+            index: None,
+            limits: &f.limits,
+            batch: None,
+        };
+        let author = Author {
+            uid: 1001,
+            kind: "session".into(),
+            ..Default::default()
+        };
+        let ids = add_work_drafts(&mut db, &ctx, &author, json!([add_item("work", "Draft")]))?;
+        assert_eq!(ids, [2]);
+        let journal: i64 = db.query_row(
+            "SELECT id FROM note_journal WHERE batch_id=?",
+            [batch],
+            |r| r.get(0),
+        )?;
+        let undo = json!({"method":"note_undo","arguments":{"batch":batch}});
+        let before = f.counts()?;
+        for migration_mode in [false, true] {
+            f.limits.migration_mode = migration_mode;
+            for request in [
+                undo.clone(),
+                json!({"method":"note_undo","arguments":{"journal_id":journal}}),
+            ] {
+                assert_eq!(f.call(request)?["error"]["code"], "note_quota");
+                assert_eq!(f.counts()?, before);
+                assert_eq!(write::live_note_count(&db)?, 1);
+                assert_eq!(
+                    write::snapshot(&db, 1)?.context("original")?.state,
+                    "forgotten"
+                );
+                assert_eq!(db.query_row("SELECT count(*) FROM note_batches WHERE kind='undo' OR undone_by IS NOT NULL",[],|row|row.get::<_,i64>(0))?,0);
+            }
+        }
+        f.limits.migration_mode = false;
+        f.limits.mutations_per_hour = 0;
+        f.limits.max_live = 2;
+        assert_eq!(f.call(undo)?["restored"], json!([1]));
+        assert_eq!(write::live_note_count(&db)?, 2);
+        Ok(())
+    }
+
+    /// Owners remain exempt, and an ordinary caller can undo a replacement even
+    /// if the intermediate restore or an earlier limit change puts usage over capacity.
+    #[test]
+    fn undo_checks_net_growth_and_preserves_owner_exemption() -> Result<()> {
+        let mut f = Fixture::new(10)?;
+        f.call(add_request(
+            "seed",
+            vec![add_item("one", "First"), add_item("two", "Second")],
+            false,
+        ))?;
+        let forgotten = f.call(
+            json!({"method":"note_forget","arguments":{"id":"note-1","reason":"obsolete"}}),
+        )?;
+        let replaced=f.call(json!({"method":"note_supersede","arguments":{"id":"note-2","title":"Replacement","body":"Third"}}))?;
+        f.limits.max_live = 1;
+        let restored = f.call_as(
+            1000,
+            json!({"method":"note_undo","arguments":{"batch":forgotten["batch"]}}),
+        )?;
+        assert_eq!(restored["restored"], json!([1]));
+        let neutral =
+            f.call(json!({"method":"note_undo","arguments":{"batch":replaced["batch"]}}))?;
+        assert_eq!(neutral["restored"], json!([2, 3]));
+        let db = notes::open_readable(&notes::path_for(&f.workspace.db))?.context("store")?;
+        assert_eq!(write::live_note_count(&db)?, 2);
         Ok(())
     }
 

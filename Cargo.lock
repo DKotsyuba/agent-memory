@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "agent-mcp-presentation",
  "agent-memory-core",
@@ -53,6 +53,7 @@ dependencies = [
  "agent-memory-source-pool",
  "agent-memory-source-run",
  "anyhow",
+ "bridge-protocol",
  "chrono",
  "clap",
  "fs2",
@@ -73,12 +74,13 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-core"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "anyhow",
  "globset",
  "rayon",
  "regex",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -90,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-embed-openai"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -102,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-css"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -116,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-go"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -126,7 +128,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-html"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -139,7 +141,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-python"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -152,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-rust"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -165,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-lang-typescript"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -179,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-mcp"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "agent-mcp-presentation",
  "agent-memory-core",
@@ -193,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-config"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -202,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-http"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -213,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-mcp"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -222,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-rpc"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -233,7 +235,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-proto-sql"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "agent-memory-core",
  "regex",
@@ -241,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-source-git"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -253,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-source-pool"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -265,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "agent-memory-source-run"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "agent-memory-core",
  "anyhow",
@@ -392,6 +394,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+]
+
+[[package]]
+name = "bridge-protocol"
+version = "0.10.3"
+source = "git+https://github.com/DKotsyuba/agent-bridge.git?rev=901460838842fd0daa569f0d5c1063454f8431b5#901460838842fd0daa569f0d5c1063454f8431b5"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
@@ -2555,7 +2567,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.8.57"
+version = "0.8.58"
 dependencies = [
  "agent-mcp-delivery",
  "agent-memory-core",

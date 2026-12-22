@@ -55,14 +55,18 @@ are tracked for staleness like code links. The categories are:
 | `task` | an actionable work item | `status` (backlog, open, in_progress, blocked, done, cancelled), `priority` (p0–p3), `assignee`, `parent` |
 | `document` | a long-form Markdown plan, research, analysis, review or spec (see [Documents](#documents)) | `doc_kind` (plan, research, analysis, review, spec; required), `status` (draft, current, superseded; default draft), `summary` (required, ≤300 chars) |
 
-Any note can carry an `external_id`: the tracker id of the issue or merge request it
-records, such as `AB-225` or `!386` (at most 64 bytes, no spaces). At most one live note of
-a workspace holds an id, compared without ASCII case: a second `memory_note_add` with the
-same id is refused with `note_conflict: external_id: live note-N already has this
-external_id (…)`. `memory_note_list` filters on it exactly (`external_id`), a
-`memory_search` query that is exactly an id starts with `External id AB-225: note-N …`,
-supersede keeps the id unless the replacement names another, and `memory_note_update`
-with an empty `external_id` clears it.
+Any note can carry an `external_id` for an issue or merge request, such as
+`AB-225` or `!386` (at most 64 bytes, no spaces). An active, unverified or
+withdrawn note reserves its ID across all spaces in the workspace. Comparison
+ignores ASCII case. A conflicting legacy add returns `note_conflict` on
+`external_id`. Superseding a note keeps its ID unless the replacement names
+another. On an editable General note, `memory_note_update` with an empty
+`external_id` clears it.
+
+Legacy tools select General. `memory_note_list` filters by exact `external_id`
+within the requested state. A `memory_search` query equal to a live General
+tracker ID starts with `External id AB-225: note-N …`. A reservation can
+therefore block reuse even when that search finds no live note.
 
 `backlog` is a recorded idea or owner wish that is not decided yet; `open` is decided and waiting in the queue. File wishes as `backlog`, move them to `open` when the work is accepted. Backlog tasks are not listed in the brief and do not count as open work.
 
@@ -93,13 +97,34 @@ The joined body keeps the 4000-byte limit, notes being atomic.
 # enabled = true
 # adds_per_hour = 20        # per author
 # mutations_per_hour = 60
-# max_live = 5000           # live notes per workspace
+# max_live = 5000           # active, unverified and withdrawn notes per workspace
 # max_unverified = 300
 # body_max_bytes = 4000
 # document_body_max_bytes = 65536
 # max_note_seeds = 2        # note seeds per search page
 # howto_reverify_days = 90  # older howto verifications are flagged
 ```
+
+### Withdrawal and storage capacity
+
+`agent-memory mode status` reports workspace capacity under **Live notes**
+(`usage.max_live` in JSON). It counts active, unverified and withdrawn notes
+in every space, including closed work spaces. The unverified count covers
+only notes currently in that state. `memory_status` reports live General
+notes, so its count can be lower.
+
+Use [Memory v1](memory-v1.md) `memory_v1_note_withdraw` to take a recommendation
+out of search and briefs while preserving its history. Withdrawal retains
+both the storage slot and any tracker ID. Replaying a receipt does not
+reactivate a note. An authorized General undo can restore the prior version
+if the revision still matches, with no increase in capacity usage.
+
+Legacy `memory_note_forget` on a live General note releases its slot and
+tracker ID while retaining history. Legacy tools can display a withdrawn
+note as `forgotten`. Check `current_state` with `memory_v1_note_get` to
+distinguish the two. A withdrawn note keeps its reservations until
+authorized disposal. To make room, forget eligible live notes or have the
+owner adjust `max_live`.
 
 ### Bulk writes: migration mode
 
@@ -246,6 +271,11 @@ calls of one review session (30 minutes idle) share one batch. `memory_note_undo
 {"batch":"b-…"}` or `{"journal_id":N}` reverts a batch or one entry; entries changed later
 are skipped and reported. Only the owner, without a Run launch, may undo an owner review
 batch.
+
+Undo skips rate checks. For callers subject to quotas, the whole undo rolls
+back if it increases [workspace capacity usage](#withdrawal-and-storage-capacity)
+above `max_live`, even in migration mode. An undo that keeps or lowers the
+total can still proceed when the workspace is full.
 
 The vacuum is an agent that tidies notes: it merges near duplicates, rewrites verbose
 notes, re-anchors or unflags stale notes and moves doubtful notes to the unverified queue.

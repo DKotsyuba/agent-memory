@@ -13,6 +13,7 @@ future sessions.
 - Save decisions, conventions, and handoffs with source anchors. Refresh can flag notes whose evidence has changed.
 - Search verified Run reports and authorized Pool records alongside the code they concern.
 - Use local BM25 and graph search by default, or opt in to hybrid search with a configured embedding provider.
+- Unreleased: serve project briefs, changed task counts and indexed-grep nudges to Agent Bridge through the opt-in [`hook bridge-pull` producer](docs/conversations.md#bridge-pull-producer). Shadow requests write nothing; delivered ones may do ordinary writes.
 
 ## Quick start
 
@@ -74,7 +75,11 @@ provides workspace review workflows for resident-backed projects.
 ## Documentation
 
 - [Documentation map](docs/index.md)
+- [Memory v1 integration guide](docs/memory-v1.md)
+- [Memory v1 wire reference](docs/memory-v1-reference.md)
+- [Memory v1 with TypeScript](docs/memory-v1-typescript.md)
 - [Workspace setup and indexing](docs/workspaces.md)
 - [Resident setup and MCP](docs/resident.md)
 - [Index upgrades and moving Markdown into notes](docs/migration.md)
+- [Conversation archive and Bridge pull](docs/conversations.md)
 - [Agent contributor guide](AGENTS.md)

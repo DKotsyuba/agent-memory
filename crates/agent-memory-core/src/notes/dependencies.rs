@@ -1,4 +1,4 @@
-//! Version-pinned research provenance and warning projection. Authored content and
+//! Version-pinned research provenance and warnings in general. Authored content and
 //! lifecycle state live in the regular notes tables, independently of this graph.
 
 use std::{
@@ -240,10 +240,11 @@ impl FromStr for Kind {
     }
 }
 
+/// Reject missing and non-general revisions alike before reading or mutating the graph.
 fn require_note(conn: &Connection, workspace: &str, note: NoteVersion) -> Result<()> {
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM note_revisions r JOIN notes n ON n.id=r.note_id
-            WHERE n.workspace=? AND r.note_id=? AND r.revision=?)",
+            WHERE n.space_slot=1 AND n.workspace=? AND r.note_id=? AND r.revision=?)",
         params![workspace, note.id, note.revision],
         |r| r.get(0),
     )?;
@@ -482,7 +483,7 @@ struct Path {
     steps: Vec<Step>,
 }
 
-/// Rebuild the durable projection after a graph change or during maintenance.
+/// Rebuild general warnings after a graph change or during maintenance.
 /// Exact paths outrank possible paths, then shorter paths win. Review history is
 /// independent of this projection and survives repeated reconciliation.
 pub fn reconcile(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
@@ -496,12 +497,12 @@ pub fn reconcile(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
     let mut notes = tx.prepare_cached(
         "SELECT d.note_id,d.revision,d.kind,d.target
          FROM research_dependencies d JOIN notes n ON n.id=d.note_id AND n.workspace=d.workspace
-         WHERE d.workspace=?1 AND d.kind IN ('uses_version','based_on')
+         WHERE n.space_slot=1 AND d.workspace=?1 AND d.kind IN ('uses_version','based_on')
          UNION ALL
          SELECT m.note_id,m.revision,'same_result','note-' || m.note_id || '@' || m.previous_revision
          FROM research_metadata_revisions m JOIN notes n
            ON n.id=m.note_id AND n.workspace=m.workspace
-         WHERE m.workspace=?1
+         WHERE n.space_slot=1 AND m.workspace=?1
          ORDER BY 1,2,3,4",
     )?;
     let mut edges = Vec::new();
@@ -535,7 +536,8 @@ pub fn reconcile(tx: &Transaction<'_>, workspace: &str) -> Result<()> {
          VALUES(?,?,?,?,?,?)",
     )?;
     tx.execute(
-        "DELETE FROM research_warnings WHERE workspace=?",
+        "DELETE FROM research_warnings WHERE workspace=?
+         AND note_id IN (SELECT id FROM notes WHERE space_slot=1)",
         [workspace],
     )?;
     for (id, target) in issues {
@@ -696,13 +698,18 @@ pub struct Link {
     pub target: String,
 }
 
-/// Declared relations on one revision.
+/// Declared relations on one general revision.
 pub fn links(conn: &Connection, note: NoteVersion) -> Result<Vec<Link>> {
     Ok(conn
         .prepare_cached(
             "SELECT d.kind,d.target FROM notes n JOIN research_dependencies d
          ON d.workspace=n.workspace AND d.note_id=n.id
-         WHERE n.id=? AND d.revision=? ORDER BY d.kind,d.target",
+         WHERE n.space_slot=1 AND n.id=? AND d.revision=?
+           AND (d.target NOT LIKE 'note-%' OR EXISTS (
+             SELECT 1 FROM notes target
+             WHERE target.id=CAST(substr(d.target,6) AS INTEGER) AND target.space_slot=1
+               AND target.workspace=n.workspace))
+         ORDER BY d.kind,d.target",
         )?
         .query_map(params![note.id, note.revision], |r| {
             Ok(Link {
@@ -787,15 +794,27 @@ impl Warning {
     }
 }
 
-/// Unresolved causes on one revision, or the note's current revision when omitted.
+/// General-space causes on one revision, or the note's current revision when omitted.
 pub fn warnings(conn: &Connection, id: i64, revision: Option<i64>) -> Result<Vec<Warning>> {
+    // Checkpoint evidence can pin a read-only v5 snapshot without migrating it.
+    // Every note in that schema belongs to general.
+    let scope = if !conn.is_autocommit()
+        && conn
+            .prepare_cached("PRAGMA user_version")?
+            .query_row([], |r| r.get::<_, i32>(0))?
+            == 5
+    {
+        ""
+    } else {
+        "AND n.space_slot=1"
+    };
     let mut stmt = conn.prepare_cached(&format!(
         "SELECT i.id,w.possible,i.target,i.reason,w.trace
          FROM notes n
          JOIN research_warnings w ON w.workspace=n.workspace AND w.note_id=n.id
             AND w.revision=coalesce(?2,n.revision)
          JOIN research_issues i ON i.id=w.issue_id AND i.workspace=w.workspace
-         WHERE n.id=?1 AND {ACTIVE_WARNING}
+         WHERE n.id=?1 {scope} AND {ACTIVE_WARNING}
          ORDER BY w.possible,i.id"
     ))?;
     let mut out = Vec::new();
@@ -842,11 +861,11 @@ pub(crate) fn affected_clause() -> String {
     )
 }
 
-/// Current affected note refs. Consumers can omit these from automatic evidence.
+/// Current affected general note refs. Consumers can omit these from automatic evidence.
 pub fn affected_refs(conn: &Connection, workspace: &str) -> Result<Vec<String>> {
     Ok(conn
         .prepare_cached(&format!(
-            "SELECT 'note-' || n.id FROM notes n WHERE n.workspace=?
+            "SELECT 'note-' || n.id FROM notes n WHERE n.space_slot=1 AND n.workspace=?
             AND n.state IN ('active','unverified') AND {}",
             affected_clause()
         ))?
@@ -854,11 +873,11 @@ pub fn affected_refs(conn: &Connection, workspace: &str) -> Result<Vec<String>> 
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// Count visible affected notes in the workspace.
+/// Count visible affected general notes in the workspace.
 pub fn affected_count(conn: &Connection, workspace: &str) -> Result<i64> {
     Ok(conn.query_row(
         &format!(
-            "SELECT count(*) FROM notes n WHERE n.workspace=?
+            "SELECT count(*) FROM notes n WHERE n.space_slot=1 AND n.workspace=?
             AND n.state IN ('active','unverified') AND {}",
             affected_clause()
         ),

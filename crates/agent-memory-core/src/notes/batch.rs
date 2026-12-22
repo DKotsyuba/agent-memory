@@ -11,7 +11,7 @@ use super::{
     Author, Limits, NoteError,
     write::{self, Change, Context, Draft},
 };
-use crate::redact::safe_identifier;
+use crate::redact::{Redactor, safe_identifier};
 
 /// Maximum writes staged under a workspace's writer lock in one call.
 pub const MAX_ITEMS: usize = 20;
@@ -51,6 +51,26 @@ pub fn metered_journal_batch_sql() -> &'static str {
         )
     });
     SQL.as_str()
+}
+
+/// Metered quota events for enforcement and the settings reader. Only schema
+/// v6 records standalone receipt charges. Earlier readers need journal rows alone.
+pub fn metered_mutations_sql(version: i32) -> String {
+    let mut sql = String::from(
+        "SELECT b.actor_id,j.at,j.op FROM note_journal j JOIN note_batches b ON b.id=j.batch_id
+         WHERE b.actor_id NOT LIKE 'exempt:%'",
+    );
+    if version >= 5 {
+        sql.push_str(" AND ");
+        sql.push_str(metered_journal_batch_sql());
+    }
+    if version >= 6 {
+        sql.push_str(
+            " UNION ALL SELECT mutation_actor,mutation_at,'receipt' FROM note_write_receipts
+              WHERE mutation_at IS NOT NULL",
+        );
+    }
+    sql
 }
 
 /// Whether a write by `author` is an unmetered migration-mode write. Exempt authors are
@@ -114,7 +134,7 @@ pub struct Receipt {
     pub replayed: bool,
 }
 
-/// Stage one batch inside the caller's immediate transaction. The caller must commit
+/// Stage a legacy batch only within the bound workspace. The caller must commit
 /// only on success and roll back previews. The ordinary writer sees earlier staged
 /// journal rows when checking quotas, so any quota or validation failure aborts all items.
 pub fn apply(
@@ -128,6 +148,7 @@ pub fn apply(
     if !ctx.limits.enabled {
         return Err(NoteError::disabled().into());
     }
+    super::spaces_v1::verify_workspace_binding(tx, ctx.workspace)?;
     if ctx.batch.is_some() {
         return Err(
             NoteError::forbidden("note batches cannot join an existing journal batch").into(),
@@ -138,11 +159,11 @@ pub fn apply(
             NoteError::invalid("items", format!("provide 1 through {MAX_ITEMS} items")).into(),
         );
     }
-    validate_key(ctx, "idempotency_key", key)?;
+    validate_key(ctx.redactor, "idempotency_key", key)?;
     let mut keys = BTreeSet::new();
     let mut targets = BTreeSet::new();
     for (index, item) in items.iter().enumerate() {
-        validate_key(ctx, &format!("items[{index}].key"), &item.key)?;
+        validate_key(ctx.redactor, &format!("items[{index}].key"), &item.key)?;
         if !keys.insert(&item.key) {
             return Err(NoteError::invalid(
                 "items",
@@ -243,11 +264,7 @@ pub fn apply(
             revision: stable.then_some(outcome.revision),
         });
     }
-    if !changed {
-        tx.execute("DELETE FROM note_batches WHERE id=?", [&batch])?;
-    } else if unmetered(ctx.limits, author) {
-        mark_unmetered(tx, &batch)?;
-    }
+    finish_journal(tx, ctx.limits, author, &batch, changed)?;
     let receipt = Receipt {
         batch: (!dry_run && changed).then_some(batch),
         items: results,
@@ -263,13 +280,29 @@ pub fn apply(
     Ok(receipt)
 }
 
+/// Discard empty journal batches and record migration-mode accounting exactly once.
+pub(super) fn finish_journal(
+    tx: &Transaction<'_>,
+    limits: &Limits,
+    author: &Author,
+    batch: &str,
+    changed: bool,
+) -> Result<()> {
+    if !changed {
+        tx.execute("DELETE FROM note_batches WHERE id=?", [batch])?;
+    } else if unmetered(limits, author) {
+        mark_unmetered(tx, batch)?;
+    }
+    Ok(())
+}
+
 /// Keys are opaque and echoed in responses. Keep them compact and safe to display.
-fn validate_key(ctx: &Context<'_>, field: &str, key: &str) -> Result<()> {
+pub(super) fn validate_key(redactor: &Redactor, field: &str, key: &str) -> Result<()> {
     if !(1..=MAX_KEY_BYTES).contains(&key.len())
         || !key
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
-        || !safe_identifier(ctx.redactor, key)
+        || !safe_identifier(redactor, key)
     {
         return Err(NoteError::invalid(
             field,

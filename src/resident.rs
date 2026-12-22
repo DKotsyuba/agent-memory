@@ -17,7 +17,7 @@ use std::{
 };
 
 use agent_memory_core::{
-    graph,
+    graph, notes,
     query_cache::QueryCache,
     redact::Redactor,
     search::{Search, SharedVectors},
@@ -50,6 +50,7 @@ use crate::{
 mod fetch;
 pub(super) mod mode;
 mod show_batch;
+mod spaces_v1;
 mod vacuum;
 
 const READERS: usize = 2;
@@ -273,6 +274,21 @@ async fn call(
         }
     })?;
     agent_memory_mcp::exchange(socket, owner, request).await
+}
+
+/// Classify a failed `brief_read`. The resident's upgrade refusal becomes
+/// [`WriteFreeRefusal::NotesUpgrade`](crate::brief::WriteFreeRefusal::NotesUpgrade), and any
+/// other safe resident error stays as it is. A failure without a resident error, such as the
+/// closed connection of a resident that cannot parse the method, means the resident offers
+/// no write-free read: [`WriteFreeRefusal::Resident`](crate::brief::WriteFreeRefusal::Resident).
+fn write_free_failure(error: anyhow::Error) -> anyhow::Error {
+    use crate::brief::WriteFreeRefusal;
+
+    match error.downcast_ref::<ResidentError>() {
+        Some(ResidentError::NotesUpgrade) => WriteFreeRefusal::NotesUpgrade.into(),
+        Some(_) => error,
+        None => WriteFreeRefusal::Resident.into(),
+    }
 }
 
 /// Turn a registration failure into an actionable message naming the project paths.
@@ -695,6 +711,26 @@ pub(super) fn brief(
     cwd: &Path,
     args: &agent_memory_mcp::BriefArgs,
 ) -> Result<Option<Page>> {
+    ask_brief(select, cwd, Method::Brief(args.clone()))
+}
+
+/// [`brief`] through the resident's write-free `brief_read` method, never the possibly
+/// writing `brief`. A notes store that only a write would upgrade fails with
+/// [`WriteFreeRefusal::NotesUpgrade`](crate::brief::WriteFreeRefusal::NotesUpgrade). A
+/// resident that predates the method closes the connection without a reply, which fails
+/// with [`WriteFreeRefusal::Resident`](crate::brief::WriteFreeRefusal::Resident).
+pub(super) fn brief_read(
+    select: &crate::brief::Select,
+    cwd: &Path,
+    args: &agent_memory_mcp::BriefArgs,
+) -> Result<Option<Page>> {
+    ask_brief(select, cwd, Method::BriefRead(args.clone()))
+}
+
+/// Ask the resident for a brief page with `method`, [`Method::Brief`] or
+/// [`Method::BriefRead`].
+fn ask_brief(select: &crate::brief::Select, cwd: &Path, method: Method) -> Result<Option<Page>> {
+    let write_free = matches!(method, Method::BriefRead(_));
     let settings = config::resident_settings(select.service_config.as_deref())?;
     let socket = settings.socket.clone().unwrap_or_else(default_socket);
     ensure!(
@@ -709,7 +745,7 @@ pub(super) fn brief(
         },
         client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
         cursor: None,
-        method: Method::Brief(args.clone()),
+        method,
     };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -734,17 +770,20 @@ pub(super) fn brief(
                      answers at {}. Start the service, or run this as the service user",
                     socket.display()
                 ),
+                Err(ExchangeError::Failed(error)) if write_free => Err(write_free_failure(error)),
                 Err(other) => Err(explain(other, cwd, &socket)),
             }
         })
 }
 
-/// Send a bounded lifecycle hint. Neither a session capability nor a claimed execution is
-/// forwarded from the host event. The resident derives the execution from the socket peer.
-pub(super) fn checkpoint_lifecycle(
+/// Send a bounded checkpoint hook request. Neither a session capability nor a claimed execution
+/// is forwarded from the host event. The resident derives the execution from the socket peer.
+/// `None` means no answer, including from a resident that cannot parse the method; there is no
+/// other attempt.
+pub(super) fn checkpoint_hook(
     select: &crate::brief::Select,
     cwd: &Path,
-    event: agent_memory_mcp::CheckpointEvent,
+    method: Method,
     budget: Duration,
 ) -> Option<String> {
     let settings = config::resident_settings(select.service_config.as_deref()).ok()?;
@@ -760,7 +799,7 @@ pub(super) fn checkpoint_lifecycle(
         },
         client: Some(PACKAGE_VERSION.into()),
         cursor: None,
-        method: Method::CheckpointLifecycle(event),
+        method,
     };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1038,6 +1077,11 @@ fn select<T>(entries: &[T], choice: &Selection, target: impl Fn(&T) -> &Target) 
     }
 }
 
+/// Check the notes binding of a discovered workspace before any resident lane uses it.
+pub(crate) fn verify_notes_workspace(workspace: &Workspace) -> Result<()> {
+    registration::verify_notes_workspace(&notes::path_for(&workspace.db), &workspace.name)
+}
+
 /// Load the statically configured workspaces; a private resident without any configured
 /// root or registration prefix serves the workspace around its working directory.
 fn targets(
@@ -1045,7 +1089,7 @@ fn targets(
     settings: &config::ResidentSettings,
     extra: &[PathBuf],
 ) -> Result<Vec<Arc<Target>>> {
-    let mut list = Vec::new();
+    let mut loaded = Vec::new();
     if settings.socket_gid.is_none()
         && (cli.root.is_some()
             || cli.index_dir.is_some()
@@ -1053,7 +1097,7 @@ fn targets(
                 && extra.is_empty()
                 && settings.register_roots.is_empty()))
     {
-        list.push(config::discover(
+        loaded.push(config::discover(
             cli.root.as_deref(),
             cli.index_dir.as_deref(),
             cli.workspace.as_deref(),
@@ -1065,6 +1109,17 @@ fn targets(
             workspace.root == path.canonicalize()?,
             "resident workspace entries must name exact project roots"
         );
+        loaded.push(workspace);
+    }
+    let mut list: Vec<Workspace> = Vec::new();
+    for workspace in loaded {
+        if let Err(error) = verify_notes_workspace(&workspace) {
+            eprintln!(
+                "workspace {} unavailable: {error:#}",
+                workspace.root.display()
+            );
+            continue;
+        }
         if list.iter().any(|entry| entry.root == workspace.root) {
             continue;
         }
@@ -1103,6 +1158,7 @@ fn registered_targets(
                 workspace.root == *root,
                 "registered root has no workspace state"
             );
+            verify_notes_workspace(&workspace)?;
             Ok(workspace)
         });
         let workspace = match loaded {
@@ -1134,7 +1190,16 @@ fn registered_targets(
     list
 }
 
+/// Start the selected stdio profile. The v1 bridge routes notes and archive independently.
 async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> Result<()> {
+    if let Operation::Mcp {
+        api_v1: true,
+        conversations_config,
+        ..
+    } = cli.command
+    {
+        return spaces_v1::serve(settings, socket, conversations_config, cli.workspace).await;
+    }
     let cwd = cli.cwd()?;
     let structured = matches!(
         cli.command,
@@ -1302,6 +1367,44 @@ fn unreachable_notice(socket: &Path) -> String {
     )
 }
 
+/// Run a read on pinned evidence. Search pins the notes view with a real SELECT
+/// before pinning the index. Retry if an index commit crossed that acquisition,
+/// including when the notes store first appeared. Once pinned, the pair stays
+/// coherent even if projection marks notes while the response renders.
+fn read_snapshot<T>(
+    index: &rusqlite::Connection,
+    notes: &mut Option<rusqlite::Connection>,
+    notes_path: &Path,
+    is_search: bool,
+    read: impl FnOnce(&rusqlite::Connection, Option<&rusqlite::Connection>, i64) -> Result<T>,
+) -> Result<T> {
+    let data_version = |conn: &rusqlite::Connection| {
+        conn.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))
+    };
+    for _ in 0..3 {
+        let before = is_search.then(|| data_version(index)).transpose()?;
+        // The notes store appears with the first note. Check again on each attempt.
+        if notes.is_none() {
+            *notes = notes::open_readable(notes_path).ok().flatten();
+        }
+        let notes_tx = notes
+            .as_ref()
+            .filter(|_| is_search)
+            .map(rusqlite::Connection::unchecked_transaction)
+            .transpose()?;
+        if let Some(tx) = &notes_tx {
+            notes::read::stamp(tx)?;
+        }
+        let index_tx = index.unchecked_transaction()?;
+        let current = data_version(&index_tx)?;
+        if before.is_some_and(|version| version != current) {
+            continue;
+        }
+        return read(&index_tx, notes_tx.as_deref().or(notes.as_ref()), current);
+    }
+    Err(ResidentError::Busy.into())
+}
+
 /// Answer a read in-process from the owner's index, as the resident would.
 async fn fallback(
     cli: &Arc<Cli>,
@@ -1339,6 +1442,7 @@ async fn fallback(
                 request.selection.workspace.as_deref(),
             )
             .context(ResidentError::Selection)?;
+            verify_notes_workspace(&workspace)?;
             Arc::new(Target::new(
                 workspace,
                 &settings,
@@ -1347,29 +1451,30 @@ async fn fallback(
         };
         let (embedding, redactor) = target.context(false)?;
         let conn = store::readable(&target.workspace.db).context(ResidentError::NotReady)?;
-        let tx = conn.unchecked_transaction()?;
         let client = registry::embedder(&embedding.provider, &redactor, target.bm25);
-        let mut search = None;
-        let notes = agent_memory_core::notes::open_readable(&agent_memory_core::notes::path_for(
-            &target.workspace.db,
-        ))
-        .ok()
-        .flatten();
-        render(
-            &target,
-            &tx,
-            &redactor,
-            ReadInputs {
-                client: client.as_deref(),
-                cache: None,
-                vectors: None,
-                blobs: &mut crate::SourceCache::default(),
-                notes: notes.as_ref(),
+        read_snapshot(
+            &conn,
+            &mut None,
+            &notes::path_for(&target.workspace.db),
+            matches!(request.method, Method::Search(_)),
+            |index, notes, _| {
+                render(
+                    &target,
+                    index,
+                    &redactor,
+                    ReadInputs {
+                        client: client.as_deref(),
+                        cache: None,
+                        vectors: None,
+                        blobs: &mut crate::SourceCache::default(),
+                        notes,
+                    },
+                    &mut None,
+                    request,
+                    // No scheduler runs in-process: the vacuum status is unavailable.
+                    ("in-process read-only", None),
+                )
             },
-            &mut search,
-            request,
-            // No scheduler runs in-process: the vacuum status is unavailable.
-            ("in-process read-only", None),
         )
     })
     .await?
@@ -1692,8 +1797,14 @@ impl Served {
 
     /// The brief of a directory above the served workspaces: counts lines for the workspaces
     /// under it. `None` when a workspace was named, a workspace contains the directory, or none
-    /// lies below it.
-    async fn overview(&self, selection: &Selection, budget: Option<u64>) -> Result<Option<Page>> {
+    /// lies below it. With `write_free`, a notes store of an older schema fails the overview
+    /// with [`ResidentError::NotesUpgrade`] instead of being upgraded.
+    async fn overview(
+        &self,
+        selection: &Selection,
+        budget: Option<u64>,
+        write_free: bool,
+    ) -> Result<Option<Page>> {
         let Some(cwd) = selection
             .cwd
             .as_ref()
@@ -1732,7 +1843,11 @@ impl Served {
                     config::notes_limits(&target.workspace, target.service_config.as_deref())?;
                 enabled.push((&target.workspace, limits.enabled));
             }
-            crate::notes::overview_method(&enabled, budget)
+            if write_free {
+                refuse_upgrade(crate::notes::overview_read_method(&enabled, budget))
+            } else {
+                crate::notes::overview_method(&enabled, budget)
+            }
         })
         .await??;
         Ok(Some(page))
@@ -2145,102 +2260,99 @@ fn read_worker(
                 let state = refresh.report();
                 let scheduler = refresh.vacuum_snapshot();
                 let page = (|| {
-                    let tx = conn.unchecked_transaction()?;
-                    // Reading the publication identity pins the SQLite snapshot used below.
-                    let version_key = tx
-                        .prepare_cached(
-                            "SELECT key,value FROM metadata WHERE key='generation'
-                         UNION ALL SELECT key,value FROM metadata WHERE key='last_build' LIMIT 1",
-                        )?
-                        .query_row([], |row| {
-                            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                        })
-                        .optional()?;
-                    // A schema without any published build, e.g. after a failed first build.
-                    if version_key.is_none() && !matches!(request.method, Method::Status) {
-                        bail!(if refresh.building() {
-                            ResidentError::Building
-                        } else {
-                            ResidentError::NotReady
-                        });
-                    }
-                    let publication = version_key.as_ref().map(|(_, value)| value.as_str());
-                    let key_generation =
-                        Sha256::digest(publication.unwrap_or("").as_bytes()).into();
-                    let current =
-                        tx.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))?;
-                    if version != Some(current) || generation != key_generation {
-                        search = None;
-                        if version.is_some() && generation == key_generation {
-                            pages.clear();
-                        }
-                        version = Some(current);
-                        generation = key_generation;
-                    }
-                    // Across connections a durable generation and notes stamp identify pages.
-                    // A legacy last_build value cannot replace the old connection's data_version.
-                    if keep_warm
-                        && std::mem::take(&mut reopened)
-                        && !version_key
-                            .as_ref()
-                            .is_some_and(|(key, _)| key == "generation")
-                    {
-                        pages.clear();
-                    }
-                    // The notes store appears with the first note; open it lazily.
-                    if notes.is_none() {
-                        notes = agent_memory_core::notes::open_readable(&notes_path)
-                            .ok()
-                            .flatten();
-                    }
-                    let stamp = notes
-                        .as_ref()
-                        .map(agent_memory_core::notes::read::stamp)
-                        .transpose()?
-                        .unwrap_or(0);
-                    // Fresh-lane results and note pages change with every note mutation.
-                    let key = page_key(&request)?.map(|key| -> [u8; 32] {
-                        let mut hasher = Sha256::new();
-                        hasher.update(key);
-                        hasher.update(stamp.to_le_bytes());
-                        hasher.finalize().into()
-                    });
-                    if let Some(key) = key
-                        && let Some(page) = pages.get(generation, key)
-                    {
-                        return Ok(page);
-                    }
                     let is_search = matches!(request.method, Method::Search(_));
-                    let redactor = match &context {
-                        Some((_, redactor)) => redactor,
-                        None => STATUS_REDACTOR
-                            .as_ref()
-                            .map_err(|error| anyhow::anyhow!("{error:#}"))?,
-                    };
-                    let (client, cache) = if is_search {
-                        let (client, cache) = &*hybrid;
-                        (client.as_deref(), cache.as_ref())
-                    } else {
-                        (None, None)
-                    };
-                    let page = render(
-                        target,
+                    let request_key = page_key(&request)?;
+                    let (page, insert_key) = read_snapshot(
                         &conn,
-                        redactor,
-                        ReadInputs {
-                            client,
-                            cache,
-                            vectors: Some(vectors),
-                            blobs: &mut blobs,
-                            notes: notes.as_ref(),
+                        &mut notes,
+                        &notes_path,
+                        is_search,
+                        |tx, note_view, current| {
+                            let version_key = tx
+                                .prepare_cached(
+                                    "SELECT key,value FROM metadata WHERE key='generation'
+                         UNION ALL SELECT key,value FROM metadata WHERE key='last_build' LIMIT 1",
+                                )?
+                                .query_row([], |row| {
+                                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                                })
+                                .optional()?;
+                            // A schema without any published build, e.g. after a failed first build.
+                            if version_key.is_none() && !matches!(request.method, Method::Status) {
+                                bail!(if refresh.building() {
+                                    ResidentError::Building
+                                } else {
+                                    ResidentError::NotReady
+                                });
+                            }
+                            let publication = version_key.as_ref().map(|(_, value)| value.as_str());
+                            let key_generation =
+                                Sha256::digest(publication.unwrap_or("").as_bytes()).into();
+                            if version != Some(current) || generation != key_generation {
+                                search = None;
+                                if version.is_some() && generation == key_generation {
+                                    pages.clear();
+                                }
+                                version = Some(current);
+                                generation = key_generation;
+                            }
+                            // Across connections a durable generation and notes stamp identify pages.
+                            // A legacy last_build value cannot replace the old connection's data_version.
+                            if keep_warm
+                                && std::mem::take(&mut reopened)
+                                && !version_key
+                                    .as_ref()
+                                    .is_some_and(|(key, _)| key == "generation")
+                            {
+                                pages.clear();
+                            }
+                            let key = notes_page_key(request_key, note_view, is_search)?;
+                            if let Some(key) = key
+                                && let Some(page) = pages.get(generation, key)
+                            {
+                                return Ok((page, None));
+                            }
+                            let redactor = match &context {
+                                Some((_, redactor)) => redactor,
+                                None => STATUS_REDACTOR
+                                    .as_ref()
+                                    .map_err(|error| anyhow::anyhow!("{error:#}"))?,
+                            };
+                            let (client, cache) = if is_search {
+                                let (client, cache) = &*hybrid;
+                                (client.as_deref(), cache.as_ref())
+                            } else {
+                                (None, None)
+                            };
+                            let page = render(
+                                target,
+                                &conn,
+                                redactor,
+                                ReadInputs {
+                                    client,
+                                    cache,
+                                    vectors: Some(vectors),
+                                    blobs: &mut blobs,
+                                    notes: note_view,
+                                },
+                                &mut search,
+                                request,
+                                (&state, scheduler.as_ref()),
+                            )?;
+                            let insert_key = key.filter(|_| {
+                                !is_search
+                                    || search.as_ref().is_some_and(|session| !session.degraded())
+                            });
+                            Ok((page, insert_key))
                         },
-                        &mut search,
-                        request,
-                        (&state, scheduler.as_ref()),
                     )?;
-                    if let Some(key) = key
-                        && (!is_search
-                            || search.as_ref().is_some_and(|session| !session.degraded()))
+                    // Recheck the initial key after rendering. A render that started
+                    // with a fresh overlay has no key even if marking finished during it.
+                    if let Some(key) = insert_key
+                        && matches!(
+                            notes_page_key(request_key, notes.as_ref(), is_search),
+                            Ok(Some(current)) if current == key
+                        )
                     {
                         pages.put(generation, key, &page);
                     }
@@ -2371,9 +2483,10 @@ fn project_notes(target: &Target) -> Result<bool> {
             return Ok(true);
         }
     }
+    // Opening the writer applies any pending notes schema migration before querying the slot.
     let notes_conn = notes::open_writable(&path)?;
     let dirty: bool = notes_conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM notes WHERE projected_seq<seq)",
+        "SELECT EXISTS(SELECT 1 FROM notes WHERE space_slot=1 AND projected_seq<seq)",
         [],
         |row| row.get(0),
     )?;
@@ -2914,15 +3027,19 @@ impl Registrar {
                     .iter()
                     .any(|(other, other_root)| other == name && *other_root != root)
             };
-            if !exists {
-                let name = config::default_name(&root, args.name.as_deref())?;
-                ensure!(!conflict(&name), ResidentError::NameConflict);
-            }
+            let data = root.join(config::DIR);
+            let name = if exists && data.join(WORKSPACE_CONFIG).try_exists()? {
+                config::discover(Some(&root), Some(&data), args.name.as_deref())?.name
+            } else {
+                config::default_name(&root, args.name.as_deref())?
+            };
+            ensure!(!conflict(&name), ResidentError::NameConflict);
+            registration::verify_notes_workspace(&data.join("notes.sqlite"), &name)?;
             // A new registration starts lexical unless the client opted in; an existing
             // config keeps its recorded choice.
             let options = config::InitOptions {
                 name: args.name.as_deref(),
-                embeddings: init_embeddings(&root.join(config::DIR), args.embeddings),
+                embeddings: init_embeddings(&data, args.embeddings),
                 exclude: false,
             };
             let report =
@@ -2933,6 +3050,7 @@ impl Registrar {
                 workspace.root == root,
                 "registered root has no workspace state"
             );
+            verify_notes_workspace(&workspace)?;
             Ok(Prepared::Ready(Box::new((workspace, report))))
         })
         .await??;
@@ -3220,8 +3338,8 @@ fn describe_members(report: &config::Initialized) -> String {
     text
 }
 
-/// Authenticate one connection by peer UID, then answer its single request: reads go to the
-/// selected workspace, registration changes to the registrar (refused when it is absent).
+/// Authenticate one connection by peer UID, then answer its single request. Integration calls
+/// take the strict v1 route before legacy dispatch or fallback can apply.
 async fn handle(
     mut stream: UnixStream,
     served: &Served,
@@ -3238,9 +3356,28 @@ async fn handle(
         gid: credentials.gid(),
         pid: credentials.pid(),
     };
+    let frame = agent_memory_mcp::read_frame(&mut stream).await?;
+    if spaces_v1::is_request(&frame)? {
+        let page = spaces_v1::dispatch(&frame, served, peer, access).await?;
+        return reply(
+            &mut stream,
+            Some(page),
+            None,
+            agent_memory_mcp::MAX_DOCUMENT_FRAME,
+        )
+        .await;
+    }
+    if spaces_v1::legacy_has_selection(&frame)? {
+        return reply(
+            &mut stream,
+            None,
+            Some(ResidentError::LegacySpaceSelection.code()),
+            MAX_FRAME,
+        )
+        .await;
+    }
     let request: Request =
-        serde_json::from_slice(&agent_memory_mcp::read_frame(&mut stream).await?)
-            .map_err(|_| anyhow::anyhow!("invalid resident request"))?;
+        serde_json::from_slice(&frame).map_err(|_| anyhow::anyhow!("invalid resident request"))?;
     if uid != access.owner && matches!(request.method, Method::Refresh) {
         return reply(&mut stream, None, Some("unauthorized"), MAX_FRAME).await;
     }
@@ -3299,8 +3436,15 @@ async fn handle(
             .await?;
         }
         if request.method.is_note_method() {
-            if let Method::Brief(args) = &request.method
-                && let Some(page) = served.overview(&request.selection, args.budget).await?
+            let brief = match &request.method {
+                Method::Brief(args) => Some((args.budget, false)),
+                Method::BriefRead(args) => Some((args.budget, true)),
+                _ => None,
+            };
+            if let Some((budget, write_free)) = brief
+                && let Some(page) = served
+                    .overview(&request.selection, budget, write_free)
+                    .await?
             {
                 return Ok(page);
             }
@@ -3532,12 +3676,45 @@ fn page_key(request: &Request) -> Result<Option<[u8; 32]>> {
             | Method::DuplicateCheck(_)
             | Method::WorkspaceList
             | Method::WorkspaceSettings(_)
+            | Method::SpacesV1(_)
             | Method::ShowBatch(_)
     ) {
         return Ok(None);
     }
     let bytes = serde_json::to_vec(&(&request.method, &request.cursor))?;
     Ok(Some(Sha256::digest(bytes).into()))
+}
+
+/// Bind evidence pages to the notes mutation stamp. Search with a fresh overlay
+/// bypasses the cache because projection can replace it without changing the stamp.
+fn notes_page_key(
+    request_key: Option<[u8; 32]>,
+    notes: Option<&rusqlite::Connection>,
+    is_search: bool,
+) -> Result<Option<[u8; 32]>> {
+    let Some(request_key) = request_key else {
+        return Ok(None);
+    };
+    let stamp = match notes {
+        Some(notes) if is_search => {
+            let (stamp, dirty): (i64, bool) = notes
+                .prepare_cached(
+                    "SELECT COALESCE((SELECT value FROM note_counter WHERE id=1),0),
+                            EXISTS(SELECT 1 FROM notes WHERE space_slot=1 AND projected_seq<seq)",
+                )?
+                .query_row([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            if dirty {
+                return Ok(None);
+            }
+            stamp
+        }
+        Some(notes) => agent_memory_core::notes::read::stamp(notes)?,
+        None => 0,
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(request_key);
+    hasher.update(stamp.to_le_bytes());
+    Ok(Some(hasher.finalize().into()))
 }
 
 struct ReadInputs<'a, 'b> {
@@ -3548,6 +3725,21 @@ struct ReadInputs<'a, 'b> {
     blobs: &'b mut crate::SourceCache,
     /// The private notes store, absent until the first note.
     notes: Option<&'b rusqlite::Connection>,
+}
+
+/// Report a write-free read of a notes store that only a write would upgrade with the safe
+/// [`ResidentError::NotesUpgrade`] code.
+fn refuse_upgrade(page: Result<Page>) -> Result<Page> {
+    page.map_err(|error| {
+        if error
+            .downcast_ref::<agent_memory_core::notes::UpgradeRequired>()
+            .is_some()
+        {
+            ResidentError::NotesUpgrade.into()
+        } else {
+            error
+        }
+    })
 }
 
 /// Run one note method for a peer: writes as the attributed author, lists read-only.
@@ -3567,6 +3759,15 @@ fn note_method(
             &target.workspace,
             limits.enabled,
         );
+    }
+    if let Method::BriefRead(args) = &request.method {
+        let limits = config::notes_limits(&target.workspace, target.service_config.as_deref())?;
+        return refuse_upgrade(crate::notes::brief_read_method(
+            args,
+            request.selection.cwd.as_deref(),
+            &target.workspace,
+            limits.enabled,
+        ));
     }
     if let Method::NoteList(args) = request.method {
         return crate::notes::list_method(args, request.cursor.as_deref(), &target.workspace);
@@ -3745,6 +3946,7 @@ fn render<'a>(
                 k as usize,
                 args.graph.unwrap_or(true),
                 scope,
+                &|reference| notes::read::recommendable(backend.notes, reference, true),
             )?;
             result.annotate_dependencies(backend.notes)?;
             if search.degraded() {
@@ -3799,9 +4001,12 @@ fn render<'a>(
                     &workspace.name,
                 )?);
             }
-            if let Some(footer) =
-                agent_memory_core::notes::project::attached(conn, &shown, &listed)?
-            {
+            if let Some(footer) = agent_memory_core::notes::project::attached_live(
+                conn,
+                backend.notes,
+                &shown,
+                &listed,
+            )? {
                 if !text.ends_with(b"\n") {
                     text.push(b'\n');
                 }
@@ -3906,6 +4111,7 @@ fn render<'a>(
             let explicit = refs.len();
             let query = redactor.text(&args.query);
             let refs = crate::pack_sources(conn, refs, &query, true)?;
+            crate::check_pack_notes(backend.notes, &refs).context(ResidentError::References)?;
             let sources =
                 crate::evidence_sources_cached(workspace, conn, redactor, &refs, backend.blobs)
                     .context(ResidentError::References)?;
@@ -4026,6 +4232,15 @@ fn render<'a>(
                 limits.enabled,
             );
         }
+        Method::BriefRead(args) => {
+            let limits = config::notes_limits(workspace, target.service_config.as_deref())?;
+            return refuse_upgrade(crate::notes::brief_read_method(
+                &args,
+                request.selection.cwd.as_deref(),
+                workspace,
+                limits.enabled,
+            ));
+        }
         Method::NoteAdd(_)
         | Method::NoteUpdate(_)
         | Method::NoteAddBatch(_)
@@ -4038,7 +4253,10 @@ fn render<'a>(
         | Method::NoteUndo(_)
         | Method::NoteVacuum(_)
         | Method::ReviewDigest(_) => bail!(ResidentError::NotesUnavailable),
-        Method::CheckpointGet(_) | Method::CheckpointSave(_) | Method::CheckpointLifecycle(_) => {
+        Method::CheckpointGet(_)
+        | Method::CheckpointSave(_)
+        | Method::CheckpointLifecycle(_)
+        | Method::CheckpointRestore => {
             bail!(ResidentError::NotesUnavailable)
         }
         Method::Refresh => bail!("read-only backend cannot refresh"),
@@ -4048,6 +4266,7 @@ fn render<'a>(
         // The socket handler answers it from the served list, never a workspace reader.
         Method::WorkspaceList => bail!("workspace_list is not a workspace read"),
         Method::WorkspaceSettings(_) => bail!(ResidentError::SettingsUnavailable),
+        Method::SpacesV1(_) => bail!(ResidentError::Unavailable),
     }
     let text = String::from_utf8(text)?;
     if scope.is_none() {
@@ -4615,6 +4834,1894 @@ mod tests {
         Ok(serde_json::from_slice(
             &agent_memory_mcp::read_frame(&mut client).await?,
         )?)
+    }
+
+    /// Refuse legacy space selectors before parsing typed arguments or resolving the
+    /// index. This checks both note methods and discovery through the evidence index.
+    #[tokio::test]
+    async fn legacy_space_selection_resident_wire() -> Result<()> {
+        use serde_json::json;
+
+        let policy = Ingress {
+            owner: rustix::process::geteuid().as_raw(),
+            allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
+            check_uid: None,
+        };
+        let temp = tempfile::tempdir()?;
+        let served = Served::default();
+        let entry = listed_entry(&temp.path().join("demo"), "demo")?;
+        let path = notes::path_for(&entry.target.workspace.db);
+        served.insert(entry);
+        let seed = r#"{"version":1,"method":"note_add","selection":{"workspace":"demo"},"arguments":{"category":"fact","title":"Seed","body":"General note."}}"#;
+        let seed = raw_exchange(&policy, &served, seed).await?;
+        assert!(seed.error.is_none());
+        let conn = notes::open_readable(&path)?.context("missing notes store")?;
+        let counts = || -> rusqlite::Result<(i64, i64, i64)> {
+            conn.query_row(
+                "SELECT (SELECT count(*) FROM notes), (SELECT count(*) FROM note_journal),
+                        (SELECT count(*) FROM note_write_receipts)",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        };
+        let before = counts()?;
+        assert_eq!(before, (1, 1, 0));
+        for (method, arguments) in [
+            ("note_list", json!({"space":"general"})),
+            (
+                "show",
+                json!({"reference":"note-1","source_spaces":["work"]}),
+            ),
+            (
+                "note_add",
+                json!({"category":"fact","title":"Claim","body":"Evidence",
+                              "source":{"space_id":"work","note_id":"note-1","expect_revision":1}}),
+            ),
+            (
+                "note_add_batch",
+                json!({"idempotency_key":"old","items":[{"key":"1","note":{
+                    "category":"fact", "title":"Claim", "body":"Evidence", "space":"general"
+                }}]}),
+            ),
+            (
+                "note_update_batch",
+                json!({"idempotency_key":"old","items":[{"key":"1",
+                    "note":{"id":"note-1","expect_revision":1,"title":"Updated"}, "space":"general"
+                }]}),
+            ),
+            (
+                "note_add_batch",
+                json!({"idempotency_key":"old","items":[["1",{
+                    "category":"fact","title":"Claim","body":"Evidence","space_id":"general"
+                }]]}),
+            ),
+            (
+                "note_update_batch",
+                json!({"idempotency_key":"old","items":[["1",{
+                    "id":"note-1","expect_revision":1,"title":"Updated","space_id":"general"
+                }]]}),
+            ),
+            (
+                "note_add",
+                json!({"category":"fact","title":"Claim","body":"Evidence",
+                       "links":[{"kind":"see","target":"note-1","space_id":"general"}]}),
+            ),
+            (
+                "note_update",
+                json!({"id":"note-1","links":[{"kind":"see","target":"note-1","spaces":["general"]}]}),
+            ),
+            (
+                "note_update",
+                json!({"id":"note-1","add_links":[{"kind":"see","target":"note-1",
+                                                   "target_space_id":"general"}]}),
+            ),
+            ("brief", json!({"space":"general"})),
+            ("search", json!({"query":"claim","space":"general"})),
+            (
+                "pack",
+                json!({"query":"claim","refs":["note-1"],"space":"general"}),
+            ),
+        ] {
+            let wire = json!({
+                "version":VERSION,"method":method,"selection":{"workspace":"demo"},"arguments":arguments
+            });
+            let response = raw_exchange(&policy, &served, &wire.to_string()).await?;
+            assert_eq!(
+                response.error.as_deref(),
+                Some("invalid_space_selection"),
+                "{method}"
+            );
+            assert!(response.result.is_none());
+        }
+        let wire = r#"{"version":1,"method":"search","selection":{"workspace":"demo","space":"general"},
+            "arguments":{"query":"claim"}}"#;
+        let response = raw_exchange(&policy, &served, &wire.replace('\n', "")).await?;
+        assert_eq!(response.error.as_deref(), Some("invalid_space_selection"));
+        assert_eq!(counts()?, before);
+        Ok(())
+    }
+
+    /// Checkpoint discovery provisions only under checkpoint-owner authority.
+    /// Kernel peer admission and notes-space ownership don't grant that authority.
+    #[tokio::test]
+    async fn spaces_v1_checkpoint_scope_and_ingress() -> Result<()> {
+        use agent_memory_mcp::spaces_v1::{Operation, failure};
+        use serde_json::{Value, json};
+
+        let uid = rustix::process::geteuid().as_raw();
+        let other_uid = if uid == 42 { 43 } else { 42 };
+        let private = Ingress {
+            owner: uid,
+            allowed_uids: BTreeSet::new(),
+            check_uid: None,
+            checkpoint_owner: None,
+        };
+        let shared = Ingress {
+            owner: uid,
+            allowed_uids: BTreeSet::from([other_uid]),
+            check_uid: None,
+            checkpoint_owner: None,
+        };
+        let checkpoint_owner = Ingress {
+            owner: other_uid,
+            allowed_uids: BTreeSet::from([uid]),
+            check_uid: None,
+            checkpoint_owner: Some(uid),
+        };
+        let temp = tempfile::tempdir()?;
+        let served = Served::default();
+        let entry = listed_entry(&temp.path().join("demo"), "demo")?;
+        let checkpoint_path = entry
+            .target
+            .workspace
+            .db
+            .with_file_name(crate::checkpoint::STORE_FILES[0]);
+        let notes_path = notes::path_for(&entry.target.workspace.db);
+        served.insert(entry);
+
+        let wire = |operation: Operation, arguments: &Value| {
+            json!({
+                "version":VERSION,"method":"spaces_v1","selection":{"workspace":arguments["workspace"]},
+                "arguments":{"operation":operation.name(),"arguments":arguments}
+            })
+            .to_string()
+        };
+        let call =
+            async |policy: &Ingress, operation: Operation, arguments: &Value| -> Result<Value> {
+                let response = raw_exchange(policy, &served, &wire(operation, arguments)).await?;
+                ensure!(response.error.is_none(), "{:?}", response.error);
+                response
+                    .result
+                    .context("missing result")?
+                    .page
+                    .data
+                    .context("missing data")
+            };
+        let caps = json!({"workspace":"demo"});
+        let notes_caps = call(&shared, Operation::Capabilities, &caps).await?;
+        assert_eq!(notes_caps["ok"], true);
+        assert_eq!(notes_caps["data"]["can_manage_spaces"], true);
+        assert_eq!(
+            notes_caps["data"]["methods"],
+            json!(Operation::NOTES.map(Operation::name))
+        );
+        assert_eq!(
+            call(
+                &shared,
+                Operation::Capabilities,
+                &json!({"workspace":"demo","scope":"notes"})
+            )
+            .await?,
+            notes_caps
+        );
+        assert_eq!(
+            call(
+                &shared,
+                Operation::Capabilities,
+                &json!({"workspace":"demo","scope":"archive"})
+            )
+            .await?,
+            failure("unsupported_feature", false)
+        );
+        let store_id = &notes_caps["data"]["store_id"];
+        let scoped = json!({"workspace":"demo","scope":"checkpoints","store_id":store_id});
+        let mut get = json!({
+            "workspace":"demo","store_id":store_id,"task":"handoff",
+            "checkpoint_store_id":"cp_00000000000000000000000000000001"
+        });
+        for field in ["checkpoint_store_id", "store_id", "task"] {
+            let mut invalid = get.clone();
+            invalid
+                .as_object_mut()
+                .context("missing arguments")?
+                .remove(field);
+            assert_eq!(
+                call(&private, Operation::CheckpointGet, &invalid).await?,
+                failure("invalid_arguments", false)
+            );
+        }
+        for (field, value) in [
+            ("execution", Value::Null),
+            ("execution", json!("other")),
+            ("owner", json!(true)),
+        ] {
+            let mut invalid = get.clone();
+            invalid[field] = value;
+            assert_eq!(
+                call(&private, Operation::CheckpointGet, &invalid).await?,
+                failure("invalid_arguments", false)
+            );
+        }
+        let mut save = get.clone();
+        save["expect_revision"] = json!(0);
+        save["idempotency_key"] = json!("c8a4044b-94ca-4b13-8326-d67dd4e8688b");
+        save["draft"] = json!({"goal":"Verify evidence","stage":"Review","assignee":"ag-fixture"});
+        for (operation, mut arguments) in [
+            (Operation::Capabilities, scoped.clone()),
+            (Operation::CheckpointGet, get.clone()),
+            (Operation::CheckpointSave, save.clone()),
+        ] {
+            arguments["store_id"] = json!("db_0000000000000000000000000000000A");
+            assert_eq!(
+                call(&private, operation, &arguments).await?,
+                failure("invalid_arguments", false),
+                "{}",
+                operation.name()
+            );
+        }
+        save["draft"] = json!({"goal":"Verify evidence","stage":"Review","assignee":"ag-fixture",
+                               "links":[["note","note-1"]]});
+        assert_eq!(
+            call(&private, Operation::CheckpointSave, &save).await?,
+            failure("invalid_arguments", false)
+        );
+        let duplicated = wire(Operation::CheckpointGet, &get)
+            .replace(r#""task":"handoff""#, r#""task":"handoff","task":"other""#);
+        let positional = json!({
+            "version":VERSION,"method":"spaces_v1","selection":{"workspace":"demo"},
+            "arguments":[Operation::CheckpointGet.name(),get]
+        });
+        for invalid in [duplicated, positional.to_string()] {
+            let response = raw_exchange(&private, &served, &invalid).await?;
+            assert_eq!(
+                response
+                    .result
+                    .context("missing shape rejection")?
+                    .page
+                    .data,
+                Some(failure("invalid_arguments", false))
+            );
+        }
+        let legacy = json!({
+            "version":VERSION,"method":"checkpoint_get","selection":{"workspace":"demo"},
+            "arguments":{"task":"handoff","checkpoint_store_id":get["checkpoint_store_id"]}
+        });
+        assert_eq!(
+            raw_exchange(&private, &served, &legacy.to_string())
+                .await?
+                .error
+                .as_deref(),
+            Some("invalid_space_selection")
+        );
+
+        assert_eq!(
+            call(&private, Operation::CheckpointGet, &get).await?["error"]["code"],
+            "result_unavailable"
+        );
+        assert_eq!(
+            call(&shared, Operation::CheckpointGet, &get).await?,
+            failure("forbidden", false)
+        );
+        assert_eq!(
+            call(&shared, Operation::Capabilities, &scoped).await?,
+            failure("forbidden", false)
+        );
+        assert!(!checkpoint_path.exists());
+        assert!(notes_path.exists());
+
+        let checkpoint_caps = call(&checkpoint_owner, Operation::Capabilities, &scoped).await?;
+        assert_eq!(checkpoint_caps["ok"], true, "{checkpoint_caps}");
+        let data = &checkpoint_caps["data"];
+        assert_eq!(data["scope"], "checkpoints");
+        assert_eq!(data["store_id"], *store_id);
+        assert_eq!(
+            data["methods"],
+            json!(Operation::CHECKPOINTS.map(Operation::name))
+        );
+        assert_eq!(data["can_manage_checkpoints"], true);
+        let generation = data["checkpoint_store_id"]
+            .as_str()
+            .context("missing checkpoint generation")?;
+        assert_eq!(generation.len(), 35);
+        assert!(generation.strip_prefix("cp_").is_some_and(|suffix| {
+            suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        }));
+        let prior = fs::read(&checkpoint_path)?;
+
+        let wrong_store = if *store_id == "db_00000000000000000000000000000001" {
+            "db_00000000000000000000000000000002"
+        } else {
+            "db_00000000000000000000000000000001"
+        };
+        let mut stale_notes = get.clone();
+        stale_notes["store_id"] = wrong_store.into();
+        stale_notes["checkpoint_store_id"] = generation.into();
+        assert_eq!(
+            call(&checkpoint_owner, Operation::CheckpointGet, &stale_notes).await?["error"]["code"],
+            "store_mismatch"
+        );
+
+        let other_generation = if generation == get["checkpoint_store_id"] {
+            "cp_00000000000000000000000000000002"
+        } else {
+            "cp_00000000000000000000000000000001"
+        };
+        get["checkpoint_store_id"] = other_generation.into();
+        assert_eq!(
+            call(&checkpoint_owner, Operation::CheckpointGet, &get).await?["error"]["code"],
+            "store_mismatch"
+        );
+        get["checkpoint_store_id"] = generation.into();
+        assert_eq!(
+            call(&checkpoint_owner, Operation::CheckpointGet, &get).await?["error"]["code"],
+            "not_found"
+        );
+        let peer_caps = call(&shared, Operation::Capabilities, &scoped).await?;
+        assert_eq!(peer_caps["data"]["checkpoint_store_id"], generation);
+        assert_eq!(peer_caps["data"]["can_manage_checkpoints"], false);
+        get["execution"] = json!("self");
+        assert_eq!(
+            call(&shared, Operation::CheckpointGet, &get).await?,
+            failure("forbidden", false)
+        );
+        assert_eq!(fs::read(&checkpoint_path)?, prior);
+        assert_eq!(
+            call(&shared, Operation::Capabilities, &caps).await?,
+            notes_caps
+        );
+
+        let state_dir = serde_json::to_string(&temp.path().join("disabled-state"))?;
+        let settings = temp.path().join("disabled.toml");
+        fs::write(
+            &settings,
+            format!("[service]\nstate_dir = {state_dir}\n[notes]\nenabled = false\n"),
+        )?;
+        let disabled = test_entry(&temp.path().join("disabled"), "disabled", Some(settings))?;
+        let disabled_checkpoints = disabled
+            .target
+            .workspace
+            .db
+            .with_file_name(crate::checkpoint::STORE_FILES[0]);
+        served.insert(disabled);
+        let mut disabled_scope = scoped;
+        disabled_scope["workspace"] = json!("disabled");
+        assert_eq!(
+            call(&checkpoint_owner, Operation::Capabilities, &disabled_scope).await?,
+            failure("forbidden", false)
+        );
+        assert!(!disabled_checkpoints.exists());
+        Ok(())
+    }
+
+    /// The public ingress resolves one workspace, rejects forged identity and selection before
+    /// opening its store, then preserves both structured v1 results and ordinary legacy reads.
+    #[tokio::test]
+    async fn spaces_v1_socket_contract() -> Result<()> {
+        use serde_json::{Value, json};
+
+        let uid = rustix::process::geteuid().as_raw();
+        let mut policy = Ingress {
+            owner: if uid == 42 { 43 } else { 42 },
+            allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
+            check_uid: None,
+        };
+        let temp = tempfile::tempdir()?;
+        let entry = listed_entry(&temp.path().join("demo"), "demo")?;
+        let path = agent_memory_core::notes::path_for(&entry.target.workspace.db);
+        let served = Served::default();
+        served.insert(entry);
+        let capability = json!({
+            "version": VERSION,
+            "method": "spaces_v1",
+            "selection": {"workspace": "demo"},
+            "arguments": {
+                "operation": "memory_v1_capabilities",
+                "arguments": {"workspace": "demo"}
+            }
+        });
+        let denied = raw_exchange(&policy, &served, &capability.to_string()).await?;
+        assert_eq!(denied.error.as_deref(), Some("unauthorized"));
+        policy.allowed_uids.insert(uid);
+
+        let page_data = |response: Response| -> Result<Value> {
+            assert_eq!(response.version, VERSION);
+            assert!(response.error.is_none(), "{:?}", response.error);
+            response
+                .result
+                .context("missing result")?
+                .page
+                .data
+                .context("missing data")
+        };
+        let wire = capability.to_string();
+        let duplicate = wire.replacen(
+            r#""workspace":"demo""#,
+            r#""workspace":"bad","workspace":"demo""#,
+            1,
+        );
+        for bad in [
+            duplicate,
+            wire.replace(r#""workspace":"demo""#, r#""workspace":"demo","uid":0"#),
+        ] {
+            let response = page_data(raw_exchange(&policy, &served, &bad).await?)?;
+            assert_eq!(response["error"]["code"], "invalid_arguments");
+        }
+        for number in [
+            "18446744073709551616",
+            "18446744073709551617",
+            "-9223372036854775809",
+        ] {
+            let outer = json!({
+                "version":VERSION, "method":"spaces_v1", "selection":{"workspace":"demo"},
+                "arguments":{"operation":"memory_v1_note_update_batch", "arguments":{
+                    "workspace":"demo","store_id":"db_00000000000000000000000000000001",
+                    "space_id":"sp_00000000000000000000000000000001",
+                    "idempotency_key":"6bc4ff11-f395-424e-ae33-0932499c20f9",
+                    "items":[{"key":"1","note_id":"note-1","expect_revision":1,
+                              "fields":{"parameters":{"seed":"RAW_NUMBER"}}}]
+                }}
+            });
+            let wire = outer.to_string().replace(r#""RAW_NUMBER""#, number);
+            let refused = page_data(raw_exchange(&policy, &served, &wire).await?)?;
+            assert_eq!(refused["error"]["code"], "invalid_arguments", "{number}");
+            assert!(!path.exists());
+        }
+        let mut spoofed = capability.clone();
+        spoofed["arguments"]["arguments"]["author"] = json!({"uid":0});
+        let response = page_data(raw_exchange(&policy, &served, &spoofed.to_string()).await?)?;
+        assert_eq!(response["error"]["code"], "invalid_arguments");
+        assert!(!path.exists());
+
+        let result = page_data(raw_exchange(&policy, &served, &wire).await?)?;
+        assert_eq!(result["ok"], true);
+        let capabilities = &result["data"];
+        assert_eq!(capabilities["api_version"], 1);
+        assert_eq!(capabilities["can_manage_spaces"], false);
+        assert_eq!(
+            capabilities["methods"],
+            json!(agent_memory_mcp::spaces_v1::Operation::NOTES.map(|operation| operation.name()))
+        );
+
+        let mut add = capability.clone();
+        add["arguments"] = json!({
+            "operation":"memory_v1_note_add_batch",
+            "arguments":{
+                "workspace":"demo", "space_id":capabilities["general_space_id"],
+                "store_id":capabilities["store_id"],
+                "idempotency_key":"6bc4ff11-f395-424e-ae33-0932499c20f9",
+                "items":[{"key":"t1","on_duplicate":"create","note":{
+                    "category":"task", "title":"Verify the source", "body":"Compare input and journal.",
+                    "fields":{"status":"open", "priority":"p1"}
+                }}]
+            }
+        });
+        let mut forged = add.clone();
+        forged["arguments"]["arguments"]["uid"] = json!(0);
+        let refused = page_data(raw_exchange(&policy, &served, &forged.to_string()).await?)?;
+        assert_eq!(refused["error"]["code"], "invalid_arguments");
+        let added = page_data(raw_exchange(&policy, &served, &add.to_string()).await?)?;
+        assert_eq!(added["ok"], true, "{added}");
+        assert_eq!(added["replayed"], false);
+        let item = &added["data"]["items"][0];
+        let note_id = item["note_id"].as_str().context("missing note ID")?;
+        assert!(note_id.starts_with("note-"));
+        assert_eq!(item["revision"], 1);
+
+        let mut get = capability.clone();
+        get["arguments"] = json!({
+            "operation":"memory_v1_note_get",
+            "arguments":{
+                "workspace":"demo", "space_id":capabilities["general_space_id"],
+                "store_id":capabilities["store_id"], "note_id":note_id, "revision":1
+            }
+        });
+        let note = page_data(raw_exchange(&policy, &served, &get.to_string()).await?)?;
+        assert_eq!(note["ok"], true, "{note}");
+        assert_eq!(note["data"]["current_state"], "active");
+        let mut unknown_space = get.clone();
+        unknown_space["arguments"]["arguments"]["space_id"] =
+            json!("sp_00000000000000000000000000000000");
+        let refused = page_data(raw_exchange(&policy, &served, &unknown_space.to_string()).await?)?;
+        assert_eq!(refused["error"]["code"], "invalid_selection");
+        assert!(refused.get("data").is_none());
+        get["arguments"]["arguments"]["store_id"] = json!("previous-store");
+        let refused = page_data(raw_exchange(&policy, &served, &get.to_string()).await?)?;
+        assert_eq!(refused["error"]["code"], "store_mismatch");
+        assert!(refused.get("data").is_none());
+        get["arguments"]["arguments"]
+            .as_object_mut()
+            .context("missing note_get arguments")?
+            .remove("store_id");
+        let refused = page_data(raw_exchange(&policy, &served, &get.to_string()).await?)?;
+        assert_eq!(refused["error"]["code"], "invalid_arguments");
+
+        let ordinary =
+            r#"{"version":1,"method":"note_list","selection":{"workspace":"demo"},"arguments":{}}"#;
+        let ordinary_page = raw_exchange(&policy, &served, ordinary).await?;
+        assert!(ordinary_page.error.is_none());
+        assert!(
+            ordinary_page
+                .result
+                .context("legacy page")?
+                .page
+                .text
+                .contains("Verify the source")
+        );
+        let selected = ordinary.replace(r#""arguments":{}"#, r#""arguments":{"spaces":[]}"#);
+        let selected = raw_exchange(&policy, &served, &selected).await?;
+        assert_eq!(selected.error.as_deref(), Some("invalid_space_selection"));
+        let batch = r#"{"version":1,"method":"note_add_batch","selection":{"workspace":"demo"},
+            "arguments":{"idempotency_key":"old","items":[{"key":"1","note":{
+                "category":"fact","title":"Unexpected change","body":"Ignored selection","space_id":"general"
+            }}]}}"#;
+        let selected = raw_exchange(&policy, &served, &batch.replace('\n', "")).await?;
+        assert_eq!(selected.error.as_deref(), Some("invalid_space_selection"));
+        Ok(())
+    }
+
+    /// File navigation and evidence packs can see an old projection after
+    /// withdrawal. Direct note and section reads still serve the history.
+    #[test]
+    fn withdrawn_document_leaves_navigation_and_packs_before_projection() -> Result<()> {
+        use notes::write;
+        use rusqlite::{Connection, params};
+        use serde_json::json;
+
+        let temp = tempfile::tempdir()?;
+        let entry = listed_entry(&temp.path().join("demo"), "demo")?;
+        let workspace = &entry.target.workspace;
+        let redactor = Redactor::with_key(None)?;
+        let mut index = store::writable(&workspace.db)?;
+        let rev = "0123456789012345678901234567890123456789";
+        let file = format!("demo@{rev}:src/lib.rs");
+        let tx = index.transaction()?;
+        agent_memory_core::refresh::stage_sources(
+            &tx,
+            &[agent_memory_core::source::SnapshotFile {
+                repo: "demo".into(),
+                rev: rev.into(),
+                path: "src/lib.rs".into(),
+                kind: agent_memory_core::classify::FileKind::Code,
+                body: "pub fn survivor() {}".into(),
+            }],
+            &redactor,
+        )?;
+        tx.execute(
+            "INSERT INTO nodes(ref,kind,repo,rev,path,title)
+             VALUES(?,'file','demo',?,'src/lib.rs','Library')",
+            params![file, rev],
+        )?;
+        tx.commit()?;
+        let mut db = notes::open_writable(&notes::path_for(&workspace.db))?;
+        let author = notes::Author::cli(123);
+        let ctx = write::Context {
+            redactor: &redactor,
+            index: None,
+            limits: &notes::Limits::default(),
+            now: notes::now_ms(),
+            workspace: &workspace.name,
+            batch: None,
+        };
+        let drafts = crate::notes::add_work_drafts(
+            &mut db,
+            &ctx,
+            &author,
+            json!([{"key":"d","note":{"category":"fact","title":"Draft","body":"Scratch evidence."}}]),
+        )?;
+        let work: String = db.query_row(
+            "SELECT space_id FROM note_spaces WHERE client_key='scratch'",
+            [],
+            |r| r.get(0),
+        )?;
+        let caps = json!(notes::spaces_v1::execute(
+            &mut db,
+            &ctx,
+            &author,
+            "memory_v1_capabilities",
+            json!({"workspace":"demo"})
+        ));
+        let publish = notes::spaces_v1::execute(
+            &mut db,
+            &write::Context {
+                index: Some(&index),
+                ..ctx
+            },
+            &author,
+            "memory_v1_note_publish",
+            json!({"workspace":"demo","store_id":caps["data"]["store_id"],
+                "source":{"space_id":work,"note_id":format!("note-{}",drafts[0]),"expect_revision":1},
+                "target_space_id":caps["data"]["general_space_id"],
+                "content":{"category":"document","title":"Release notes",
+                    "body":format!("# Details\nSectionmarker [library](mem:{file})"),
+                    "fields":{"doc_kind":"plan","summary":"Summarymarker"}},
+                "idempotency_key":"00000000-0000-4000-8000-000000000003"}),
+        );
+        assert!(publish.ok(), "{publish:?}");
+        let note = json!(publish)["data"]["note_id"]
+            .as_str()
+            .context("missing note")?
+            .to_owned();
+        let section = format!("{note}#details");
+        notes::project::fast_path(&mut index, &db, None)?;
+
+        let check = |index: &Connection, db: &Connection, live: bool| -> Result<()> {
+            let read = |method| {
+                render(
+                    &entry.target,
+                    index,
+                    &redactor,
+                    ReadInputs {
+                        client: None,
+                        cache: None,
+                        vectors: None,
+                        blobs: &mut crate::SourceCache::default(),
+                        notes: Some(db),
+                    },
+                    &mut None,
+                    Request {
+                        version: VERSION,
+                        selection: Selection {
+                            workspace: Some("demo".into()),
+                            cwd: None,
+                        },
+                        client: None,
+                        cursor: None,
+                        method,
+                    },
+                    ("fixture", None),
+                )
+            };
+            let show = |reference: &str, links| -> Result<String> {
+                Ok(read(Method::Show(serde_json::from_value(
+                    json!({"reference":reference,"links":links}),
+                )?))?
+                .text)
+            };
+            for listed in [false, true] {
+                let page = show(&file, listed)?;
+                assert!(page.contains("survivor"), "{page}");
+                assert_eq!(page.contains(&note), live, "{page}");
+            }
+            for (reference, marker) in [(&note, "Summarymarker"), (&section, "Sectionmarker")] {
+                assert!(show(reference, false)?.contains(marker));
+                let pack = read(Method::Pack(serde_json::from_value(json!({
+                    "refs":[reference],"query":marker
+                }))?));
+                if live {
+                    let page = pack?;
+                    assert!(page.text.contains(marker), "{}", page.text);
+                } else {
+                    let err = pack.err().context("packed inactive note")?;
+                    assert!(matches!(
+                        err.downcast_ref::<ResidentError>(),
+                        Some(ResidentError::References)
+                    ));
+                }
+            }
+            Ok(())
+        };
+        check(&index, &db, true)?;
+        let withdrawal = notes::spaces_v1::execute(
+            &mut db,
+            &ctx,
+            &author,
+            "memory_v1_note_withdraw",
+            json!({"workspace":"demo","store_id":caps["data"]["store_id"],
+                "space_id":caps["data"]["general_space_id"],"note_id":note,"expect_revision":1,
+                "idempotency_key":"00000000-0000-4000-8000-000000000004"}),
+        );
+        assert!(withdrawal.ok(), "{withdrawal:?}");
+        assert!(store::by_ref(&index, &section)?.is_some());
+        check(&index, &db, false)?;
+        notes::project::fast_path(&mut index, &db, None)?;
+        assert!(store::by_ref(&index, &section)?.is_none());
+        check(&index, &db, false)
+    }
+
+    /// Legacy reads stay in General on cache hits and while a projection is pending.
+    /// Batch show keeps its uncached pinned read and refuses a guessed work note ID.
+    #[tokio::test]
+    async fn legacy_space_scope_survives_page_cache_hit() -> Result<()> {
+        use serde_json::{Value, json};
+
+        let temp = tempfile::tempdir()?;
+        let mut entry = listed_entry(&temp.path().join("demo"), "demo")?;
+        let target = Arc::clone(&entry.target);
+        let workspace = &target.workspace;
+        let uid = rustix::process::geteuid().as_raw();
+        let redactor = Redactor::with_key(None)?;
+        let limits = notes::Limits::default();
+        let context = notes::write::Context {
+            redactor: &redactor,
+            index: None,
+            limits: &limits,
+            now: notes::now_ms(),
+            workspace: &workspace.name,
+            batch: None,
+        };
+        let author = notes::Author::cli(uid);
+        let notes_path = notes::path_for(&workspace.db);
+        let mut notes_conn = notes::open_writable(&notes_path)?;
+        let execute = |conn: &mut rusqlite::Connection, method, arguments| -> Result<Value> {
+            let response = json!(notes::spaces_v1::execute_with_access(
+                conn, &context, &author, true, method, arguments,
+            ));
+            ensure!(response["ok"] == true, "{response}");
+            Ok(response["data"].clone())
+        };
+        let caps = execute(
+            &mut notes_conn,
+            "memory_v1_capabilities",
+            json!({"workspace":"demo"}),
+        )?;
+        let work = execute(
+            &mut notes_conn,
+            "memory_v1_space_create",
+            json!({
+                "workspace":"demo","store_id":caps["store_id"],
+                "kind":"work","client_key":"work","name":"Work",
+                "idempotency_key":"30000000-0000-4000-8000-000000000001"
+            }),
+        )?;
+        let add = |conn: &mut rusqlite::Connection,
+                   title: &str,
+                   space_id: &Value,
+                   suffix: u8|
+         -> Result<String> {
+            let response = execute(
+                conn,
+                "memory_v1_note_add_batch",
+                json!({
+                    "workspace":"demo","store_id":caps["store_id"],"space_id":space_id,
+                    "idempotency_key":format!("30000000-0000-4000-8000-{suffix:012}"),
+                    "items":[{"key":"1","note":{
+                        "category":"fact","title":title,"body":format!("cacheproof {title}")
+                    }}]
+                }),
+            )?;
+            Ok(response["items"][0]["note_id"]
+                .as_str()
+                .context("missing note ID")?
+                .into())
+        };
+        let general_id = add(
+            &mut notes_conn,
+            "GeneralCacheMarker",
+            &caps["general_space_id"],
+            2,
+        )?;
+        let work_id = add(&mut notes_conn, "WorkCacheMarker", &work["space_id"], 3)?;
+        let (embedding, _) = target.context(false)?;
+        build::build(
+            workspace,
+            &redactor,
+            &embedding.provider,
+            None,
+            &[],
+            build::Options {
+                preserve_vectors: false,
+                progress: None,
+                notes: &limits,
+            },
+        )?;
+
+        let pages = Arc::new(ResponseCache::default());
+        let vectors = Arc::new(SharedVectors::default());
+        let state = Arc::clone(&entry.state);
+        let mut workers = JoinSet::new();
+        Arc::get_mut(&mut entry)
+            .context("fixture unexpectedly shared")?
+            .readers = std::array::from_fn(|_| {
+            let (send, mut recv) = mpsc::channel(8);
+            let target = Arc::clone(&target);
+            let state = Arc::clone(&state);
+            let pages = Arc::clone(&pages);
+            let vectors = Arc::clone(&vectors);
+            workers.spawn_blocking(move || {
+                read_worker(
+                    &target,
+                    &mut recv,
+                    &state,
+                    &pages,
+                    &vectors,
+                    READ_IDLE_TIMEOUT,
+                )
+            });
+            send
+        });
+        let served = Served::default();
+        served.insert(entry);
+        let policy = Ingress {
+            owner: uid,
+            allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
+            check_uid: None,
+        };
+        let read = async |method: &str, arguments: &Value| {
+            let wire = json!({
+                "version":VERSION,"method":method,"selection":{"workspace":"demo"},"arguments":arguments
+            });
+            raw_exchange(&policy, &served, &wire.to_string()).await
+        };
+        let page = |response: Response| -> Result<Page> {
+            ensure!(response.error.is_none(), "{:?}", response.error);
+            Ok(response.result.context("missing evidence page")?.page)
+        };
+        const CACHE_MARKER: &str = "\n[cache fixture]";
+        let mark_cached = |cold: &Page, count: usize| -> Result<()> {
+            let (generation, key) = {
+                let state = pages
+                    .0
+                    .read()
+                    .map_err(|_| anyhow::anyhow!("cache fixture poisoned"))?;
+                assert_eq!(state.entries.len(), count, "cold page was not retained");
+                state.entries.back().context("missing cold cache entry")?.0
+            };
+            // Mark only the stored response, so a warm render cannot masquerade as a hit.
+            let mut marked = pages
+                .get(generation, key)
+                .context("missing cold cache entry")?;
+            assert_eq!(marked.text, cold.text);
+            marked.text.push_str(CACHE_MARKER);
+            pages.clear();
+            pages.put(generation, key, &marked);
+            Ok(())
+        };
+        let query = json!({"query":"cacheproof"});
+        for (method, arguments, positive) in [
+            (
+                "pack",
+                json!({"refs":[general_id],"query":"cacheproof"}),
+                "GeneralCacheMarker",
+            ),
+            // Trace renders graph refs, not note bodies.
+            (
+                "trace",
+                json!({"reference":general_id}),
+                general_id.as_str(),
+            ),
+            ("search", query.clone(), "GeneralCacheMarker"),
+        ] {
+            pages.clear();
+            let cold = page(read(method, &arguments).await?)?;
+            assert!(cold.text.contains(positive), "{method}: {}", cold.text);
+            assert!(!cold.text.contains("WorkCacheMarker") && !cold.text.contains(&work_id));
+            mark_cached(&cold, 1)?;
+            let warm = page(read(method, &arguments).await?)?;
+            assert_eq!(
+                warm.text.strip_suffix(CACHE_MARKER),
+                Some(cold.text.as_str()),
+                "{method}"
+            );
+            assert!(!warm.text.contains("WorkCacheMarker") && !warm.text.contains(&work_id));
+        }
+
+        let found = |page: &Page, position: usize| {
+            page.data
+                .as_ref()
+                .and_then(|data| data["items"][position]["found"].as_bool())
+        };
+        let refs = json!({"refs":[general_id,work_id]});
+        for _ in 0..2 {
+            let shown = page(read("show_batch", &refs).await?)?;
+            assert!(shown.text.contains("GeneralCacheMarker"));
+            assert!(!shown.text.contains("WorkCacheMarker"));
+            assert_eq!(found(&shown, 0), Some(true));
+            assert_eq!(found(&shown, 1), Some(false));
+        }
+        let hidden_pack = read("pack", &json!({"refs":[work_id],"query":"cacheproof"})).await?;
+        assert_eq!(hidden_pack.error.as_deref(), Some("invalid_references"));
+        let hidden_trace = read("trace", &json!({"reference":work_id})).await?;
+        assert_eq!(hidden_trace.error.as_deref(), Some("invalid_reference"));
+
+        let fresh_general = add(
+            &mut notes_conn,
+            "FreshGeneralMarker",
+            &caps["general_space_id"],
+            4,
+        )?;
+        let fresh_work = add(&mut notes_conn, "FreshWorkMarker", &work["space_id"], 5)?;
+        let assert_fresh_scope = |page: &Page| {
+            assert!(page.text.contains("FreshGeneralMarker"), "{}", page.text);
+            for private in ["WorkCacheMarker", "FreshWorkMarker", &work_id, &fresh_work] {
+                assert!(!page.text.contains(private), "{}", page.text);
+            }
+        };
+        let indexed = store::readable(&workspace.db)?;
+        assert!(store::by_ref(&indexed, &fresh_general)?.is_none());
+        assert!(store::by_ref(&indexed, &fresh_work)?.is_none());
+        let generation = |index: &rusqlite::Connection| -> Result<String> {
+            store::meta(index, "generation")?.context("missing index generation")
+        };
+        let old_generation = generation(&indexed)?;
+        drop(indexed);
+        let cache_len = || -> Result<usize> {
+            Ok(pages
+                .0
+                .read()
+                .map_err(|_| anyhow::anyhow!("cache fixture poisoned"))?
+                .entries
+                .len())
+        };
+        assert_eq!(cache_len()?, 1, "expected the marked pre-write search page");
+        for _ in 0..2 {
+            let fresh = page(read("search", &query).await?)?;
+            assert_fresh_scope(&fresh);
+            assert!(!fresh.text.contains(CACHE_MARKER));
+            assert_eq!(cache_len()?, 1, "fresh search populated the page cache");
+        }
+
+        // Hold the notes writer slot while the real projector publishes the index. The
+        // new generation is visible to the resident before the projector can mark notes.
+        let mut projection_index = store::writable(&workspace.db)?;
+        let projection_notes = notes::open_writable(&notes_path)?;
+        projection_notes.busy_timeout(Duration::from_secs(10))?;
+        let stamp = notes::read::stamp(&notes_conn)?;
+        let lock = notes::write::begin(&mut notes_conn)?;
+        let projection = tokio::task::spawn_blocking(move || {
+            notes::project::fast_path(&mut projection_index, &projection_notes, None)
+        });
+        let between = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let index = store::readable(&workspace.db)?;
+                if generation(&index)? != old_generation {
+                    assert!(store::by_ref(&index, &fresh_general)?.is_some());
+                    assert!(store::by_ref(&index, &fresh_work)?.is_none());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(
+                !projection.is_finished(),
+                "projector already marked the notes"
+            );
+            let in_flight = page(read("search", &query).await?)?;
+            assert_fresh_scope(&in_flight);
+            assert_eq!(cache_len()?, 1, "search cached the unmarked generation");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await;
+        drop(lock);
+        assert_eq!(projection.await??.projected, 1);
+        between.context("projection did not reach the mark boundary")??;
+        assert_eq!(notes::read::stamp(&notes_conn)?, stamp);
+
+        let projected = page(read("search", &query).await?)?;
+        assert_fresh_scope(&projected);
+        assert!(!projected.text.contains(CACHE_MARKER));
+        mark_cached(&projected, 2)?;
+        let cached = page(read("search", &query).await?)?;
+        assert_fresh_scope(&cached);
+        assert_eq!(
+            cached.text.strip_suffix(CACHE_MARKER),
+            Some(projected.text.as_str())
+        );
+
+        // Complete publication and marking after this reader pins the old index.
+        // Its notes snapshot must still supply the new note and hide the forgotten one.
+        let crossed = add(
+            &mut notes_conn,
+            "CrossedProjectionMarker",
+            &caps["general_space_id"],
+            6,
+        )?;
+        let forgotten = notes::parse_ref(&general_id).context("invalid fixture note ID")?;
+        let forget = notes::write::begin(&mut notes_conn)?;
+        notes::write::forget(&forget, &context, &author, forgotten, "fixture forget")?;
+        forget.commit()?;
+        let index = store::readable(&workspace.db)?;
+        let mut pinned_notes = notes::open_readable(&notes_path)?;
+        let mut projection_index = store::writable(&workspace.db)?;
+        let projection_notes = notes::open_writable(&notes_path)?;
+        let crossed_page = read_snapshot(
+            &index,
+            &mut pinned_notes,
+            &notes_path,
+            true,
+            |tx, note_view, _| {
+                let report =
+                    notes::project::fast_path(&mut projection_index, &projection_notes, None)?;
+                assert_eq!(report.projected, 1);
+                assert!(store::by_ref(&projection_index, &crossed)?.is_some());
+                assert!(store::by_ref(tx, &crossed)?.is_none());
+                assert!(store::by_ref(&projection_index, &general_id)?.is_none());
+                assert!(store::by_ref(tx, &general_id)?.is_some());
+                render(
+                    &target,
+                    tx,
+                    &redactor,
+                    ReadInputs {
+                        client: None,
+                        cache: None,
+                        vectors: None,
+                        blobs: &mut crate::SourceCache::default(),
+                        notes: note_view,
+                    },
+                    &mut None,
+                    Request {
+                        version: VERSION,
+                        selection: Selection {
+                            workspace: Some("demo".into()),
+                            cwd: None,
+                        },
+                        client: None,
+                        cursor: None,
+                        method: Method::Search(serde_json::from_value(query.clone())?),
+                    },
+                    ("fixture", None),
+                )
+            },
+        )?;
+        assert!(
+            crossed_page.text.contains("CrossedProjectionMarker"),
+            "{}",
+            crossed_page.text
+        );
+        assert!(
+            !crossed_page.text.contains("GeneralCacheMarker"),
+            "{}",
+            crossed_page.text
+        );
+        assert_fresh_scope(&crossed_page);
+
+        drop(served);
+        while let Some(worker) = workers.join_next().await {
+            worker?;
+        }
+        Ok(())
+    }
+
+    /// The socket verifies publication authority on fresh requests and receipt replay.
+    /// An admitted delegate can publish unverified content and withdraw it.
+    #[tokio::test]
+    async fn spaces_v1_publication_owner_and_replay() -> Result<()> {
+        use serde_json::{Value, json};
+
+        let uid = rustix::process::geteuid().as_raw();
+        let owner = Ingress {
+            owner: uid,
+            allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
+            check_uid: None,
+        };
+        let delegated = Ingress {
+            owner: if uid == 42 { 43 } else { 42 },
+            allowed_uids: BTreeSet::from([uid]),
+            checkpoint_owner: Some(uid),
+            check_uid: Some(uid),
+        };
+        let temp = tempfile::tempdir()?;
+        let served = Served::default();
+        let entry = listed_entry(&temp.path().join("demo"), "demo")?;
+        let notes_path = notes::path_for(&entry.target.workspace.db);
+        served.insert(entry);
+        let call =
+            async |policy: &Ingress, operation: &str, mut arguments: Value| -> Result<Value> {
+                arguments["workspace"] = json!("demo");
+                let wire = json!({
+                    "version":VERSION, "method":"spaces_v1", "selection":{"workspace":"demo"},
+                    "arguments":{"operation":format!("memory_v1_{operation}"),"arguments":arguments}
+                });
+                let response = raw_exchange(policy, &served, &wire.to_string()).await?;
+                ensure!(response.error.is_none(), "{:?}", response.error);
+                response
+                    .result
+                    .context("missing result")?
+                    .page
+                    .data
+                    .context("missing data")
+            };
+        let caps = call(&owner, "capabilities", json!({})).await?;
+        assert_eq!(
+            caps["data"]["methods"]
+                .as_array()
+                .context("missing catalog")?
+                .len(),
+            12
+        );
+        let store_id = &caps["data"]["store_id"];
+        let general = &caps["data"]["general_space_id"];
+        let work = call(
+            &owner,
+            "space_create",
+            json!({
+                "store_id":store_id,"client_key":"draft","kind":"work","name":"Draft",
+                "idempotency_key":"50000000-0000-4000-8000-000000000001"
+            }),
+        )
+        .await?;
+        assert_eq!(work["ok"], true, "{work}");
+        let work_id = &work["data"]["space_id"];
+        let draft = call(&delegated, "note_add_batch", json!({
+            "store_id":store_id,"space_id":work_id,
+            "idempotency_key":"50000000-0000-4000-8000-000000000002",
+            "items":[{"key":"1","note":{"category":"fact","title":"Private draft","body":"Source evidence."}}]
+        })).await?;
+        assert_eq!(draft["ok"], true, "{draft}");
+        let source = &draft["data"]["items"][0];
+        let mut publish = json!({
+            "store_id":store_id,"source":{"space_id":work_id,"note_id":source["note_id"],
+                                         "expect_revision":source["revision"]},
+            "target_space_id":general,"content":{"category":"fact","title":"Verified finding","body":"Explicit finding."},
+            "verified":true,"idempotency_key":"50000000-0000-4000-8000-000000000003"
+        });
+        for field in [
+            "store_id",
+            "source",
+            "target_space_id",
+            "content",
+            "idempotency_key",
+        ] {
+            let mut invalid = publish.clone();
+            invalid
+                .as_object_mut()
+                .context("missing arguments")?
+                .remove(field);
+            let refused = call(&owner, "note_publish", invalid).await?;
+            assert_eq!(
+                refused["error"]["code"], "invalid_arguments",
+                "omitted {field}: {refused}"
+            );
+        }
+        for (field, value) in [
+            ("verified", json!(null)),
+            ("owner", json!(true)),
+            ("on_duplicate", json!("return_existing")),
+            ("target_note_id", json!("note-2")),
+            (
+                "source",
+                json!({"space_id":work_id,"note_id":source["note_id"]}),
+            ),
+        ] {
+            let mut invalid = publish.clone();
+            invalid[field] = value;
+            let refused = call(&owner, "note_publish", invalid).await?;
+            assert_eq!(
+                refused["error"]["code"], "invalid_arguments",
+                "{field}: {refused}"
+            );
+        }
+        let denied = call(&delegated, "note_publish", publish.clone()).await?;
+        assert_eq!(
+            denied,
+            agent_memory_mcp::spaces_v1::failure("forbidden", false)
+        );
+        let counts = notes::open_readable(&notes_path)?.context("missing notes store")?;
+        assert_eq!(
+            counts.query_row(
+                "SELECT (SELECT count(*) FROM notes), (SELECT count(*) FROM note_write_receipts)",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )?,
+            (1, 2)
+        );
+        let verified = call(&owner, "note_publish", publish.clone()).await?;
+        assert_eq!(verified["ok"], true, "{verified}");
+        assert_eq!(verified["replayed"], false);
+        let denied = call(&delegated, "note_publish", publish.clone()).await?;
+        assert_eq!(
+            denied,
+            agent_memory_mcp::spaces_v1::failure("forbidden", false)
+        );
+        let replayed = call(&owner, "note_publish", publish.clone()).await?;
+        assert_eq!(replayed["replayed"], true, "{replayed}");
+        assert_eq!(replayed["data"], verified["data"]);
+
+        publish
+            .as_object_mut()
+            .context("missing arguments")?
+            .remove("verified");
+        publish["idempotency_key"] = json!("50000000-0000-4000-8000-000000000004");
+        publish["content"]["title"] = json!("Unverified finding");
+        let published = call(&delegated, "note_publish", publish.clone()).await?;
+        assert_eq!(published["ok"], true, "{published}");
+        assert_eq!(
+            published["data"]["published_from"],
+            json!([{
+                "space_id":work_id,"note_id":source["note_id"],"revision":source["revision"]
+            }])
+        );
+        publish["verified"] = json!(false);
+        let replayed_default = call(&delegated, "note_publish", publish).await?;
+        assert_eq!(replayed_default["replayed"], true, "{replayed_default}");
+        assert_eq!(replayed_default["data"], published["data"]);
+
+        let get =
+            json!({"store_id":store_id,"space_id":general,"note_id":published["data"]["note_id"]});
+        let implicit = call(&delegated, "note_get", get.clone()).await?;
+        assert_eq!(implicit["data"]["current_state"], "unverified");
+        assert_eq!(
+            implicit["data"]["published_from"],
+            json!([{"outside_selection":true}])
+        );
+        let mut explicit = get.clone();
+        explicit["source_spaces"] = json!([work_id]);
+        let visible = call(&delegated, "note_get", explicit).await?;
+        let edge = &visible["data"]["published_from"][0];
+        assert_eq!(edge["space_id"], *work_id);
+        assert_eq!(edge["note_id"], source["note_id"]);
+        assert_eq!(edge["target_revision"], published["data"]["revision"]);
+        assert_eq!(edge["needs_recheck"], false);
+        let mut withdraw = get;
+        withdraw["idempotency_key"] = json!("50000000-0000-4000-8000-000000000005");
+        let unpinned = call(&delegated, "note_withdraw", withdraw.clone()).await?;
+        assert_eq!(unpinned["error"]["code"], "invalid_arguments", "{unpinned}");
+        withdraw["expect_revision"] = published["data"]["revision"].clone();
+        let withdrawn = call(&delegated, "note_withdraw", withdraw.clone()).await?;
+        assert_eq!(
+            withdrawn["data"]["current_state"], "withdrawn",
+            "{withdrawn}"
+        );
+        let replayed = call(&delegated, "note_withdraw", withdraw).await?;
+        assert_eq!(replayed["replayed"], true);
+        assert_eq!(replayed["data"], withdrawn["data"]);
+        Ok(())
+    }
+
+    /// Only the socket owner manages spaces. Fresh and reused writer connections
+    /// return the same explicitly selected markers, and legacy reads stay in general.
+    #[tokio::test]
+    async fn spaces_v1_owner_and_scoped_reads() -> Result<()> {
+        use serde_json::{Value, json};
+
+        let uid = rustix::process::geteuid().as_raw();
+        let other_uid = if uid == 42 { 43 } else { 42 };
+        let owner = Ingress {
+            owner: uid,
+            allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
+            check_uid: None,
+        };
+        let delegated = Ingress {
+            owner: other_uid,
+            allowed_uids: BTreeSet::from([uid]),
+            checkpoint_owner: Some(uid),
+            check_uid: Some(uid),
+        };
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("demo");
+        let served = Served::default();
+        served.insert(listed_entry(&root, "demo")?);
+        let call = async |served: &Served,
+                          policy: &Ingress,
+                          operation: &str,
+                          mut arguments: Value|
+               -> Result<Value> {
+            arguments["workspace"] = json!("demo");
+            let wire = json!({
+                "version":VERSION, "method":"spaces_v1", "selection":{"workspace":"demo"},
+                "arguments":{"operation":format!("memory_v1_{operation}"),"arguments":arguments}
+            });
+            let response = raw_exchange(policy, served, &wire.to_string()).await?;
+            ensure!(response.error.is_none(), "{:?}", response.error);
+            response
+                .result
+                .context("missing result")?
+                .page
+                .data
+                .context("missing data")
+        };
+        let success = |mut reply: Value| -> Result<Value> {
+            ensure!(reply["ok"] == true, "{reply}");
+            Ok(reply["data"].take())
+        };
+        let caps = success(call(&served, &owner, "capabilities", json!({})).await?)?;
+        assert_eq!(caps["can_manage_spaces"], true);
+        assert_eq!(caps["limits"]["max_open_spaces"], 1024);
+        assert_eq!(caps["open_spaces_remaining"], 1024);
+        let peer_caps = success(call(&served, &delegated, "capabilities", json!({})).await?)?;
+        assert_eq!(peer_caps["can_manage_spaces"], false);
+        assert_eq!(peer_caps["methods"], caps["methods"]);
+        let forged = call(
+            &served,
+            &delegated,
+            "capabilities",
+            json!({"can_manage_spaces":true,"uid":other_uid}),
+        )
+        .await?;
+        assert_eq!(forged["error"]["code"], "invalid_arguments");
+        let store_id = &caps["store_id"];
+        let general = &caps["general_space_id"];
+        let create = |key: &str, kind: &str, sequence: u32| {
+            json!({
+                "store_id":store_id,"client_key":key,"kind":kind,"name":key,
+                "idempotency_key":format!("00000000-0000-4000-8000-{sequence:012}")
+            })
+        };
+        let first = create("first", "work", 1);
+        let denied = call(&served, &delegated, "space_create", first.clone()).await?;
+        assert_eq!(denied["error"]["code"], "forbidden");
+        let a = success(call(&served, &owner, "space_create", first.clone()).await?)?;
+        let b = success(
+            call(
+                &served,
+                &owner,
+                "space_create",
+                create("second", "durable", 2),
+            )
+            .await?,
+        )?;
+        let a_id = &a["space_id"];
+        let b_id = &b["space_id"];
+
+        let catalog = success(
+            call(
+                &served,
+                &delegated,
+                "space_list",
+                json!({
+                    "store_id":store_id,"client_key":"first"
+                }),
+            )
+            .await?,
+        )?;
+        assert_eq!(catalog["items"], json!([a]));
+        for (index, (space, marker)) in [
+            (general, "GeneralMarker"),
+            (a_id, "FirstMarker"),
+            (b_id, "SecondMarker"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let item = json!({
+                "store_id":store_id,"space_id":space,
+                "idempotency_key":format!("10000000-0000-4000-8000-{index:012}"),
+                "items":[{"key":"1","note":{"category":"fact","title":marker,"body":format!("sharedtoken {marker}")}}]
+            });
+            success(call(&served, &delegated, "note_add_batch", item).await?)?;
+        }
+
+        // Recreate the target to drop its cached notes connection before the first read.
+        let cold = Served::default();
+        cold.insert(listed_entry(&root, "demo")?);
+        let mut first_note = Value::Null;
+        for operation in ["note_list", "search", "brief"] {
+            let args = |spaces| {
+                let mut args = json!({"store_id":store_id,"spaces":spaces});
+                if operation == "search" {
+                    args["query"] = json!("sharedtoken");
+                }
+                args
+            };
+            for _ in 0..2 {
+                let result =
+                    success(call(&cold, &delegated, operation, args(json!([a_id]))).await?)?;
+                let sections = result["sections"].as_array().context("missing sections")?;
+                assert_eq!(sections.len(), 1);
+                assert_eq!(sections[0]["space_id"], *a_id);
+                assert_eq!(sections[0]["items"][0]["title"], "FirstMarker");
+                let text = result.to_string();
+                assert!(!text.contains("SecondMarker") && !text.contains("GeneralMarker"));
+                if operation == "search" {
+                    assert_eq!(sections[0]["mode"], "lexical");
+                    assert_eq!(sections[0]["lag"], "current");
+                }
+                first_note = sections[0]["items"][0]["note_id"].clone();
+            }
+            let both =
+                success(call(&cold, &delegated, operation, args(json!([b_id, a_id]))).await?)?;
+            assert_eq!(both["sections"][0]["space_id"], *b_id);
+            assert_eq!(both["sections"][0]["items"][0]["title"], "SecondMarker");
+            assert_eq!(both["sections"][1]["space_id"], *a_id);
+            let invalid = call(
+                &cold,
+                &delegated,
+                operation,
+                args(json!([a_id, "sp_00000000000000000000000000000000"])),
+            )
+            .await?;
+            assert_eq!(invalid["error"]["code"], "invalid_selection");
+            assert!(invalid.get("data").is_none());
+        }
+        let wrong_note = call(
+            &cold,
+            &delegated,
+            "note_get",
+            json!({
+                "store_id":store_id,"space_id":b_id,"note_id":first_note
+            }),
+        )
+        .await?;
+        assert_eq!(wrong_note["error"]["code"], "not_found");
+
+        let legacy = raw_exchange(
+            &delegated,
+            &cold,
+            r#"{"version":1,"method":"note_list","selection":{"workspace":"demo"},"arguments":{}}"#,
+        )
+        .await?
+        .result
+        .context("missing legacy list")?
+        .page
+        .text;
+        assert!(legacy.contains("GeneralMarker"));
+        assert!(!legacy.contains("FirstMarker") && !legacy.contains("SecondMarker"));
+        let legacy_write = json!({
+            "version":VERSION,"method":"note_update","selection":{"workspace":"demo"},
+            "arguments":{"id":first_note,"title":"Escaped legacy update"}
+        });
+        let response = raw_exchange(&delegated, &cold, &legacy_write.to_string()).await?;
+        let rejected = response
+            .result
+            .context("missing legacy refusal")?
+            .page
+            .data
+            .context("missing legacy error")?;
+        assert_eq!(rejected["error"]["code"], "note_not_found");
+
+        let extra = json!({
+            "store_id":store_id,"space_id":a_id,
+            "idempotency_key":"10000000-0000-4000-8000-000000000010",
+            "items":[{"key":"1","note":{"category":"fact","title":"LaterMarker","body":"One more note."}}]
+        });
+        success(call(&cold, &delegated, "note_add_batch", extra).await?)?;
+        let mut selection = json!({"store_id":store_id,"spaces":[b_id,a_id],"limit_per_space":1});
+        let initial = success(call(&cold, &delegated, "note_list", selection.clone()).await?)?;
+        let page = &initial["sections"][1];
+        assert_eq!(page["space_id"], *a_id);
+        assert!(page["next_cursor"].is_string());
+        selection["cursor"] = page["next_cursor"].clone();
+        selection["space_id"] = a_id.clone();
+        let continued = success(call(&cold, &delegated, "note_list", selection.clone()).await?)?;
+        let sections = continued["sections"]
+            .as_array()
+            .context("missing continuation section")?;
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0]["space_id"], *a_id);
+        assert_ne!(
+            sections[0]["items"][0]["note_id"],
+            page["items"][0]["note_id"]
+        );
+        assert!(sections[0]["next_cursor"].is_null());
+        selection["spaces"] = json!([a_id, b_id]);
+        let stale_selection = call(&cold, &delegated, "note_list", selection).await?;
+        assert_eq!(stale_selection["error"]["code"], "invalid_arguments");
+        assert!(stale_selection.get("data").is_none());
+        let insufficient_budget = call(
+            &cold,
+            &delegated,
+            "brief",
+            json!({
+                "store_id":store_id,"spaces":[a_id,b_id],"budget_bytes":1024
+            }),
+        )
+        .await?;
+        assert_eq!(insufficient_budget["error"]["code"], "invalid_arguments");
+
+        let close = json!({
+            "store_id":store_id,"space_id":a_id,"expect_revision":1,
+            "idempotency_key":"20000000-0000-4000-8000-000000000001"
+        });
+        let denied = call(&cold, &delegated, "space_close", close.clone()).await?;
+        assert_eq!(denied["error"]["code"], "forbidden");
+        let closed = success(call(&cold, &owner, "space_close", close).await?)?;
+        assert_eq!(closed["state"], "closed");
+        let replay = call(&cold, &owner, "space_create", first).await?;
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["data"]["state"], "open");
+        let resolved =
+            success(call(&cold, &owner, "space_create", create("first", "work", 3)).await?)?;
+        assert_eq!(resolved, closed);
+
+        let mut point = json!({"store_id":store_id,"space_id":a_id,"note_id":first_note});
+        let denied = call(&cold, &delegated, "note_get", point.clone()).await?;
+        assert_eq!(denied["error"]["code"], "space_closed");
+        point["include_closed"] = true.into();
+        let note = success(call(&cold, &delegated, "note_get", point).await?)?;
+        assert_eq!(note["title"], "FirstMarker");
+        assert_eq!(note["revision"], 1);
+        assert_eq!(note["space_id"], *a_id);
+        Ok(())
+    }
+
+    /// Startup admits private pristine notes stores left by a failed first open.
+    /// Capabilities subsequently initializes and binds both stores through the resident.
+    #[tokio::test]
+    async fn spaces_v1_startup_recovers_pristine_notes() -> Result<()> {
+        use clap::Parser;
+        use serde_json::json;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let entries = [
+            listed_entry(&root.join("empty"), "empty")?,
+            listed_entry(&root.join("rolled-back"), "rolled-back")?,
+        ];
+        let settings = config::ResidentSettings {
+            workspaces: entries
+                .iter()
+                .map(|entry| entry.target.workspace.root.clone())
+                .collect(),
+            ..Default::default()
+        };
+        let mut lengths = Vec::new();
+        for entry in &entries {
+            let workspace = &entry.target.workspace;
+            let path = notes::path_for(&workspace.db);
+            fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&path)?;
+            if workspace.name == "rolled-back" {
+                let mut db = rusqlite::Connection::open(&path)?;
+                // Materialize a SQLite header before simulating a rolled-back migration.
+                db.execute_batch("PRAGMA user_version=1; PRAGMA user_version=0;")?;
+                let tx = db.transaction()?;
+                tx.execute_batch(
+                    "CREATE TABLE note_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                     PRAGMA application_id=123;
+                     PRAGMA user_version=1;",
+                )?;
+                tx.rollback()?;
+                assert_eq!(
+                    db.pragma_query_value(None, "application_id", |row| row.get::<_, i64>(0))?,
+                    0
+                );
+                assert_eq!(
+                    db.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+                    0
+                );
+                assert_eq!(
+                    db.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row
+                        .get::<_, i64>(0))?,
+                    0
+                );
+            }
+            lengths.push(path.metadata()?.len());
+        }
+        assert_eq!(lengths[0], 0);
+        assert!(lengths[1] > 0);
+        let cli = Cli::try_parse_from(["agent-memory", "serve"])?;
+        let loaded = targets(&cli, &settings, &[])?;
+        assert_eq!(
+            loaded
+                .iter()
+                .map(|entry| entry.workspace.name.as_str())
+                .collect::<Vec<_>>(),
+            ["empty", "rolled-back"]
+        );
+
+        let served = Served::default();
+        for (entry, length) in entries.into_iter().zip(lengths) {
+            assert_eq!(
+                notes::path_for(&entry.target.workspace.db)
+                    .metadata()?
+                    .len(),
+                length
+            );
+            served.insert(entry);
+        }
+        let policy = Ingress {
+            owner: rustix::process::geteuid().as_raw(),
+            allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
+            check_uid: None,
+        };
+        for workspace in ["empty", "rolled-back"] {
+            let wire = json!({
+                "version":VERSION, "method":"spaces_v1", "selection":{"workspace":workspace},
+                "arguments":{"operation":"memory_v1_capabilities", "arguments":{"workspace":workspace}}
+            });
+            let response = raw_exchange(&policy, &served, &wire.to_string()).await?;
+            assert!(response.error.is_none());
+            let data = response
+                .result
+                .context("missing result")?
+                .page
+                .data
+                .context("missing data")?;
+            assert_eq!(data["ok"], true, "{data}");
+            assert!(
+                data["data"]["store_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("db_"))
+            );
+        }
+        Ok(())
+    }
+
+    /// A retained bound store refuses registration under a different label before
+    /// writing the replacement config. Startup also skips a manually relabeled
+    /// workspace while continuing to serve unrelated and unbound workspaces.
+    #[tokio::test]
+    async fn spaces_v1_retained_notes_workspace_binding() -> Result<()> {
+        use clap::Parser;
+        use serde_json::json;
+
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let project_root = root.join("project");
+        let healthy_root = root.join("healthy");
+        let original = listed_entry(&project_root, "original")?;
+        let healthy = listed_entry(&healthy_root, "healthy")?;
+        let workspace = &original.target.workspace;
+        let path = notes::path_for(&workspace.db);
+        {
+            let redactor = Redactor::with_key(None)?;
+            let limits = notes::Limits::default();
+            let mut store = notes::open_writable(&path)?;
+            let response = notes::spaces_v1::execute(
+                &mut store,
+                &notes::write::Context {
+                    redactor: &redactor,
+                    index: None,
+                    limits: &limits,
+                    now: notes::now_ms(),
+                    workspace: &workspace.name,
+                    batch: None,
+                },
+                &notes::Author {
+                    kind: "session".into(),
+                    ..notes::Author::default()
+                },
+                "memory_v1_capabilities",
+                json!({"workspace":"original"}),
+            );
+            ensure!(response.ok(), "{response:?}");
+        }
+        // An existing unbound store is accepted under the workspace's configured name.
+        drop(notes::open_writable(&notes::path_for(
+            &healthy.target.workspace.db,
+        ))?);
+        let settings = config::ResidentSettings {
+            register_roots: vec![root.clone()],
+            workspaces: vec![project_root.clone(), healthy_root.clone()],
+            ..config::ResidentSettings::default()
+        };
+        let cli = Cli::try_parse_from(["agent-memory", "serve"])?;
+        assert_eq!(targets(&cli, &settings, &[])?.len(), 2);
+        let owner_cli = |root: &Path, command: &[&str]| {
+            Cli::try_parse_from(
+                [
+                    std::ffi::OsStr::new("agent-memory"),
+                    std::ffi::OsStr::new("--root"),
+                    root.as_os_str(),
+                ]
+                .into_iter()
+                .chain(command.iter().map(std::ffi::OsStr::new)),
+            )
+        };
+        for root in [&project_root, &healthy_root] {
+            for command in [&["notes", "list"][..], &["brief"][..]] {
+                crate::run(owner_cli(root, command)?, &mut Vec::new())?;
+            }
+        }
+
+        let data = project_root.join(config::DIR);
+        remove_state(&data, false)?;
+        assert!(path.exists());
+        let uid = rustix::process::geteuid().as_raw();
+        let registrar = Registrar {
+            settings: settings.clone(),
+            service_config: None,
+            owner: uid,
+            registry: Some(Registry::new(root.join("registry"), uid)),
+            records: tokio::sync::Mutex::new(Vec::new()),
+            statics: BTreeSet::new(),
+            install: mpsc::channel(1).0,
+        };
+        let err = registrar
+            .register(
+                Peer {
+                    uid,
+                    gid: rustix::process::getegid().as_raw(),
+                    pid: None,
+                },
+                RegisterArgs {
+                    root: project_root.clone(),
+                    name: Some("renamed".into()),
+                    embeddings: Some(false),
+                },
+                &Served::default(),
+            )
+            .await
+            .err()
+            .context("renamed registration was accepted")?;
+        assert!(
+            matches!(
+                err.downcast_ref::<ResidentError>(),
+                Some(ResidentError::NotesWorkspaceMismatch)
+            ),
+            "{err:#}"
+        );
+        assert!(!data.join(WORKSPACE_CONFIG).exists());
+        registration::verify_notes_workspace(&path, "original")?;
+
+        listed_entry(&project_root, "renamed")?;
+        for command in [
+            &["notes", "list"][..],
+            &["notes", "undo", "j-1"][..],
+            &["brief"][..],
+        ] {
+            let error = crate::run(owner_cli(&project_root, command)?, &mut Vec::new())
+                .err()
+                .context("owner-local command accepted a mismatched notes store")?;
+            assert!(
+                matches!(
+                    error.downcast_ref::<ResidentError>(),
+                    Some(ResidentError::NotesWorkspaceMismatch)
+                ),
+                "{error:#}"
+            );
+        }
+        let loaded = targets(&cli, &settings, &[])?;
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].workspace.name, "healthy");
+        let records = [project_root, healthy_root].map(|root| Registration {
+            root,
+            uid,
+            registered_at: 0,
+        });
+        let loaded = registered_targets(&settings, None, &records, &[]);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].workspace.name, "healthy");
+        Ok(())
+    }
+
+    /// `brief_read` answers exactly what `brief` does, for a workspace and for an overview
+    /// above it, and refuses a notes store of an older schema without changing any file. The
+    /// entry's index readers never run, so the route cannot reach `status` or any other
+    /// index read.
+    #[tokio::test]
+    async fn brief_read_matches_brief_and_refuses_upgrades_without_writing() -> Result<()> {
+        use serde_json::json;
+
+        let policy = Ingress {
+            owner: rustix::process::geteuid().as_raw(),
+            allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
+            check_uid: None,
+        };
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("demo");
+        let served = Served::default();
+        served.insert(listed_entry(&root, "demo")?);
+        for title in ["Seed fact", "Second fact"] {
+            let wire = json!({"version":1,"method":"note_add","selection":{"workspace":"demo"},
+                "arguments":{"category":"fact","title":title,"body":"General note."}});
+            let seeded = raw_exchange(&policy, &served, &wire.to_string()).await?;
+            ensure!(seeded.error.is_none(), "{:?}", seeded.error);
+        }
+        // Close the seeding writer, so that only the reads below open the store.
+        let entry = served.snapshot()[0].clone();
+        drop(served.remove(&entry.target.workspace.root));
+        let path = notes::path_for(&entry.target.workspace.db);
+        drop(entry);
+        served.insert(listed_entry(&root, "demo")?);
+
+        let ask = |method: &str, selection: &serde_json::Value, arguments: &serde_json::Value| {
+            let wire = json!({"version":1,"method":method,"selection":selection,
+                "arguments":arguments})
+            .to_string();
+            let served = &served;
+            let policy = &policy;
+            async move { raw_exchange(policy, served, &wire).await }
+        };
+        let selections = [
+            json!({"workspace":"demo"}),
+            json!({"cwd":root}),
+            json!({"cwd":temp.path()}),
+        ];
+        let arguments = [json!({}), json!({"counts":true}), json!({"budget":420})];
+        for selection in &selections {
+            for args in &arguments {
+                let brief = ask("brief", selection, args).await?;
+                let read = ask("brief_read", selection, args).await?;
+                ensure!(
+                    brief.error.is_none(),
+                    "{selection} {args}: {:?}",
+                    brief.error
+                );
+                let page = brief.result.as_ref().context("brief page")?;
+                ensure!(!page.page.text.is_empty(), "{selection} {args}");
+                assert_eq!(
+                    serde_json::to_value(&read)?,
+                    serde_json::to_value(&brief)?,
+                    "{selection} {args}"
+                );
+            }
+        }
+        let overview = ask("brief_read", &selections[2], &arguments[0]).await?;
+        let data = overview.result.and_then(|result| result.page.data);
+        assert_eq!(data.context("overview data")?["overview"], true);
+
+        // Claim an older schema. A write-free read must refuse it rather than migrate it.
+        let conn = rusqlite::Connection::open(&path)?;
+        conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA user_version=5;")?;
+        drop(conn);
+        let state = path.parent().context("notes directory")?.to_path_buf();
+        let files = || -> Result<Vec<(std::ffi::OsString, Vec<u8>)>> {
+            let mut files = Vec::new();
+            for entry in fs::read_dir(&state)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    files.push((entry.file_name(), fs::read(entry.path())?));
+                }
+            }
+            files.sort();
+            Ok(files)
+        };
+        let before = files()?;
+        for selection in &selections {
+            for args in &arguments {
+                let read = ask("brief_read", selection, args).await?;
+                assert!(read.result.is_none(), "{selection} {args}");
+                assert_eq!(
+                    read.error.as_deref(),
+                    Some("notes_upgrade_required"),
+                    "{selection} {args}"
+                );
+                assert_eq!(files()?, before, "{selection} {args}");
+            }
+        }
+        Ok(())
+    }
+
+    /// A failed `brief_read` maps the resident's upgrade refusal and an old resident's
+    /// closed connection to write-free refusals, and keeps other safe errors.
+    #[tokio::test]
+    async fn write_free_brief_failures_name_the_refusal() -> Result<()> {
+        use crate::brief::WriteFreeRefusal;
+
+        let refusal = |error| {
+            write_free_failure(error)
+                .downcast_ref::<WriteFreeRefusal>()
+                .copied()
+        };
+        assert_eq!(
+            refusal(ResidentError::NotesUpgrade.into()),
+            Some(WriteFreeRefusal::NotesUpgrade)
+        );
+        let kept = write_free_failure(ResidentError::Unauthorized.into());
+        assert!(matches!(
+            kept.downcast_ref::<ResidentError>(),
+            Some(ResidentError::Unauthorized)
+        ));
+
+        // A resident that predates `brief_read` cannot parse it and closes without a reply.
+        let temp = tempfile::tempdir()?;
+        let socket = temp.path().join("s");
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let old = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let frame = agent_memory_mcp::read_frame(&mut stream).await?;
+            anyhow::Ok(serde_json::from_slice::<serde_json::Value>(&frame)?)
+        });
+        let request = Request {
+            version: VERSION,
+            selection: Selection {
+                workspace: None,
+                cwd: Some(temp.path().to_path_buf()),
+            },
+            client: None,
+            cursor: None,
+            method: Method::BriefRead(agent_memory_mcp::BriefArgs::default()),
+        };
+        let uid = rustix::process::geteuid().as_raw();
+        let Err(ExchangeError::Failed(error)) =
+            agent_memory_mcp::exchange(&socket, uid, &request).await
+        else {
+            bail!("an old resident answered");
+        };
+        assert_eq!(refusal(error), Some(WriteFreeRefusal::Resident));
+        assert_eq!(old.await??["method"], "brief_read");
+        Ok(())
     }
 
     /// A served entry for a freshly initialized workspace whose workers never run: enough
@@ -5275,5 +7382,47 @@ mod tests {
             hinted.contains("`agent-memory init --embeddings on`"),
             "{hinted}"
         );
+    }
+
+    /// The socket handler routes `checkpoint_restore` as a checkpoint method: a caller that
+    /// is not an Agent Run process gets an empty page and no store is created.
+    #[tokio::test]
+    async fn checkpoint_restore_is_empty_for_an_unmanaged_caller() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let entry = listed_entry(&temp.path().join("demo"), "demo")?;
+        let store = entry
+            .target
+            .workspace
+            .db
+            .with_file_name(crate::checkpoint::STORE_FILES[0]);
+        let served = Served::default();
+        served.insert(entry);
+        let policy = Ingress {
+            owner: rustix::process::geteuid().as_raw(),
+            allowed_uids: BTreeSet::new(),
+            checkpoint_owner: None,
+            check_uid: None,
+        };
+        let (mut client, server) = UnixStream::pair()?;
+        let mut request = serde_json::to_vec(&Request {
+            version: VERSION,
+            selection: Selection {
+                workspace: Some("demo".into()),
+                cwd: None,
+            },
+            client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
+            cursor: None,
+            method: Method::CheckpointRestore,
+        })?;
+        request.push(b'\n');
+        client.write_all(&request).await?;
+        handle(server, &served, &policy, None).await?;
+        let response: Response =
+            serde_json::from_slice(&agent_memory_mcp::read_frame(&mut client).await?)?;
+        assert_eq!(response.error, None);
+        let page = response.result.context("missing page")?.page;
+        assert!(page.text.is_empty());
+        assert!(!store.exists());
+        Ok(())
     }
 }

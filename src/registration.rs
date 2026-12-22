@@ -10,10 +10,13 @@ use std::{
     io::Write,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
+    time::Duration,
 };
 
+use agent_memory_core::{notes, store};
 use agent_memory_mcp::ResidentError;
 use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{DIR, ResidentSettings};
@@ -171,6 +174,38 @@ pub(crate) fn service_state(root: &Path, owner: u32) -> Result<bool> {
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// Check a retained notes store before a workspace is registered or served. Opening
+/// read-only avoids creating or upgrading unbound legacy stores during admission.
+pub(crate) fn verify_notes_workspace(path: &Path, workspace: &str) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        result => {
+            result?;
+        }
+    }
+    store::private_file(path)?;
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    verify_notes_binding(&conn, workspace)
+}
+
+/// Check the binding in the caller's snapshot, keeping the safe resident error.
+pub(crate) fn verify_notes_binding(conn: &Connection, workspace: &str) -> Result<()> {
+    notes::spaces_v1::verify_workspace_binding(conn, workspace).map_err(|error| {
+        if error
+            .downcast_ref::<notes::NoteError>()
+            .is_some_and(|note| note.code == "note_forbidden")
+        {
+            error.context(ResidentError::NotesWorkspaceMismatch)
+        } else {
+            error
+        }
+    })
 }
 
 /// True when the caller owns the directory or can write it through group or other bits.

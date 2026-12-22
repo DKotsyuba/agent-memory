@@ -2,6 +2,22 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Detect reserved v1 fields before a legacy checkpoint call can ignore them.
+pub fn has_v1_checkpoint_fields(value: &serde_json::Value) -> bool {
+    let has_reserved = |value: &serde_json::Value| {
+        [
+            "scope",
+            "store_id",
+            "checkpoint_store_id",
+            "idempotency_key",
+            "draft",
+        ]
+        .into_iter()
+        .any(|field| value.get(field).is_some())
+    };
+    has_reserved(value) || value.get("selection").is_some_and(has_reserved)
+}
+
 /// Read and reconcile one checkpoint. A worker supplies its exact execution ID.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct CheckpointGetArgs {

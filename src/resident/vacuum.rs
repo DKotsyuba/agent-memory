@@ -27,7 +27,7 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use agent_memory_core::{
-    notes::{Limits, VacuumSettings, vacuum::Plan},
+    notes::{Limits, NoteError, VacuumSettings, vacuum::Plan},
     redact::Redactor,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -431,7 +431,8 @@ fn finish(
 }
 
 /// Close the batch, then replay archive completion and assisted promotion from the
-/// same sealed answer until they succeed or the retry window expires.
+/// same sealed answer. Definite promotion refusals settle the job immediately,
+/// while transient completion failures remain eligible for retry.
 fn finish_consolidation(
     workspace: &str,
     rec: &mut JobRecord,
@@ -462,9 +463,22 @@ fn finish_consolidation(
         let completion = batches
             .complete(workspace, &rec.key, cycle, &summary)
             .map_err(|_| "cannot complete the archived consolidation review")?;
-        let promoted = batches
-            .promote(workspace, &completion)
-            .map_err(|_| "cannot apply unverified promotions; archived review remains available")?;
+        let promoted = match batches.promote(workspace, &completion) {
+            Ok(promoted) => promoted,
+            Err(error)
+                if error.downcast_ref::<NoteError>().is_some_and(|note| {
+                    note.code == "note_conflict" && note.field.as_deref() == Some("external_id")
+                }) =>
+            {
+                return Ok((JobState::Failed,
+                    "Promotion stopped on an external ID conflict. The archived review remains available for manual correction.".into()));
+            }
+            Err(_) => {
+                return Err(
+                    "cannot apply unverified promotions; archived review remains available",
+                );
+            }
+        };
         Ok((
             JobState::Finished,
             consolidation_summary(&note_summary, promoted.as_ref()),
@@ -988,6 +1002,8 @@ mod tests {
         reviews: RefCell<Vec<(String, String, String, String)>>,
         saved: RefCell<BTreeSet<String>>,
         fail_candidate_write: RefCell<bool>,
+        /// A classified refusal for the second candidate, after the first was saved.
+        promotion_error: Option<NoteError>,
     }
 
     const CYCLE: &str = "0123456789abcdef0123456789abcdef";
@@ -1111,8 +1127,16 @@ mod tests {
             }
             let mut promoted = Promoted::default();
             for candidate in &completion.candidates {
-                if candidate.external_id == "second" && *self.fail_candidate_write.borrow() {
-                    bail!("synthetic writer failure");
+                if candidate.external_id == "second" {
+                    ensure!(
+                        !*self.fail_candidate_write.borrow(),
+                        "synthetic writer failure"
+                    );
+                    if let Some(error) = &self.promotion_error {
+                        return Err(
+                            anyhow::Error::new(error.clone()).context("synthetic promotion")
+                        );
+                    }
                 }
                 let added = self
                     .saved
@@ -1637,6 +1661,54 @@ mod tests {
         Ok(())
     }
 
+    /// External ID conflicts are terminal without exposing the conflicting content.
+    /// Other typed note errors still take the existing completion retry path.
+    #[test]
+    fn consolidation_external_id_conflict_keeps_review_without_retry() -> Result<()> {
+        for (code, field, terminal) in [
+            ("note_conflict", "external_id", true),
+            ("note_conflict", "revision", false),
+            ("note_invalid", "external_id", false),
+        ] {
+            let fx = Fixture::consolidation()?;
+            let run = FakeRun::default();
+            let batches = FakeBatches {
+                transcripts: true,
+                promotion_error: Some(NoteError {
+                    code,
+                    field: Some(field.into()),
+                    reason: SENTINEL.into(),
+                }),
+                ..FakeBatches::default()
+            };
+            fx.tick(&run, &batches, "2026-12-11 03:00")?;
+            run.active.borrow_mut().clear();
+            *run.answer.borrow_mut() = Some(ConsolidationAnswer::Verified("sealed fixture".into()));
+            fx.tick(&run, &batches, "2026-12-11 03:10")?;
+            let record = fx.log.load(JOB)?.context("missing completion record")?;
+            let result = record
+                .result
+                .as_deref()
+                .context("missing completion result")?;
+            assert!(!result.contains(SENTINEL));
+            assert_eq!(batches.reviews.borrow().len(), 1);
+            assert_eq!(*batches.saved.borrow(), BTreeSet::from(["first".into()]));
+            if terminal {
+                assert_eq!(record.state, JobState::Failed);
+                assert_eq!(record.stage.as_deref(), Some("completion"));
+                assert!(record.consolidation_retry_since.is_none());
+                assert!(result.contains("archived review remains available for manual correction"));
+            } else {
+                assert_eq!(record.state, JobState::Started);
+                assert!(record.consolidation_retry_since.is_some());
+                assert!(result.contains("completion will retry"));
+            }
+            fx.tick(&run, &batches, "2026-12-11 03:11")?;
+            assert_eq!(batches.reviews.borrow().len(), if terminal { 1 } else { 2 });
+        }
+        Ok(())
+    }
+
     #[test]
     fn consolidation_write_retries_expire_with_archived_review_intact() -> Result<()> {
         let fx = Fixture::consolidation()?;
@@ -1771,9 +1843,29 @@ mod tests {
     /// for the batch the record names, nulls for what is unknown, and no agent id.
     #[test]
     fn data_reads_recorded_operations() -> Result<()> {
-        use agent_memory_core::notes::vacuum as store;
+        use agent_memory_core::notes::{self, vacuum as store, write};
         let dir = tempfile::tempdir()?;
-        let notes = agent_memory_core::notes::open_writable(&dir.path().join("notes.sqlite"))?;
+        let mut notes = notes::open_writable(&dir.path().join("notes.sqlite"))?;
+        let tx = write::begin(&mut notes)?;
+        let fixture = write::add(
+            &tx,
+            &write::Context {
+                redactor: &Redactor::with_key(None)?,
+                index: None,
+                limits: &Limits::default(),
+                now: 0,
+                workspace: "atlas",
+                batch: None,
+            },
+            &notes::Author::cli(0),
+            &write::Draft {
+                category: "fact".into(),
+                title: "Vacuum fixture".into(),
+                body: "A General note with synthetic vacuum journal history.".into(),
+                ..Default::default()
+            },
+        )?;
+        tx.commit()?;
         let settings = VacuumSettings::default();
         let open = |now: i64| -> Result<String> {
             store::plan(&notes, &settings, ("atlas", "/w"), now, true, true)?
@@ -1782,8 +1874,8 @@ mod tests {
         };
         let journal = |batch: &str, op: &str| {
             notes.execute(
-                "INSERT INTO note_journal(batch_id,at,op,note_id) VALUES(?,1,?,1)",
-                [batch, op],
+                "INSERT INTO note_journal(batch_id,at,op,note_id) VALUES(?,1,?,?)",
+                rusqlite::params![batch, op, fixture.id],
             )
         };
         let first = open(1_000)?;

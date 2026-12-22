@@ -6,6 +6,7 @@ pub(crate) mod hook;
 #[cfg(feature = "source-run")]
 mod membership;
 mod store;
+pub(crate) mod v1;
 
 use std::fmt::Write as _;
 
@@ -26,9 +27,10 @@ const PERIOD_MS: i64 = 60_000;
 const SELF_EXECUTION: &str = "self";
 pub(crate) const STORE_FILES: &[&str] = &["checkpoints.sqlite", "checkpoints.sqlite-journal"];
 
+/// Resident authority and the kernel peer. Receipt identity uses the UID even
+/// on platforms where live worker verification is unavailable.
 pub(crate) struct Caller {
     is_owner: bool,
-    #[cfg(all(feature = "source-run", target_os = "linux"))]
     uid: u32,
     #[cfg(all(feature = "source-run", target_os = "linux"))]
     process: Option<crate::notes::launch::Process>,
@@ -39,7 +41,6 @@ impl Caller {
     pub(crate) fn new(peer: Peer, is_owner: bool) -> Self {
         Self {
             is_owner,
-            #[cfg(all(feature = "source-run", target_os = "linux"))]
             uid: peer.uid,
             #[cfg(all(feature = "source-run", target_os = "linux"))]
             process: peer
@@ -108,7 +109,10 @@ pub(crate) fn method(
     caller: &Caller,
 ) -> Result<Page> {
     let scope = Scope::of(workspace)?;
-    if matches!(method, Method::CheckpointLifecycle(_)) && store::open(workspace, false)?.is_none()
+    if matches!(
+        method,
+        Method::CheckpointLifecycle(_) | Method::CheckpointRestore
+    ) && store::open(workspace, false)?.is_none()
     {
         return Ok(empty());
     }
@@ -188,25 +192,35 @@ pub(crate) fn method(
             };
             lifecycle(workspace, scope, &evidence, &execution, event)
         }
+        Method::CheckpointRestore => {
+            let Some(execution) = caller.execution(&evidence) else {
+                return Ok(empty());
+            };
+            let event = CheckpointEvent::SessionStart;
+            Ok(observe(workspace, scope, &evidence, &execution, event)?.0)
+        }
         _ => anyhow::bail!("not a checkpoint method"),
     }
 }
 
-fn lifecycle(
+/// Reconcile the assigned tasks without writing. Returns the restore page, which only
+/// `SessionStart` fills, and the observations a lifecycle capture would persist.
+fn observe(
     workspace: &Workspace,
     scope: Scope<'_>,
     evidence: &Evidence<'_>,
     execution: &str,
     event: CheckpointEvent,
-) -> Result<Page> {
+) -> Result<(Page, Vec<(Saved, Snapshot)>)> {
     let Some(reader) = store::open(workspace, false)? else {
-        return Ok(empty());
+        return Ok((empty(), Vec::new()));
     };
     let saved = store::assigned(&reader, scope, execution)?;
     drop(reader);
     let mut captures = Vec::new();
     let mut page = empty();
-    for task in saved.iter().take(4) {
+    let assigned = saved.len();
+    for task in saved.into_iter().take(4) {
         if event == CheckpointEvent::Periodic
             && notes::now_ms().saturating_sub(task.last_capture.checked_at_ms) < PERIOD_MS
         {
@@ -240,10 +254,21 @@ fn lifecycle(
         }
         captures.push((task, current));
     }
-    if saved.len() > 4 && event == CheckpointEvent::SessionStart {
+    if assigned > 4 && event == CheckpointEvent::SessionStart {
         page.text
             .push_str("More tasks are assigned. Restore them by task key.\n");
     }
+    Ok((page, captures))
+}
+
+fn lifecycle(
+    workspace: &Workspace,
+    scope: Scope<'_>,
+    evidence: &Evidence<'_>,
+    execution: &str,
+    event: CheckpointEvent,
+) -> Result<Page> {
+    let (page, captures) = observe(workspace, scope, evidence, execution, event)?;
     if captures.is_empty() {
         return Ok(page);
     }
@@ -253,7 +278,7 @@ fn lifecycle(
         let mut writer = store::open(workspace, true)?.context("missing checkpoint writer")?;
         let tx = store::begin(&mut writer)?;
         for (task, current) in captures {
-            store::capture(&tx, scope, task, &current, event)?;
+            store::capture(&tx, scope, &task, &current, event)?;
         }
         tx.commit()?;
         Ok(())
@@ -281,13 +306,19 @@ fn validate_task(task: &str, redactor: &redact::Redactor) -> Result<()> {
     Ok(())
 }
 
+/// Validate the legacy envelope and sanitize its authored content in place.
 fn validate(args: &mut CheckpointSaveArgs, redactor: &redact::Redactor) -> Result<()> {
     validate_task(&args.task, redactor)?;
     ensure!(
         args.expect_revision < i64::MAX as u64,
         "invalid checkpoint revision"
     );
-    let draft = &mut args.checkpoint;
+    validate_draft(&mut args.checkpoint, redactor)
+}
+
+/// Apply the same identifier, reference, size and redaction rules to every
+/// authored checkpoint and to saved v1 content before returning it.
+fn validate_draft(draft: &mut CheckpointDraft, redactor: &redact::Redactor) -> Result<()> {
     let text = |value: &mut String, bound| -> Result<()> {
         let stripped = value.trim();
         ensure!(
@@ -544,6 +575,142 @@ mod tests {
         let data = page.data.context("missing structured checkpoint")?;
         assert_eq!(data["saved"]["last_capture"]["runs"][0]["status"], "active");
         assert_eq!(data["current"]["runs"][0]["status"], "unknown");
+        Ok(())
+    }
+
+    /// Every file in the workspace state directory with its content.
+    fn state_files(
+        workspace: &Workspace,
+    ) -> Result<std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>> {
+        let dir = workspace.db.parent().context("missing state directory")?;
+        let mut files = std::collections::BTreeMap::new();
+        for entry in std::fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.is_file() {
+                let body = std::fs::read(&path)?;
+                files.insert(path, body);
+            }
+        }
+        Ok(files)
+    }
+
+    /// The restore read returns the `SessionStart` text, writes nothing, and keeps the
+    /// lifecycle call's identity rules.
+    #[cfg(all(feature = "source-run", target_os = "linux"))]
+    #[test]
+    fn restore_matches_session_start_without_writing() -> Result<()> {
+        use rusqlite::{Connection, params};
+        use std::os::unix::fs::MetadataExt as _;
+
+        let root = tempfile::tempdir()?;
+        let run_home = tempfile::tempdir()?;
+        crate::config::init(
+            Some(root.path()),
+            None,
+            crate::config::InitOptions {
+                name: Some("restore"),
+                embeddings: Some(false),
+                exclude: false,
+            },
+        )?;
+        let mut ws = crate::config::discover(Some(root.path()), None, None)?;
+        ws.run = crate::config::RunConfig {
+            enabled: true,
+            home: run_home.path().to_owned(),
+            binary: run_home.path().join("not-executable"),
+            ..Default::default()
+        };
+        // The launch row binds this test process by the identity Run records for it.
+        let pid = i32::try_from(std::process::id())?;
+        let uid = rustix::process::geteuid().as_raw();
+        let namespace = i64::try_from(std::fs::metadata("/proc/self/ns/pid")?.ino())?;
+        let stat = std::fs::read_to_string("/proc/self/stat")?;
+        let ticks: i64 = stat
+            .rsplit_once(')')
+            .and_then(|(_, fields)| fields.split_ascii_whitespace().nth(19))
+            .context("missing birth time")?
+            .parse()?;
+        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+        let db = Connection::open(run_home.path().join("state.db"))?;
+        db.execute_batch(
+            "CREATE TABLE agents(id PRIMARY KEY,sequence,model,status,finished_at,workdir);
+             CREATE TABLE attempts(id,agent_id,ownership_active,finished_at);
+             CREATE TABLE attempt_launches(execution_id,sequence,attempt_id,launch_id,state,boot_id,pid_namespace_inode,uid,pid,start_ticks);
+             CREATE TABLE commands(agent_id,kind,state);
+             INSERT INTO attempts VALUES ('active','ag-active',1,NULL);",
+        )?;
+        db.execute(
+            "INSERT INTO agents VALUES ('ag-active',1,'model','running',NULL,?)",
+            [root.path().to_str().context("test path")?],
+        )?;
+        db.execute(
+            "INSERT INTO attempt_launches VALUES ('ag-active',1,'active','launch','bound',?,?,?,?,?)",
+            params![boot.trim(), namespace, uid, pid, ticks],
+        )?;
+        let peer = |pid| Peer { uid, gid: 0, pid };
+        let owner = Caller::new(peer(Some(pid)), true);
+        let worker = Caller::new(peer(Some(pid)), false);
+        let unmanaged = Caller::new(peer(None), false);
+        let redactor = redact::Redactor::with_key(None)?;
+        let call = |request, caller: &Caller| method(&ws, &[&ws], &redactor, request, caller);
+        let restore = |caller: &Caller| call(Method::CheckpointRestore, caller);
+
+        // No store yet: empty, and nothing is created.
+        let pristine = state_files(&ws)?;
+        assert!(restore(&worker)?.text.is_empty());
+        assert_eq!(state_files(&ws)?, pristine);
+        assert!(store::open(&ws, false)?.is_none());
+
+        // One more assignment than a restore lists, to cover the overflow line.
+        for index in 0..5 {
+            call(
+                Method::CheckpointSave(CheckpointSaveArgs {
+                    task: format!("task-{index}"),
+                    expect_revision: 0,
+                    execution: None,
+                    checkpoint: CheckpointDraft {
+                        assignee: "ag-active".into(),
+                        ..draft()
+                    },
+                }),
+                &owner,
+            )?;
+        }
+        let rows = || -> Result<Vec<String>> {
+            let conn = store::open(&ws, false)?.context("missing checkpoint store")?;
+            let mut stmt = conn.prepare(
+                "SELECT quote(task)||quote(revision)||quote(assignee)||quote(updated_at_ms)
+                 ||quote(draft)||quote(capture)||quote(event)||quote(event_at_ms)
+                 FROM checkpoints ORDER BY task",
+            )?;
+            Ok(stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let saved_rows = rows()?;
+        let saved_files = state_files(&ws)?;
+
+        let restored = restore(&worker)?;
+        assert!(
+            restored
+                .text
+                .contains("Task checkpoints for execution ag-active.")
+        );
+        assert!(restored.text.contains("More tasks are assigned."));
+        assert!(restore(&unmanaged)?.text.is_empty());
+        assert!(restore(&Caller::new(peer(None), true))?.text.is_empty());
+        assert_eq!(rows()?, saved_rows);
+        assert_eq!(state_files(&ws)?, saved_files);
+
+        let lifecycle = call(
+            Method::CheckpointLifecycle(CheckpointEvent::SessionStart),
+            &worker,
+        )?;
+        assert_eq!(restored.text, lifecycle.text);
+        assert_eq!(restored.data, lifecycle.data);
+        assert_eq!(restored.cursor, lifecycle.cursor);
+        // The writing call does change these rows, so the comparison above can detect writes.
+        assert_ne!(rows()?, saved_rows);
         Ok(())
     }
 }

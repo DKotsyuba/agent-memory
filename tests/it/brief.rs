@@ -17,6 +17,9 @@ use agent_memory_core::{
     redact::Redactor,
 };
 use anyhow::{Result, ensure};
+use bridge_protocol::pull::{
+    PullCookieUpdate, PullReplyV1, PullStatus, decode_pull_reply, decode_pull_request,
+};
 use serde_json::{Value, json};
 
 use super::{execute, git, memory_bin};
@@ -109,13 +112,13 @@ impl Project {
         Ok(ids)
     }
 
-    fn sql(&self, sql: &str) -> Result<()> {
+    pub(super) fn sql(&self, sql: &str) -> Result<()> {
         notes::open_writable(&self.store())?.execute_batch(sql)?;
         Ok(())
     }
 
     /// The notes of the sample brief.
-    fn populate(&self) -> Result<()> {
+    pub(super) fn populate(&self) -> Result<()> {
         let ids = self.add(&[
             (
                 "convention",
@@ -562,6 +565,162 @@ pub(super) fn envelope(output: &str, event: &str) -> Result<String> {
         .to_owned())
 }
 
+/// A synthetic `bridge.pull.v1` request for one event in the test workspace.
+pub(super) fn request(
+    host: &str,
+    event: &str,
+    source: Option<&str>,
+    session: &str,
+    cwd: &Path,
+) -> Value {
+    let harness = match host {
+        "claude" => "claude-code",
+        _ => "codex",
+    };
+    let mut request = json!({
+        "protocol": "bridge.pull.v1",
+        "request_id": format!("ev-{event}-{session}"),
+        "mode": "deliver",
+        "deadline_ms": 2500,
+        "max_bytes": 16384,
+        "event": {"name": event},
+        "actor": {"address": format!("local/{harness}/synthetic/{session}"), "harness": harness,
+                  "role": "root", "context_gen": 1},
+        "native": {"session_id": session, "hook_event_name": event,
+                   "cwd": cwd.to_str().unwrap_or_default(),
+                   "transcript_path": "/synthetic/transcript.jsonl"},
+    });
+    if let Some(source) = source {
+        request["event"]["source"] = source.into();
+        request["native"]["source"] = source.into();
+    }
+    request
+}
+
+/// Set the actor generation and optional last delivered opaque cookie state.
+pub(super) fn replay(
+    mut request: Value,
+    cookie: Option<&str>,
+    same: bool,
+    generation: u64,
+) -> Value {
+    request["actor"]["context_gen"] = generation.into();
+    if let Some(cookie) = cookie {
+        request["last_delivered"] = json!({"cookie": cookie, "same_context": same});
+    }
+    request
+}
+
+/// A legacy `hook context` input carrying projected native fields and a prompt.
+pub(super) fn hook_input(cwd: &Path, event: &str, source: Option<&str>, session: &str) -> String {
+    let mut value = json!({"cwd": cwd, "session_id": session, "hook_event_name": event,
+                           "prompt": "private prompt text"});
+    if let Some(source) = source {
+        value["source"] = source.into();
+    }
+    value.to_string()
+}
+
+/// Run `hook bridge-pull` with one request line and return its strictly decoded reply.
+pub(super) fn pull(p: &Project, host: &str, state: &Path, request: &Value) -> Result<PullReplyV1> {
+    let line = request.to_string();
+    let decoded = decode_pull_request(line.as_bytes())?;
+    let mut child = p
+        .memory()
+        .env("XDG_STATE_HOME", state)
+        .args(["hook", "bridge-pull", "--host", host])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut stdin = child.stdin.take().ok_or_else(|| anyhow::anyhow!("stdin"))?;
+    stdin.write_all(format!("{line}\n").as_bytes())?;
+    drop(stdin);
+    let output = child.wait_with_output()?;
+    ensure!(output.status.success(), "bridge-pull failed: {output:?}");
+    ensure!(output.stderr.is_empty(), "bridge-pull is quiet: {output:?}");
+    let out = String::from_utf8(output.stdout)?;
+    ensure!(
+        out.ends_with('\n') && out.matches('\n').count() == 1,
+        "one reply line: {out}"
+    );
+    let frame = out.strip_suffix('\n').unwrap_or(&out);
+    Ok(decode_pull_reply(frame.as_bytes(), &decoded)?)
+}
+
+/// The opaque replacement cookie a reply stores.
+pub(super) fn replaced(reply: &PullReplyV1) -> Result<String> {
+    match &reply.cookie {
+        PullCookieUpdate::Replace(cookie) => Ok(cookie.as_str().to_owned()),
+        _ => Err(anyhow::anyhow!("missing cookie replacement: {reply:?}")),
+    }
+}
+
+/// The opaque cookie Bridge carries into the next request after `reply`.
+pub(super) fn carry(reply: &PullReplyV1, previous: Option<&str>) -> Option<String> {
+    match &reply.cookie {
+        PullCookieUpdate::Keep => previous.map(str::to_owned),
+        PullCookieUpdate::Replace(cookie) => Some(cookie.as_str().to_owned()),
+        PullCookieUpdate::Clear => None,
+    }
+}
+
+/// Assert an `ok` reply carries one item matching optional `kind`/`text`; returns its text.
+pub(super) fn ok_item<'a>(
+    reply: &'a PullReplyV1,
+    kind: Option<&str>,
+    text: Option<&str>,
+) -> Result<&'a str> {
+    ensure!(
+        reply.status == PullStatus::Ok && reply.items.len() == 1,
+        "{reply:?}"
+    );
+    let item = &reply.items[0];
+    ensure!(kind.is_none_or(|kind| item.kind == kind), "{reply:?}");
+    ensure!(
+        text.is_none_or(|text| item.text.as_str() == text),
+        "{reply:?}"
+    );
+    Ok(item.text.as_str())
+}
+
+/// Assert an `empty` reply carries no items and keeps the bridge cookie unchanged.
+fn quiet(reply: &PullReplyV1) -> Result<()> {
+    ensure!(
+        reply.status == PullStatus::Empty && reply.items.is_empty(),
+        "{reply:?}"
+    );
+    ensure!(reply.cookie == PullCookieUpdate::Keep, "{reply:?}");
+    Ok(())
+}
+
+/// Assert an over-budget reply omits the cookie key entirely and sends no item.
+fn over_budget(reply: &PullReplyV1) -> Result<()> {
+    ensure!(
+        reply.status != PullStatus::Ok && reply.items.is_empty(),
+        "{reply:?}"
+    );
+    ensure!(
+        reply.cookie == PullCookieUpdate::Keep,
+        "over-budget cookie: {reply:?}"
+    );
+    Ok(())
+}
+
+/// Assert a reply is rejected with `status`/`code`, keeps the cookie, and carries no items.
+pub(super) fn denied(reply: &PullReplyV1, status: PullStatus, code: &str) -> Result<()> {
+    ensure!(
+        reply.status == status && reply.diag.code == code,
+        "expected {status:?}/{code}: {reply:?}"
+    );
+    ensure!(reply.items.is_empty(), "items on rejection: {reply:?}");
+    ensure!(
+        reply.cookie == PullCookieUpdate::Keep,
+        "cookie on rejection: {reply:?}"
+    );
+    Ok(())
+}
+
 /// Both hosts get the same envelope: SessionStart (every source) carries the brief, and
 /// UserPromptSubmit the counts line only when it changed since the last one shown.
 #[test]
@@ -745,6 +904,282 @@ fn hooks_never_fail() -> Result<()> {
     assert!(envelope(&out, "UserPromptSubmit")?.starts_with("Memory · atlas: tasks"));
     fs::write(&project.service, "[notes]\nenabled = false\n")?;
     assert_eq!(hook(&project, "codex", &prompt, &state)?, "");
+    Ok(())
+}
+
+/// Bridge pull pairs with `hook context`: brief, changed-only counts and re-emission after reset.
+#[test]
+fn bridge_pull_pairs_with_hook_context_and_reemits_after_reset() -> Result<()> {
+    for h in ["claude", "codex"] {
+        let p = Project::new()?;
+        p.populate()?;
+        let brief = run(p.memory().arg("brief"))?;
+        let counts = run(p.memory().args(["brief", "--counts"]))?;
+        let (old, new) = (
+            p.base.join(format!("old-{h}")),
+            p.base.join(format!("new-{h}")),
+        );
+        let cwd = p.root.clone();
+        let legacy = |event: &str, source: Option<&str>| {
+            hook(&p, h, &hook_input(&cwd, event, source, "s-1"), &old)
+        };
+        let ask =
+            |event: &str, source: Option<&str>, cookie: Option<&str>, same: bool, turn: u64| {
+                let req = replay(request(h, event, source, "s-1", &cwd), cookie, same, turn);
+                pull(&p, h, &new, &req)
+            };
+        // SessionStart emits the nonempty brief, paired with legacy `hook context`.
+        let mb = envelope(&legacy("SessionStart", Some("startup"))?, "SessionStart")?;
+        assert_eq!(mb, brief.trim_end(), "{h}");
+        let reply = ask("SessionStart", Some("startup"), None, true, 1)?;
+        ok_item(&reply, Some("memory.brief"), Some(&mb))?;
+        let cookie = Some(replaced(&reply)?);
+        // First prompt shows changed counts; replaying the opaque cookie stays quiet.
+        let mc = envelope(&legacy("UserPromptSubmit", None)?, "UserPromptSubmit")?;
+        assert_eq!(mc, counts.trim_end(), "{h}");
+        let reply = ask("UserPromptSubmit", None, cookie.as_deref(), true, 1)?;
+        ok_item(&reply, None, Some(&mc))?;
+        let cookie = Some(replaced(&reply)?);
+        assert_eq!(legacy("UserPromptSubmit", None)?, "", "{h}");
+        quiet(&ask("UserPromptSubmit", None, cookie.as_deref(), true, 1)?)?;
+        // A change re-emits counts; a reset re-emits them with the same opaque state.
+        p.add(&[(
+            "task",
+            &format!("New work for {h}"),
+            json!({"status":"open"}),
+        )])?;
+        let changed = envelope(&legacy("UserPromptSubmit", None)?, "UserPromptSubmit")?;
+        assert_ne!(changed, mc);
+        assert_eq!(
+            changed,
+            run(p.memory().args(["brief", "--counts"]))?.trim_end()
+        );
+        let reply = ask("UserPromptSubmit", None, cookie.as_deref(), true, 1)?;
+        ok_item(&reply, None, Some(&changed))?;
+        let cookie = Some(replaced(&reply)?);
+        let reset = ask("UserPromptSubmit", None, cookie.as_deref(), false, 2)?;
+        ok_item(&reset, None, Some(&changed))?;
+        let cookie = carry(&reset, cookie.as_deref());
+        // Compaction re-emits the brief and lets the next prompt show counts again.
+        let compact = envelope(&legacy("SessionStart", Some("compact"))?, "SessionStart")?;
+        let reply = ask("SessionStart", Some("compact"), cookie.as_deref(), false, 3)?;
+        ok_item(&reply, Some("memory.brief"), Some(&compact))?;
+        let cookie = carry(&reply, cookie.as_deref());
+        assert_eq!(
+            envelope(&legacy("UserPromptSubmit", None)?, "UserPromptSubmit")?,
+            changed,
+            "{h}"
+        );
+        ok_item(
+            &ask("UserPromptSubmit", None, cookie.as_deref(), true, 3)?,
+            None,
+            Some(&changed),
+        )?;
+    }
+    Ok(())
+}
+
+/// Shadow pull matches deliver's meaningful reply fields and leaves legacy state untouched.
+#[test]
+fn bridge_pull_shadow_matches_deliver_without_mutating_the_legacy_ledger() -> Result<()> {
+    let p = Project::new()?;
+    p.populate()?;
+    let (st, deliver_st) = (p.base.join("st"), p.base.join("deliver-st"));
+    let cwd = p.root.clone();
+    let seeded = hook(
+        &p,
+        "claude",
+        &hook_input(&cwd, "UserPromptSubmit", None, "s-1"),
+        &st,
+    )?;
+    ensure!(!envelope(&seeded, "UserPromptSubmit")?.is_empty());
+    let ledger = st.join("agent-memory/hooks");
+    let snapshot = |dir: &Path| -> Result<Vec<String>> {
+        let mut files = Vec::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if meta.is_file() {
+                files.push(format!(
+                    "{}:{:?}:{:?}",
+                    entry.file_name().to_string_lossy(),
+                    meta.modified()?,
+                    fs::read(entry.path())?
+                ));
+            }
+        }
+        files.sort();
+        Ok(files)
+    };
+    let (before, notes) = (snapshot(&ledger)?, fs::read(p.store())?);
+    let mut cookie = None;
+    for (event, source) in [
+        ("SessionStart", Some("startup")),
+        ("UserPromptSubmit", None),
+    ] {
+        let req = replay(
+            request("claude", event, source, "s-1", &cwd),
+            cookie.as_deref(),
+            true,
+            1,
+        );
+        let mut shadow_req = req;
+        shadow_req["mode"] = "shadow".into();
+        let shadow = pull(&p, "claude", &st, &shadow_req)?;
+        assert_eq!(
+            snapshot(&ledger)?,
+            before,
+            "shadow {event} mutated the ledger"
+        );
+        assert_eq!(fs::read(p.store())?, notes, "shadow {event} changed notes");
+        shadow_req["mode"] = "deliver".into();
+        let deliver = pull(&p, "claude", &deliver_st, &shadow_req)?;
+        assert_eq!(shadow.status, deliver.status, "{event}");
+        assert_eq!(shadow.items, deliver.items, "{event}");
+        assert_eq!(shadow.cookie, deliver.cookie, "{event}");
+        cookie = carry(&shadow, cookie.as_deref());
+        ensure!(
+            cookie.is_some(),
+            "shadow {event} returned no cookie: {shadow:?}"
+        );
+    }
+    // The context hook next to it still considers the counts shown, and still reports the
+    // next change itself.
+    let prompt = hook_input(&cwd, "UserPromptSubmit", None, "s-1");
+    assert_eq!(hook(&p, "claude", &prompt, &st)?, "");
+    p.add(&[("task", "Work after the shadow", json!({"status":"open"}))])?;
+    let mut shadow = request("claude", "UserPromptSubmit", None, "s-1", &cwd);
+    shadow["mode"] = "shadow".into();
+    ok_item(
+        &pull(&p, "claude", &st, &shadow)?,
+        Some("memory.counts"),
+        None,
+    )?;
+    let next = envelope(&hook(&p, "claude", &prompt, &st)?, "UserPromptSubmit")?;
+    assert_eq!(
+        next,
+        run(p.memory().args(["brief", "--counts"]))?.trim_end()
+    );
+    Ok(())
+}
+
+/// Bridge pull rejects other sessions and unsupported requests without context.
+#[test]
+fn bridge_pull_isolates_sessions_and_admits_child_events() -> Result<()> {
+    let p = Project::new()?;
+    p.populate()?;
+    let counts = run(p.memory().args(["brief", "--counts"]))?;
+    let cwd = p.root.clone();
+    let st = p.base.join("st");
+    let notes = fs::read(p.store())?;
+    let untouched = |step: &str| -> Result<()> {
+        ensure!(!st.exists(), "{step} wrote hook state");
+        assert_eq!(fs::read(p.store())?, notes, "{step} changed notes");
+        Ok(())
+    };
+    let base = |host: &str, event: &str, source: Option<&str>, session: &str| {
+        request(host, event, source, session, &cwd)
+    };
+    let root = base("claude", "SessionStart", Some("startup"), "s-1");
+    assert_eq!(root["actor"]["role"], "root", "{root}");
+    ok_item(&pull(&p, "claude", &st, &root)?, Some("memory.brief"), None)?;
+    let mut wrong_event = base("claude", "SessionStart", Some("startup"), "s-1");
+    wrong_event["native"]["hook_event_name"] = "UserPromptSubmit".into();
+    let mut cross = base("claude", "SessionStart", Some("startup"), "s-1");
+    cross["native"]["session_id"] = "s-2".into();
+    // An unsupported event name is unqualified; a supported event whose native identity
+    // differs from event.name is an event mismatch.
+    for (host, req, status, code) in [
+        (
+            "codex",
+            base("claude", "SessionStart", Some("startup"), "s-1"),
+            PullStatus::Unavailable,
+            "unsupported_harness",
+        ),
+        (
+            "claude",
+            wrong_event,
+            PullStatus::Unavailable,
+            "event_mismatch",
+        ),
+        (
+            "claude",
+            base("claude", "Stop", None, "s-1"),
+            PullStatus::Empty,
+            "unqualified_event",
+        ),
+        ("claude", cross, PullStatus::Unavailable, "session_mismatch"),
+    ] {
+        denied(&pull(&p, host, &st, &req)?, status, code)?;
+    }
+    untouched("rejection")?;
+    // A child, here marked by either native field alone, receives the brief and counts.
+    for (field, value) in [
+        ("agent_id", json!("child-1")),
+        ("agent_transcript_path", json!("/synthetic/child.jsonl")),
+    ] {
+        for (event, kind) in [
+            ("SessionStart", "memory.brief"),
+            ("UserPromptSubmit", "memory.counts"),
+        ] {
+            let mut child = base("claude", event, None, "s-1");
+            child["native"][field] = value.clone();
+            ok_item(&pull(&p, "claude", &st, &child)?, Some(kind), None)?;
+        }
+    }
+    untouched("child control")?;
+    // Each session gets its own first counts line with no shared producer-side ledger.
+    for session in ["s-1", "s-2"] {
+        let req = base("claude", "UserPromptSubmit", None, session);
+        ok_item(
+            &pull(&p, "claude", &st, &req)?,
+            None,
+            Some(counts.trim_end()),
+        )?;
+    }
+    untouched("session")?;
+    Ok(())
+}
+
+/// An item over budget is omitted with no cookie key, and replaying the cookie recovers it.
+#[test]
+fn bridge_pull_does_not_advance_the_cookie_when_an_item_exceeds_budget() -> Result<()> {
+    let p = Project::new()?;
+    p.populate()?;
+    let cwd = p.root.clone();
+    let st = p.base.join("st");
+    let prompt = request("claude", "UserPromptSubmit", None, "s-1", &cwd);
+    // SessionStart's brief over budget: no item and no cookie key; a larger budget recovers it.
+    let mut start = request("claude", "SessionStart", Some("startup"), "s-1", &cwd);
+    start["max_bytes"] = 64.into();
+    over_budget(&pull(&p, "claude", &st, &start)?)?;
+    start["max_bytes"] = 16384.into();
+    ok_item(
+        &pull(&p, "claude", &st, &start)?,
+        Some("memory.brief"),
+        None,
+    )?;
+    // The first prompt stores a cookie; a changed counts line over budget must not replace it.
+    let reply = pull(&p, "claude", &st, &prompt)?;
+    let old = ok_item(&reply, None, None)?.to_owned();
+    let cookie = replaced(&reply)?;
+    p.add(&[("task", "New work over budget", json!({"status":"open"}))])?;
+    let changed = run(p.memory().args(["brief", "--counts"]))?;
+    assert_ne!(changed.trim_end(), old);
+    let mut tiny = replay(prompt.clone(), Some(&cookie), true, 1);
+    tiny["max_bytes"] = 64.into();
+    over_budget(&pull(&p, "claude", &st, &tiny)?)?;
+    // Replaying the unchanged cookie with room recovers the item; its cookie then stays quiet.
+    let reply = pull(&p, "claude", &st, &replay(prompt, Some(&cookie), true, 1))?;
+    ok_item(&reply, None, Some(changed.trim_end()))?;
+    let cookie = replaced(&reply)?;
+    let repeat = replay(
+        request("claude", "UserPromptSubmit", None, "s-1", &cwd),
+        Some(&cookie),
+        true,
+        1,
+    );
+    quiet(&pull(&p, "claude", &st, &repeat)?)?;
     Ok(())
 }
 

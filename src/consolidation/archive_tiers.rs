@@ -78,6 +78,18 @@ pub(super) fn register(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Install the two range scans used by archive v1 reads. Existing tiered
+/// stores acquire these indexes in their ordinary authorized open transaction.
+pub(super) fn index_history(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE INDEX IF NOT EXISTS main.consolidation_scope_seq
+             ON consolidation_events (workspace, principal, seq);
+         CREATE INDEX IF NOT EXISTS main.consolidation_session_seq
+             ON consolidation_events (workspace, principal, session, seq);",
+    )?;
+    Ok(())
+}
+
 /// Migrate a caller-provided, isolated v1 copy in one SQLite transaction.
 /// Legacy rows receive `now_ms` and sequences in primary key order.
 pub(super) fn migrate(db: &mut Connection, now_ms: i64) -> Result<()> {
@@ -114,6 +126,7 @@ pub(super) fn migrate(db: &mut Connection, now_ms: i64) -> Result<()> {
         [last_seq],
     )?;
     tx.execute_batch(CREATE_INSERT_TRIGGER)?;
+    index_history(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())

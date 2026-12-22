@@ -1176,7 +1176,7 @@ fn notes_store_v2_upgrades_in_place() -> Result<()> {
     }
     let conn = super::open_readable(&path)?.ok_or_else(|| anyhow::anyhow!("store exists"))?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     assert!(
         dir.path().join("notes.sqlite.v2.bak").exists(),
         "the old store is copied before the upgrade"
@@ -1769,6 +1769,116 @@ fn experiment_compares_corrective_reruns_and_explains_incomparable_periods() -> 
     Ok(())
 }
 
+/// A WAL commit between schema inspection and authorization is visible only to the
+/// next reader. The original binding and the data it authorizes stay together.
+#[test]
+fn current_reader_pins_binding_and_data_across_a_wal_commit() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("notes.sqlite");
+    let writer = super::open_writable(&path)?;
+    let reader = super::open_current(&path)?.context("missing reader")?;
+    writer.execute_batch(
+        "INSERT INTO note_meta(key,value) VALUES ('spaces_workspace','other'),('marker','new')",
+    )?;
+    super::spaces_v1::verify_workspace_binding(&reader, "ws")?;
+    let visible = |conn: &Connection| {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM note_meta WHERE key='marker')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    assert!(!visible(&reader)?);
+    let next = super::open_current(&path)?.context("missing next reader")?;
+    assert!(super::spaces_v1::verify_workspace_binding(&next, "ws").is_err());
+    assert!(visible(&next)?);
+    Ok(())
+}
+
+/// A store held exclusively by a writer refuses the strict reader instead of waiting, and an
+/// opened reader carries no busy wait into its later queries.
+#[test]
+fn current_reader_refuses_a_busy_store_without_waiting() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("notes.sqlite");
+    let writer = super::open_writable(&path)?;
+    let reader = super::open_current(&path)?.context("missing reader")?;
+    assert_eq!(
+        reader.pragma_query_value(None, "busy_timeout", |r| r.get::<_, i64>(0))?,
+        0
+    );
+    drop(reader);
+    drop(writer);
+    let holder = Connection::open(&path)?;
+    holder.execute_batch(
+        "PRAGMA locking_mode=EXCLUSIVE;
+         BEGIN EXCLUSIVE;
+         INSERT INTO note_meta(key,value) VALUES ('marker','held');
+         COMMIT;",
+    )?;
+    let started = std::time::Instant::now();
+    let refused = super::open_current(&path)
+        .err()
+        .context("busy store opened")?;
+    // Below the five-second default wait that an ordinary connection would spend here.
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    assert_eq!(
+        refused
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code),
+        Some(rusqlite::ErrorCode::DatabaseBusy)
+    );
+    Ok(())
+}
+
+/// The non-upgrading reader leaves an older store, and its directory, byte for byte as it
+/// was and refuses it; a missing store stays missing; a current store opens.
+#[test]
+fn current_reader_refuses_older_stores_without_writing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("notes.sqlite");
+    assert!(super::open_current(&path)?.is_none());
+    assert!(!path.exists());
+    {
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.write(true).create_new(true).open(&path)?;
+        let conn = Connection::open(&path)?;
+        conn.execute_batch(include_str!("schema.sql"))?;
+        conn.execute_batch(include_str!("v2.sql"))?;
+        conn.execute_batch(include_str!("v3.sql"))?;
+        conn.execute_batch(include_str!("v4.sql"))?;
+        conn.execute_batch("PRAGMA application_id=1095585364; PRAGMA user_version=4;")?;
+    }
+    let files = || -> Result<Vec<(std::ffi::OsString, Vec<u8>)>> {
+        let mut files = std::fs::read_dir(dir.path())?
+            .map(|entry| {
+                let entry = entry?;
+                Ok((entry.file_name(), std::fs::read(entry.path())?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        files.sort();
+        Ok(files)
+    };
+    let before = files()?;
+    let refused = super::open_current(&path)
+        .err()
+        .context("older store opened")?;
+    assert_eq!(
+        refused.downcast_ref::<super::UpgradeRequired>(),
+        Some(&super::UpgradeRequired)
+    );
+    assert_eq!(files()?, before);
+    drop(super::open_readable(&path)?.context("upgraded store")?);
+    let conn = super::open_current(&path)?.context("current store")?;
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i32>(0))?,
+        super::SCHEMA_VERSION
+    );
+    Ok(())
+}
+
 #[test]
 fn v4_upgrade_preserves_notes_and_registers_experiments() -> Result<()> {
     let dir = tempfile::tempdir()?;
@@ -1812,7 +1922,7 @@ fn v4_upgrade_preserves_notes_and_registers_experiments() -> Result<()> {
     );
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
-        5
+        6
     );
     assert!(path.with_file_name("notes.sqlite.v4.bak").exists());
     let count: i64 = conn.query_row("SELECT count(*) FROM v_experiment", [], |r| r.get(0))?;

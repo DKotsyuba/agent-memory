@@ -192,6 +192,8 @@ where
     }
 }
 
+/// Authenticate the server before writing and unwrap one successful transport
+/// result. A conflicting outer error invalidates a structured archive reply.
 async fn exchange_request(
     socket: &Path,
     server_uid: u32,
@@ -208,6 +210,9 @@ async fn exchange_request(
         stream.write_all(&frame).await?;
         let reply = read_frame(&mut stream).await?;
         ensure!(reply.get("ok").and_then(Value::as_bool) == Some(true));
+        if input["request"]["op"] == "read_v1" {
+            ensure!(reply.get("error").is_none(), "ambiguous archive reply");
+        }
         let Value::Object(mut object) = reply else {
             return Err(anyhow!("invalid reply"));
         };
@@ -294,6 +299,8 @@ async fn receive_lease(_: &UnixStream) -> Result<File> {
     Err(anyhow!("the consolidation notes writer requires Linux"))
 }
 
+/// Reject ambiguous requests and replies before a duplicate can replace the
+/// operation, selected session, or authorization fields in a JSON object.
 async fn read_frame(stream: &mut UnixStream) -> Result<Value> {
     let mut reader = BufReader::new(stream);
     let mut frame = Vec::new();
@@ -305,7 +312,10 @@ async fn read_frame(stream: &mut UnixStream) -> Result<Value> {
         ensure!(count <= MAX_FRAME - frame.len(), "oversized JSON frame");
         frame.extend_from_slice(&chunk[..count]);
         if newline.is_some() {
-            return Ok(serde_json::from_slice(&frame)?);
+            let mut parser = serde_json::Deserializer::from_slice(&frame);
+            let value = super::policy::strict_json(&mut parser)?;
+            parser.end()?;
+            return Ok(value);
         }
         reader.consume(count);
     }
@@ -402,6 +412,24 @@ mod tests {
             assert!(fs2::FileExt::try_lock_exclusive(&waiting_archive).is_err());
             drop(writer);
             fs2::FileExt::try_lock_exclusive(&waiting_archive)?;
+            Ok(())
+        })
+    }
+
+    /// An ambiguous operation cannot fall through to a legacy maintenance path.
+    #[test]
+    fn refuses_ambiguous_frames_before_dispatch() -> Result<()> {
+        runtime()?.block_on(async {
+            for frame in [
+                r#"{"request":{"op":"read_v1","op":"read"}}"#,
+                r#"{"request":{"args":{"session":"a","\u0073ession":"b"}}}"#,
+                r#"{"ok":false,"ok":true}"#,
+                r#"{} {}"#,
+            ] {
+                let (mut writer, mut reader) = UnixStream::pair()?;
+                writer.write_all(format!("{frame}\n").as_bytes()).await?;
+                assert!(read_frame(&mut reader).await.is_err());
+            }
             Ok(())
         })
     }

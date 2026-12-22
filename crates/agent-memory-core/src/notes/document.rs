@@ -411,12 +411,13 @@ fn offending(error: anyhow::Error, link: &MdLink, target: &str) -> anyhow::Error
     }
 }
 
-/// Resolve one `mem:` target (without the scheme).
+/// Resolve one normalized `mem:` target. Only the space-scoped branch can emit note links.
 fn mention(
     ctx: &Context<'_>,
     tx: &Connection,
     own: Option<(i64, &[Heading])>,
     written: &str,
+    slot: i64,
 ) -> Result<LinkRow> {
     const FORMS: &str = "use mem:note-N, mem:note-N#section, mem:repo@rev:path[:A-B], mem:repo@sha, mem:ag-… or mem:pool-…";
     if written.is_empty() || written.len() > 1024 || !safe_identifier(ctx.redactor, written) {
@@ -430,9 +431,11 @@ fn mention(
         let id = super::parse_ref(base)
             .ok_or_else(|| NoteError::invalid("body", format!("expected note-N; {FORMS}")))?;
         let found: Option<(String, String)> = tx
-            .query_row("SELECT category,body FROM notes WHERE id=?", [id], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
+            .query_row(
+                "SELECT category,body FROM notes WHERE id=? AND space_slot=? AND workspace=?",
+                params![id, slot, ctx.workspace],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?;
         let own_headings = own.filter(|(own, _)| *own == id).map(|(_, h)| h);
         let (category, headings) = match (own_headings, found) {
@@ -471,7 +474,10 @@ fn mention(
         });
     }
     let mut row = write::resolve_target(ctx, tx, written)?;
-    if matches!(row.target_type, TargetType::Symbol | TargetType::PathGlob) {
+    if matches!(
+        row.target_type,
+        TargetType::Note | TargetType::Symbol | TargetType::PathGlob
+    ) {
         return Err(NoteError::invalid("body", format!("not a mem: target; {FORMS}")).into());
     }
     row.kind = MENTIONS.into();
@@ -479,9 +485,7 @@ fn mention(
     Ok(row)
 }
 
-/// The `mentions` and `source` links of a (redacted) body. A `mem:` link written exactly as
-/// in `previous` keeps its stored anchor and status, so an edit elsewhere does not re-anchor
-/// it; note targets and section anchors are checked again on every save.
+/// Derive links from a redacted document in general.
 pub(crate) fn derive_links(
     ctx: &Context<'_>,
     tx: &Connection,
@@ -489,27 +493,46 @@ pub(crate) fn derive_links(
     body: &str,
     previous: &[LinkRow],
 ) -> Result<Vec<LinkRow>> {
+    derive_links_in(ctx, tx, own, body, previous, 1)
+}
+
+/// Resolve links in a redacted document for the authorized space. Markdown
+/// contains the literal target, so even a plain note mention must stay in
+/// this space. Recheck note headings on every save and retain unchanged
+/// non-note anchors from the previous revision.
+pub(crate) fn derive_links_in(
+    ctx: &Context<'_>,
+    tx: &Connection,
+    own: Option<i64>,
+    body: &str,
+    previous: &[LinkRow],
+    slot: i64,
+) -> Result<Vec<LinkRow>> {
     let own_headings = headings(body);
     let own = own.map(|id| (id, own_headings.as_slice()));
     let mut out: Vec<LinkRow> = Vec::new();
     for link in links(body) {
         let target = link.target.trim();
         if let Some(written) = target.strip_prefix("mem:") {
-            let written = crate::reference::normalize_copy(written.trim()).into_owned();
+            // Copied references can contain whitespace inside the brackets.
+            let normalized = crate::reference::normalize_copy(written);
+            let written = normalized.trim();
             if out
                 .iter()
-                .any(|row| row.kind == MENTIONS && row.label.as_deref() == Some(&written))
+                .any(|row| row.kind == MENTIONS && row.label.as_deref() == Some(written))
             {
                 continue;
             }
             let kept = previous.iter().find(|row| {
                 row.kind == MENTIONS
                     && row.target_type != TargetType::Note
-                    && row.label.as_deref() == Some(written.as_str())
+                    && row.label.as_deref() == Some(written)
             });
             let row = match kept {
                 Some(row) => row.clone(),
-                None => mention(ctx, tx, own, &written).map_err(|e| offending(e, &link, target))?,
+                None => {
+                    mention(ctx, tx, own, written, slot).map_err(|e| offending(e, &link, target))?
+                }
             };
             out.push(row);
         } else if web(target) {
@@ -693,12 +716,13 @@ pub struct Backlink {
     pub section: Option<String>,
 }
 
-/// Live notes linking to `id`, newest first, at most `limit` distinct notes.
+/// Return up to `limit` live backlinks, newest first, with both ends in general.
 pub fn backlinks(conn: &Connection, id: i64, limit: usize) -> Result<Vec<Backlink>> {
     let rows: Vec<(i64, String, String, String, Option<String>)> = conn
         .prepare_cached(
             "SELECT n.id,n.category,n.title,k.kind,k.label FROM note_links k
-             JOIN notes n ON n.id=k.note_id
+             JOIN notes n ON n.id=k.note_id AND n.space_slot=1
+             JOIN notes target ON target.id=?2 AND target.space_slot=1
              WHERE k.target_type='note' AND k.target=?1 AND k.note_id<>?2
                AND n.state IN ('active','unverified')
              ORDER BY n.id DESC, k.id",
@@ -973,7 +997,7 @@ fn choice(value: Option<&str>, field: &str, values: &[&str]) -> Result<Option<St
     }
 }
 
-/// List documents for the Hub.
+/// List general documents for the Hub.
 pub fn list(
     conn: &Connection,
     query: &DocumentQuery,
@@ -1014,7 +1038,7 @@ pub fn list(
         .map(|l| l.trim().to_ascii_lowercase())
         .filter(|l| !l.is_empty());
     let mut filter = String::from("FROM notes n JOIN note_document d ON d.note_id=n.id
-         WHERE n.category='document' AND (SELECT count(*) FROM json_each(?1) s WHERE s.value=n.state)>0
+         WHERE n.space_slot=1 AND n.category='document' AND (SELECT count(*) FROM json_each(?1) s WHERE s.value=n.state)>0
            AND (?2 IS NULL OR d.doc_kind=?2) AND (?3 IS NULL OR d.status=?3)
            AND (?4 IS NULL OR EXISTS(SELECT 1 FROM note_labels l WHERE l.note_id=n.id AND l.label=?4))");
     if state == "needs_recheck" {
@@ -1149,7 +1173,7 @@ fn document_snapshot(conn: &Connection, id: i64) -> Result<Snapshot> {
     Ok(snap)
 }
 
-/// Read one document with outline, backlinks and revision list.
+/// Read a general document with its outline, general backlinks and revisions.
 pub fn get(conn: &Connection, id: i64) -> Result<Document> {
     let snap = document_snapshot(conn, id)?;
     let revisions = conn
@@ -1166,7 +1190,7 @@ pub fn get(conn: &Connection, id: i64) -> Result<Document> {
         })?
         .collect::<rusqlite::Result<_>>()?;
     let supersedes = conn
-        .prepare_cached("SELECT id FROM notes WHERE superseded_by=? ORDER BY id")?
+        .prepare_cached("SELECT id FROM notes WHERE space_slot=1 AND superseded_by=? ORDER BY id")?
         .query_map([id], |r| r.get::<_, i64>(0))?
         .map(|row| row.map(|id| format!("note-{id}")))
         .collect::<rusqlite::Result<_>>()?;
@@ -1251,4 +1275,121 @@ pub fn revision(conn: &Connection, id: i64, revision: i64) -> Result<DocumentRev
         fields: stored.get("fields").cloned().unwrap_or(Value::Null),
         labels: stored.get("labels").cloned().unwrap_or(Value::Null),
     })
+}
+
+/// Copied note references must use the writing space on both add and patch.
+/// A refused operation leaves its key free for the corrected local link.
+#[test]
+fn copied_mentions_stay_in_the_writing_space() -> Result<()> {
+    use crate::notes::{self, Author, Limits, spaces_v1};
+    use anyhow::Context as _;
+    use serde_json::json;
+
+    let dir = tempfile::tempdir()?;
+    let mut db = notes::open_writable(&dir.path().join("notes.sqlite"))?;
+    let ctx = Context {
+        redactor: &crate::redact::Redactor::with_key(None)?,
+        limits: &Limits::default(),
+        index: None,
+        now: notes::now_ms(),
+        workspace: "demo",
+        batch: None,
+    };
+    let call = |db: &mut Connection, method: &str, args: Value| {
+        json!(spaces_v1::execute_with_access(
+            db,
+            &ctx,
+            &Author::cli(123),
+            true,
+            method,
+            args
+        ))
+    };
+    let caps = call(
+        &mut db,
+        "memory_v1_capabilities",
+        json!({"workspace":"demo"}),
+    );
+    let store = &caps["data"]["store_id"];
+    let space = call(
+        &mut db,
+        "memory_v1_space_create",
+        json!({
+            "workspace":"demo", "store_id":store, "client_key":"drafts",
+            "kind":"work", "name":"Drafts", "idempotency_key":"00000000-0000-4000-8000-000000000001"
+        }),
+    );
+    let work = &space["data"]["space_id"];
+    let batch = |slot: &Value, key: u32, item: Value| {
+        json!({
+            "workspace":"demo", "store_id":store, "space_id":slot,
+            "idempotency_key":format!("00000000-0000-4000-8000-{key:012}"), "items":[item]
+        })
+    };
+    let add = "memory_v1_note_add_batch";
+    let patch = "memory_v1_note_update_batch";
+    for (id, slot) in [(1, &caps["data"]["general_space_id"]), (2, work)] {
+        let task =
+            json!({"key":"task","note":{"category":"task","title":"Task","body":"Evidence"}});
+        let result = call(&mut db, add, batch(slot, id + 1, task));
+        assert_eq!(result["data"]["items"][0]["note_id"], format!("note-{id}"));
+    }
+
+    let document = |body: &str| {
+        batch(
+            work,
+            4,
+            json!({"key":"d","note":{
+                "category":"document","title":"Plan","body":body,
+                "fields":{"doc_kind":"plan","summary":"Task links"}
+            }}),
+        )
+    };
+    let update = |body: &str| {
+        batch(
+            work,
+            5,
+            json!({
+                "key":"d","note_id":"note-3","expect_revision":1,"body":body
+            }),
+        )
+    };
+    for (method, invalid, valid, revision) in [
+        (
+            add,
+            document("[copy](<mem:⟨ note-1⟩>)"),
+            document("[copy](<mem:⟨ note-2⟩>)"),
+            1,
+        ),
+        (
+            patch,
+            update("[copy](<mem:⟨ note-1⟩>)"),
+            update("See [copy](<mem:⟨ note-2 ⟩>)"),
+            2,
+        ),
+    ] {
+        let refused = call(&mut db, method, invalid.clone());
+        assert_eq!(refused["error"]["code"], "invalid_arguments", "{refused}");
+        let dirty: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM note_links WHERE target='note-1')
+                 OR EXISTS(SELECT 1 FROM note_write_receipts WHERE request_key=?)",
+            [invalid["idempotency_key"]
+                .as_str()
+                .context("missing request key")?],
+            |row| row.get(0),
+        )?;
+        assert!(!dirty);
+        let accepted = call(&mut db, method, valid);
+        assert_eq!(
+            accepted["data"]["items"][0]["revision"], revision,
+            "{accepted}"
+        );
+        let link: (String, String) = db.query_row(
+            "SELECT target,label FROM note_links WHERE note_id=3 AND kind='mentions'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        assert_eq!(link, ("note-2".into(), "note-2".into()));
+    }
+    Ok(())
 }

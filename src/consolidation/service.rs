@@ -3,6 +3,8 @@ use super::*;
 #[cfg(test)]
 mod cold_scenario;
 mod maintenance;
+mod restore_read;
+mod v1;
 use anyhow::bail;
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
@@ -13,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
+pub(crate) use v1::read_v1;
 
 // Match the raw input limit of the vacuum briefing. Cycle preparation also checks the rendered size.
 const MAX_CYCLE_BYTES: usize = 24 * 1024;
@@ -399,6 +402,8 @@ fn stdin() -> Result<Value> {
 }
 
 /// Isolate the MCP runtime from stdout locking and keep hook failures non-fatal.
+/// Route structured archive reads and the shadow restore read before any writer
+/// lease, cleanup or recovery.
 pub(crate) fn run(action: &Action) -> Result<()> {
     match action {
         Action::ArchivePilot { config } | Action::ArchiveUpgrade { config } => {
@@ -463,6 +468,32 @@ pub(crate) fn run(action: &Action) -> Result<()> {
             let state = std::sync::Arc::new(state);
             start_indexer(&cfg, &state)?;
             transport::serve(&socket, move |uid, pid, mut envelope| {
+                if envelope["request"]["op"] == "read_v1" {
+                    return Ok(v1::handle(
+                        &cfg,
+                        &state,
+                        uid,
+                        &envelope,
+                        policy::read_trusted,
+                    ));
+                }
+                if restore_read::requested(&envelope) {
+                    return restore_read::handle(
+                        &cfg,
+                        &state,
+                        uid,
+                        &envelope,
+                        |request, digest| {
+                            policy::authorize_with_policy(
+                                &cfg.policy,
+                                &cfg.scope,
+                                uid,
+                                digest,
+                                request,
+                            )
+                        },
+                    );
+                }
                 let mut state = state
                     .lock()
                     .map_err(|_| anyhow::anyhow!("archive unavailable"))?;
@@ -622,6 +653,14 @@ fn check_identity(cfg: &Settings) -> Result<()> {
 
 /// Serialize deletion, indexing and proposal ingestion across independent processes.
 fn guard(cfg: &Settings) -> Result<fs::File> {
+    let file = operation_lease(cfg, false)?;
+    maintenance::cleanup(&cfg.directory)?;
+    Ok(file)
+}
+
+/// Read-only operations can share the existing private lock. They must never
+/// create a replacement lock or remove migration staging files.
+fn operation_lease(cfg: &Settings, read_only: bool) -> Result<fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let uid = rustix::process::geteuid().as_raw();
@@ -637,8 +676,8 @@ fn guard(cfg: &Settings) -> Result<fs::File> {
     let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
     let file = fs::OpenOptions::new()
         .read(true)
-        .write(true)
-        .create(true)
+        .write(!read_only)
+        .create(!read_only)
         .truncate(false)
         .mode(0o600)
         .custom_flags(flags.bits() as i32)
@@ -651,8 +690,12 @@ fn guard(cfg: &Settings) -> Result<fs::File> {
             && metadata.nlink() == 1,
         "unsafe archive operation lease"
     );
-    fs2::FileExt::try_lock_exclusive(&file).context("archive maintenance in progress")?;
-    maintenance::cleanup(&cfg.directory)?;
+    if read_only {
+        fs2::FileExt::try_lock_shared(&file)
+    } else {
+        fs2::FileExt::try_lock_exclusive(&file)
+    }
+    .context("archive maintenance in progress")?;
     Ok(file)
 }
 
@@ -787,6 +830,13 @@ fn capability_digest(scope: &Scope, envelope: &Value) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(token.as_bytes())))
 }
 
+/// The startup grant remains a ceiling on the independently reloadable policy.
+fn startup_granted(cfg: &Settings, uid: u32, digest: &str, op: &str) -> bool {
+    cfg.grants
+        .iter()
+        .any(|g| g.uid == uid && g.token_sha256 == digest && g.permissions.iter().any(|p| p == op))
+}
+
 /// Exercise archive dispatch without a privileged policy file or peer socket. The
 /// caller is treated as the verified resident peer.
 #[cfg(test)]
@@ -855,13 +905,7 @@ fn dispatch_peer(
             || input["principal"].as_str() == Some(scope.principal.as_str()),
         "consolidation principal mismatch"
     );
-    // The startup grant remains a ceiling on the independently reloadable policy.
-    ensure!(
-        cfg.grants.iter().any(|g| g.uid == uid
-            && g.token_sha256 == digest
-            && g.permissions.iter().any(|p| p == op)),
-        "permission denied"
-    );
+    ensure!(startup_granted(cfg, uid, digest, op), "permission denied");
     let semantic_browse = op == "browse" && input["args"]["mode"] == "semantic";
     let allowed = if semantic_browse
         || matches!(
@@ -1277,19 +1321,10 @@ fn browse_archive(
                 as_of: i64::MAX,
             });
             archive_scan::visit_until(&tx, scope, direction, limits, window, |event, _| {
-                if let Some(visibility) = &mut visibility {
-                    let proof: Option<String> = if visibility.needs_proof(&event) {
-                        proofs
-                            .query_row(params![scope.workspace, scope.principal, event.id], |r| {
-                                r.get(0)
-                            })
-                            .optional()?
-                    } else {
-                        None
-                    };
-                    if !visibility.allows(scope, &event, proof.as_deref()) {
-                        return Ok(true);
-                    }
+                if let Some(visibility) = &mut visibility
+                    && !row_visible(scope, visibility, &mut proofs, &event)?
+                {
+                    return Ok(true);
                 }
                 visit(event)
             })
@@ -1306,6 +1341,25 @@ fn browse_archive(
     };
     tx.commit()?;
     Ok(reply)
+}
+
+/// Check row enrollment and any projection proof in the scanner's snapshot.
+fn row_visible(
+    scope: &Scope,
+    visibility: &mut revocation::Visibility<'_>,
+    proofs: &mut rusqlite::Statement<'_>,
+    event: &Event,
+) -> Result<bool> {
+    let proof: Option<String> = if visibility.needs_proof(event) {
+        proofs
+            .query_row(params![scope.workspace, scope.principal, event.id], |r| {
+                r.get(0)
+            })
+            .optional()?
+    } else {
+        None
+    };
+    Ok(visibility.allows(scope, event, proof.as_deref()))
 }
 
 /// Apply the request's policy snapshot and load only relevant proofs for session reads.

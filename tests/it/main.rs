@@ -12,6 +12,7 @@ use anyhow::{Result, ensure};
 use rusqlite::Connection;
 
 mod branches;
+mod bridge;
 mod brief;
 mod duplicates;
 mod notes;

@@ -701,7 +701,7 @@ fn notes_store_v3_upgrades_to_documents() -> Result<()> {
     }
     let mut notes = super::open_writable(&path)?;
     let version: i32 = notes.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     let backup = Connection::open(dir.path().join("notes.sqlite.v3.bak"))?;
     let old_version: i32 = backup.pragma_query_value(None, "user_version", |r| r.get(0))?;
     assert_eq!(old_version, 3, "the backup is the store before the upgrade");
@@ -761,6 +761,6 @@ fn notes_store_v3_upgrades_to_documents() -> Result<()> {
     // A second open neither upgrades nor rewrites the backup.
     let reopened = super::open_readable(&path)?.ok_or_else(|| anyhow::anyhow!("store"))?;
     let version: i32 = reopened.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    assert_eq!(version, 5);
+    assert_eq!(version, 6);
     Ok(())
 }

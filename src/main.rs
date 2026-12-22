@@ -459,7 +459,7 @@ enum Operation {
     },
     /// Expose read tools over MCP stdio.
     Mcp {
-        /// Bind conversation reads to a private archive client instead of native session discovery.
+        /// Explicitly bind conversation reads to a private archive client.
         #[arg(long)]
         conversations_config: Option<PathBuf>,
         /// Override the configured socket path.
@@ -475,6 +475,9 @@ enum Operation {
         /// Claude Code shows it to the model instead of the text.
         #[arg(long)]
         structured: bool,
+        /// Offer only the structured v1 integration tools.
+        #[arg(long, requires = "structured", conflicts_with_all = ["notes_profile", "batch"])]
+        api_v1: bool,
     },
     /// Queue a refresh in the resident service.
     Refresh {
@@ -541,7 +544,15 @@ struct QueryResult {
 }
 
 impl QueryResult {
+    /// Omit inactive recommendations before attaching live dependency warnings.
     fn annotate_dependencies(&mut self, notes: Option<&rusqlite::Connection>) -> Result<()> {
+        agent_memory_core::search::retain_live_notes(
+            notes,
+            &mut self.hits,
+            &mut self.facets,
+            &mut self.related,
+            &mut self.chains,
+        )?;
         let Some(notes) = notes else {
             return Ok(());
         };
@@ -597,7 +608,7 @@ fn main() -> ExitCode {
         Operation::Hook {
             command: brief::HookCommand::Lifecycle { host },
         } => {
-            consolidation::hook_dispatch::lifecycle(host.name(), brief::Select::of(&cli));
+            consolidation::hook_dispatch::lifecycle(*host, brief::Select::of(&cli));
             return ExitCode::SUCCESS;
         }
         Operation::Hook {
@@ -605,6 +616,29 @@ fn main() -> ExitCode {
         } => {
             nudge::hook(&cli, *host);
             return ExitCode::SUCCESS;
+        }
+        // A Bridge producer: its exit status tells Bridge whether a reply was written.
+        Operation::Hook {
+            command:
+                brief::HookCommand::BridgePull {
+                    host,
+                    task,
+                    repo,
+                    path,
+                    archive_restore_read,
+                },
+        } => {
+            return brief::pull::serve(
+                brief::Select::of(&cli),
+                *host,
+                agent_memory_mcp::BriefArgs {
+                    task: task.clone(),
+                    repo: repo.clone(),
+                    path: path.clone(),
+                    ..Default::default()
+                },
+                *archive_restore_read,
+            );
         }
         _ => {}
     }
@@ -731,6 +765,16 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
     {
         return resident::read(&cli, out);
     }
+    if matches!(
+        cli.command,
+        Operation::Notes { .. }
+            | Operation::Search { .. }
+            | Operation::Show { .. }
+            | Operation::Trace { .. }
+            | Operation::Pack { .. }
+    ) {
+        resident::verify_notes_workspace(&workspace)?;
+    }
     if matches!(cli.command, Operation::GraphStats) {
         let conn = store::readable(&workspace.db)?;
         let stats = graph::stats(&conn)?;
@@ -856,13 +900,24 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             let note_store = agent_memory_core::notes::open_readable(
                 &agent_memory_core::notes::path_for(&workspace.db),
             )?;
+            let allow_note = |reference: &str| {
+                agent_memory_core::notes::read::recommendable(note_store.as_ref(), reference, true)
+            };
             if stdin {
                 for line in io::stdin().lock().lines() {
                     let line = line?;
                     if line.trim().is_empty() {
                         continue;
                     }
-                    let mut result = run_query(&mut search, &line, limit as usize, !no_graph)?;
+                    let mut result = run_faceted_query(
+                        &mut search,
+                        &line,
+                        &[],
+                        limit as usize,
+                        !no_graph,
+                        None,
+                        &allow_note,
+                    )?;
                     result.annotate_dependencies(note_store.as_ref())?;
                     json_line(out, &result)?;
                     out.flush()?;
@@ -883,6 +938,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                     limit as usize,
                     !no_graph,
                     None,
+                    &allow_note,
                 )?;
                 result.annotate_dependencies(note_store.as_ref())?;
                 if evidence {
@@ -1044,6 +1100,16 @@ enum LinkMode {
     Listed,
 }
 
+/// The private store belongs to the same workspace as this index, even
+/// when a copied reference came from another workspace.
+fn index_notes(index: &rusqlite::Connection) -> Result<Option<rusqlite::Connection>> {
+    let path = index
+        .path()
+        .filter(|path| !path.is_empty())
+        .context("index path unknown")?;
+    agent_memory_core::notes::open_readable(&agent_memory_core::notes::path_for(Path::new(path)))
+}
+
 fn render_show(
     out: &mut impl Write,
     index: Option<&rusqlite::Connection>,
@@ -1073,14 +1139,7 @@ fn render_show(
         agent_memory_core::notes::parse_ref(reference).or(section.as_ref().map(|(id, _)| *id))
     {
         let conn = index.context("index unavailable")?;
-        let path = conn
-            .path()
-            .filter(|path| !path.is_empty())
-            .context("index path unknown")?;
-        let notes = agent_memory_core::notes::open_readable(&agent_memory_core::notes::path_for(
-            Path::new(path),
-        ))?
-        .with_context(|| format!("unknown note {reference}"))?;
+        let notes = index_notes(conn)?.with_context(|| format!("unknown note {reference}"))?;
         let text = match &section {
             Some((_, slug)) => agent_memory_core::notes::document::show_section(&notes, id, slug)?,
             None => agent_memory_core::notes::read::show(&notes, id, Some(&labels))?,
@@ -1173,6 +1232,19 @@ fn render_show(
                 .as_ref()
                 .map(|(repo, rev, path)| (*repo, rev.as_str(), *path)),
         )?;
+        // Reverse edges can outlive a withdrawal until the next projection.
+        // Keep the file and other links available if its notes store is offline.
+        if links
+            .links
+            .iter()
+            .any(|link| link.kind.starts_with("note:"))
+        {
+            let notes = index_notes(conn).ok().flatten();
+            links.links.retain(|link| {
+                agent_memory_core::notes::read::recommendable(notes.as_ref(), &link.reference, true)
+                    .unwrap_or(false)
+            });
+        }
         if mode == LinkMode::Compact || (compact && mode == LinkMode::Verbose) {
             return presentation::show_navigation(out, &labels, links.links, links.unresolved);
         }
@@ -1257,7 +1329,7 @@ fn run_query(
     limit: usize,
     expand: bool,
 ) -> Result<QueryResult> {
-    run_faceted_query(search, query, &[], limit, expand, None)
+    run_faceted_query(search, query, &[], limit, expand, None, &|_| Ok(true))
 }
 
 /// Time faceted seeds and optional graph expansion with a shared location preference.
@@ -1268,10 +1340,11 @@ fn run_faceted_query(
     limit: usize,
     expand: bool,
     scope: Option<&agent_memory_core::scope::Scope>,
+    allow_note: &dyn Fn(&str) -> Result<bool>,
 ) -> Result<QueryResult> {
     let started = Instant::now();
     let search::FacetedHits { mut hits, facets } =
-        search.query_scoped(query, facets, limit, expand, scope)?;
+        search.query_scoped_filtered(query, facets, limit, expand, scope, allow_note)?;
     let mut related = if expand {
         search.related_scoped(query, &hits, limit.min(10), scope)?
     } else {
@@ -1393,6 +1466,18 @@ fn load_sources(
         .collect())
 }
 
+/// A pack loads projected bodies, unlike an explicit historical note show.
+/// Reject an inactive note just as if projection had already removed it.
+fn check_pack_notes(notes: Option<&rusqlite::Connection>, references: &[String]) -> Result<()> {
+    for reference in references {
+        ensure!(
+            agent_memory_core::notes::read::recommendable(notes, reference, true)?,
+            "evidence ref is not indexed"
+        );
+    }
+    Ok(())
+}
+
 /// Load committed or archived text for a pack ref without reading a worktree file.
 fn evidence_sources(
     workspace: &config::Workspace,
@@ -1400,6 +1485,9 @@ fn evidence_sources(
     redactor: &Redactor,
     references: &[String],
 ) -> Result<Vec<graph::EvidenceSource>> {
+    if references.iter().any(|r| r.starts_with("note-")) {
+        check_pack_notes(index_notes(conn)?.as_ref(), references)?;
+    }
     evidence_sources_cached(
         workspace,
         conn,
@@ -1754,6 +1842,61 @@ fn write_report(out: &mut impl Write, mut report: serde_json::Value, size: u64) 
     serde_json::to_writer_pretty(&mut *out, &report)?;
     writeln!(out)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod mcp_profile_tests {
+    use super::*;
+
+    /// The integration opt-in requires structured stdio and excludes other profiles.
+    #[test]
+    fn spaces_v1_cli_opt_in() -> Result<()> {
+        let legacy = Cli::try_parse_from(["agent-memory", "mcp", "--structured"])?;
+        assert!(matches!(
+            legacy.command,
+            Operation::Mcp { api_v1: false, .. }
+        ));
+        let integration = Cli::try_parse_from(["agent-memory", "mcp", "--structured", "--api-v1"])?;
+        assert!(matches!(
+            integration.command,
+            Operation::Mcp { api_v1: true, .. }
+        ));
+        let archive = Cli::try_parse_from([
+            "agent-memory",
+            "mcp",
+            "--structured",
+            "--api-v1",
+            "--conversations-config",
+            "archive.toml",
+        ])?;
+        assert!(matches!(
+            archive.command,
+            Operation::Mcp { api_v1: true, conversations_config: Some(path), .. }
+                if path == Path::new("archive.toml")
+        ));
+        for flags in [
+            &["--api-v1"][..],
+            &["--api-v1", "--conversations-config", "archive.toml"],
+            &[
+                "--structured",
+                "--api-v1",
+                "--notes-profile",
+                "vacuum",
+                "--batch",
+                "b-1",
+            ],
+        ] {
+            assert!(
+                Cli::try_parse_from(
+                    ["agent-memory", "mcp"]
+                        .into_iter()
+                        .chain(flags.iter().copied())
+                )
+                .is_err()
+            );
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

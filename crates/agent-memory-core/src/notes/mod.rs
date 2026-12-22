@@ -14,6 +14,7 @@ pub mod document;
 pub mod experiment;
 pub mod project;
 pub mod read;
+pub mod spaces_v1;
 pub mod stale;
 pub mod vacuum;
 pub mod write;
@@ -37,7 +38,10 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-pub use db::{open_readable, open_writable, path_for};
+pub use db::{
+    UpgradeRequired, VERSION as SCHEMA_VERSION, open_current, open_readable, open_writable,
+    path_for,
+};
 
 /// Field value types accepted in a category's `fields` object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

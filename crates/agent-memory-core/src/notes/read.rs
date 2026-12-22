@@ -1,4 +1,4 @@
-//! Note reads: per-category lists, `show note-N`, the journal, the status line and the
+//! General-space note reads: per-category lists, `show note-N`, the journal, the status line and the
 //! search fresh lane.
 
 use std::{collections::BTreeSet, fmt::Write as _};
@@ -149,7 +149,8 @@ pub struct ListPage {
     pub cursor: Option<String>,
 }
 
-/// List one page of notes. `cursor` is the offset from an earlier page.
+/// List one page of general notes. Withdrawals leave the stale review queue.
+/// `cursor` is the offset from an earlier page.
 /// An experiment list without a comparison reference includes up to two discovered
 /// disagreements per listed run.
 pub fn list(
@@ -172,7 +173,7 @@ pub fn list(
     .then(|| conn.unchecked_transaction())
     .transpose()?;
     let conn = consistent.as_deref().unwrap_or(conn);
-    let mut clauses: Vec<String> = Vec::new();
+    let mut clauses = vec![String::from("n.space_slot=1")];
     let mut values: Vec<rusqlite::types::Value> = Vec::new();
     let mut bind = |value: rusqlite::types::Value| {
         values.push(value);
@@ -209,7 +210,7 @@ pub fn list(
     let state = query.state.as_deref().unwrap_or("active").trim();
     match state {
         "all" => {}
-        "stale" => clauses.push("n.stale_since IS NOT NULL".into()),
+        "stale" => clauses.push("n.stale_since IS NOT NULL AND n.withdrawn=0".into()),
         "needs_recheck" => {
             clauses.push(format!("n.workspace={}", bind(workspace.to_owned().into())));
             clauses.push("n.state IN ('active','unverified')".into());
@@ -391,11 +392,7 @@ pub fn list(
             .ok_or_else(|| NoteError::invalid("cursor", "use the cursor of the previous page"))?,
         None => 0,
     };
-    let filter = if clauses.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", clauses.join(" AND "))
-    };
+    let filter = format!("WHERE {}", clauses.join(" AND "));
     let total: i64 = conn.query_row(
         &format!("SELECT count(*) FROM notes n {filter}"),
         rusqlite::params_from_iter(values.iter()),
@@ -493,7 +490,7 @@ fn item(conn: &Connection, snap: super::write::Snapshot, include_detail: bool) -
     })
 }
 
-/// Live notes of the workspace whose tracker id is exactly `text` (ASCII case-insensitive),
+/// Live general notes of the workspace whose tracker id is exactly `text` (ASCII case-insensitive),
 /// for search to name first. Empty unless `text` has the shape of a tracker id.
 pub fn by_external_id(conn: &Connection, workspace: &str, text: &str) -> Result<Vec<ListItem>> {
     let text = text.trim();
@@ -502,7 +499,7 @@ pub fn by_external_id(conn: &Connection, workspace: &str, text: &str) -> Result<
     }
     let ids: Vec<i64> = conn
         .prepare_cached(
-            "SELECT id FROM notes WHERE workspace=?1 AND external_id=?2 COLLATE NOCASE
+            "SELECT id FROM notes WHERE space_slot=1 AND workspace=?1 AND external_id=?2 COLLATE NOCASE
                AND state IN ('active','unverified') ORDER BY id LIMIT 3",
         )?
         .query_map(params![workspace, text], |r| r.get(0))?
@@ -696,17 +693,19 @@ fn revision_labels(conn: &Connection, id: i64) -> Result<Vec<String>> {
         .collect())
 }
 
-/// References replaced by this note, in ID order. A negative limit returns them all.
+/// General notes replaced by this note, in ID order. A negative limit returns them all.
 fn superseded_notes(conn: &Connection, id: i64, limit: i64) -> Result<Vec<String>> {
     Ok(conn
-        .prepare_cached("SELECT id FROM notes WHERE superseded_by=? ORDER BY id LIMIT ?")?
+        .prepare_cached(
+            "SELECT id FROM notes WHERE space_slot=1 AND superseded_by=? ORDER BY id LIMIT ?",
+        )?
         .query_map(params![id, limit], |row| {
             Ok(format!("note-{}", row.get::<_, i64>(0)?))
         })?
         .collect::<rusqlite::Result<_>>()?)
 }
 
-/// Revisions, supersede chain, similar notes and journal lines of `memory_show`.
+/// General-space revisions, supersede chain, similar notes and journal lines of `memory_show`.
 fn history(conn: &Connection, snap: &super::write::Snapshot, out: &mut String) -> Result<()> {
     let id = snap.id;
     let revisions = revision_labels(conn, id)?;
@@ -720,9 +719,14 @@ fn history(conn: &Connection, snap: &super::write::Snapshot, out: &mut String) -
     if !older.is_empty() {
         let _ = writeln!(out, "Supersedes {}", older.join(", "));
     }
+    // Similarity rows outlive withdrawal for undo. Fill the three suggestion
+    // slots from live heads only, leaving authored links and history intact.
     let similar: Vec<(i64, f64)> = conn
         .prepare_cached(
-            "SELECT CASE WHEN a=?1 THEN b ELSE a END,score FROM note_similar WHERE a=?1 OR b=?1
+            "SELECT n.id,s.score FROM note_similar s
+             JOIN notes n ON n.id=CASE WHEN s.a=?1 THEN s.b ELSE s.a END
+             WHERE (s.a=?1 OR s.b=?1) AND n.space_slot=1
+               AND n.state IN ('active','unverified')
              ORDER BY score DESC LIMIT 3",
         )?
         .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -762,7 +766,7 @@ type JournalRow = (
     Option<String>,
 );
 
-/// Journal entries, newest first, optionally for one batch or note.
+/// General-space journal entries, newest first, optionally for one batch or note.
 pub fn journal(
     conn: &Connection,
     batch: Option<&str>,
@@ -773,6 +777,7 @@ pub fn journal(
         .prepare(
             "SELECT j.id,j.batch_id,j.at,j.op,j.note_id,j.reason,b.actor_kind,b.undone_by
              FROM note_journal j JOIN note_batches b ON b.id=j.batch_id
+             JOIN notes n ON n.id=j.note_id AND n.space_slot=1
              WHERE (?1 IS NULL OR j.batch_id=?1) AND (?2 IS NULL OR j.note_id=?2)
              ORDER BY j.id DESC LIMIT ?3",
         )?
@@ -811,7 +816,7 @@ pub fn journal(
     Ok(out)
 }
 
-/// Produce the legacy status line and the structured non-document counts from one read snapshot.
+/// Report general-space status and non-document counts from one read snapshot.
 pub fn status(conn: &Connection) -> Result<(String, Value)> {
     let consistent = conn
         .is_autocommit()
@@ -825,7 +830,7 @@ pub fn status(conn: &Connection) -> Result<(String, Value)> {
                 min(CASE WHEN state='unverified' THEN updated_at END),
                 count(CASE WHEN stale_since IS NOT NULL AND state IN ('active','unverified') THEN 1 END),
                 count(CASE WHEN projected_seq<seq THEN 1 END)
-         FROM notes GROUP BY category ORDER BY category",
+         FROM notes WHERE space_slot=1 GROUP BY category ORDER BY category",
     )?;
     let rows = groups.query_map([], |row| {
         Ok((
@@ -868,7 +873,7 @@ pub fn status(conn: &Connection) -> Result<(String, Value)> {
         "SELECT count(CASE WHEN e.status IN ('open','in_progress','blocked') THEN 1 END),
                 count(CASE WHEN e.status='backlog' THEN 1 END)
          FROM note_task e JOIN notes n ON n.id=e.note_id
-         WHERE n.state IN ('active','unverified')",
+         WHERE n.space_slot=1 AND n.state IN ('active','unverified')",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
@@ -914,17 +919,25 @@ pub struct FreshNote {
 /// live notes matching the query are fused in lexically.
 #[derive(Debug, Clone, Default)]
 pub struct Fresh {
-    /// Refs whose projected rows are outdated (all dirty notes).
+    /// General refs whose projected rows are outdated.
     pub hidden: BTreeSet<String>,
     /// Matching dirty live notes.
     pub hits: Vec<FreshNote>,
 }
 
-/// Build the fresh lane for an FTS5 expression (as produced by search).
+/// Read hidden refs, lexical matches and their contents from one snapshot.
+/// A concurrent projection mark must not hide a note without its replacement.
 pub fn fresh(conn: &Connection, expression: &str) -> Result<Fresh> {
+    let consistent = conn
+        .is_autocommit()
+        .then(|| conn.unchecked_transaction())
+        .transpose()?;
+    let conn = consistent.as_deref().unwrap_or(conn);
     let mut out = Fresh::default();
     let dirty: Vec<i64> = conn
-        .prepare_cached("SELECT id FROM notes WHERE projected_seq<seq ORDER BY id LIMIT 200")?
+        .prepare_cached(
+            "SELECT id FROM notes WHERE space_slot=1 AND projected_seq<seq ORDER BY id LIMIT 200",
+        )?
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     if dirty.is_empty() {
@@ -937,7 +950,7 @@ pub fn fresh(conn: &Connection, expression: &str) -> Result<Fresh> {
     let matched: Vec<(i64, i64)> = conn
         .prepare_cached(
             "SELECT n.id,n.seq FROM notes_fts f JOIN notes n ON n.id=f.rowid
-             WHERE notes_fts MATCH ? AND n.projected_seq<n.seq AND n.state IN ('active','unverified')
+             WHERE n.space_slot=1 AND notes_fts MATCH ? AND n.projected_seq<n.seq AND n.state IN ('active','unverified')
              ORDER BY bm25(notes_fts),n.id LIMIT 8",
         )?
         .query_map([expression], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -957,7 +970,34 @@ pub fn fresh(conn: &Connection, expression: &str) -> Result<Fresh> {
     Ok(out)
 }
 
-/// The latest mutation sequence, used to key cached search pages.
+/// Check a projected reference against General before ranking, recommending
+/// or packing it. Sections share their note's lifecycle. Search and navigation
+/// allow unverified notes, while the footer needs an active note. Without a
+/// readable store, keep unrelated evidence and omit note recommendations.
+pub fn recommendable(
+    notes: Option<&Connection>,
+    reference: &str,
+    include_unverified: bool,
+) -> Result<bool> {
+    let base = reference
+        .split_once('#')
+        .map_or(reference, |(base, _)| base);
+    let Some(id) = super::parse_ref(base).filter(|_| base.starts_with("note-")) else {
+        return Ok(true);
+    };
+    let Some(notes) = notes else {
+        return Ok(false);
+    };
+    Ok(notes
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1 AND space_slot=1
+                       AND (state='active' OR (?2 AND state='unverified')))",
+        )?
+        .query_row(params![id, include_unverified], |row| row.get(0))?)
+}
+
+/// The store-wide mutation sequence invalidates cached pages, including on
+/// dependency changes that leave note revisions untouched.
 pub fn stamp(conn: &Connection) -> Result<i64> {
     Ok(conn
         .query_row("SELECT value FROM note_counter WHERE id=1", [], |r| {
@@ -967,11 +1007,156 @@ pub fn stamp(conn: &Connection) -> Result<i64> {
         .unwrap_or(0))
 }
 
-/// Ids of notes, for the given state filter, used by CLI helpers.
+/// Whether a general note with this ID exists, in any state.
 pub fn exists(conn: &Connection, id: i64) -> Result<bool> {
-    Ok(
-        conn.query_row("SELECT EXISTS(SELECT 1 FROM notes WHERE id=?)", [id], |r| {
-            r.get(0)
-        })?,
-    )
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM notes WHERE id=? AND space_slot=1)",
+        [id],
+        |r| r.get(0),
+    )?)
+}
+
+/// Similarity is an automatic suggestion. The author's link to the same
+/// note and its history remain readable through withdrawal and undo.
+#[test]
+fn similar_fills_live_slots_through_withdrawal_and_undo() -> Result<()> {
+    use crate::notes::{self, Author, Limits, project, spaces_v1, write};
+
+    let dir = tempfile::tempdir()?;
+    let mut index = crate::store::writable(&dir.path().join("index.sqlite"))?;
+    let mut db = notes::open_writable(&dir.path().join("notes.sqlite"))?;
+    let ctx = write::Context {
+        redactor: &crate::redact::Redactor::with_key(None)?,
+        limits: &Limits::default(),
+        index: None,
+        now: notes::now_ms(),
+        workspace: "demo",
+        batch: None,
+    };
+    let author = Author::cli(123);
+    let tx = write::begin(&mut db)?;
+    for title in ["Boundary", "North", "South", "West", "Boundary check"] {
+        let mut draft = write::Draft {
+            category: "fact".into(),
+            title: title.into(),
+            body: "Each refresh holds one immediate write transaction across the entire build including embedding and indexing.".into(),
+            ..Default::default()
+        };
+        if title == "Boundary check" {
+            draft.links.push(write::LinkInput {
+                kind: "see".into(),
+                target: "note-1".into(),
+            });
+        }
+        write::add(&tx, &ctx, &author, &draft)?;
+    }
+    tx.commit()?;
+    project::fast_path(&mut index, &db, None)?;
+    let check = |db: &Connection, live| -> Result<()> {
+        let shown = show(db, 5, None)?;
+        assert!(shown.contains("see note-1"), "{shown}");
+        let similar = shown
+            .lines()
+            .find(|line| line.starts_with("Similar:"))
+            .unwrap_or("");
+        assert_eq!(similar.matches("note-").count(), 3, "{shown}");
+        assert_eq!(similar.contains("note-1 "), live, "{shown}");
+        Ok(())
+    };
+    check(&db, true)?;
+    let caps = json!(spaces_v1::execute(
+        &mut db,
+        &ctx,
+        &author,
+        "memory_v1_capabilities",
+        json!({"workspace":"demo"})
+    ));
+    let withdrawal = spaces_v1::execute(
+        &mut db,
+        &ctx,
+        &author,
+        "memory_v1_note_withdraw",
+        json!({"workspace":"demo","store_id":caps["data"]["store_id"],
+            "space_id":caps["data"]["general_space_id"],"note_id":"note-1","expect_revision":1,
+            "idempotency_key":"00000000-0000-4000-8000-000000000001"}),
+    );
+    assert!(withdrawal.ok(), "{withdrawal:?}");
+    check(&db, false)?;
+    project::fast_path(&mut index, &db, None)?;
+    check(&db, false)?;
+    assert!(show(&db, 1, None)?.contains("withdraw"));
+    let tx = write::begin(&mut db)?;
+    let batch = tx.query_row(
+        "SELECT batch_id FROM note_journal WHERE op='withdraw'",
+        [],
+        |r| r.get(0),
+    )?;
+    let undo = write::undo(&tx, &author, &write::UndoTarget::Batch(batch), ctx.now)?;
+    assert_eq!(undo.restored, [1]);
+    tx.commit()?;
+    check(&db, true)
+}
+
+/// A projection committed during dirty-ID selection must not remove the
+/// replacement hit until the next search can see the projected note.
+#[test]
+fn fresh_keeps_the_dirty_snapshot_through_projection() -> Result<()> {
+    use crate::notes::{self, Author, Limits, project, write};
+    use anyhow::Context as _;
+    use rusqlite::functions::FunctionFlags;
+    use std::cell::Cell;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("notes.sqlite");
+    let mut writer = notes::open_writable(&path)?;
+    let tx = write::begin(&mut writer)?;
+    let note = write::add(
+        &tx,
+        &write::Context {
+            redactor: &crate::redact::Redactor::with_key(None)?,
+            limits: &Limits::default(),
+            index: None,
+            now: notes::now_ms(),
+            workspace: "demo",
+            batch: None,
+        },
+        &Author::cli(123),
+        &write::Draft {
+            category: "fact".into(),
+            title: "Importer".into(),
+            body: "Wombat rollout".into(),
+            ..Default::default()
+        },
+    )?;
+    tx.commit()?;
+    let reader = notes::open_readable(&path)?.context("missing notes store")?;
+    // The dirty query pins its WAL snapshot before reading the row. Have a
+    // separate writer mark that row before the next query starts.
+    let writer = Cell::new(Some(writer));
+    reader.create_scalar_function(
+        "finish_projection",
+        2,
+        FunctionFlags::SQLITE_UTF8,
+        move |row| {
+            if let Some(writer) = writer.take() {
+                project::mark(&writer, &[(row.get(0)?, row.get(1)?)])
+                    .map_err(|error| rusqlite::Error::UserFunctionError(error.into()))?;
+            }
+            Ok(true)
+        },
+    )?;
+    reader.execute_batch(
+        "CREATE TEMP VIEW notes AS SELECT * FROM main.notes WHERE finish_projection(id,seq)",
+    )?;
+    let overlay = fresh(&reader, "wombat")?;
+    let reference = format!("note-{}", note.id);
+    assert!(overlay.hidden.contains(&reference));
+    assert_eq!(overlay.hits.len(), 1);
+    assert_eq!(overlay.hits[0].reference, reference);
+
+    let tx = reader.unchecked_transaction()?;
+    let after = fresh(&tx, "wombat")?;
+    assert!(after.hidden.is_empty() && after.hits.is_empty());
+    tx.commit()?;
+    Ok(())
 }

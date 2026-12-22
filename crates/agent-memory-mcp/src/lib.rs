@@ -2,10 +2,11 @@
 
 mod checkpoint;
 pub mod replay;
+pub mod spaces_v1;
 
 pub use checkpoint::{
     CheckpointDraft, CheckpointEvent, CheckpointGetArgs, CheckpointLink, CheckpointLinkKind,
-    CheckpointRun, CheckpointSaveArgs,
+    CheckpointRun, CheckpointSaveArgs, has_v1_checkpoint_fields,
 };
 
 use agent_memory_core::duplicates::Mode as DuplicateMode;
@@ -255,13 +256,50 @@ pub struct RegisterArgs {
     pub embeddings: Option<bool>,
 }
 
-/// One requested note link.
+/// One requested legacy note link. A link target uses the general-space rules.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(try_from = "NoteLinkInput")]
 pub struct NoteLink {
     /// Link kind from the category's vocabulary.
     pub kind: String,
     /// Memory ref of the target.
     pub target: String,
+}
+
+/// Preserve both legacy link representations and inspect object extensions before
+/// the typed link discards them.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum NoteLinkInput {
+    Object {
+        kind: String,
+        target: String,
+        #[serde(flatten)]
+        extra: serde_json::Map<String, serde_json::Value>,
+    },
+    Positional(String, String),
+}
+
+impl TryFrom<NoteLinkInput> for NoteLink {
+    type Error = &'static str;
+
+    /// Reject v1 selectors on a legacy link, even when its surrounding note was
+    /// decoded from a positional argument list.
+    fn try_from(input: NoteLinkInput) -> Result<Self, Self::Error> {
+        match input {
+            NoteLinkInput::Object {
+                kind,
+                target,
+                extra,
+            } => {
+                if has_space_selector(&serde_json::Value::Object(extra)) {
+                    return Err("space selection requires the memory v1 integration tools");
+                }
+                Ok(Self { kind, target })
+            }
+            NoteLinkInput::Positional(kind, target) => Ok(Self { kind, target }),
+        }
+    }
 }
 
 /// Attribution hint attached by the MCP front end; never taken from tool arguments.
@@ -451,9 +489,10 @@ where
     T: serde::de::DeserializeOwned,
 {
     let value = serde_json::Value::deserialize(deserializer)?;
-    if ["workspace", "cwd", "cursor", "author"]
-        .iter()
-        .any(|field| value.get(*field).is_some())
+    if has_space_selection(&value)
+        || ["workspace", "cwd", "cursor", "author"]
+            .iter()
+            .any(|field| value.get(*field).is_some())
     {
         return Err(serde::de::Error::custom(
             "batch item carries a selection, cursor or author",
@@ -857,12 +896,21 @@ pub enum Method {
     NoteList(NoteListArgs),
     /// The project memory brief. Reads `notes.sqlite` only.
     Brief(BriefArgs),
+    /// [`Method::Brief`] without any write: a notes store of an older schema fails with
+    /// [`ResidentError::NotesUpgrade`] instead of being upgraded. A separate method, so a
+    /// resident that predates it refuses the request rather than answering with a possibly
+    /// writing [`Method::Brief`]. Never exposed through MCP.
+    BriefRead(BriefArgs),
     /// Restore one checkpoint with current workspace evidence.
     CheckpointGet(CheckpointGetArgs),
     /// Save a revision of a task checkpoint.
     CheckpointSave(CheckpointSaveArgs),
     /// Capture checkpoint metadata for the live socket peer. Hook-only.
     CheckpointLifecycle(CheckpointEvent),
+    /// The `SessionStart` restore text of [`Method::CheckpointLifecycle`] without any write.
+    /// A separate method, so a resident that predates it refuses the request rather than
+    /// capturing observations. Hook-only.
+    CheckpointRestore,
     /// Duplicate code blocks across files and repositories. Report only; the CLI's tool, not
     /// offered through MCP.
     Duplicates(DuplicatesArgs),
@@ -907,6 +955,8 @@ pub enum Method {
     /// requires `selection.workspace` and action-specific arguments. Mutations require
     /// the revision from the current settings page.
     WorkspaceSettings(serde_json::Value),
+    /// Explicit integration operations, served only by the authenticated resident.
+    SpacesV1(spaces_v1::Call),
 }
 
 impl Method {
@@ -914,11 +964,14 @@ impl Method {
     pub fn is_checkpoint_method(&self) -> bool {
         matches!(
             self,
-            Self::CheckpointGet(_) | Self::CheckpointSave(_) | Self::CheckpointLifecycle(_)
+            Self::CheckpointGet(_)
+                | Self::CheckpointSave(_)
+                | Self::CheckpointLifecycle(_)
+                | Self::CheckpointRestore
         )
     }
 
-    /// Whether the method can change `notes.sqlite`. The legacy review digest and vacuum
+    /// Whether the legacy method can change `notes.sqlite`. The legacy review digest and vacuum
     /// may close expired batches. The notes-only review digest is a pure read.
     pub fn writes_notes(&self) -> bool {
         matches!(
@@ -945,6 +998,7 @@ impl Method {
                 Self::NoteList(_)
                     | Self::ReviewDigest(_)
                     | Self::Brief(_)
+                    | Self::BriefRead(_)
                     | Self::DocumentList(_)
                     | Self::DocumentGet(_)
                     | Self::DocumentRevision(_)
@@ -954,9 +1008,10 @@ impl Method {
     /// The largest reply frame of the method, reserving room for full bodies in detail reads.
     pub fn reply_limit(&self) -> usize {
         match self {
-            Self::DocumentGet(_) | Self::DocumentRevision(_) | Self::ShowBatch(_) => {
-                MAX_DOCUMENT_FRAME
-            }
+            Self::DocumentGet(_)
+            | Self::DocumentRevision(_)
+            | Self::ShowBatch(_)
+            | Self::SpacesV1(_) => MAX_DOCUMENT_FRAME,
             Self::NoteList(args) if args.include_detail == Some(true) => MAX_DOCUMENT_FRAME,
             _ => MAX_FRAME,
         }
@@ -978,6 +1033,55 @@ impl Method {
             _ => {}
         }
     }
+}
+
+/// Detect reserved v1 selection keys in an object or its routing selection.
+fn has_space_selector(value: &serde_json::Value) -> bool {
+    let selected = |object: &serde_json::Value| {
+        [
+            "space",
+            "space_id",
+            "spaces",
+            "include_closed",
+            "source_space_id",
+            "source_spaces",
+            "target_space_id",
+        ]
+        .iter()
+        .any(|field| object.get(*field).is_some())
+            || object
+                .get("source")
+                .is_some_and(|source| source.get("space_id").is_some())
+    };
+    selected(value) || value.get("selection").is_some_and(selected)
+}
+
+/// Detect reserved v1 selection keys at the legacy routing, note, batch, and link
+/// boundaries. Category fields and other content maps remain opaque.
+pub fn has_space_selection(value: &serde_json::Value) -> bool {
+    fn note_selected(value: &serde_json::Value) -> bool {
+        has_space_selector(value)
+            || ["links", "add_links"].into_iter().any(|field| {
+                value
+                    .get(field)
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|links| links.iter().any(has_space_selector))
+            })
+    }
+
+    note_selected(value)
+        || value
+            .get("items")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    has_space_selector(item)
+                        || item
+                            .get("note")
+                            .or_else(|| item.get(1))
+                            .is_some_and(note_selected)
+                })
+            })
 }
 
 /// One bounded socket request.
@@ -1152,6 +1256,8 @@ pub enum ResidentError {
     ServiceAccess,
     /// The project's .agent-memory belongs to another user and the service cannot use it.
     StateConflict,
+    /// The retained notes store is bound to another workspace label.
+    NotesWorkspaceMismatch,
     /// Another served workspace already uses this name.
     NameConflict,
     /// The root contains, or lies inside, another served workspace's root.
@@ -1164,10 +1270,14 @@ pub enum ResidentError {
     NotesUnavailable,
     /// The workspace settings request has invalid selection, continuation or arguments.
     InvalidSettings,
+    /// A legacy note operation carried a v1 space selection.
+    LegacySpaceSelection,
     /// The workspace settings revision changed before the mutation.
     SettingsConflict,
     /// Workspace settings could not be read or changed.
     SettingsUnavailable,
+    /// A write-free read found a notes store of an older schema that only a write upgrades.
+    NotesUpgrade,
 }
 
 impl ResidentError {
@@ -1201,14 +1311,17 @@ impl ResidentError {
             Self::RootDenied,
             Self::ServiceAccess,
             Self::StateConflict,
+            Self::NotesWorkspaceMismatch,
             Self::NameConflict,
             Self::RootOverlap,
             Self::NotRegistered,
             Self::StaticWorkspace,
             Self::NotesUnavailable,
             Self::InvalidSettings,
+            Self::LegacySpaceSelection,
             Self::SettingsConflict,
             Self::SettingsUnavailable,
+            Self::NotesUpgrade,
         ]
         .into_iter()
         .find(|error| error.code() == code)
@@ -1309,6 +1422,10 @@ impl ResidentError {
                 "state_conflict",
                 "The project's .agent-memory belongs to another user, so the service cannot use it. Remove it and register again.",
             ),
+            Self::NotesWorkspaceMismatch => (
+                "notes_workspace_mismatch",
+                "The retained notes store belongs to a different workspace name.",
+            ),
             Self::NameConflict => (
                 "name_conflict",
                 "Another served workspace already uses this name. Choose a different name with --workspace.",
@@ -1330,6 +1447,10 @@ impl ResidentError {
                 "Note writes need the agent-memory resident, and this MCP could not reach it, so it answers from its in-process read-only fallback. Start the resident (or wait for its restart) and retry; if the resident is running, restart the MCP server or the session.",
             ),
             Self::InvalidSettings => ("invalid_settings", "Invalid workspace settings request."),
+            Self::LegacySpaceSelection => (
+                "invalid_space_selection",
+                "Space selection requires the memory v1 integration tools.",
+            ),
             Self::SettingsConflict => (
                 "settings_conflict",
                 "Workspace settings changed. Refresh the settings and retry.",
@@ -1337,6 +1458,10 @@ impl ResidentError {
             Self::SettingsUnavailable => (
                 "settings_unavailable",
                 "Workspace settings are unavailable.",
+            ),
+            Self::NotesUpgrade => (
+                "notes_upgrade_required",
+                "The notes store needs a schema upgrade, which this write-free read does not perform.",
             ),
         }
     }
@@ -1541,12 +1666,14 @@ struct StatusArgs {
     cursor: Option<String>,
 }
 
-/// Which note tools an MCP front end offers (design §5.2, §10.3).
+/// Which tools an MCP front end exposes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum Profile {
     /// Every client: read tools, note writes, review and undo.
     #[default]
     Default,
+    /// The dedicated structured integration contract.
+    ApiV1,
     /// A vacuum agent: read tools plus update, supersede, merge and triage, all joined to
     /// the batch.
     Vacuum {
@@ -1560,7 +1687,8 @@ impl Profile {
     pub fn offers(&self, tool: &str) -> bool {
         let vacuum_only = matches!(tool, "memory_note_merge" | "memory_note_triage");
         match self {
-            Self::Default => !vacuum_only,
+            Self::Default => !vacuum_only && spaces_v1::Operation::from_name(tool).is_none(),
+            Self::ApiV1 => spaces_v1::Operation::from_name(tool).is_some(),
             Self::Vacuum { .. } => {
                 vacuum_only
                     || matches!(
@@ -1923,6 +2051,11 @@ impl Memory {
     /// Every tool of the profile with its description and schema.
     fn tools(&self) -> Vec<Tool> {
         use serde_json::json;
+
+        if self.profile == Profile::ApiV1 {
+            return spaces_v1::tools();
+        }
+
         // Keep the full note guide on a tool offered by the current profile.
         let vacuum = matches!(&self.profile, Profile::Vacuum { .. });
         let note_guide = if vacuum {
@@ -2183,7 +2316,7 @@ impl Memory {
     fn conversation_handler(&self) -> Option<&ConversationHandler> {
         match self.profile {
             Profile::Default => self.conversations.as_ref(),
-            Profile::Vacuum { .. } => None,
+            Profile::ApiV1 | Profile::Vacuum { .. } => None,
         }
     }
 
@@ -2249,6 +2382,21 @@ impl ServerHandler for Memory {
         request: CallToolRequestParams,
         ctx: RequestContext<RoleServer>,
     ) -> std::result::Result<CallToolResponse, ErrorData> {
+        if self.profile == Profile::ApiV1 {
+            let operation = spaces_v1::Operation::from_name(&request.name).ok_or_else(|| {
+                ErrorData::invalid_params(
+                    "This memory tool is not offered by this MCP profile.",
+                    None,
+                )
+            })?;
+            return spaces_v1::invoke(
+                &self.backend,
+                operation,
+                serde_json::Value::Object(request.arguments.unwrap_or_default()),
+            )
+            .await
+            .map(Into::into);
+        }
         if replay::is_tool(&request.name) {
             return self
                 .call_conversation(request, ctx.meta.0.0.get(CODEX_TURN_METADATA))
@@ -2263,6 +2411,22 @@ impl ServerHandler for Memory {
         }
         let mut value = serde_json::Value::Object(request.arguments.unwrap_or_default());
         let note_tool = request.name.starts_with("memory_note_");
+        if has_space_selection(&value) {
+            return Err(ErrorData::invalid_params(
+                "Space selection requires the memory v1 integration tools.",
+                None,
+            ));
+        }
+        if matches!(
+            request.name.as_ref(),
+            "memory_checkpoint_get" | "memory_checkpoint_save"
+        ) && has_v1_checkpoint_fields(&value)
+        {
+            return Err(ErrorData::invalid_params(
+                "Checkpoint generations require the memory v1 integration tools.",
+                None,
+            ));
+        }
         if note_tool && let Some(map) = value.as_object_mut() {
             // Attribution comes from the front end only.
             map.remove("author");
@@ -2420,6 +2584,11 @@ impl ServerHandler for Memory {
 
     fn get_info(&self) -> ServerConfig {
         let server = ServerConfig::new(ServerCapabilities::builder().enable_tools().build());
+        if self.profile == Profile::ApiV1 {
+            return server.with_instructions(
+                "Start with memory_v1_capabilities for the explicit workspace.",
+            );
+        }
         if matches!(self.profile, Profile::Vacuum { .. }) {
             return server.with_instructions(
                 "Agent-memory vacuum profile: tidy the notes named in your brief with memory_note_merge, memory_note_triage, memory_note_update and memory_note_supersede. Every change needs a reason and counts against the batch budget. Check code with memory_show before re-anchoring. When in doubt, move the note to unverified with a reason.",
@@ -2459,6 +2628,8 @@ pub async fn serve_with_profile(
 
 /// Run MCP over stdio with the selected profile and optional read-only transcript tools.
 /// A supplied handler runs on Tokio's blocking pool and is exposed by the default profile.
+/// The v1 profile validates raw input before rmcp decodes its maps. A request over
+/// 1 MiB including its terminating line feed closes the v1 input before dispatch.
 pub async fn serve_with_conversations(
     backend: Backend,
     cwd: PathBuf,
@@ -2474,11 +2645,29 @@ pub async fn serve_with_conversations(
         profile,
         structured,
         conversations,
+    };
+    if server.profile == Profile::ApiV1 {
+        let (reader, writer) = tokio::io::duplex(MAX_DOCUMENT_FRAME);
+        let ingest = tokio::spawn(spaces_v1::check_stdio(tokio::io::stdin(), writer));
+        let result = async {
+            server
+                .serve((reader, tokio::io::stdout()))
+                .await?
+                .waiting()
+                .await?;
+            Ok(())
+        }
+        .await;
+        ingest.abort();
+        result
+    } else {
+        server
+            .serve(rmcp::transport::stdio())
+            .await?
+            .waiting()
+            .await?;
+        Ok(())
     }
-    .serve(rmcp::transport::stdio())
-    .await?;
-    server.waiting().await?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2499,6 +2688,797 @@ mod tests {
             structured,
             conversations,
         }
+    }
+
+    /// Legacy discovery and batch arguments reject space selection. Field maps still
+    /// accept arbitrary content keys for categories that support structured fields.
+    #[test]
+    fn legacy_space_selection_argument_shapes() {
+        use serde_json::json;
+
+        for args in [
+            json!({"space":"general"}),
+            json!({"space":null}),
+            json!({"source_spaces":["work"]}),
+            json!({"source":{"space_id":"work","note_id":"note-1","expect_revision":1}}),
+            json!({"selection":{"source":{"space_id":"work"}}}),
+            json!({"selection":{"space":"general"}}),
+            json!({"items":[{"key":"1","space":"general"}]}),
+            json!({"items":[{"key":"1","note":{"space":"general"}}]}),
+            json!({"items":[["1",{"space_id":"general"}]]}),
+            json!({"links":[{"kind":"see","target":"note-1","spaces":["general"]}]}),
+            json!({"items":[["1",{"add_links":[{"kind":"see","target":"note-1","target_space_id":"general"}]}]]}),
+        ] {
+            assert!(has_space_selection(&args), "{args}");
+        }
+        let fields = json!({"metrics":{"space":"units","spaces":12,"links":[{"space_id":"lab"}],
+                                      "source":{"space_id":"lab"},"source_spaces":["lab"]}});
+        assert!(!has_space_selection(&json!({"fields":fields})));
+        assert!(!has_space_selection(
+            &json!({"items":[{"note":{"fields":fields}}]})
+        ));
+    }
+
+    /// Legacy decoding still accepts ordinary positional items and link extensions,
+    /// but refuses selectors at either typed boundary.
+    #[test]
+    fn legacy_space_selection_typed_note_inputs() -> Result<()> {
+        use serde_json::json;
+
+        for (method, ordinary) in [
+            (
+                "note_add_batch",
+                json!({"category":"fact","title":"Claim","body":"Evidence"}),
+            ),
+            (
+                "note_update_batch",
+                json!({"id":"note-1","expect_revision":1,"title":"Updated"}),
+            ),
+        ] {
+            let frame = |note| json!({"method":method,"arguments":{"idempotency_key":"old","items":[["1",note]]}});
+            assert!(serde_json::from_value::<Method>(frame(ordinary.clone())).is_ok());
+            let mut selected = ordinary;
+            selected["space_id"] = "general".into();
+            assert!(serde_json::from_value::<Method>(frame(selected)).is_err());
+        }
+        let link: NoteLink =
+            serde_json::from_value(json!({"kind":"see","target":"note-1","extension":"value"}))?;
+        let positional: NoteLink = serde_json::from_value(json!(["see", "note-1"]))?;
+        assert_eq!(link, positional);
+        assert!(
+            serde_json::from_value::<NoteLink>(
+                json!({"kind":"see","target":"note-1","selection":{"space_id":"general"}})
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    /// The default MCP profile rejects space selection before dispatch, including on
+    /// tools that discover notes through the main index.
+    #[tokio::test]
+    async fn legacy_space_selection_mcp_wire() -> Result<()> {
+        use serde_json::{Value, json};
+        use tokio::io::AsyncWriteExt;
+
+        let memory = memory_with_conversations(Profile::Default, false, None);
+        let (server, client) = tokio::io::duplex(8192);
+        let session = tokio::spawn(async move {
+            memory.serve(server).await?.waiting().await?;
+            Ok::<(), anyhow::Error>(())
+        });
+        let mut client = BufReader::new(client);
+        client.write_all(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}
+"#).await?;
+        let read_reply = async |client: &mut BufReader<_>| -> Result<Value> {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(3), client.read_line(&mut line)).await??;
+            Ok(serde_json::from_str(&line)?)
+        };
+        assert_eq!(read_reply(&mut client).await?["id"], 1);
+        client
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            .await?;
+
+        for (index, (name, arguments)) in [
+            ("memory_note_list", json!({"space":"general"})),
+            ("memory_show", json!({"reference":"note-1","source_spaces":["work"]})),
+            ("memory_note_add", json!({"category":"fact","title":"Claim","body":"Evidence",
+                                     "source":{"space_id":"work","note_id":"note-1","expect_revision":1}})),
+            (
+                "memory_note_add_batch",
+                json!({
+                    "idempotency_key":"old", "items":[{"key":"1","note":{
+                        "category":"fact", "title":"Claim", "body":"Evidence", "space":"general"
+                    }}]
+                }),
+            ),
+            (
+                "memory_note_add_batch",
+                json!({"idempotency_key":"old","items":[["1",{
+                    "category":"fact","title":"Claim","body":"Evidence","space_id":"general"
+                }]]}),
+            ),
+            (
+                "memory_note_update_batch",
+                json!({"idempotency_key":"old","items":[["1",{
+                    "id":"note-1","expect_revision":1,"title":"Updated","space_id":"general"
+                }]]}),
+            ),
+            (
+                "memory_note_add",
+                json!({"category":"fact","title":"Claim","body":"Evidence",
+                       "links":[{"kind":"see","target":"note-1","space_id":"general"}]}),
+            ),
+            (
+                "memory_note_update",
+                json!({"id":"note-1","links":[{"kind":"see","target":"note-1","spaces":["general"]}]}),
+            ),
+            (
+                "memory_note_update",
+                json!({"id":"note-1","add_links":[{"kind":"see","target":"note-1",
+                                                   "target_space_id":"general"}]}),
+            ),
+            ("memory_brief", json!({"space":"general"})),
+            ("memory_search", json!({"query":"claim","space":"general"})),
+            (
+                "memory_pack",
+                json!({"query":"claim","refs":["note-1"],"space":"general"}),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = index + 2;
+            let wire = json!({
+                "jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}
+            });
+            client.write_all(format!("{wire}\n").as_bytes()).await?;
+            let reply = read_reply(&mut client).await?;
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["error"]["code"], -32602, "{name}");
+            assert_eq!(
+                reply["error"]["message"],
+                "Space selection requires the memory v1 integration tools."
+            );
+        }
+        for (id, name, arguments) in [
+            (
+                100,
+                "memory_checkpoint_get",
+                json!({"task":"handoff","checkpoint_store_id":"cp_fixture"}),
+            ),
+            (
+                101,
+                "memory_checkpoint_save",
+                json!({"task":"handoff","store_id":"db_fixture","expect_revision":0}),
+            ),
+        ] {
+            let wire = json!({
+                "jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}
+            });
+            client.write_all(format!("{wire}\n").as_bytes()).await?;
+            let reply = read_reply(&mut client).await?;
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["error"]["code"], -32602);
+            assert_eq!(
+                reply["error"]["message"],
+                "Checkpoint generations require the memory v1 integration tools."
+            );
+        }
+        drop(client);
+        session.await??;
+        Ok(())
+    }
+
+    /// Exercise the integration-only profile through the actual MCP JSON-RPC runtime.
+    #[tokio::test]
+    async fn spaces_v1_mcp_wire() -> Result<()> {
+        use serde_json::{Value, json};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let mut memory = memory_with_conversations(Profile::ApiV1, true, None);
+        memory.backend = Arc::new(|request| {
+            Box::pin(async move {
+                let compact = serde_json::to_vec(&request)?;
+                let Method::SpacesV1(call) = request.method else {
+                    anyhow::bail!("wrong resident dispatch");
+                };
+                if call.is_archive() {
+                    use spaces_v1::Operation;
+                    assert!(spaces_v1::valid_archive_arguments(
+                        call.operation.name(),
+                        &call.arguments
+                    ));
+                    assert_eq!(request.selection.workspace.as_deref(), Some("demo"));
+                    return Ok(spaces_v1::page(match call.operation {
+                        Operation::Capabilities => spaces_v1::failure("archive_disabled", false),
+                        Operation::Sessions => spaces_v1::failure("forbidden", false),
+                        Operation::Transcript => {
+                            json!({"ok":true,"data":{"text":"legacy response"}})
+                        }
+                        Operation::Restore => anyhow::bail!("unknown archive backend"),
+                        Operation::Recall => {
+                            assert_eq!(
+                                call.arguments,
+                                json!({"workspace":"demo","session":"allowed","query":"literal"})
+                            );
+                            json!({"ok":true,"data":{
+                                "items":[],"next_cursor":null,
+                                "coverage":{"sources":[],"known_gaps":null,
+                                            "order":"ingest_or_reconstructed","range":"authorized_scan"}
+                            }})
+                        }
+                        _ => unreachable!("wrong archive method"),
+                    }));
+                }
+                if call.is_checkpoint() {
+                    use spaces_v1::Operation;
+                    assert!(call.valid_checkpoint_arguments());
+                    assert_eq!(request.selection.workspace.as_deref(), Some("demo"));
+                    return Ok(spaces_v1::page(match call.operation {
+                        Operation::Capabilities => spaces_v1::failure("result_unavailable", false),
+                        Operation::CheckpointGet => {
+                            assert_eq!(call.arguments["execution"], "self");
+                            json!({"ok":true,"data":{"task":"handoff","revision":2,
+                                "saved":{"goal":"Review the evidence","stage":"Verify",
+                                         "assignee":"ag-fixture","runs":[],"experiments":[],"links":[],"remaining_checks":[]},
+                                "current":{"checked_at_ms":42,"runs":[],"experiments":[],"links":[]}
+                            }})
+                        }
+                        Operation::CheckpointSave => {
+                            assert!(call.arguments.get("execution").is_none());
+                            assert_eq!(call.arguments["expect_revision"], 0);
+                            assert_eq!(call.arguments["draft"]["assignee"], "ag-fixture");
+                            json!({"ok":true,"replayed":false,"data":{"task":"handoff","revision":1}})
+                        }
+                        _ => unreachable!("wrong checkpoint method"),
+                    }));
+                }
+                if call.operation == spaces_v1::Operation::SpaceCreate {
+                    assert_eq!(request.selection.workspace.as_deref(), Some("demo"));
+                    assert_eq!(call.arguments["client_key"], "fixture");
+                    assert_eq!(call.arguments["kind"], "work");
+                    assert_eq!(
+                        call.arguments["store_id"],
+                        "db_00000000000000000000000000000001"
+                    );
+                    return Ok(spaces_v1::page(json!({
+                        "ok":true,"replayed":false,
+                        "data":{"space_id":"sp_00000000000000000000000000000002",
+                                "client_key":"fixture","kind":"work","name":"Fixture","state":"open","revision":1}
+                    })));
+                }
+                if call.operation == spaces_v1::Operation::NotePublish {
+                    assert_eq!(request.selection.workspace.as_deref(), Some("demo"));
+                    assert_eq!(call.arguments["source"]["expect_revision"], 3);
+                    assert_eq!(call.arguments["content"]["title"], "Explicit publication");
+                    assert!(call.arguments.get("verified").is_none());
+                    assert!(call.arguments.get("target_note_id").is_none());
+                    return Ok(spaces_v1::page(json!({
+                        "ok":true,"replayed":false,
+                        "data":{"space_id":call.arguments["target_space_id"],"note_id":"note-2","revision":1,
+                                "deduplicated":false,"published_from":[{"space_id":call.arguments["source"]["space_id"],
+                                                                       "note_id":"note-1","revision":3}]}
+                    })));
+                }
+                if call.operation == spaces_v1::Operation::NoteWithdraw {
+                    assert_eq!(request.selection.workspace.as_deref(), Some("demo"));
+                    assert_eq!(call.arguments["note_id"], "note-2");
+                    assert_eq!(call.arguments["expect_revision"], 1);
+                    return Ok(spaces_v1::page(spaces_v1::failure("space_closed", false)));
+                }
+                if call.operation == spaces_v1::Operation::NoteAddBatch {
+                    assert!(compact.len() < 100_000);
+                    agent_memory_core::notes::spaces_v1::validate_arguments(
+                        call.operation.name(),
+                        &call.arguments,
+                    )
+                    .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+                    let items = call.arguments["items"]
+                        .as_array()
+                        .context("missing batch items")?;
+                    assert_eq!(items.len(), 2);
+                    for item in items {
+                        let body = item["note"]["body"]
+                            .as_str()
+                            .context("missing document body")?;
+                        assert_eq!(body.chars().filter(|ch| *ch == '🦀').count(), 12_000);
+                    }
+                    return Ok(spaces_v1::page(json!({
+                        "ok":true,"replayed":false,
+                        "data":{"items":[
+                            {"key":"first","space_id":call.arguments["space_id"],"note_id":"note-1","revision":1,"deduplicated":false},
+                            {"key":"second","space_id":call.arguments["space_id"],"note_id":"note-2","revision":1,"deduplicated":false}
+                        ]}
+                    })));
+                }
+                assert_eq!(call.operation, spaces_v1::Operation::Capabilities);
+                assert_eq!(call.arguments, json!({"workspace":"demo"}));
+                Ok(spaces_v1::page(json!({
+                    "ok":true,"data":{
+                        "api_version":1,
+                        "store_id":"db_00000000000000000000000000000001",
+                        "general_space_id":"sp_00000000000000000000000000000001",
+                        "methods":spaces_v1::Operation::NOTES.map(|operation| operation.name()),
+                        "can_manage_spaces":false,"open_spaces_remaining":1024,
+                        "limits":{"max_items":20,"max_bytes":196608,"title_max_chars":120,
+                                  "body_max_bytes":4000,"document_body_max_bytes":65536,"field_max_bytes":512,
+                                  "max_note_bytes":245760,"max_open_spaces":1024}
+                    }
+                })))
+            })
+        });
+
+        let (server, client) = tokio::io::duplex(32 * 1024);
+        let (input, output) = tokio::io::split(server);
+        let (checked, sink) = tokio::io::duplex(8192);
+        let ingress = tokio::spawn(spaces_v1::check_stdio(input, sink));
+        let session = tokio::spawn(async move {
+            memory.serve((checked, output)).await?.waiting().await?;
+            Ok::<(), anyhow::Error>(())
+        });
+        let (read, mut write) = tokio::io::split(client);
+        let mut responses = BufReader::new(read).lines();
+        let receive = async |responses: &mut tokio::io::Lines<_>| -> Result<Value> {
+            let line = tokio::time::timeout(Duration::from_secs(3), responses.next_line())
+                .await??
+                .context("MCP server closed")?;
+            Ok(serde_json::from_str(&line)?)
+        };
+
+        write.write_all(br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}}
+"#).await?;
+        assert!(receive(&mut responses).await?["result"]["capabilities"]["tools"].is_object());
+        write
+            .write_all(
+                br#"{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+"#,
+            )
+            .await?;
+        let listed = receive(&mut responses).await?;
+        assert_eq!(
+            listed["result"]["tools"]
+                .as_array()
+                .context("missing tools")?
+                .len(),
+            spaces_v1::Operation::catalog().count()
+        );
+        for (id, name, arguments, error) in [
+            (
+                "archive-scope",
+                "memory_v1_capabilities",
+                json!({"workspace":"demo","scope":"archive"}),
+                Some("archive_disabled"),
+            ),
+            (
+                "archive-sessions",
+                "memory_v1_sessions",
+                json!({"workspace":"demo"}),
+                Some("forbidden"),
+            ),
+            (
+                "archive-legacy",
+                "memory_v1_transcript",
+                json!({"workspace":"demo","session":"allowed"}),
+                Some("result_unavailable"),
+            ),
+            (
+                "archive-unknown",
+                "memory_v1_restore",
+                json!({"workspace":"demo","session":"allowed"}),
+                Some("result_unavailable"),
+            ),
+            (
+                "archive-invalid",
+                "memory_v1_recall",
+                json!({"workspace":"demo","session":"allowed","query":"é".repeat(257)}),
+                Some("invalid_arguments"),
+            ),
+            (
+                "archive-empty",
+                "memory_v1_recall",
+                json!({"workspace":"demo","session":"allowed","query":"literal"}),
+                None,
+            ),
+        ] {
+            let frame = json!({
+                "jsonrpc":"2.0","id":id,"method":"tools/call","params":{
+                    "name":name,"arguments":arguments,
+                    "_meta":{"x-codex-turn-metadata":{"thread_id":"untrusted-context"}}
+                }
+            });
+            write.write_all(format!("{frame}\n").as_bytes()).await?;
+            let response = receive(&mut responses).await?;
+            assert_eq!(response["id"], id);
+            let result: CallToolResult = serde_json::from_value(response["result"].clone())?;
+            let data = result
+                .structured_content
+                .context("missing archive result")?;
+            if let Some(error) = error {
+                assert_eq!(result.is_error, Some(true));
+                assert_eq!(data, spaces_v1::failure(error, false));
+            } else {
+                assert_eq!(result.is_error, Some(false));
+                assert_eq!(data["data"]["items"], json!([]));
+                assert_eq!(data["data"]["next_cursor"], Value::Null);
+            }
+        }
+        let cp_args = json!({
+            "workspace":"demo","store_id":"db_00000000000000000000000000000001",
+            "checkpoint_store_id":"cp_00000000000000000000000000000002","task":"handoff"
+        });
+        let mut read_checkpoint = cp_args.clone();
+        read_checkpoint["execution"] = json!("self");
+        let mut save_checkpoint = cp_args;
+        save_checkpoint["expect_revision"] = json!(0);
+        save_checkpoint["idempotency_key"] = json!("20000000-0000-4000-8000-000000000004");
+        save_checkpoint["draft"] =
+            json!({"goal":"Review the evidence","stage":"Verify","assignee":"ag-fixture"});
+        for (id, name, arguments, error) in [
+            (
+                "checkpoint-catalog",
+                "memory_v1_capabilities",
+                json!({
+                    "workspace":"demo","scope":"checkpoints","store_id":read_checkpoint["store_id"]
+                }),
+                Some("result_unavailable"),
+            ),
+            (
+                "checkpoint-get",
+                "memory_v1_checkpoint_get",
+                read_checkpoint.clone(),
+                None,
+            ),
+            (
+                "checkpoint-save",
+                "memory_v1_checkpoint_save",
+                save_checkpoint.clone(),
+                None,
+            ),
+            (
+                "checkpoint-catalog-short-store",
+                "memory_v1_capabilities",
+                json!({"workspace":"demo","scope":"checkpoints","store_id":"db_1"}),
+                Some("invalid_arguments"),
+            ),
+            (
+                "checkpoint-get-uppercase-store",
+                "memory_v1_checkpoint_get",
+                {
+                    let mut invalid = read_checkpoint.clone();
+                    invalid["store_id"] = json!("db_0000000000000000000000000000000A");
+                    invalid
+                },
+                Some("invalid_arguments"),
+            ),
+            (
+                "checkpoint-save-wrong-store-prefix",
+                "memory_v1_checkpoint_save",
+                {
+                    let mut invalid = save_checkpoint.clone();
+                    invalid["store_id"] = invalid["checkpoint_store_id"].clone();
+                    invalid
+                },
+                Some("invalid_arguments"),
+            ),
+            (
+                "checkpoint-get-nonhex-generation",
+                "memory_v1_checkpoint_get",
+                {
+                    read_checkpoint["checkpoint_store_id"] =
+                        json!("cp_0000000000000000000000000000000g");
+                    read_checkpoint
+                },
+                Some("invalid_arguments"),
+            ),
+            (
+                "checkpoint-unknown",
+                "memory_v1_checkpoint_save",
+                {
+                    let mut invalid = save_checkpoint.clone();
+                    invalid["draft"]["task"] = json!("other");
+                    invalid
+                },
+                Some("invalid_arguments"),
+            ),
+            (
+                "checkpoint-null",
+                "memory_v1_checkpoint_save",
+                {
+                    let mut invalid = save_checkpoint.clone();
+                    invalid["execution"] = Value::Null;
+                    invalid
+                },
+                Some("invalid_arguments"),
+            ),
+            (
+                "checkpoint-positional",
+                "memory_v1_checkpoint_save",
+                {
+                    save_checkpoint["draft"]["runs"] = json!([["ag-fixture", false]]);
+                    save_checkpoint
+                },
+                Some("invalid_arguments"),
+            ),
+        ] {
+            let frame = json!({
+                "jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":arguments}
+            });
+            write.write_all(format!("{frame}\n").as_bytes()).await?;
+            let response = receive(&mut responses).await?;
+            assert_eq!(response["id"], id);
+            let result: CallToolResult = serde_json::from_value(response["result"].clone())?;
+            let data = result
+                .structured_content
+                .context("missing checkpoint result")?;
+            if let Some(error) = error {
+                assert_eq!(result.is_error, Some(true));
+                assert_eq!(data, spaces_v1::failure(error, false));
+            } else {
+                assert_eq!(result.is_error, Some(false));
+                assert_eq!(data["data"]["task"], "handoff");
+                if name == "memory_v1_checkpoint_get" {
+                    assert_eq!(data["data"]["current"]["checked_at_ms"], 42);
+                    assert!(data.get("replayed").is_none());
+                } else {
+                    assert_eq!(data["replayed"], false);
+                }
+            }
+        }
+        write.write_all(br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_v1_capabilities","arguments":{"workspace":"other","workspace":"demo"}}}
+"#).await?;
+        let rejected = receive(&mut responses).await?;
+        assert_eq!(rejected["id"], 3);
+        let rejected: CallToolResult = serde_json::from_value(rejected["result"].clone())?;
+        assert_eq!(rejected.is_error, Some(true));
+        assert_eq!(
+            rejected.structured_content,
+            Some(spaces_v1::failure("invalid_arguments", false))
+        );
+        write.write_all(br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"memory_v1_capabilities","arguments":{"workspace":"demo"}}}
+"#).await?;
+        let successful = receive(&mut responses).await?;
+        assert_eq!(successful["id"], 4);
+        let successful: CallToolResult = serde_json::from_value(successful["result"].clone())?;
+        assert_eq!(successful.is_error, Some(false));
+        assert_eq!(
+            successful
+                .structured_content
+                .context("missing success data")?["ok"],
+            true
+        );
+
+        let create = json!({
+            "jsonrpc":"2.0","id":"space-create","method":"tools/call",
+            "params":{"name":"memory_v1_space_create","arguments":{
+                "workspace":"demo","store_id":"db_00000000000000000000000000000001",
+                "client_key":"fixture","kind":"work","name":"Fixture",
+                "idempotency_key":"20000000-0000-4000-8000-000000000001"
+            }}
+        });
+        write.write_all(format!("{create}\n").as_bytes()).await?;
+        let response = receive(&mut responses).await?;
+        assert_eq!(response["id"], "space-create");
+        let result: CallToolResult = serde_json::from_value(response["result"].clone())?;
+        assert_eq!(result.is_error, Some(false));
+        let created = result.structured_content.context("missing space receipt")?;
+        assert_eq!(created["replayed"], false);
+        assert_eq!(created["data"]["state"], "open");
+
+        let publication = json!({
+            "jsonrpc":"2.0","id":"publish","method":"tools/call",
+            "params":{"name":"memory_v1_note_publish","arguments":{
+                "workspace":"demo","store_id":"db_00000000000000000000000000000001",
+                "source":{"space_id":"sp_00000000000000000000000000000002","note_id":"note-1","expect_revision":3},
+                "target_space_id":"sp_00000000000000000000000000000001",
+                "content":{"category":"fact","title":"Explicit publication","body":"Selected evidence"},
+                "idempotency_key":"20000000-0000-4000-8000-000000000002"
+            }}
+        });
+        write
+            .write_all(format!("{publication}\n").as_bytes())
+            .await?;
+        let response = receive(&mut responses).await?;
+        assert_eq!(response["id"], "publish");
+        let result: CallToolResult = serde_json::from_value(response["result"].clone())?;
+        assert_eq!(result.is_error, Some(false));
+        let published = result
+            .structured_content
+            .context("missing publication receipt")?;
+        assert_eq!(published["data"]["published_from"][0]["revision"], 3);
+
+        let withdraw = json!({
+            "jsonrpc":"2.0","id":"withdraw","method":"tools/call",
+            "params":{"name":"memory_v1_note_withdraw","arguments":{
+                "workspace":"demo","store_id":"db_00000000000000000000000000000001",
+                "space_id":published["data"]["space_id"],"note_id":published["data"]["note_id"],
+                "expect_revision":published["data"]["revision"],
+                "idempotency_key":"20000000-0000-4000-8000-000000000003"
+            }}
+        });
+        write.write_all(format!("{withdraw}\n").as_bytes()).await?;
+        let response = receive(&mut responses).await?;
+        assert_eq!(response["id"], "withdraw");
+        let result: CallToolResult = serde_json::from_value(response["result"].clone())?;
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            result.structured_content,
+            Some(spaces_v1::failure("space_closed", false))
+        );
+
+        for (id, params) in [
+            (
+                "extra",
+                r#"{"name":"memory_v1_capabilities","arguments":{"workspace":"demo"},"space_id":"ignored"}"#,
+            ),
+            (
+                "array",
+                r#"{"name":"memory_v1_capabilities","arguments":[]}"#,
+            ),
+            (
+                "duplicate-publication-source",
+                r#"{"name":"memory_v1_note_publish","arguments":{"workspace":"demo","source":{"space_id":"work","note_id":"note-1","note_id":"note-2","expect_revision":1}}}"#,
+            ),
+            (
+                "duplicate-checkpoint-assignee",
+                // Last-key-wins decoding would send the same valid save as the positive control.
+                r#"{"name":"memory_v1_checkpoint_save","arguments":{"workspace":"demo","store_id":"db_00000000000000000000000000000001","checkpoint_store_id":"cp_00000000000000000000000000000002","task":"handoff","expect_revision":0,"idempotency_key":"20000000-0000-4000-8000-000000000004","draft":{"goal":"Review the evidence","stage":"Verify","assignee":"ag-other","assignee":"ag-fixture"}}}"#,
+            ),
+            (
+                "duplicate-archive-session",
+                r#"{"name":"memory_v1_recall","arguments":{"workspace":"demo","session":"foreign","session":"allowed","query":"literal"}}"#,
+            ),
+            (
+                "over-u64-a",
+                r#"{"name":"memory_v1_note_update_batch","arguments":{"workspace":"demo","items":[{"fields":{"parameters":{"seed":18446744073709551616}}}]}}"#,
+            ),
+            (
+                "over-u64-b",
+                r#"{"name":"memory_v1_note_update_batch","arguments":{"workspace":"demo","items":[{"fields":{"parameters":{"seed":18446744073709551617}}}]}}"#,
+            ),
+            (
+                "under-i64",
+                r#"{"name":"memory_v1_note_update_batch","arguments":{"workspace":"demo","items":[{"fields":{"parameters":{"seed":-9223372036854775809}}}]}}"#,
+            ),
+        ] {
+            let frame = format!(
+                r#"{{"jsonrpc":"2.0","id":"{id}","method":"tools/call","params":{params}}}"#
+            );
+            write.write_all(format!("{frame}\n").as_bytes()).await?;
+            let reply = receive(&mut responses).await?;
+            assert_eq!(reply["id"], id);
+            let result: CallToolResult = serde_json::from_value(reply["result"].clone())?;
+            assert_eq!(result.is_error, Some(true), "{id}");
+            assert_eq!(
+                result.structured_content,
+                Some(spaces_v1::failure("invalid_arguments", false)),
+                "{id}"
+            );
+        }
+
+        let extras = json!({
+            "jsonrpc":"2.0","id":"extraneous-root","method":"tools/call",
+            "space_id":"ignored",
+            "params":{"name":"memory_v1_capabilities","arguments":{"workspace":"demo"}}
+        });
+        write.write_all(format!("{extras}\n").as_bytes()).await?;
+        let reply = receive(&mut responses).await?;
+        assert_eq!(reply["id"], "extraneous-root");
+        let result: CallToolResult = serde_json::from_value(reply["result"].clone())?;
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            result.structured_content,
+            Some(spaces_v1::failure("invalid_arguments", false))
+        );
+
+        let ascii = "a".repeat(60 * 1024);
+        for (id, count, fits_socket) in [
+            ("batch-only-limit", 4, true),
+            ("batch-and-socket-limit", 5, false),
+        ] {
+            let items: Vec<_> = (0..count)
+                .map(|key| {
+                    json!({"key":format!("doc-{key}"),"note":{
+                        "category":"document","title":format!("Document {key}"),
+                        "body":ascii,"fields":{"doc_kind":"spec","summary":"ASCII document."}
+                    }})
+                })
+                .collect();
+            let arguments = json!({
+                "workspace":"demo","store_id":"db_00000000000000000000000000000001",
+                "space_id":"sp_00000000000000000000000000000001",
+                "idempotency_key":"6bc4ff11-f395-424e-ae33-0932499c20f9","items":items
+            });
+            let request = Request {
+                version: VERSION,
+                selection: Selection {
+                    workspace: Some("demo".into()),
+                    cwd: None,
+                },
+                cursor: None,
+                client: Some(PACKAGE_VERSION.into()),
+                method: Method::SpacesV1(spaces_v1::Call {
+                    operation: spaces_v1::Operation::NoteAddBatch,
+                    arguments: arguments.clone(),
+                }),
+            };
+            assert!(serde_json::to_vec(&items)?.len() > agent_memory_core::notes::batch::MAX_BYTES);
+            assert_eq!(
+                serde_json::to_vec(&request)?.len() < MAX_DOCUMENT_FRAME,
+                fits_socket
+            );
+            let wire = json!({
+                "jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":"memory_v1_note_add_batch","arguments":arguments}
+            });
+            let wire = format!("{wire}\n");
+            assert!(wire.len() <= 1024 * 1024);
+            write.write_all(wire.as_bytes()).await?;
+            let reply = receive(&mut responses).await?;
+            assert_eq!(reply["id"], id);
+            let result: CallToolResult = serde_json::from_value(reply["result"].clone())?;
+            assert_eq!(result.is_error, Some(true));
+            assert_eq!(
+                result.structured_content,
+                Some(spaces_v1::failure("invalid_arguments", false))
+            );
+        }
+
+        // A non-batch request can also exceed the socket limit through its envelope.
+        let frame = json!({
+            "jsonrpc":"2.0","id":"oversized-envelope","method":"tools/call",
+            "params":{"name":"memory_v1_capabilities","arguments":{"workspace":"a".repeat(MAX_DOCUMENT_FRAME)}}
+        });
+        write.write_all(format!("{frame}\n").as_bytes()).await?;
+        let reply = receive(&mut responses).await?;
+        assert_eq!(reply["id"], "oversized-envelope");
+        let result: CallToolResult = serde_json::from_value(reply["result"].clone())?;
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(
+            result.structured_content,
+            Some(spaces_v1::failure("invalid_arguments", false))
+        );
+
+        let emoji = "🦀".repeat(12_000);
+        let document = |key| {
+            json!({"key":key,"note":{
+                "category":"document","title":format!("Document {key}"),
+                "body":format!("# Document {key}\n\n{emoji}"),
+                "fields":{"doc_kind":"spec","summary":"A document for the wire fixture."}
+            }})
+        };
+        let mut frame = json!({
+            "jsonrpc":"2.0","id":"escaped-batch","method":"tools/call","params":{
+                "name":"memory_v1_note_add_batch",
+                "_meta":{"progressToken":"batch-progress","fixture.example/numbers":[123,3.25,2e3,i64::MIN,u64::MAX]},
+                "arguments":{
+                    "workspace":"demo","store_id":"db_00000000000000000000000000000001",
+                    "space_id":"sp_00000000000000000000000000000001",
+                    "idempotency_key":"6bc4ff11-f395-424e-ae33-0932499c20f9",
+                    "items":[document("first"),document("second")]
+                }
+            }
+        }).to_string().replace('🦀', r"\ud83e\udd80");
+        frame.push('\n');
+        assert!(frame.len() > 288_000);
+        write.write_all(frame.as_bytes()).await?;
+        let reply = receive(&mut responses).await?;
+        assert_eq!(reply["id"], "escaped-batch");
+        let result: CallToolResult = serde_json::from_value(reply["result"].clone())?;
+        assert_eq!(result.is_error, Some(false));
+        let data = result.structured_content.context("missing batch result")?;
+        assert_eq!(data["ok"], true);
+        assert_eq!(data["data"]["items"][1]["note_id"], "note-2");
+        write.write_all(br#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"memory_note_add","arguments":{"workspace":"demo"}}}
+"#).await?;
+        assert!(receive(&mut responses).await?["error"].is_object());
+        drop(write);
+        drop(responses);
+        ingress.await??;
+        session.await??;
+        Ok(())
     }
 
     #[tokio::test]
@@ -3275,6 +4255,42 @@ mod tests {
         Ok(())
     }
 
+    /// The write-free brief is its own read-only note-lane method with the brief's arguments
+    /// and reply limit, and its refusal code round-trips.
+    #[test]
+    fn brief_read_wire_shape() -> Result<()> {
+        let arguments = serde_json::json!({"budget": 900, "counts": true, "repo": "app"});
+        let read: Method = serde_json::from_value(serde_json::json!({
+            "method": "brief_read", "arguments": arguments
+        }))?;
+        assert!(!read.writes_notes() && read.is_note_method());
+        assert_eq!(read.reply_limit(), MAX_FRAME);
+        let Method::BriefRead(args) = &read else {
+            anyhow::bail!("wrong method");
+        };
+        let brief: Method = serde_json::from_value(serde_json::json!({
+            "method": "brief", "arguments": arguments
+        }))?;
+        assert!(matches!(&brief, Method::Brief(same) if same == args));
+        assert_eq!(read.reply_limit(), brief.reply_limit());
+        assert_eq!(
+            serde_json::to_value(&read)?,
+            serde_json::json!({"method": "brief_read", "arguments": arguments})
+        );
+        // The closed method set rejects a name it does not know at parse, which is how a
+        // resident that predates `brief_read` refuses it.
+        assert!(
+            serde_json::from_value::<Method>(serde_json::json!({
+                "method": "brief_read_next", "arguments": arguments
+            }))
+            .is_err()
+        );
+        let code = ResidentError::NotesUpgrade.code();
+        assert_eq!(code, "notes_upgrade_required");
+        assert_eq!(ResidentError::from_code(code).code(), code);
+        Ok(())
+    }
+
     /// The duplicates report is a read method of the index lane, not a note method.
     #[test]
     fn duplicates_wire_shape() -> Result<()> {
@@ -3434,5 +4450,18 @@ mod tests {
                 "{action}"
             );
         }
+    }
+
+    /// The restore read is its own wire method and stays on the authenticated resident.
+    #[test]
+    fn checkpoint_restore_is_a_checkpoint_method() -> anyhow::Result<()> {
+        let method = Method::CheckpointRestore;
+        assert!(method.is_checkpoint_method());
+        assert!(!method.writes_notes());
+        assert_eq!(
+            serde_json::to_value(&method)?,
+            serde_json::json!({"method": "checkpoint_restore"})
+        );
+        Ok(())
     }
 }

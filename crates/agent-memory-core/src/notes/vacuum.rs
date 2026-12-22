@@ -15,7 +15,7 @@ use sha2::{Digest as _, Sha256};
 use super::{NoteError, VacuumSettings};
 
 /// Version of the generated brief; bump when its rules or format change.
-pub const BRIEF_VERSION: u32 = 1;
+pub const BRIEF_VERSION: u32 = 3;
 
 const MINUTE: i64 = 60_000;
 const HOUR: i64 = 60 * MINUTE;
@@ -30,7 +30,29 @@ pub const NOTICE_WINDOW: i64 = 24 * HOUR;
 /// Queue growth that justifies a notice inside the window.
 pub const NOTICE_GROWTH: i64 = 10;
 
-/// id, category, title, state, created, updated, stale reason, confirmed, similar partner.
+/// SQL shared by planning and execution, using only fixed internal aliases.
+/// A legacy note gains protection while its current revision carries publication
+/// evidence. Undo can restore a branch without those edges. Live twins also
+/// protect against automatic replacement or disposal.
+fn protected_identity(note: &str) -> String {
+    let retained = |alias: &str| {
+        format!(
+            "{alias}.independent=1 OR EXISTS (
+            SELECT 1 FROM note_publications p
+            WHERE p.note_id={alias}.id AND p.revision={alias}.revision)"
+        )
+    };
+    format!(
+        "{direct} OR EXISTS (
+            SELECT 1 FROM notes twin
+            WHERE twin.space_slot={note}.space_slot AND twin.text_digest={note}.text_digest
+              AND twin.state IN ('active','unverified') AND ({twin}))",
+        direct = retained(note),
+        twin = retained("twin"),
+    )
+}
+
+/// id, category, title, state, created, updated, stale reason, confirmed, similar partner, forget candidate.
 type WorkRow = (
     i64,
     String,
@@ -41,6 +63,7 @@ type WorkRow = (
     Option<String>,
     bool,
     Option<i64>,
+    bool,
 );
 /// finished, undone by, actions, max actions, deadline, forget after days.
 type BatchRow = (Option<i64>, Option<String>, u32, u32, i64, u32);
@@ -161,25 +184,34 @@ fn open_batch(conn: &Connection) -> Result<Option<(String, i64)>> {
         .optional()?)
 }
 
-/// Collect the work list: stale, near-duplicate, new and changed live notes since the last
-/// batch, then old superseded notes and done todos that may be forgotten.
+/// Collect stale, similar, new and changed General notes and eligible old records.
+/// Exclude protected IDs from merge suggestions and age-based forgetting.
 pub fn work(conn: &Connection, settings: &VacuumSettings, now: i64) -> Result<Vec<WorkItem>> {
     let since = last_vacuum(conn)?;
     let cap = usize::try_from(settings.max_actions)?
         .saturating_mul(3)
         .max(1);
     let forget_before = now - i64::from(settings.forget_after_days) * DAY;
-    let rows: Vec<WorkRow> =
-        conn.prepare(
+    let rows: Vec<WorkRow> = conn
+        .prepare(&format!(
             "SELECT n.id,n.category,n.title,n.state,n.created_at,n.updated_at,n.stale_reason,
                     n.confirmed_at IS NOT NULL,
                     (SELECT CASE WHEN s.a=n.id THEN s.b ELSE s.a END FROM note_similar s
                       JOIN notes o ON o.id=CASE WHEN s.a=n.id THEN s.b ELSE s.a END
-                      WHERE (s.a=n.id OR s.b=n.id) AND s.seen_at>?1 AND o.state IN ('active','unverified')
-                      ORDER BY s.score DESC LIMIT 1)
-             FROM notes n ORDER BY n.id",
-        )?
-        .query_map([since], |r| {
+                      WHERE o.space_slot=1 AND (s.a=n.id OR s.b=n.id)
+                        AND NOT ({candidate}) AND NOT ({partner})
+                        AND s.seen_at>?1 AND o.state IN ('active','unverified')
+                      ORDER BY s.score DESC LIMIT 1),
+                    CASE WHEN n.updated_at<?2 AND n.confirmed_at IS NULL
+                         AND (n.state='superseded' OR (n.state IN ('active','unverified')
+                              AND n.category='todo' AND EXISTS (
+                                  SELECT 1 FROM note_todo WHERE note_id=n.id AND status='done')))
+                         THEN NOT ({candidate}) ELSE 0 END
+             FROM notes n WHERE n.space_slot=1 ORDER BY n.id",
+            candidate = protected_identity("n"),
+            partner = protected_identity("o"),
+        ))?
+        .query_map([since, forget_before], |r| {
             Ok((
                 r.get(0)?,
                 r.get(1)?,
@@ -190,15 +222,24 @@ pub fn work(conn: &Connection, settings: &VacuumSettings, now: i64) -> Result<Ve
                 r.get(6)?,
                 r.get(7)?,
                 r.get(8)?,
+                r.get(9)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let done_todos: std::collections::BTreeSet<i64> = conn
-        .prepare("SELECT note_id FROM note_todo WHERE status='done'")?
-        .query_map([], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
     let mut buckets: [Vec<WorkItem>; 5] = Default::default();
-    for (id, category, title, state, created, updated, stale, confirmed, similar) in rows {
+    for (
+        id,
+        category,
+        title,
+        state,
+        created,
+        updated,
+        stale,
+        confirmed,
+        similar,
+        forget_candidate,
+    ) in rows
+    {
         let live = state == "active" || state == "unverified";
         let mut why = Vec::new();
         let mut detail = None;
@@ -227,11 +268,9 @@ pub fn work(conn: &Connection, settings: &VacuumSettings, now: i64) -> Result<Ve
                     why.push("changed".to_owned());
                     bucket = bucket.min(3);
                 }
-                if category == "todo" && done_todos.contains(&id) && updated < forget_before {
-                    why.push("forget-candidate".to_owned());
-                }
             }
-        } else if state == "superseded" && updated < forget_before {
+        }
+        if forget_candidate {
             why.push("forget-candidate".to_owned());
         }
         if why.is_empty() {
@@ -340,7 +379,7 @@ pub fn plan(
     Ok(plan)
 }
 
-/// The generated agent prompt: work list, rules and output format.
+/// Give the vacuum agent its work list and revision-safe update rules.
 fn brief(plan: &Plan, batch: &str) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -368,7 +407,8 @@ fn brief(plan: &Plan, batch: &str) -> String {
         "Near duplicates (why: similar): merge them into one tighter note with memory_note_merge (same category only; the survivor must be live).",
         "Stale notes: if the claim still holds, re-anchor with memory_note_triage action reanchor and the current ref; if the code change is irrelevant to the claim, action unstale.",
         "When the code contradicts a note, or its provenance is thin, use memory_note_triage action move_unverified with the reason. When in doubt, move to unverified with a reason.",
-        "Rewrite verbose notes with memory_note_update; use memory_note_supersede only when the claim itself changed.",
+        "For memory_note_update, pass the revision you read with memory_show as expect_revision. On conflict, read again and reassess before editing.",
+        "Rewrite verbose notes with memory_note_update. Use memory_note_supersede only when the claim itself changed. Never merge, supersede or forget independent records or publications.",
         "Forget (memory_note_triage action forget) only exact duplicates, superseded notes and done todos listed as forget-candidate, or unverified notes an owner review rejected. Everything else goes to unverified.",
         "Notes confirmed by the owner can only be re-anchored; leave everything else about them alone.",
         "Close todos whose done_by commit is visible by setting status done with memory_note_update.",
@@ -467,22 +507,50 @@ pub enum Action<'a> {
     },
 }
 
-/// Enforce the vacuum rules beyond the budget: confirmed notes may only be re-anchored, and
+/// Vacuum is limited to General. Confirmed notes may only be re-anchored.
+/// Recheck independent IDs, publications and their twins even for previously planned actions.
 /// `forget` needs an exact duplicate, an old superseded note, an old done todo, or an
 /// unverified note rejected by an owner review.
 pub fn check(conn: &Connection, admitted: &Admitted, action: Action<'_>, now: i64) -> Result<()> {
-    let confirmed = |id: i64| -> Result<bool> {
-        Ok(conn
+    let protect = |id: i64| -> Result<()> {
+        let (confirmed, protected_identity) = conn
             .query_row(
-                "SELECT confirmed_at IS NOT NULL FROM notes WHERE id=?",
+                &format!(
+                    "SELECT n.confirmed_at IS NOT NULL, ({})
+                          FROM notes n WHERE n.id=? AND n.space_slot=1",
+                    protected_identity("n")
+                ),
                 [id],
-                |r| r.get(0),
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, bool>(1)?)),
             )
             .optional()?
-            .unwrap_or(false))
-    };
-    let protect = |id: i64| -> Result<()> {
-        if confirmed(id)? {
+            .ok_or_else(|| NoteError::not_found(id))?;
+        if matches!(
+            action,
+            Action::Triage {
+                action: "reanchor",
+                ..
+            }
+        ) {
+            return Ok(());
+        }
+        if protected_identity
+            && matches!(
+                action,
+                Action::Merge { .. }
+                    | Action::Supersede(_)
+                    | Action::Triage {
+                        action: "forget",
+                        ..
+                    }
+            )
+        {
+            return Err(NoteError::forbidden(
+                "the vacuum cannot replace or forget an independent note or publication",
+            )
+            .into());
+        }
+        if confirmed {
             return Err(NoteError::forbidden(format!(
                 "note-{id} is confirmed by the owner; the vacuum may only re-anchor it"
             ))
@@ -497,7 +565,6 @@ pub fn check(conn: &Connection, admitted: &Admitted, action: Action<'_>, now: i6
             ids.iter().try_for_each(|id| protect(*id))
         }
         Action::Triage { id, action } => match action {
-            "reanchor" => Ok(()),
             "forget" => {
                 protect(id)?;
                 forgettable(conn, id, admitted.forget_after_days, now)
@@ -507,6 +574,7 @@ pub fn check(conn: &Connection, admitted: &Admitted, action: Action<'_>, now: i6
     }
 }
 
+/// Only an ordinary General note can justify forgetting a legacy duplicate.
 fn forgettable(conn: &Connection, id: i64, days: u32, now: i64) -> Result<()> {
     let Some(snap) = super::write::snapshot(conn, id)? else {
         return Err(NoteError::not_found(id).into());
@@ -520,7 +588,11 @@ fn forgettable(conn: &Connection, id: i64, days: u32, now: i64) -> Result<()> {
     let old = snap.updated_at < now - i64::from(days) * DAY;
     let normalized = |text: &str| super::normalized(text);
     let duplicate = conn
-        .prepare("SELECT title,body FROM notes WHERE id<>? AND state IN ('active','unverified')")?
+        .prepare(&format!(
+            "SELECT title,body FROM notes n WHERE id<>? AND space_slot=1
+             AND state IN ('active','unverified') AND NOT ({})",
+            protected_identity("n")
+        ))?
         .query_map([id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?
@@ -835,12 +907,12 @@ fn latest_closed_vacuum(conn: &Connection) -> Result<Option<(String, i64, i64)>>
 /// ID, category, title, reason and update time of one queued note.
 type QueuedNote = (i64, String, String, Option<String>, i64);
 
-/// Unverified entries of the workspace store, oldest first.
+/// Unverified General entries, oldest first.
 fn review_queue(conn: &Connection) -> Result<Vec<QueuedNote>> {
     Ok(conn
         .prepare(
             "SELECT id,category,title,unverified_reason,updated_at FROM notes
-             WHERE state='unverified' ORDER BY updated_at,id",
+             WHERE space_slot=1 AND state='unverified' ORDER BY updated_at,id",
         )?
         .query_map([], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))

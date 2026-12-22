@@ -95,6 +95,52 @@ pub struct FacetedHits {
     pub facets: Vec<Option<usize>>,
 }
 
+/// Recheck final search results against General, including graph neighbors
+/// and facet-only hits. A withdrawal can fall beyond the bounded dirty-note
+/// overlay while an older index snapshot is still serving requests.
+pub fn retain_live_notes(
+    notes: Option<&Connection>,
+    hits: &mut Vec<RankedHit>,
+    facets: &mut [Option<usize>],
+    related: &mut Vec<crate::graph::Related>,
+    chains: &mut Vec<crate::graph::Chain>,
+) -> Result<()> {
+    let refs = hits
+        .iter()
+        .map(|seed| &seed.hit.reference)
+        .chain(related.iter().flat_map(|row| [&row.from, &row.reference]))
+        .chain(chains.iter().flat_map(|chain| {
+            std::iter::once(&chain.root).chain(chain.hops.iter().map(|hop| &hop.target))
+        }));
+    let mut hidden = BTreeSet::new();
+    for reference in refs {
+        if !crate::notes::read::recommendable(notes, reference, true)? {
+            hidden.insert(reference.clone());
+        }
+    }
+    if hidden.is_empty() {
+        return Ok(());
+    }
+
+    // Facets refer to positions in the original hit list.
+    let mut positions = Vec::with_capacity(hits.len());
+    let mut next = 0;
+    hits.retain(|seed| {
+        let keep = !hidden.contains(&seed.hit.reference);
+        positions.push(keep.then_some(next));
+        next += usize::from(keep);
+        keep
+    });
+    for position in facets {
+        *position = position.and_then(|old| positions.get(old).copied().flatten());
+    }
+    related.retain(|row| !hidden.contains(&row.from) && !hidden.contains(&row.reference));
+    chains.retain(|chain| {
+        !hidden.contains(&chain.root) && chain.hops.iter().all(|hop| !hidden.contains(&hop.target))
+    });
+    Ok(())
+}
+
 /// Keep the normalized f32 query alongside its compact search projection.
 struct QueryVector {
     exact: Vec<f32>,
@@ -426,7 +472,7 @@ impl<'a> Search<'a> {
         limit: usize,
         expand: bool,
     ) -> Result<Vec<RankedHit>> {
-        Ok(self.retrieve(text, limit, expand, &[], None)?.0)
+        Ok(self.query_scoped(text, &[], limit, expand, None)?.hits)
     }
 
     /// Run the hybrid question once and retrieve each facet lexically in the same snapshot
@@ -451,6 +497,21 @@ impl<'a> Search<'a> {
         expand: bool,
         scope: Option<&Scope>,
     ) -> Result<FacetedHits> {
+        self.query_scoped_filtered(text, facets, limit, expand, scope, &|_| Ok(true))
+    }
+
+    /// Check bounded note candidates against the caller's current store view
+    /// before choosing the main and facet seeds. The session can outlive that
+    /// view, so the predicate belongs to this query only.
+    pub fn query_scoped_filtered(
+        &mut self,
+        text: &str,
+        facets: &[Facet],
+        limit: usize,
+        expand: bool,
+        scope: Option<&Scope>,
+        allow_note: &dyn Fn(&str) -> Result<bool>,
+    ) -> Result<FacetedHits> {
         let facets: Vec<Facet> = facets
             .iter()
             .map(|facet| Facet {
@@ -463,15 +524,15 @@ impl<'a> Search<'a> {
             })
             .collect();
         let expressions: Vec<_> = facets.iter().map(facet_expression).collect();
-        let (mut hits, candidates) = self.retrieve(text, limit, expand, &expressions, scope)?;
+        let (mut hits, candidates) =
+            self.retrieve(text, limit, expand, &expressions, scope, allow_note)?;
         let redacted = self.redactor.text(text);
         let question = prefix(redacted.trim(), 4096);
-        let prefer_code = !rationale_query(question) && code_query(question);
         let mut reserved = Vec::with_capacity(facets.len());
         for (facet, ids) in facets.iter().zip(&candidates) {
             let terms = facet_terms(&facet.query);
             // A main seed represents the facet only when it is the facet's own best candidate.
-            let at = match self.facet_seed(question, facet, &terms, ids, prefer_code, scope)? {
+            let at = match self.facet_seed(question, facet, &terms, ids, scope, allow_note)? {
                 Some(best) => Some(
                     hits.iter()
                         .position(|seed| same_location(seed, &best))
@@ -498,9 +559,10 @@ impl<'a> Search<'a> {
         facet: &Facet,
         terms: &BTreeSet<String>,
         ids: &[i64],
-        prefer_code: bool,
         scope: Option<&Scope>,
+        allow_note: &dyn Fn(&str) -> Result<bool>,
     ) -> Result<Option<RankedHit>> {
+        let prefer_code = !rationale_query(question) && code_query(question);
         let vector = self
             .cache
             .iter()
@@ -534,6 +596,9 @@ impl<'a> Search<'a> {
                 continue;
             }
             let hit = store::by_id(self.conn, target)?;
+            if role == "note" && !allow_note(&hit.reference)? {
+                continue;
+            }
             let mut score = 1.0 / (RRF_OFFSET + (rank + 1) as f64);
             if let Some(position) = semantic.get(&id) {
                 score += 0.5 / (RRF_OFFSET + (*position + 1) as f64);
@@ -605,6 +670,7 @@ impl<'a> Search<'a> {
         expand: bool,
         facets: &[String],
         scope: Option<&Scope>,
+        allow_note: &dyn Fn(&str) -> Result<bool>,
     ) -> Result<(Vec<RankedHit>, Vec<Vec<i64>>)> {
         self.embedding_ms = None;
         let redacted = self.redactor.text(text);
@@ -740,7 +806,7 @@ impl<'a> Search<'a> {
                     .reference
                     .split_once('#')
                     .map_or(hit.reference.as_str(), |(b, _)| b);
-                if self.fresh.hidden.contains(base) {
+                if self.fresh.hidden.contains(base) || !allow_note(&hit.reference)? {
                     continue;
                 }
                 let meta = self.note_meta(id)?.unwrap_or_default();
@@ -838,6 +904,9 @@ impl<'a> Search<'a> {
         }
         // Fresh lane: notes not yet projected rank as a lexical-only projected note would.
         for note in &self.fresh.hits {
+            if !allow_note(&note.reference)? {
+                continue;
+            }
             let Some((multiplier, tier, label)) =
                 note_ranking(&note.meta, rationale, about_notes, status)
             else {
@@ -2421,6 +2490,173 @@ mod tests {
             expression("What is AGENT_RUN? agent RUN"),
             "\"agent\" OR \"run\""
         );
+    }
+
+    /// A withdrawn top hit beyond the 200 dirty IDs must leave room for a
+    /// lower live match in both the main and the reserved facet slots.
+    #[test]
+    fn recommendations_check_live_notes_beyond_the_dirty_limit() -> Result<()> {
+        use crate::notes::{self, Author, Limits, project, read, spaces_v1, write};
+        use anyhow::Context as _;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir()?;
+        let mut index = store::writable(&dir.path().join("index.sqlite"))?;
+        let mut db = notes::open_writable(&dir.path().join("notes.sqlite"))?;
+        let redactor = Redactor::with_key(None)?;
+        let ctx = write::Context {
+            redactor: &redactor,
+            limits: &Limits::default(),
+            index: None,
+            now: notes::now_ms(),
+            workspace: "demo",
+            batch: None,
+        };
+        let author = Author::cli(123);
+        let tx = write::begin(&mut db)?;
+        for i in 0..200 {
+            write::add(
+                &tx,
+                &ctx,
+                &author,
+                &write::Draft {
+                    category: "fact".into(),
+                    title: format!("Filler{i}"),
+                    body: format!("Body{i}"),
+                    ..Default::default()
+                },
+            )?;
+        }
+        let mut rules = Vec::new();
+        for title in ["firstpolicy", "secondpolicy", "retiredpolicy"] {
+            let mut links = vec![write::LinkInput {
+                kind: "applies_to".into(),
+                target: "repo:src/*.rs".into(),
+            }];
+            if title == "retiredpolicy" {
+                links.push(write::LinkInput {
+                    kind: "see".into(),
+                    target: format!("note-{}", rules[0]),
+                });
+            }
+            rules.push(
+                write::add(
+                    &tx,
+                    &ctx,
+                    &author,
+                    &write::Draft {
+                        category: "convention".into(),
+                        title: title.into(),
+                        body: match title {
+                            "retiredpolicy" => "rankmarker rankmarker rankmarker".into(),
+                            "secondpolicy" => {
+                                "Follow the lower scoring rankmarker guideline.".into()
+                            }
+                            _ => format!("Follow {title}."),
+                        },
+                        links,
+                        ..Default::default()
+                    },
+                )?
+                .id,
+            );
+        }
+        tx.commit()?;
+        project::fast_path(&mut index, &db, None)?;
+
+        // Simulate a backlog of earlier unprojected writes.
+        db.execute("UPDATE notes SET projected_seq=0 WHERE id<=200", [])?;
+        let retired = format!("note-{}", rules[2]);
+        let caps = json!(spaces_v1::execute(
+            &mut db,
+            &ctx,
+            &author,
+            "memory_v1_capabilities",
+            json!({"workspace":"demo"})
+        ));
+        let withdrawal = spaces_v1::execute(
+            &mut db,
+            &ctx,
+            &author,
+            "memory_v1_note_withdraw",
+            json!({"workspace":"demo","store_id":caps["data"]["store_id"],
+                "space_id":caps["data"]["general_space_id"],"note_id":retired,"expect_revision":1,
+                "idempotency_key":"00000000-0000-4000-8000-000000000001"}),
+        );
+        assert!(withdrawal.ok(), "{withdrawal:?}");
+        let overlay = read::fresh(&db, "rankmarker")?;
+        assert_eq!(overlay.hidden.len(), 200);
+        assert!(!overlay.hidden.contains(&retired));
+        let mut search = Search::new(&index, None, &redactor)?;
+        search.set_fresh_notes(overlay);
+        search.set_max_note_seeds(1);
+        let mut hits = search.query("rankmarker", 1)?;
+        assert_eq!(hits[0].hit.reference, retired);
+        let allowed = |reference: &str| read::recommendable(Some(&db), reference, true);
+        let lower = format!("note-{}", rules[1]);
+        let ranked = search.query_scoped_filtered("rankmarker", &[], 1, false, None, &allowed)?;
+        assert_eq!(ranked.hits[0].hit.reference, lower);
+        let facet = Facet {
+            query: "rankmarker".into(),
+            ..Default::default()
+        };
+        let projected =
+            search.query_faceted("firstpolicy", std::slice::from_ref(&facet), 1, false)?;
+        assert_eq!(projected.facets, [Some(1)]);
+        assert_eq!(projected.hits[1].hit.reference, retired);
+        let faceted =
+            search.query_scoped_filtered("firstpolicy", &[facet], 1, false, None, &allowed)?;
+        assert_eq!(faceted.facets, [Some(1)]);
+        assert_eq!(faceted.hits[1].hit.reference, lower);
+        let live = search.query("firstpolicy", 1)?;
+        let mut related = search.related("retiredpolicy", &live, 10)?;
+        assert!(related.iter().any(|row| row.reference == retired));
+        let code = "repo@0123456789012345678901234567890123456789:src/lib.rs:1-3";
+        hits.push(seed(code, "code", "fn keep() {}").2);
+        hits.extend(live);
+        let mut facets = [Some(0), Some(1), Some(2)];
+        let mut chains = vec![crate::graph::Chain {
+            root: retired.clone(),
+            hops: vec![],
+            unresolved: None,
+        }];
+        retain_live_notes(Some(&db), &mut hits, &mut facets, &mut related, &mut chains)?;
+        assert_eq!(facets, [None, Some(0), Some(1)]);
+        assert!(chains.is_empty());
+        assert_eq!(hits[0].hit.reference, code);
+        assert_eq!(hits[1].hit.reference, format!("note-{}", rules[0]));
+        assert!(related.iter().all(|row| row.reference != retired));
+        assert!(!read::recommendable(
+            Some(&db),
+            &format!("{retired}#section"),
+            true
+        )?);
+
+        let shown = [code.to_owned()];
+        let exclude = BTreeSet::new();
+        let footer = project::attached_live(&index, Some(&db), &shown, &exclude)?
+            .context("missing live conventions")?;
+        assert!(!footer.contains("retiredpolicy"));
+        assert!(footer.contains("firstpolicy") && footer.contains("secondpolicy"));
+
+        db.execute("UPDATE notes SET state='unverified' WHERE id=?", [rules[0]])?;
+        let footer = project::attached_live(&index, Some(&db), &shown, &exclude)?
+            .context("missing active convention")?;
+        assert!(footer.contains("secondpolicy") && !footer.contains("firstpolicy"));
+        assert!(read::recommendable(
+            Some(&db),
+            &hits[1].hit.reference,
+            true
+        )?);
+
+        // Missing notes storage must not suppress unrelated code.
+        retain_live_notes(None, &mut hits, &mut facets, &mut related, &mut chains)?;
+        assert_eq!(facets, [None, Some(0), None]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].hit.reference, code);
+        assert!(project::attached_live(&index, None, &shown, &exclude)?.is_none());
+        assert!(read::show(&db, rules[2], None)?.contains("retiredpolicy"));
+        Ok(())
     }
 
     /// Build a code seed for collapse tests.

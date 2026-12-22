@@ -28,6 +28,8 @@ use crate::{
     notes, resident,
 };
 
+pub(crate) mod pull;
+
 /// Budget used when `--budget` is omitted.
 pub(crate) const DEFAULT: u32 = DEFAULT_BUDGET as u32;
 
@@ -83,8 +85,9 @@ pub(crate) enum HookCommand {
         #[arg(long)]
         path: Option<String>,
     },
-    /// Capture native child and compaction lifecycle events. Reads JSON from stdin and exits
-    /// successfully without hook output.
+    /// Record the state of one native hook event: `SessionStart`, `UserPromptSubmit`,
+    /// `PreToolUse`, `PostToolUse`, `PreCompact`, `PostCompact`, `Stop`, `SubagentStart` or
+    /// `SubagentStop`. Reads JSON from stdin, never prints and exits successfully.
     Lifecycle {
         /// Host harness that produced the event.
         #[arg(long, value_enum)]
@@ -97,6 +100,28 @@ pub(crate) enum HookCommand {
         /// Host harness; both consume the same `additionalContext` envelope.
         #[arg(long, value_enum, default_value = "claude")]
         host: Host,
+    },
+    /// Answer one Agent Bridge `bridge.pull.v1` request for a `SessionStart`,
+    /// `UserPromptSubmit` or `PreToolUse` of a primary or child actor. Reads one request line
+    /// from stdin and writes one reply line to stdout; Bridge alone delivers the items. Shadow
+    /// requests write nothing; a delivered primary `SessionStart` captures the transcript.
+    BridgePull {
+        /// Host harness of the actor; must match the request's harness.
+        #[arg(long, value_enum)]
+        host: Host,
+        /// Task or experiment note reference configured for this hook.
+        #[arg(long)]
+        task: Option<String>,
+        /// Member repository to focus.
+        #[arg(long)]
+        repo: Option<String>,
+        /// Repository-relative file or directory to focus.
+        #[arg(long)]
+        path: Option<String>,
+        /// The archive daemon is confirmed to serve the read-only restore operation, so a
+        /// shadow `SessionStart` may read restore evidence. Off by default; never probed.
+        #[arg(long)]
+        archive_restore_read: bool,
     },
 }
 
@@ -123,6 +148,52 @@ impl Select {
 /// Read the brief page for `cwd`, locally or through the resident when the index is private.
 /// `None` means there is nothing to show: no workspace, or the resident does not serve it.
 pub(crate) fn fetch(select: &Select, cwd: &Path, args: &BriefArgs) -> Result<Option<Page>> {
+    fetch_with(select, cwd, args, Reading::Direct)
+}
+
+/// Who a brief is read for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// `hook context` and `brief`: above the served workspaces, a failed overview is nothing
+    /// to show.
+    Direct,
+    /// A delivered Bridge pull: the same reads, but every failure is reported.
+    Deliver,
+    /// A shadow Bridge pull: every failure is reported and nothing may write.
+    Shadow,
+}
+
+/// Why a write-free brief read was refused instead of risking a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteFreeRefusal {
+    /// The local notes store has an older schema that a read would upgrade in place.
+    NotesUpgrade,
+    /// Only the resident can read this workspace, and it offers no write-free read.
+    Resident,
+}
+
+impl std::fmt::Display for WriteFreeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotesUpgrade => "the notes store needs a schema upgrade",
+            Self::Resident => "the resident offers no write-free brief",
+        })
+    }
+}
+
+impl std::error::Error for WriteFreeRefusal {}
+
+/// [`fetch`] for one kind of reader. [`Reading::Shadow`] asks the resident through its
+/// write-free `brief_read` method and reads the local store without a schema upgrade, so a
+/// store that only a write would upgrade, or a resident without that method, fails with
+/// [`WriteFreeRefusal`] instead.
+fn fetch_with(
+    select: &Select,
+    cwd: &Path,
+    args: &BriefArgs,
+    reading: Reading,
+) -> Result<Option<Page>> {
+    let read_only = reading == Reading::Shadow;
     let Ok(cwd) = cwd.canonicalize() else {
         return Ok(None);
     };
@@ -131,7 +202,12 @@ pub(crate) fn fetch(select: &Select, cwd: &Path, args: &BriefArgs) -> Result<Opt
         .as_ref()
         .and(select.root.as_deref())
         .unwrap_or(&cwd);
-    let through_resident = || resident::brief(select, &cwd, args);
+    let through_resident = || {
+        if read_only {
+            return resident::brief_read(select, &cwd, args);
+        }
+        resident::brief(select, &cwd, args)
+    };
     let workspace = match config::discover(
         Some(start),
         select.index_dir.as_deref(),
@@ -141,7 +217,10 @@ pub(crate) fn fetch(select: &Select, cwd: &Path, args: &BriefArgs) -> Result<Opt
         // Above the served workspaces (an orchestrator's directory): the resident answers with
         // an overview of the workspaces below. Without one, there is nothing to show.
         Err(error) if error.downcast_ref::<NoWorkspace>().is_some() => {
-            return Ok(through_resident().ok().flatten());
+            return match through_resident() {
+                Err(_) if reading == Reading::Direct => Ok(None),
+                page => page,
+            };
         }
         Err(error)
             if select.index_dir.is_none() && error.downcast_ref::<PrivateState>().is_some() =>
@@ -158,9 +237,37 @@ pub(crate) fn fetch(select: &Select, cwd: &Path, args: &BriefArgs) -> Result<Opt
     {
         return through_resident();
     }
+    // The strict reader checks the binding in the same snapshot as the page. A separate
+    // open here could initialize WAL files even with notes disabled.
+    if !read_only {
+        resident::verify_notes_workspace(&workspace)?;
+    }
     // The read-only hook needs only the configured enable flag, never private write quotas.
     let (limits, _) = config::notes_limits_defaults(&workspace, select.service_config.as_deref())?;
+    if read_only {
+        return local_brief_read(args, &cwd, &workspace, limits.enabled).map(Some);
+    }
     notes::brief_method(args, Some(&cwd), &workspace, limits.enabled).map(Some)
+}
+
+/// The local brief without any write: a store that only a write would upgrade fails with
+/// [`WriteFreeRefusal::NotesUpgrade`].
+fn local_brief_read(
+    args: &BriefArgs,
+    cwd: &Path,
+    workspace: &config::Workspace,
+    enabled: bool,
+) -> Result<Page> {
+    notes::brief_read_method(args, Some(cwd), workspace, enabled).map_err(|error| {
+        if error
+            .downcast_ref::<agent_memory_core::notes::UpgradeRequired>()
+            .is_some()
+        {
+            WriteFreeRefusal::NotesUpgrade.into()
+        } else {
+            error
+        }
+    })
 }
 
 /// `agent-memory brief`: print the brief, or its JSON with `--json`; nothing when empty.
@@ -558,6 +665,112 @@ mod tests {
             Cli::try_parse_from(["agent-memory", "hook", "lifecycle", "--host", "unsupported"])
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn bridge_pull_requires_a_host_and_has_no_effect_switch() -> anyhow::Result<()> {
+        use clap::Parser;
+
+        let parse = |args: &[&str]| -> anyhow::Result<(Host, bool)> {
+            let cli = Cli::try_parse_from(
+                ["agent-memory", "hook", "bridge-pull"]
+                    .iter()
+                    .chain(args)
+                    .copied(),
+            )?;
+            let crate::Operation::Hook {
+                command:
+                    HookCommand::BridgePull {
+                        host,
+                        archive_restore_read,
+                        ..
+                    },
+            } = cli.command
+            else {
+                anyhow::bail!("expected the bridge-pull hook");
+            };
+            Ok((host, archive_restore_read))
+        };
+        assert_eq!(parse(&["--host", "codex"])?, (Host::Codex, false));
+        assert_eq!(
+            parse(&["--host", "claude", "--archive-restore-read"])?,
+            (Host::Claude, true)
+        );
+        assert!(parse(&["--host", "codex", "--deliver-side-effects"]).is_err());
+        assert!(parse(&[]).is_err());
+        Ok(())
+    }
+
+    /// A write-free local brief refuses a store the read would upgrade and never changes its
+    /// directory; a missing store stays missing; a current store reads like the brief.
+    #[test]
+    fn write_free_reads_refuse_notes_upgrades() -> anyhow::Result<()> {
+        let base = tempfile::tempdir()?;
+        let root = base.path().join("demo");
+        fs::create_dir_all(&root)?;
+        config::init(
+            Some(&root),
+            None,
+            config::InitOptions {
+                name: Some("demo"),
+                embeddings: Some(false),
+                exclude: false,
+            },
+        )?;
+        let workspace = config::discover(Some(&root), None, None)?;
+        let path = agent_memory_core::notes::path_for(&workspace.db);
+        let state = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let files = || -> anyhow::Result<Vec<(std::ffi::OsString, Vec<u8>)>> {
+            let mut files = Vec::new();
+            for entry in fs::read_dir(&state)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    files.push((entry.file_name(), fs::read(entry.path())?));
+                }
+            }
+            files.sort();
+            Ok(files)
+        };
+        for args in [
+            BriefArgs::default(),
+            BriefArgs {
+                counts: Some(true),
+                ..BriefArgs::default()
+            },
+        ] {
+            let read = local_brief_read(&args, &root, &workspace, true)?;
+            assert!(read.text.is_empty() && read.data.is_none());
+            assert!(!path.exists());
+        }
+
+        drop(agent_memory_core::notes::open_writable(&path)?);
+        let args = BriefArgs::default();
+        let read = local_brief_read(&args, &root, &workspace, true)?;
+        let brief = notes::brief_method(&args, Some(&root), &workspace, true)?;
+        assert_eq!(
+            (read.text, read.data, read.cursor),
+            (brief.text, brief.data, brief.cursor)
+        );
+
+        let conn = rusqlite::Connection::open(&path)?;
+        conn.execute_batch("PRAGMA journal_mode=DELETE; PRAGMA user_version=5;")?;
+        drop(conn);
+        let before = files()?;
+        for counts in [None, Some(true)] {
+            let args = BriefArgs {
+                counts,
+                ..BriefArgs::default()
+            };
+            let refused = local_brief_read(&args, &root, &workspace, true)
+                .err()
+                .ok_or_else(|| anyhow::anyhow!("an older store was read"))?;
+            assert_eq!(
+                refused.downcast_ref::<WriteFreeRefusal>(),
+                Some(&WriteFreeRefusal::NotesUpgrade)
+            );
+            assert_eq!(files()?, before);
+        }
         Ok(())
     }
 

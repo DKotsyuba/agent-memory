@@ -155,9 +155,13 @@ The installed hook commands split the same work. Configure the context and lifec
   most 2 KiB, quoted line by line after a warning that the text is untrusted
   history. The evidence joins the normal brief on the `additionalContext`
   envelope. A hook with child fields gets none.
-- `agent-memory hook lifecycle --host codex|claude` handles `Stop`, `SubagentStart`,
-  `SubagentStop`, `PreCompact` and `PostCompact` within 1.5 s. It emits no
-  context and exits successfully. It does nothing when stdin is a terminal.
+- `agent-memory hook lifecycle --host codex|claude` is the passive hook. It
+  handles `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
+  `Stop`, `SubagentStart`, `SubagentStop`, `PreCompact` and `PostCompact`
+  within 1.5 s. It records state: transcript capture, checkpoints of a primary
+  session, and nudge misses for tool events. It never prints context and exits
+  successfully. It does nothing when stdin is a terminal. Context then comes
+  only from the [Bridge pull producer](#bridge-pull-producer).
 - Both commands stop without contacting the archive when
   `AGENT_MEMORY_HERMETIC` is set in the environment.
 - Both open `/etc/agent-memory-conversations/clients/<euid>/<session>.toml`
@@ -178,6 +182,164 @@ The installed hook commands split the same work. Configure the context and lifec
    Restart it after changing server TOML. For revocation, remove the policy
    grant first, then remove the matching server grant and client capability.
    Previously archived observations remain until separately forgotten.
+
+### Bridge pull producer
+
+`agent-memory hook bridge-pull --host claude|codex` answers one Agent Bridge
+Pull v1 (`bridge.pull.v1`) request. It reads one request line from stdin,
+writes one reply line to stdout and exits 0. It exits nonzero when the request
+or reply is invalid. It never prints a host hook envelope. Bridge alone
+delivers the returned items. `claude` matches the `claude-code` harness and
+`codex` matches `codex`. Optional `--task`, `--repo` and `--path` focus the
+brief as they do for `hook context`.
+
+This producer is opt-in and not part of a release yet. `hook context` and
+`hook search` still print context and stay available until cutover. Do not let
+them and Bridge deliver to the same session, or the context appears twice. At
+cutover the host hooks become [`hook lifecycle`](#enroll-a-native-stream),
+which records state and prints nothing. Do not register `hook lifecycle` and
+`hook search` for the same tool event: they share the nudge state, so the hint
+can be lost.
+
+#### Events and actors
+
+| Event | Items, in order | Root actor | Child actor |
+|---|---|---|---|
+| `SessionStart` | `memory.brief`, `memory.checkpoints`, `memory.restore` | all three | no `memory.restore` |
+| `UserPromptSubmit` | `memory.counts`, only for changed counts | yes | yes |
+| `PreToolUse` | `memory.nudge`, for a grep of an indexed workspace | yes | yes |
+
+An item with nothing to say is left out. Other events get `unqualified_event`.
+
+An actor is a child when its role is not `root`, or when `native.agent_id` or
+`native.agent_transcript_path` is set. A child never reaches the archive.
+`native.session_id` must equal the session in `actor.address`. A child may
+instead be addressed by its own `agent_id`. `native.cwd` must be an absolute
+path. `PreToolUse` also needs `native.tool_name` and an object
+`native.tool_input`. Request fields grant no authority.
+
+The nudge covers the `Grep` tool and `grep`, `egrep`, `fgrep` or `rg` shell
+commands that search files. It is sent at most once per workspace and session.
+
+Control characters other than tab, LF and CR in item text are sent as spaces.
+
+#### Before enabling deliver
+
+- Upgrade old notes stores. A delivered read upgrades a store in place; do it
+  first, for example with `agent-memory brief` in each workspace.
+- Set the host's `SessionStart` hook timeout clearly above 2 s. Bridge reserves
+  1500 ms of it for itself.
+
+#### Shadow and deliver
+
+A `shadow` request computes an answer and writes nothing:
+
+- Notes come from a read-only snapshot, or from the resident's `brief_read`.
+  A notes store that needs a schema upgrade is refused, not upgraded.
+- Checkpoints come from the resident's read-only restore.
+- Restore evidence is read only with `--archive-restore-read`.
+- The nudge is decided from local files. It never probes the resident.
+
+The guarantee: no hook state, miss log, transcript capture, checkpoint write
+or notes change. One exception: next to a closed WAL notes store, SQLite may
+create an empty `notes.sqlite-wal` and a 32 KiB `notes.sqlite-shm`. The main
+`notes.sqlite` stays byte-identical.
+
+A `deliver` request may do ordinary writes:
+
+- It reads the brief like `hook context`. That can upgrade the notes store or
+  ask the resident.
+- It may ask the resident to decide a nudge.
+- On a root `SessionStart` it captures the transcript (idempotent) to read
+  same-event restore evidence. This is the only thing Pull records.
+
+A missing archive capability file means the session is not enrolled: no
+evidence and no error. A file that exists but is malformed, unsafe or
+unreadable is `restore_failed`. The passive hooks skip such a file silently.
+
+`--archive-restore-read` changes only `shadow`. It reads restore evidence
+committed before this event through the archive's
+[read-only restore operation](#shadow-restore-read). Set it only after you have
+confirmed, for example from the deployed version, that the daemon serves
+`restore_read`. Never probe an older daemon. The read has at most 650 ms, less
+when the request has less time left. There is no fallback to the capturing read.
+
+So a root `SessionStart` in `shadow` never reports `ok`. Its counters show
+`restore_skipped` (flag off), `restore_committed_only` (flag on) or
+`restore_failed`.
+
+#### Cookie
+
+Bridge stores the producer's opaque cookie and sends it back. It starts with
+`p1:` and is at most 2048 bytes. It holds truncated hashes only: the host and
+actor, the workspaces already nudged, and the counts last shown per workspace.
+It holds no names, paths, commands or session ids. A child has its own state,
+apart from the root's, even when only `agent_transcript_path` marks it.
+
+- A cookie of another actor, an unknown format or damaged text counts as none.
+- `same_context: false` forgets the shown counts, so they are sent again. It
+  keeps the nudge history, so a nudge is not repeated.
+- Every `ok` reply carries a new cookie. An `empty` `SessionStart` with code
+  `empty` does too.
+- A `SessionStart` cookie records only the counts lines really in the reply:
+  none when the brief is missing, refused or over budget. It keeps the nudges.
+- A new cookie sent with items takes effect only when Bridge confirms the
+  reply. Until then Bridge sends the old one and the same items are returned
+  again.
+- The cookie is never cleared. `unavailable` replies, `empty` replies with
+  `over_budget`, and unchanged or empty prompts keep it.
+- It holds at most about 169 workspace entries. Beyond that the least recently
+  shown counts are dropped first, so the oldest lines repeat. Nudges are
+  dropped only after all counts.
+- After a `SessionStart` overview, a prompt with no change is quiet. A
+  `SessionStart` brief of a single workspace records no counts line, so the
+  first prompt after it sends one.
+
+An overview over `max_bytes` rotates: workspaces never shown come first, then
+the least recently shown. On `SessionStart` the overview also yields room to
+checkpoints and restore evidence. Lines left out are counted as `deferred` and
+come at a later prompt.
+
+#### Reply codes
+
+| `diag.code` | Status | Cookie | Meaning |
+|---|---|---|---|
+| `ok` | `ok` | new | Items are complete. |
+| `partial` | `ok` | new | Items returned; see the counters. |
+| `over_budget` | `ok` | new | Some sections did not fit. |
+| `over_budget` | `empty` | kept | Nothing fit. |
+| `empty` | `empty` | new on `SessionStart`, else kept | Nothing to show. |
+| `unchanged` | `empty` | kept | Counts or nudge already shown. |
+| `no_workspace`, `unqualified_event`, `not_grep`, `not_indexed` | `empty` | kept | Not applicable. `not_indexed` includes a resident that serves nothing there. |
+| `notes_upgrade`, `notes_mismatch`, `notes_read`, `resident_only` | `unavailable`; on `SessionStart` `ok` if other sections exist | kept; new if `ok` | Notes or the nudge could not be read without risk. |
+| `probe_failed` | `unavailable` | kept | A delivered nudge's resident probe failed. |
+| `restore_failed`, `checkpoints_skipped` | `unavailable` | kept | Nothing else to show and a read failed. |
+| `timeout` | `unavailable` | kept | The answer missed the deadline. |
+| `unsupported_harness`, `event_mismatch`, `session_mismatch`, `missing_cwd`, `missing_projection`, `invalid_input` | `unavailable` | kept | The request was refused. |
+
+A reply carries at most these counters:
+
+- `dropped`: sections that did not fit `max_bytes`. Sections are never cut.
+- `deferred`: changed workspaces left out of an overview for now.
+- `checkpoints_skipped`: no usable checkpoint answer.
+- `restore_skipped`, `restore_failed` or `restore_committed_only`: restore
+  evidence was not read, failed, or covers only earlier captures.
+
+#### Known limits
+
+- Without a resident a `SessionStart` is never complete. It is `partial` with
+  `checkpoints_skipped`, or `unavailable` when there is nothing else to show.
+- Pull never records a nudge miss. `hook lifecycle` or `hook search` does.
+- One slow read can cost the whole answer. The reply is then `timeout`, that
+  event gets nothing and the cookie is kept. The time limit is `deadline_ms`
+  minus 150 ms.
+
+Synthetic shadow request:
+
+```sh
+printf '%s\n' '{"protocol":"bridge.pull.v1","request_id":"example-1","mode":"shadow","deadline_ms":2500,"max_bytes":16384,"event":{"name":"SessionStart","source":"startup"},"actor":{"address":"local/claude-code/example/session-1","harness":"claude-code","role":"root","context_gen":1},"native":{"hook_event_name":"SessionStart","source":"startup","session_id":"session-1","cwd":"/example/project"}}' |
+  agent-memory hook bridge-pull --host claude
+```
 
 ### Enroll a Run or Pool projection
 
@@ -297,10 +459,16 @@ One launch then runs as follows.
   `backlog`, `open`, `decision`, `convention`, `conflict`, `supersession` and
   completion claims stay in the archive preview for manual review. Nothing
   here changes task status or an accepted decision.
-- **Failure.** Archive completion and draft writes are replayed from the same
-  sealed answer for 30 minutes, then the job fails and the archived review
-  remains. A launch the resident never saw admitted is never retried that
-  day. An agent with no successful sealed summary completes nothing.
+- **Failure.** Any promotion error with code `note_conflict` and field
+  `external_id` fails the job immediately. This includes a draft whose
+  external ID belongs to another space and a matching General note that
+  already has a different external ID. The archived review remains
+  available for manual correction. Previously applied claims stay recorded
+  even if another space later reuses the external ID. For other archive
+  completion or draft write failures, the resident retries from the same
+  sealed answer for up to 30 minutes before failing the job. The resident
+  skips further launch attempts that day if it never observed admission.
+  An agent with no successful sealed summary completes nothing.
 
 ### Scoped credit policy
 
@@ -365,6 +533,38 @@ and `memory_decisions`. Replay stdin
 and raw JSON requests take a numeric `offset`. MCP takes a decimal string
 `cursor` from the last page. Structured replies add `text` and, when there is
 another page, `cursor` and `next_arguments`.
+
+### Shadow restore read
+
+`{"op":"restore_read","session":"demo"}` returns the same restore page text
+that a primary SessionStart capture receives from
+`{"op":"read","tool":"memory_restore","args":{"limit":4,"session":"demo"}}`.
+It exists for shadow comparisons that must not capture or write. The request
+takes exactly these two fields inside the usual three-field envelope.
+
+- **Authorization.** The service applies the existing `read` startup
+  permission and the current policy grant to that legacy request. The policy
+  is reloaded under the shared lease. A session grant must name the exact
+  session. No new permission or grant form exists, and a `read_v1` grant does
+  not authorize it.
+- **No side effects.** The service takes the shared operation lease without
+  creating the lock file. It skips the writer guard, staging cleanup and
+  forget recovery, and reads one SQLite snapshot.
+- **Refusals.** Any failure returns the transport's generic `{"ok":false}`.
+  This includes a held writer lease, a missing lock file, and a pending
+  forget recovery. It also includes a ledger-bound archive served without its
+  ledger. Callers must treat a refusal as no evidence. They must not fall back
+  to the legacy `read`, because that path takes the writer guard and can run
+  cleanup and recovery.
+- **Caller duties.** The service returns unframed page text. A caller that
+  compares it with hook output applies the hook's redaction, untrusted-evidence
+  warning, line quoting and 2 KiB bound. It requests only a primary
+  SessionStart session and never a child hint.
+
+An older daemon also refuses `restore_read` as an unknown operation, but only
+after it has taken the writer guard and run staging cleanup. Enable shadow
+reads only after confirming the upgraded daemon by another means, such as the
+deployed version. Never send a trial request to probe the daemon version.
 
 ## Owner-approved note changes
 
@@ -610,6 +810,108 @@ needs an independently authorized owner-wide grant. Never share that client
 with worker processes. A named workspace must match the configured client.
 Calls without a usable grant fail independently of code and note reads.
 Standalone `agent-memory conversations mcp --config CLIENT` is unchanged.
+
+### Enable typed Memory v1 archive reads
+
+Memory v1 Step 5 reads an upgraded archive through a private, explicitly
+configured client. Its archive capabilities and grants are independent of
+notes and checkpoints. For the MCP request and response schemas, see the
+[Memory v1 archive reference](memory-v1-reference.md#archive-reads).
+
+Roll out the upgraded archive daemon before activating any `read_v1`
+policy grant. An older daemon rejects an unknown operation in the active
+policy, which can interrupt ordinary ingest and reads. Preserve the
+previous compatible server configuration and policy together. Keep the
+existing grants and enrollments during the rollout.
+
+Run only one serving daemon per physical archive, even if different
+configurations use different socket paths. Each daemon keeps its own
+pending forget-recovery fence.
+
+1. Stop the old daemon before starting its replacement, including when
+   changing the socket path. Close all direct SQLite clients before the
+   offline upgrade. Preserve the current independent forget ledger and
+   a tested recovery path. For an existing ledger-bound archive, run the
+   offline `archive-pilot` and `archive-upgrade` procedure as the configured
+   archive account. The read API requires the published v2 archive and
+   returns `unsupported_feature` on an unupgraded store.
+   [Local archive tiering](#local-archive-tiering)
+2. Start the upgraded archive daemon with the compatible configuration and
+   policy. Using an existing authorized client and a known session with a
+   retained event, run the bounded `op: "read"` transcript request from
+   [Read and maintain an archive](#read-and-maintain-an-archive). Verify
+   the reply succeeds and contains expected session evidence.
+3. Add the dedicated startup grant and activate the matching current policy
+   grant. Stop the serving daemon before any restart required by the
+   startup configuration change. Repeat the same legacy read after
+   activation with the same client and session. Verify it still succeeds
+   and returns expected evidence before enabling the v1 client.
+4. Give the local application its private client file. After MCP
+   initialization, verify both `tools/list` and
+   `memory_v1_capabilities` with `scope: "archive"`.
+
+Add a startup grant like the following to the existing server TOML.
+The UID identifies the client process and must differ from the archive
+daemon's UID. The digest is lowercase SHA-256 of the exact client token
+bytes.
+
+```toml
+[[grants]]
+uid = 4200
+token_sha256 = "<lowercase SHA-256 of the client token>"
+permissions = ["read_v1"]
+```
+
+Add the matching entry to the existing policy's `grants` array. The policy
+keeps its existing workspace, principal, archive UID, and stream
+enrollments. For a known exact session, the grant is:
+
+```json
+{"uid":4200,"token_sha256":"<lowercase SHA-256 of the client token>","op":"read_v1","session":"review-demo"}
+```
+
+For a client explicitly authorized to enumerate sessions and read across
+them, use the owner-wide form in place of the exact-session grant.
+Each UID, digest, and operation tuple can appear only once. Use a
+dedicated capability for different access.
+
+```json
+{"uid":4200,"token_sha256":"<lowercase SHA-256 of the client token>","op":"read_v1","owner_wide":true}
+```
+
+The two forms are mutually exclusive. Both require the `read_v1` startup
+permission. A legacy `read` grant does not authorize either form.
+Enumeration returns sessions only after current row authorization.
+Enrollment and ingest checks continue to apply.
+
+Use a private, single-link, mode `0600` client TOML owned by the client UID
+or root, readable by the client process. The workspace and socket must
+match the server configuration, and `server_uid` is the archive UID.
+Provision a dedicated token privately and replace the placeholder only
+in that file.
+
+```toml
+workspace = "demo"
+socket = "/run/agent-memory-conversations/archive.sock"
+server_uid = 4100
+token = "<private client token>"
+```
+
+```sh
+agent-memory mcp --structured --api-v1 --conversations-config "$ARCHIVE_CLIENT_CONFIG"
+```
+
+The bridge uses the private configuration for the archive socket exchange.
+MCP callers send workspace and explicit session selectors without a token
+or host chat metadata.
+
+To roll back archive access, stop the daemon and restore the previous
+compatible configuration and policy before starting a binary that lacks
+`read_v1` support. Keep rollback grants limited to the restored policy.
+A binary that supports only the v1 archive schema cannot open a published
+v2 archive. Any storage restoration must retain the latest independent
+forget ledger and reconcile deletion intents before service resumes. Follow the [archive recovery procedure](#lifecycle-and-recovery)
+for schema-compatible recovery.
 
 ## Storage estimates
 

@@ -10,7 +10,7 @@ use super::{
     Author, NoteError, State, TargetType,
     write::{
         self, Change, Context, LinkInput, Outcome, Snapshot, batch_for, check_quota, clean_body,
-        clean_labels, clean_title, journal, live, outcome, redact, revision, store, update_as,
+        clean_labels, clean_title, journal, live, outcome, redact, store, update_as,
     },
 };
 use crate::reference::Labels;
@@ -27,8 +27,8 @@ fn reason(ctx: &Context<'_>, text: &str) -> Result<String> {
     Ok(text)
 }
 
-/// Merge near duplicates into `survivor`: the survivor gets a new revision with the given
-/// text and the union of labels and links; the others become superseded by it.
+/// Merge General notes. The survivor gets new text, combined links and labels
+/// and its own inherited publication evidence. Other notes become superseded.
 #[allow(clippy::too_many_arguments)]
 pub fn merge(
     tx: &Transaction<'_>,
@@ -39,6 +39,7 @@ pub fn merge(
     (title, body): (&str, &str),
     why: &str,
 ) -> Result<Outcome> {
+    super::spaces_v1::verify_workspace_binding(tx, ctx.workspace)?;
     let why = reason(ctx, why)?;
     let mut others: Vec<i64> = ids.iter().copied().filter(|id| *id != survivor).collect();
     others.sort_unstable();
@@ -162,7 +163,7 @@ pub fn merge(
         .into());
     }
     store(tx, &after)?;
-    revision(tx, &after, &author.kind)?;
+    write::revision_from(tx, &before, &after, &author.kind)?;
     super::dependencies::inherit(tx, &after, &dependency_sources)?;
     journal(
         tx,
@@ -212,8 +213,8 @@ fn broken(link: &write::LinkRow) -> bool {
         )
 }
 
-/// Triage one note. `link` names the link to replace (default: the first broken anchor)
-/// and `reference` the current ref for `reanchor`.
+/// Triage a note in the bound workspace. Anchor edits pin the revision read in
+/// this transaction. `link` selects the anchor and `reference` supplies its new ref.
 pub fn triage(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -223,6 +224,7 @@ pub fn triage(
     why: &str,
     (link, reference): (Option<&str>, Option<&str>),
 ) -> Result<Outcome> {
+    super::spaces_v1::verify_workspace_binding(tx, ctx.workspace)?;
     let why = reason(ctx, why)?;
     match action {
         Triage::MoveUnverified => move_unverified(tx, ctx, author, id, &why, "move_unverified"),
@@ -252,6 +254,7 @@ pub fn triage(
                 })?,
             };
             let change = Change {
+                expect_revision: Some(before.revision),
                 remove_links: vec![old.target.clone()],
                 add_links: vec![LinkInput {
                     kind: old.kind.clone(),
@@ -317,6 +320,7 @@ pub fn triage(
                 .into());
             }
             let change = Change {
+                expect_revision: Some(before.revision),
                 add_links: add,
                 reason: Some(why),
                 ..Change::default()
@@ -326,6 +330,7 @@ pub fn triage(
     }
 }
 
+/// Move one General note to the legacy review queue without counting private drafts.
 fn move_unverified(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -339,7 +344,7 @@ fn move_unverified(
         return Err(NoteError::invalid("id", format!("note-{id} is already unverified")).into());
     }
     let queued: i64 = tx.query_row(
-        "SELECT count(*) FROM notes WHERE state='unverified'",
+        "SELECT count(*) FROM notes WHERE space_slot=1 AND state='unverified'",
         [],
         |r| r.get(0),
     )?;
@@ -410,7 +415,7 @@ impl Review {
     }
 }
 
-/// Apply one review decision. `change` is used by `fix`.
+/// Apply one review decision in the bound workspace. `change` is used by `fix`.
 pub fn review(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -420,6 +425,7 @@ pub fn review(
     change: &Change,
     why: Option<&str>,
 ) -> Result<Outcome> {
+    super::spaces_v1::verify_workspace_binding(tx, ctx.workspace)?;
     match action {
         Review::Confirm => confirm(tx, ctx, author, id, why),
         Review::Fix => {
@@ -474,10 +480,10 @@ fn confirm(
     Ok(outcome("confirmed", &after, batch, 0, ctx))
 }
 
-/// Whether undoing `batch` needs the service owner: owner review batches do.
+/// Only General owner review batches participate in the legacy undo permission check.
 pub fn owner_only(conn: &Connection, batch: &str) -> Result<bool> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM note_batches WHERE id=? AND kind='review' AND actor_kind='owner')",
+        "SELECT EXISTS(SELECT 1 FROM note_batches WHERE id=? AND space_slot=1 AND kind='review' AND actor_kind='owner')",
         [batch],
         |r| r.get(0),
     )?)

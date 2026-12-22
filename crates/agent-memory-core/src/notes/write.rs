@@ -186,6 +186,10 @@ pub struct Snapshot {
     pub category: String,
     /// Lifecycle state.
     pub state: String,
+    /// Withdrawn recommendations are hidden like forgotten notes but retain
+    /// storage and tracker reservations until explicit disposal.
+    #[serde(default)]
+    pub withdrawn: bool,
     /// Redacted title.
     pub title: String,
     /// Redacted body.
@@ -356,8 +360,7 @@ pub fn valid_external_id(text: &str) -> bool {
         && !text.chars().any(|ch| ch.is_whitespace() || ch.is_control())
 }
 
-/// The live note of the workspace holding a tracker id (ASCII case-insensitive), other than
-/// `except`.
+/// Find the live or withdrawn holder of a workspace tracker ID, excluding `except`.
 pub(crate) fn external_owner(
     tx: &Connection,
     workspace: &str,
@@ -367,24 +370,38 @@ pub(crate) fn external_owner(
     Ok(tx
         .query_row(
             "SELECT id,title FROM notes WHERE workspace=?1 AND external_id=?2 COLLATE NOCASE
-               AND state IN ('active','unverified') AND id<>?3 ORDER BY id LIMIT 1",
+               AND (state IN ('active','unverified') OR withdrawn=1) AND id<>?3 ORDER BY id LIMIT 1",
             params![workspace, external_id, except.unwrap_or(0)],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?)
 }
 
-/// Refuse a second live note with the same tracker id, naming the note that holds it.
+/// Tracker IDs stay project-wide. Only disclose live holders in the selected space.
 pub(crate) fn check_external(
     tx: &Connection,
     ctx: &Context<'_>,
     external_id: Option<&str>,
     except: Option<i64>,
+    slot: i64,
 ) -> Result<()> {
     let Some(external_id) = external_id else {
         return Ok(());
     };
     if let Some((id, title)) = external_owner(tx, ctx.workspace, external_id, except)? {
+        let visible: bool = tx.query_row(
+            "SELECT space_slot=? AND withdrawn=0 FROM notes WHERE id=?",
+            [slot, id],
+            |r| r.get(0),
+        )?;
+        if !visible {
+            return Err(NoteError::new(
+                "note_conflict",
+                Some("external_id"),
+                "external_id_conflict",
+            )
+            .into());
+        }
         return Err(NoteError::new(
             "note_conflict",
             Some("external_id"),
@@ -491,14 +508,14 @@ pub(crate) fn parse_state(value: Option<&str>, default: State) -> Result<State> 
     }
 }
 
-/// Validate fields against the category, apply defaults for missing values when `defaults`.
+/// Validate fields, restricting parent references to the note's own space.
 pub(crate) fn clean_fields(
     ctx: &Context<'_>,
     tx: &Connection,
     category: &Category,
     (base, input): (Map<String, Value>, Option<&Map<String, Value>>),
     defaults: bool,
-    own_id: Option<i64>,
+    (own_id, slot): (Option<i64>, i64),
     count: &mut usize,
 ) -> Result<Map<String, Value>> {
     let mut fields: Map<String, Value> = base
@@ -567,9 +584,11 @@ pub(crate) fn clean_fields(
                         )
                     })?;
                 let found: Option<String> = tx
-                    .query_row("SELECT category FROM notes WHERE id=?", [id], |row| {
-                        row.get(0)
-                    })
+                    .query_row(
+                        "SELECT category FROM notes WHERE id=? AND space_slot=?",
+                        [id, slot],
+                        |row| row.get(0),
+                    )
                     .optional()?;
                 if found.as_deref() != Some(wanted) {
                     return Err(NoteError::invalid(
@@ -696,8 +715,8 @@ fn resolve_link(
     Ok(row)
 }
 
-/// Resolve a memory ref against the notes store and the served snapshot, capturing the
-/// anchor fingerprint of code, file and symbol targets. The returned row has no kind.
+/// Resolve a legacy ref against General or the served snapshot. Capture code,
+/// file and symbol anchor fingerprints without assigning a link kind.
 pub(crate) fn resolve_target(ctx: &Context<'_>, tx: &Connection, target: &str) -> Result<LinkRow> {
     let kind = "";
     let target = crate::reference::normalize_copy(target.trim()).into_owned();
@@ -717,10 +736,11 @@ pub(crate) fn resolve_target(ctx: &Context<'_>, tx: &Connection, target: &str) -
     };
     if let Some(id) = super::parse_ref(&target).filter(|_| target.starts_with("note-")) {
         row.target_type = TargetType::Note;
-        let exists: bool =
-            tx.query_row("SELECT EXISTS(SELECT 1 FROM notes WHERE id=?)", [id], |r| {
-                r.get(0)
-            })?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM notes WHERE id=? AND space_slot=1)",
+            [id],
+            |r| r.get(0),
+        )?;
         if !exists {
             return Err(NoteError::unresolved(format!("note-{id} does not exist")).into());
         }
@@ -934,7 +954,14 @@ pub(crate) fn lookup_category(name: &str) -> Result<&'static Category> {
     })
 }
 
-fn prepare(ctx: &Context<'_>, tx: &Connection, draft: &Draft) -> Result<Prepared> {
+/// Validate and redact a draft in its destination. Versioned callers supplied frozen defaults.
+fn prepare(
+    ctx: &Context<'_>,
+    tx: &Connection,
+    draft: &Draft,
+    registry_defaults: bool,
+    slot: i64,
+) -> Result<Prepared> {
     if !ctx.limits.enabled {
         return Err(NoteError::disabled().into());
     }
@@ -948,13 +975,17 @@ fn prepare(ctx: &Context<'_>, tx: &Connection, draft: &Draft) -> Result<Prepared
         tx,
         category,
         (Map::new(), Some(&draft.fields)),
-        true,
-        None,
+        registry_defaults,
+        (None, slot),
         &mut redacted,
     )?;
     let mut links = resolve_links(ctx, tx, category, &draft.links)?;
     if category.name == document::CATEGORY {
-        links.extend(document::derive_links(ctx, tx, None, &body, &[])?);
+        links.extend(if slot == 1 {
+            document::derive_links(ctx, tx, None, &body, &[])?
+        } else {
+            document::derive_links_in(ctx, tx, None, &body, &[], slot)?
+        });
     }
     if category.name == experiment::CATEGORY {
         experiment::validate(tx, ctx, None, &mut fields, &links)?;
@@ -1033,17 +1064,29 @@ pub(crate) fn batch_actor(author: &Author) -> String {
     }
 }
 
+/// Start a General journal for a legacy writer or maintenance operation.
 pub(crate) fn begin_batch(
     tx: &Connection,
     author: &Author,
     kind: &str,
     now: i64,
 ) -> Result<String> {
+    begin_batch_in(tx, author, kind, now, 1)
+}
+
+/// Record the writer's selection before the first item is applied.
+pub(super) fn begin_batch_in(
+    tx: &Connection,
+    author: &Author,
+    kind: &str,
+    now: i64,
+    slot: i64,
+) -> Result<String> {
     let id: String = tx.query_row("SELECT 'b-'||lower(hex(randomblob(8)))", [], |r| r.get(0))?;
     let actor = batch_actor(author);
     tx.execute(
-        "INSERT INTO note_batches(id,actor_kind,actor_id,kind,started_at,finished_at) VALUES(?,?,?,?,?,?)",
-        params![id, author.kind, actor, kind, now, now],
+        "INSERT INTO note_batches(id,actor_kind,actor_id,kind,started_at,finished_at,space_slot) VALUES(?,?,?,?,?,?,?)",
+        params![id, author.kind, actor, kind, now, now, slot],
     )?;
     Ok(id)
 }
@@ -1072,16 +1115,21 @@ pub(crate) fn journal(
     Ok(())
 }
 
-/// Read the full current state of a note.
+/// Read a General note for a legacy client or the shared projection.
 pub fn snapshot(conn: &Connection, id: i64) -> Result<Option<Snapshot>> {
+    snapshot_in(conn, id, 1)
+}
+
+/// Read a note only after proving membership in the caller's authorized slot.
+pub(crate) fn snapshot_in(conn: &Connection, id: i64, slot: i64) -> Result<Option<Snapshot>> {
     let row = conn
         .query_row(
             "SELECT category,state,title,body,repo,revision,superseded_by,created_at,updated_at,
                 author_kind,author_id,author_launch,author_model,author_uid,author_verified,client,
                 workspace,confirmed_at,confirmed_by,stale_since,stale_reason,unverified_reason,
-                external_id
-             FROM notes WHERE id=?",
-            [id],
+                external_id,withdrawn
+             FROM notes WHERE id=? AND space_slot=?",
+            [id, slot],
             |r| {
                 Ok(Snapshot {
                     id,
@@ -1091,6 +1139,7 @@ pub fn snapshot(conn: &Connection, id: i64) -> Result<Option<Snapshot>> {
                     body: r.get(3)?,
                     repo: r.get(4)?,
                     external_id: r.get(22)?,
+                    withdrawn: r.get(23)?,
                     revision: r.get(5)?,
                     superseded_by: r.get(6)?,
                     created_at: r.get(7)?,
@@ -1126,7 +1175,7 @@ pub fn snapshot(conn: &Connection, id: i64) -> Result<Option<Snapshot>> {
         .prepare_cached("SELECT label FROM note_labels WHERE note_id=? ORDER BY label")?
         .query_map([id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?;
-    snap.links = read_links(conn, id)?;
+    snap.links = read_links(conn, id, slot)?;
     Ok(Some(snap))
 }
 
@@ -1182,15 +1231,18 @@ pub(crate) fn read_fields(
     Ok(fields)
 }
 
-/// Stored links of a note in insertion order.
-pub(crate) fn read_links(conn: &Connection, id: i64) -> Result<Vec<LinkRow>> {
+/// Read links for a scoped snapshot. Outside note targets and their labels
+/// must not enter legacy results or the projection.
+fn read_links(conn: &Connection, id: i64, slot: i64) -> Result<Vec<LinkRow>> {
     let mut stmt = conn.prepare_cached(
         "SELECT kind,target_type,target,repo,rev,path,first_line,last_line,symbol_key,
             lower(hex(anchor_digest)),anchor_excerpt,anchor_base,status,label
-         FROM note_links WHERE note_id=? ORDER BY id",
+         FROM note_links WHERE note_id=? AND (target_type<>'note' OR EXISTS(
+              SELECT 1 FROM notes t WHERE t.id=CAST(substr(note_links.target,6) AS INTEGER)
+                AND t.space_slot=? AND note_links.target='note-'||t.id)) ORDER BY id",
     )?;
     let rows = stmt
-        .query_map([id], |r| {
+        .query_map([id, slot], |r| {
             Ok(LinkRow {
                 kind: r.get(0)?,
                 target_type: TargetType::parse(r.get_ref(1)?.as_str()?).unwrap_or(TargetType::Note),
@@ -1226,7 +1278,11 @@ fn extra_text(snap: &Snapshot) -> String {
         .join("\n")
 }
 
-fn hex_bytes(text: &str) -> Option<Vec<u8>> {
+/// Decode hex digests and cursor data only at valid ASCII byte boundaries.
+pub(super) fn hex_bytes(text: &str) -> Option<Vec<u8>> {
+    if !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     text.len()
         .is_multiple_of(2)
         .then(|| {
@@ -1238,7 +1294,8 @@ fn hex_bytes(text: &str) -> Option<Vec<u8>> {
         .flatten()
 }
 
-/// Write extension, labels, links, scopes and FTS rows for a snapshot.
+/// Write extension, labels, links, scopes and FTS rows for a snapshot. Preserve
+/// note links outside this snapshot's scope when replacing its visible links.
 pub(crate) fn write_parts(tx: &Connection, snap: &Snapshot) -> Result<()> {
     let id = snap.id;
     for spec in super::CATEGORIES {
@@ -1280,7 +1337,12 @@ pub(crate) fn write_parts(tx: &Connection, snap: &Snapshot) -> Result<()> {
             params![id, label],
         )?;
     }
-    tx.execute("DELETE FROM note_links WHERE note_id=?", [id])?;
+    tx.execute(
+        "DELETE FROM note_links WHERE note_id=?1 AND (target_type<>'note' OR EXISTS(
+             SELECT 1 FROM notes t JOIN notes n ON n.id=?1 AND n.space_slot=t.space_slot
+             WHERE t.id=CAST(substr(note_links.target,6) AS INTEGER) AND note_links.target='note-'||t.id))",
+        [id],
+    )?;
     tx.execute("DELETE FROM note_scopes WHERE note_id=?", [id])?;
     for link in &snap.links {
         tx.execute(
@@ -1329,58 +1391,15 @@ pub(crate) fn write_parts(tx: &Connection, snap: &Snapshot) -> Result<()> {
     Ok(())
 }
 
-/// Write a new note row and its parts, returning the assigned id.
-fn insert(tx: &Connection, snap: &mut Snapshot) -> Result<i64> {
+/// Store a first revision with immutable membership. Only General needs projection.
+fn insert(tx: &Connection, snap: &mut Snapshot, independent: bool, slot: i64) -> Result<i64> {
     let seq = next_seq(tx)?;
     let id: i64 = tx.query_row(
         "INSERT INTO notes(category,state,title,body,repo,revision,superseded_by,text_digest,created_at,
             updated_at,author_kind,author_id,author_launch,author_model,author_uid,author_verified,client,
             workspace,confirmed_at,confirmed_by,stale_since,stale_reason,unverified_reason,seq,
-            external_id)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
-        params![
-            snap.category,
-            snap.state,
-            snap.title,
-            snap.body,
-            snap.repo,
-            snap.revision,
-            snap.superseded_by,
-            text_digest(&snap.category, &snap.title, &snap.body),
-            snap.created_at,
-            snap.updated_at,
-            snap.author.kind,
-            snap.author.id,
-            snap.author.launch,
-            snap.author.model,
-            snap.author.uid,
-            snap.author.verified,
-            snap.author.client,
-            snap.workspace,
-            snap.confirmed_at,
-            snap.confirmed_by,
-            snap.stale_since,
-            snap.stale_reason,
-            snap.unverified_reason,
-            seq,
-            snap.external_id
-        ],
-        |r| r.get(0),
-    )?;
-    snap.id = id;
-    write_parts(tx, snap)?;
-    revision(tx, snap, &snap.author.kind)?;
-    Ok(id)
-}
-
-/// Replace the stored state of an existing note with a snapshot.
-pub(crate) fn store(tx: &Connection, snap: &Snapshot) -> Result<()> {
-    let seq = next_seq(tx)?;
-    tx.execute(
-        "UPDATE notes SET category=?,state=?,title=?,body=?,repo=?,revision=?,superseded_by=?,text_digest=?,
-            created_at=?,updated_at=?,author_kind=?,author_id=?,author_launch=?,author_model=?,author_uid=?,
-            author_verified=?,client=?,workspace=?,confirmed_at=?,confirmed_by=?,stale_since=?,stale_reason=?,
-            unverified_reason=?,seq=?,external_id=? WHERE id=?",
+            external_id,independent,space_slot,projected_seq)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
         params![
             snap.category,
             snap.state,
@@ -1407,9 +1426,67 @@ pub(crate) fn store(tx: &Connection, snap: &Snapshot) -> Result<()> {
             snap.unverified_reason,
             seq,
             snap.external_id,
-            snap.id
+            independent,
+            slot,
+            if slot == 1 { 0 } else {seq}
+        ],
+        |r| r.get(0),
+    )?;
+    snap.id = id;
+    write_parts(tx, snap)?;
+    revision(tx, snap, &snap.author.kind)?;
+    Ok(id)
+}
+
+/// Replace a General note from a legacy journal or maintenance snapshot.
+pub(crate) fn store(tx: &Connection, snap: &Snapshot) -> Result<()> {
+    store_in(tx, snap, 1)
+}
+
+/// Replace within a single slot without moving the note or projecting a draft.
+pub(super) fn store_in(tx: &Connection, snap: &Snapshot, slot: i64) -> Result<()> {
+    let seq = next_seq(tx)?;
+    let updated = tx.execute(
+        "UPDATE notes SET category=?,state=?,title=?,body=?,repo=?,revision=?,superseded_by=?,text_digest=?,
+            created_at=?,updated_at=?,author_kind=?,author_id=?,author_launch=?,author_model=?,author_uid=?,
+            author_verified=?,client=?,workspace=?,confirmed_at=?,confirmed_by=?,stale_since=?,stale_reason=?,
+            unverified_reason=?,seq=?,external_id=?,withdrawn=?,projected_seq=CASE WHEN space_slot=1 THEN projected_seq ELSE ? END
+            WHERE id=? AND space_slot=?",
+        params![
+            snap.category,
+            snap.state,
+            snap.title,
+            snap.body,
+            snap.repo,
+            snap.revision,
+            snap.superseded_by,
+            text_digest(&snap.category, &snap.title, &snap.body),
+            snap.created_at,
+            snap.updated_at,
+            snap.author.kind,
+            snap.author.id,
+            snap.author.launch,
+            snap.author.model,
+            snap.author.uid,
+            snap.author.verified,
+            snap.author.client,
+            snap.workspace,
+            snap.confirmed_at,
+            snap.confirmed_by,
+            snap.stale_since,
+            snap.stale_reason,
+            snap.unverified_reason,
+            seq,
+            snap.external_id,
+            snap.withdrawn,
+            seq,
+            snap.id,
+            slot
         ],
     )?;
+    if updated != 1 {
+        return Err(NoteError::not_found(snap.id).into());
+    }
     write_parts(tx, snap)
 }
 
@@ -1422,6 +1499,7 @@ pub(crate) fn next_revision(tx: &Connection, snap: &Snapshot) -> Result<i64> {
     )?)
 }
 
+/// Persist a first revision or the immutable content of an existing note's new head.
 pub(crate) fn revision(tx: &Connection, snap: &Snapshot, actor: &str) -> Result<()> {
     tx.execute(
         "INSERT INTO note_revisions(note_id,revision,at,actor,title,body,fields)
@@ -1443,9 +1521,63 @@ pub(crate) fn revision(tx: &Connection, snap: &Snapshot, actor: &str) -> Result<
     Ok(())
 }
 
-/// Find another live note with the same digest, except for independent experiments.
+/// Preserve direct evidence from the actual parent revision. An intervening undo
+/// can leave newer, abandoned revisions in history. Wording or field changes
+/// require rechecking inherited evidence, unlike a metadata-only attachment.
+pub(super) fn revision_from(
+    tx: &Connection,
+    before: &Snapshot,
+    after: &Snapshot,
+    actor: &str,
+) -> Result<()> {
+    revision(tx, after, actor)?;
+    let derived = before.category != after.category
+        || before.title != after.title
+        || before.body != after.body
+        || before.fields != after.fields;
+    tx.execute(
+        "INSERT INTO note_publications(note_id,revision,source_id,source_revision,source_slot,
+                                       publisher_uid,attached_revision,derived)
+         SELECT note_id,?1,source_id,source_revision,source_slot,publisher_uid,attached_revision,derived OR ?2
+         FROM note_publications WHERE note_id=?3 AND revision=?4",
+        params![after.revision, derived, before.id, before.revision],
+    )?;
+    Ok(())
+}
+
+/// Read up to two matches in the target space to detect ambiguous duplicates.
+fn matches_in(
+    tx: &Connection,
+    slot: i64,
+    category: &str,
+    title: &str,
+    body: &str,
+) -> Result<Vec<i64>> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT id FROM notes WHERE space_slot=? AND text_digest=?
+         AND state IN ('active','unverified') ORDER BY id LIMIT 2",
+        )?
+        .query_map(params![slot, text_digest(category, title, body)], |r| {
+            r.get(0)
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Legacy dedupe skips experiments and must never pick an arbitrary independent ID.
 pub(crate) fn duplicate_of(
     tx: &Connection,
+    category: &str,
+    title: &str,
+    body: &str,
+) -> Result<Option<i64>> {
+    duplicate_in(tx, 1, category, title, body)
+}
+
+/// Check a single slot for conflicting text, excluding independent experiments.
+fn duplicate_in(
+    tx: &Connection,
+    slot: i64,
     category: &str,
     title: &str,
     body: &str,
@@ -1453,19 +1585,22 @@ pub(crate) fn duplicate_of(
     if category == experiment::CATEGORY {
         return Ok(None);
     }
-    Ok(tx
-        .query_row(
-            "SELECT id FROM notes WHERE text_digest=? AND state IN ('active','unverified') AND category<>'experiment'",
-            [text_digest(category, title, body)],
-            |r| r.get(0),
-        )
-        .optional()?)
+    match matches_in(tx, slot, category, title, body)?.as_slice() {
+        [] => Ok(None),
+        [id] => Ok(Some(*id)),
+        _ => {
+            Err(NoteError::conflict("multiple notes record this text; select a note by ID").into())
+        }
+    }
 }
 
-/// Count active and unverified notes charged to the ordinary live capacity.
+/// Count active, unverified and withdrawn notes across all spaces. The schema
+/// keeps these two indexed counts disjoint. Undo and ordinary additions share
+/// this storage limit even during migration mode.
 pub fn live_note_count(conn: &Connection) -> Result<u32> {
     Ok(conn.query_row(
-        "SELECT count(*) FROM notes WHERE state IN ('active','unverified')",
+        "SELECT (SELECT count(*) FROM notes WHERE state IN ('active','unverified'))
+              + (SELECT count(*) FROM notes WHERE withdrawn=1)",
         [],
         |r| r.get(0),
     )?)
@@ -1481,15 +1616,14 @@ pub struct HourlyUsage {
     oldest_add: Option<i64>,
 }
 
-/// Count an author's hourly journal usage and retain the oldest rows for reset hints.
+/// Count the author's journal and receipt charges, retaining timestamps for reset hints.
 pub fn hourly_usage(conn: &Connection, author: &Author, now: i64) -> Result<HourlyUsage> {
-    let metered = super::batch::metered_journal_batch_sql();
+    let events = super::batch::metered_mutations_sql(super::SCHEMA_VERSION);
     Ok(conn
         .prepare_cached(&format!(
-            "SELECT count(*), min(j.at), count(*) FILTER (WHERE j.op='add'),
-                min(j.at) FILTER (WHERE j.op='add')
-         FROM note_journal j JOIN note_batches b ON b.id=j.batch_id
-         WHERE b.actor_id=? AND j.at>=? AND {metered}"
+            "SELECT count(*), min(at), count(*) FILTER (WHERE op='add'),
+                min(at) FILTER (WHERE op='add')
+             FROM ({events}) WHERE actor_id=? AND at>=?"
         ))?
         .query_row(params![author.key(), now.saturating_sub(HOUR)], |r| {
             Ok(HourlyUsage {
@@ -1587,8 +1721,8 @@ pub(crate) fn check_quota(
     }))
 }
 
-/// Near-duplicate candidates of the same category, recorded in `note_similar`.
-fn near_duplicates(tx: &Connection, snap: &Snapshot, now: i64) -> Result<Vec<Similar>> {
+/// Record only similar notes of the same category and space.
+fn near_duplicates(tx: &Connection, snap: &Snapshot, now: i64, slot: i64) -> Result<Vec<Similar>> {
     if snap.category == experiment::CATEGORY {
         return Ok(Vec::new());
     }
@@ -1604,11 +1738,11 @@ fn near_duplicates(tx: &Connection, snap: &Snapshot, now: i64) -> Result<Vec<Sim
     }
     let mut stmt = tx.prepare_cached(
         "SELECT n.id,n.title,n.body FROM notes_fts f JOIN notes n ON n.id=f.rowid
-         WHERE notes_fts MATCH ? AND n.category=? AND n.state IN ('active','unverified') AND n.id<>?
+         WHERE notes_fts MATCH ? AND n.category=? AND n.state IN ('active','unverified') AND n.id<>? AND n.space_slot=?
          ORDER BY bm25(notes_fts),n.id LIMIT 5",
     )?;
     let candidates: Vec<(i64, String, String)> = stmt
-        .query_map(params![expression, snap.category, snap.id], |r| {
+        .query_map(params![expression, snap.category, snap.id, slot], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -1723,7 +1857,7 @@ fn merge_duplicate(
         after.updated_at = ctx.now;
         let batch = batch_for(tx, ctx, author)?;
         store(tx, &after)?;
-        revision(tx, &after, &author.kind)?;
+        revision_from(tx, &before, &after, &author.kind)?;
         super::dependencies::inherit_exact_duplicate(tx, &before, &after)?;
         journal(
             tx,
@@ -1754,6 +1888,7 @@ fn new_snapshot(
         id: 0,
         category: prepared.category.name.to_owned(),
         state: prepared.state.as_str().to_owned(),
+        withdrawn: false,
         title: prepared.title.clone(),
         body: prepared.body.clone(),
         repo: prepared.repo.clone(),
@@ -1775,27 +1910,140 @@ fn new_snapshot(
     }
 }
 
-/// Create a note, or merge into an exact live duplicate.
+/// Legacy creation may merge into a unique live duplicate in General.
 pub fn add(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
     author: &Author,
     draft: &Draft,
 ) -> Result<Outcome> {
-    let prepared = prepare(ctx, tx, draft)?;
+    super::spaces_v1::verify_workspace_binding(tx, ctx.workspace)?;
+    let prepared = prepare(ctx, tx, draft, true, 1)?;
     let duplicate = duplicate_of(tx, prepared.category.name, &prepared.title, &prepared.body)?;
-    check_external(tx, ctx, prepared.external_id.as_deref(), duplicate)?;
+    check_external(tx, ctx, prepared.external_id.as_deref(), duplicate, 1)?;
     if let Some(existing) = duplicate {
         check_quota(tx, ctx, author, false, &mut Vec::new())?;
         return merge_duplicate(tx, ctx, author, existing, prepared);
     }
+    create(tx, ctx, author, &prepared, draft.model.as_deref(), false, 1)
+}
+
+/// Explicit create semantics for independent notes. No policy merges records.
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum OnDuplicate {
+    #[default]
+    Reject,
+    Create,
+    ReturnExisting,
+}
+
+/// A permitted match for a caller who must explicitly choose a duplicate policy.
+#[derive(Debug)]
+pub(super) struct Duplicate(pub i64);
+
+impl std::fmt::Display for Duplicate {
+    /// Name only the conflicting ID within the selected space.
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "note-{} already records this text", self.0)
+    }
+}
+
+impl std::error::Error for Duplicate {}
+
+/// Both add and publication may reuse a target only if every significant
+/// prepared field, including its verification state, matches the stored note.
+fn equivalent(old: &Snapshot, prepared: &Prepared) -> bool {
+    old.category == prepared.category.name
+        && old.state == prepared.state.as_str()
+        && old.title == prepared.title
+        && old.body == prepared.body
+        && old.fields == prepared.fields
+        && old.external_id == prepared.external_id
+        && old.repo == prepared.repo
+        && old.labels == prepared.labels
+        && old.links == prepared.links
+}
+
+/// Publication onto a pinned target cannot create on a miss or choose between
+/// duplicates. The caller checks the revision while holding the same writer lock.
+pub(super) fn publication_target(
+    tx: &Connection,
+    ctx: &Context<'_>,
+    draft: &Draft,
+    slot: i64,
+    id: i64,
+) -> Result<Snapshot> {
+    let old = live_in(tx, id, "publish", slot)?;
+    let prepared = prepare(ctx, tx, draft, false, slot)?;
+    let matches = matches_in(
+        tx,
+        slot,
+        prepared.category.name,
+        &prepared.title,
+        &prepared.body,
+    )?;
+    if matches != [id] || !equivalent(&old, &prepared) {
+        return Err(Duplicate(id).into());
+    }
+    Ok(old)
+}
+
+/// Apply duplicate policy in the selected open space after validating the draft.
+pub(super) fn add_independent(
+    tx: &Transaction<'_>,
+    ctx: &Context<'_>,
+    author: &Author,
+    draft: &Draft,
+    policy: OnDuplicate,
+    slot: i64,
+) -> Result<Outcome> {
+    let prepared = prepare(ctx, tx, draft, false, slot)?;
+    if policy != OnDuplicate::Create {
+        let matches = matches_in(
+            tx,
+            slot,
+            prepared.category.name,
+            &prepared.title,
+            &prepared.body,
+        )?;
+        if let Some(&id) = matches.first() {
+            if policy == OnDuplicate::ReturnExisting && matches.len() == 1 {
+                let old = live_in(tx, id, "return_existing", slot)?;
+                if equivalent(&old, &prepared) {
+                    return Ok(outcome(
+                        "duplicate",
+                        &old,
+                        String::new(),
+                        prepared.redacted,
+                        ctx,
+                    ));
+                }
+            }
+            return Err(Duplicate(id).into());
+        }
+    }
+    check_external(tx, ctx, prepared.external_id.as_deref(), None, slot)?;
+    create(tx, ctx, author, &prepared, None, true, slot)
+}
+
+/// Charge shared quota and persist a scoped addition with its revision and journal.
+fn create(
+    tx: &Transaction<'_>,
+    ctx: &Context<'_>,
+    author: &Author,
+    prepared: &Prepared,
+    model: Option<&str>,
+    independent: bool,
+    slot: i64,
+) -> Result<Outcome> {
     let mut warnings = Vec::new();
     let quota = check_quota(tx, ctx, author, true, &mut warnings)?;
-    let mut snap = new_snapshot(ctx, author, &prepared, draft.model.as_deref());
+    let mut snap = new_snapshot(ctx, author, prepared, model);
     let batch = batch_for(tx, ctx, author)?;
-    let id = insert(tx, &mut snap)?;
+    let id = insert(tx, &mut snap, independent, slot)?;
     journal(tx, (&batch, ctx.now), "add", id, None, None, Some(&snap))?;
-    let similar = near_duplicates(tx, &snap, ctx.now)?;
+    let similar = near_duplicates(tx, &snap, ctx.now, slot)?;
     let mut result = outcome("added", &snap, batch, prepared.redacted, ctx);
     result.similar = similar;
     result.quota = quota;
@@ -1803,8 +2051,14 @@ pub fn add(
     Ok(result)
 }
 
+/// Load a live General note for a legacy action.
 pub(crate) fn live(tx: &Connection, id: i64, action: &str) -> Result<Snapshot> {
-    let snap = snapshot(tx, id)?.ok_or_else(|| NoteError::not_found(id))?;
+    live_in(tx, id, action, 1)
+}
+
+/// Check membership before disclosing the lifecycle state.
+fn live_in(tx: &Connection, id: i64, action: &str, slot: i64) -> Result<Snapshot> {
+    let snap = snapshot_in(tx, id, slot)?.ok_or_else(|| NoteError::not_found(id))?;
     if !snap.state().live() {
         return Err(NoteError::invalid(
             "id",
@@ -1818,7 +2072,8 @@ pub(crate) fn live(tx: &Connection, id: i64, action: &str) -> Result<Snapshot> {
     Ok(snap)
 }
 
-/// Refine the same claim: new revision of the same id.
+/// Refine one ID. Vacuum rewrites must pin the revision that was read, regardless
+/// of how the note was created. Ordinary legacy callers may omit the revision.
 pub fn update(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -1829,7 +2084,7 @@ pub fn update(
     update_as(tx, ctx, author, id, change, "update")
 }
 
-/// [`update`] journaled under another operation name (`reanchor`, `unstale`, `fix`).
+/// Journal a General update as update, reanchor, unstale or fix.
 pub(crate) fn update_as(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -1838,10 +2093,32 @@ pub(crate) fn update_as(
     change: &Change,
     op: &str,
 ) -> Result<Outcome> {
+    update_in(tx, ctx, author, id, change, op, 1)
+}
+
+/// Refine a live note within the selected space, checking the revision and
+/// preserving the note's original membership under the writer lock.
+pub(super) fn update_in(
+    tx: &Transaction<'_>,
+    ctx: &Context<'_>,
+    author: &Author,
+    id: i64,
+    change: &Change,
+    op: &str,
+    slot: i64,
+) -> Result<Outcome> {
     if !ctx.limits.enabled {
         return Err(NoteError::disabled().into());
     }
-    let before = live(tx, id, "update")?;
+    super::spaces_v1::verify_workspace_binding(tx, ctx.workspace)?;
+    let before = live_in(tx, id, "update", slot)?;
+    if author.kind == "vacuum" && change.expect_revision.is_none() {
+        return Err(NoteError::invalid(
+            "expect_revision",
+            "read the note and supply its revision before a vacuum update",
+        )
+        .into());
+    }
     if let Some(expected) = change.expect_revision
         && expected != before.revision
     {
@@ -1950,7 +2227,7 @@ pub(crate) fn update_as(
         category,
         (base, change.fields.as_ref()),
         moved,
-        Some(id),
+        (Some(id), slot),
         &mut redacted,
     )?;
     let mut labels = change
@@ -2010,12 +2287,13 @@ pub(crate) fn update_as(
         if after.body == before.body {
             links.extend(derived);
         } else {
-            links.extend(document::derive_links(
+            links.extend(document::derive_links_in(
                 ctx,
                 tx,
                 Some(id),
                 &after.body,
                 &derived,
+                slot,
             )?);
         }
     }
@@ -2034,7 +2312,7 @@ pub(crate) fn update_as(
     if let Some(text) = change.external_id.as_deref() {
         after.external_id = clean_external_id(ctx, text)?;
         if after.external_id != before.external_id {
-            check_external(tx, ctx, after.external_id.as_deref(), Some(id))?;
+            check_external(tx, ctx, after.external_id.as_deref(), Some(id), slot)?;
         }
     }
     super::stale::after_edit(&before, &mut after, ctx.limits, ctx.now);
@@ -2052,7 +2330,8 @@ pub(crate) fn update_as(
     if after == before {
         return Ok(outcome("unchanged", &before, String::new(), redacted, ctx));
     }
-    if let Some(other) = duplicate_of(tx, &after.category, &after.title, &after.body)?
+    if (moved || reworded)
+        && let Some(other) = duplicate_in(tx, slot, &after.category, &after.title, &after.body)?
         && other != id
     {
         return Err(NoteError::conflict(format!(
@@ -2064,8 +2343,8 @@ pub(crate) fn update_as(
     after.revision = next_revision(tx, &before)?;
     after.updated_at = ctx.now;
     let batch = batch_for(tx, ctx, author)?;
-    store(tx, &after)?;
-    revision(tx, &after, &author.kind)?;
+    store_in(tx, &after, slot)?;
+    revision_from(tx, &before, &after, &author.kind)?;
     super::dependencies::inherit(tx, &after, &[(&before).into()])?;
     let mut ignored = 0;
     let reason = change
@@ -2084,7 +2363,7 @@ pub(crate) fn update_as(
     Ok(outcome("updated", &after, batch, redacted, ctx))
 }
 
-/// Record a changed claim: a new note replaces `id`, which becomes `superseded`.
+/// Replace a General note with another General note and supersede the original ID.
 pub fn supersede(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -2093,12 +2372,13 @@ pub fn supersede(
     draft: &Draft,
     reason: Option<&str>,
 ) -> Result<Outcome> {
+    super::spaces_v1::verify_workspace_binding(tx, ctx.workspace)?;
     let before = live(tx, id, "supersede")?;
     let mut draft = draft.clone();
     if draft.category.trim().is_empty() {
         draft.category = before.category.clone();
     }
-    let mut prepared = prepare(ctx, tx, &draft)?;
+    let mut prepared = prepare(ctx, tx, &draft, true, 1)?;
     if author.kind == "vacuum"
         && (before.category == experiment::CATEGORY
             || prepared.category.name == experiment::CATEGORY)
@@ -2117,7 +2397,7 @@ pub fn supersede(
     if draft.external_id.is_none() {
         prepared.external_id.clone_from(&before.external_id);
     }
-    check_external(tx, ctx, prepared.external_id.as_deref(), Some(id))?;
+    check_external(tx, ctx, prepared.external_id.as_deref(), Some(id), 1)?;
     let mut warnings = Vec::new();
     let quota = check_quota(tx, ctx, author, true, &mut warnings)?;
     let batch = batch_for(tx, ctx, author)?;
@@ -2133,7 +2413,7 @@ pub fn supersede(
     }
     store(tx, &old)?;
     let mut snap = new_snapshot(ctx, author, &prepared, draft.model.as_deref());
-    let new_id = insert(tx, &mut snap)?;
+    let new_id = insert(tx, &mut snap, false, 1)?;
     journal(
         tx,
         (&batch, ctx.now),
@@ -2156,7 +2436,7 @@ pub fn supersede(
     )?;
     let mut result = outcome("superseded", &snap, batch, prepared.redacted, ctx);
     result.replaced = Some(id);
-    result.similar = near_duplicates(tx, &snap, ctx.now)?
+    result.similar = near_duplicates(tx, &snap, ctx.now, 1)?
         .into_iter()
         .filter(|s| s.id != id)
         .collect();
@@ -2165,7 +2445,8 @@ pub fn supersede(
     Ok(result)
 }
 
-/// Soft delete: the note leaves search and projection but stays in show and the journal.
+/// Dispose of a General note, retaining show and journal access. An explicit
+/// forget releases a withdrawn note's storage and tracker reservations.
 pub fn forget(
     tx: &Transaction<'_>,
     ctx: &Context<'_>,
@@ -2173,18 +2454,20 @@ pub fn forget(
     id: i64,
     reason: &str,
 ) -> Result<Outcome> {
+    super::spaces_v1::verify_workspace_binding(tx, ctx.workspace)?;
     let mut ignored = 0;
     let reason = redact(ctx, crate::chunk::prefix(reason.trim(), 300), &mut ignored);
     if reason.is_empty() {
         return Err(NoteError::invalid("reason", "say why the note is forgotten").into());
     }
     let before = snapshot(tx, id)?.ok_or_else(|| NoteError::not_found(id))?;
-    if before.state() == State::Forgotten {
+    if before.state() == State::Forgotten && (!before.withdrawn || author.kind == "vacuum") {
         return Err(NoteError::invalid("id", format!("note-{id} is already forgotten")).into());
     }
     check_quota(tx, ctx, author, false, &mut Vec::new())?;
     let mut after = before.clone();
     after.state = State::Forgotten.as_str().to_owned();
+    after.withdrawn = false;
     after.updated_at = ctx.now;
     let batch = batch_for(tx, ctx, author)?;
     store(tx, &after)?;
@@ -2200,7 +2483,49 @@ pub fn forget(
     Ok(outcome("forgotten", &after, batch, 0, ctx))
 }
 
-/// Revert a batch (newest entry first) or one journal entry. Entries whose note changed
+/// Legacy undo accepts only canonical parent IDs and General relationships.
+/// Historic dangling metadata stays untouched.
+fn check_restore(tx: &Connection, note: i64, restored: &Snapshot) -> Result<()> {
+    super::spaces_v1::verify_workspace_binding(tx, &restored.workspace)?;
+    if restored.id != note {
+        return Err(NoteError::conflict("journal note identity mismatch").into());
+    }
+    // SQLite's INTEGER affinity would turn a string like "1" into an ID after
+    // validation. Only the integer form emitted by the journal can name a parent.
+    let parent = match restored.fields.get("parent") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_i64()
+                .filter(|id| *id > 0)
+                .ok_or_else(|| NoteError::conflict("invalid journal parent"))?,
+        ),
+    };
+    let links = restored
+        .links
+        .iter()
+        .filter(|link| link.target_type == TargetType::Note)
+        .filter_map(|link| super::parse_ref(&link.target));
+    for target in restored
+        .superseded_by
+        .into_iter()
+        .chain(parent)
+        .chain(links)
+    {
+        let foreign: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM notes WHERE id=? AND space_slot<>1)",
+            [target],
+            |r| r.get(0),
+        )?;
+        if foreign {
+            return Err(NoteError::conflict("journal reference outside General").into());
+        }
+    }
+    Ok(())
+}
+
+/// Revert a General batch (newest entry first) or one General entry. A snapshot cannot
+/// introduce a conflicting workspace label. Entries whose note changed
 /// afterwards are skipped and reported as conflicts. The undo is itself a batch.
 pub fn undo(
     tx: &Transaction<'_>,
@@ -2216,7 +2541,9 @@ pub fn undo(
         UndoTarget::Batch(batch) => {
             let undone: Option<Option<String>> = tx
                 .query_row(
-                    "SELECT undone_by FROM note_batches WHERE id=?",
+                    "SELECT undone_by FROM note_batches b WHERE b.id=? AND b.space_slot=1
+                     AND NOT EXISTS(SELECT 1 FROM note_journal j JOIN notes n ON n.id=j.note_id
+                                    WHERE j.batch_id=b.id AND n.space_slot<>1)",
                     [batch],
                     |r| r.get(0),
                 )
@@ -2253,7 +2580,9 @@ pub fn undo(
         UndoTarget::Journal(id) => {
             let entry = tx
                 .query_row(
-                    "SELECT id,note_id,op,before,after FROM note_journal WHERE id=?",
+                    "SELECT j.id,j.note_id,j.op,j.before,j.after FROM note_journal j
+                     JOIN note_batches b ON b.id=j.batch_id AND b.space_slot=1
+                     JOIN notes n ON n.id=j.note_id AND n.space_slot=1 WHERE j.id=?",
                     [id],
                     read,
                 )
@@ -2311,10 +2640,12 @@ pub fn undo(
                 None => {
                     let mut gone = current.clone();
                     gone.state = State::Forgotten.as_str().to_owned();
+                    gone.withdrawn = false;
                     gone.updated_at = now;
                     gone
                 }
             };
+            check_restore(tx, note, &restored)?;
             tx.execute_batch("SAVEPOINT undo_entry")?;
             let applied = store(tx, &restored).and_then(|()| {
                 journal(

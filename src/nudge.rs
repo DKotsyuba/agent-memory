@@ -6,6 +6,8 @@
 //! stay quiet. A memory search followed by a grep is a miss: the hook appends it, and every
 //! nudge, to a bounded local log in the hook's own private state directory. The workspace's
 //! `.agent-memory` belongs to the memory service, so nothing is written there. No network.
+//! Bridge pull reuses the same detection and suggestion line for `PreToolUse` without the
+//! native envelope, with workspaces remembered in its own cookie.
 
 use std::{
     collections::BTreeSet,
@@ -17,6 +19,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use agent_memory_mcp::ResidentError;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -24,7 +27,8 @@ use serde_json::json;
 use crate::{
     Cli,
     brief::{
-        Host, Select, input_cwd, private_dir, private_file, read_input, session_name, state_dir,
+        Host, Input, Select, input_cwd, private_dir, private_file, read_input, session_name,
+        state_dir,
     },
     config,
 };
@@ -45,6 +49,15 @@ const MEMORY_TOOLS: [(&str, [&str; 2]); 3] = [
     ("memory_show", ["reference", "query"]),
     ("memory_pack", ["refs", "query"]),
 ];
+
+/// A grep observed in a tool event that targets an indexed workspace.
+#[derive(Clone)]
+pub(crate) struct Nudge {
+    /// Workspace that indexes the target.
+    pub(crate) workspace: String,
+    /// The one-line suggestion `hook search` prints.
+    pub(crate) hint: String,
+}
 
 /// A grep observed in a tool event.
 struct Grep {
@@ -86,44 +99,74 @@ struct Outcome {
     misses: Vec<serde_json::Value>,
 }
 
+/// What an observed hint is for: the direct hook prints it, the collector suppresses it.
+#[derive(Clone, Copy)]
+enum Delivery {
+    /// Return the context envelope for `hook search` to print.
+    Hook,
+    /// Return no text and write nothing; the caller delivers the hint itself.
+    Collect,
+}
+
 /// `agent-memory hook search`: always exits successfully, printing at most one envelope.
 pub(crate) fn hook(cli: &Cli, host: Host) {
     let select = Select::of(cli);
-    let (sender, receiver) = mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(observe(&select, host));
-    });
-    let Ok(Some(outcome)) = receiver.recv_timeout(DEADLINE) else {
+    let Some(envelope) = observe_and_record(&select, host, read_input, state_dir, Delivery::Hook)
+    else {
         return;
     };
-    if !outcome.misses.is_empty()
-        && let Some(dir) = state_dir()
-        && let Ok(mut log) = open_miss_log(&dir)
-    {
-        for record in &outcome.misses {
-            let _ = append_miss(&mut log, record);
-        }
-    }
-    let Some(hint) = outcome.hint else {
-        return;
-    };
-    let envelope = json!({
-        "hookSpecificOutput": { "hookEventName": outcome.event, "additionalContext": hint }
-    });
     let mut stdout = io::stdout().lock();
     let _ = writeln!(stdout, "{envelope}").and_then(|()| stdout.flush());
 }
 
+/// Record the nudge state and miss log for one already parsed tool event without printing
+/// anything. Runs the same observation as [`hook`], for the passive lifecycle hook while
+/// Bridge delivers the nudge text; it returns no text and never writes to stdout.
+pub(crate) fn collect(select: &Select, host: Host, input: Input) {
+    let _ = observe_and_record(select, host, move || input, state_dir, Delivery::Collect);
+}
+
+/// Observe one event on a worker within [`DEADLINE`] and record its misses. Only the
+/// direct hook path formats and returns the context envelope; the collector path returns
+/// nothing and writes no text.
+fn observe_and_record(
+    select: &Select,
+    host: Host,
+    input: impl FnOnce() -> Input + Send + 'static,
+    dir: impl FnOnce() -> Option<PathBuf> + Send + 'static,
+    delivery: Delivery,
+) -> Option<serde_json::Value> {
+    let select = select.clone();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        let input = input();
+        let Some(dir) = dir() else {
+            return;
+        };
+        let _ = sender.send(observe(&select, host, &input, &dir).map(|outcome| (dir, outcome)));
+    });
+    let Ok(Some((dir, outcome))) = receiver.recv_timeout(DEADLINE) else {
+        return None;
+    };
+    record_misses(&dir, &outcome.misses);
+    if !matches!(delivery, Delivery::Hook) {
+        return None;
+    }
+    let hint = outcome.hint?;
+    Some(json!({
+        "hookSpecificOutput": { "hookEventName": outcome.event, "additionalContext": hint }
+    }))
+}
+
 /// Decide what the tool event needs, on the worker thread.
-fn observe(select: &Select, host: Host) -> Option<Outcome> {
-    let input = read_input();
+fn observe(select: &Select, host: Host, input: &Input, dir: &Path) -> Option<Outcome> {
     let event = match input.hook_event_name.as_deref()? {
         "PreToolUse" => "PreToolUse",
         "PostToolUse" => "PostToolUse",
         _ => return None,
     };
-    let cwd = input_cwd(&input, select)?;
-    let state_path = state_dir()?.join(format!(
+    let cwd = input_cwd(input, select)?;
+    let state_path = dir.join(format!(
         "n-{}",
         session_name(host, input.session_id.as_deref()?)?
     ));
@@ -151,13 +194,7 @@ fn observe(select: &Select, host: Host) -> Option<Outcome> {
     match &indexed {
         Some(found) if !seen.nudged.contains(&found.workspace) => {
             seen.nudged.insert(found.workspace.clone());
-            hint = Some(format!(
-                "Memory \u{b7} {}: this grep targets {}, which agent-memory indexes; `memory_search` \
-                 finds the same code with numbered lines and `memory_show` reads nearby ones \
-                 (grep stays right for logs and uncommitted files).",
-                found.workspace,
-                found.repo.as_deref().unwrap_or("an indexed repository")
-            ));
+            hint = Some(nudge_hint(found));
             misses.push(miss(&grep, &cwd, found, "nudge", &seen));
             save(&state_path, &seen);
         }
@@ -195,6 +232,63 @@ fn observe(select: &Select, host: Host) -> Option<Outcome> {
         hint,
         misses,
     })
+}
+
+/// The suggestion line for a grep inside an indexed workspace.
+fn nudge_hint(found: &Hit) -> String {
+    format!(
+        "Memory \u{b7} {}: this grep targets {}, which agent-memory indexes; `memory_search` \
+         finds the same code with numbered lines and `memory_show` reads nearby ones \
+         (grep stays right for logs and uncommitted files).",
+        found.workspace,
+        found.repo.as_deref().unwrap_or("an indexed repository")
+    )
+}
+
+/// Detect the nudge for a tool event, reusing the hook's grep parsing and indexed hit.
+/// With `write_free`, the resident probe is forbidden and a local miss that would need it
+/// returns `resident_only`. Without it, a miss whose resident probe failed returns
+/// `probe_failed`. Other `Err` static codes are `not_grep` or `not_indexed`.
+pub(crate) fn detect(
+    select: &Select,
+    cwd: &Path,
+    tool: &str,
+    args: Option<&serde_json::Value>,
+    write_free: bool,
+) -> Result<Nudge, &'static str> {
+    let grep = grep(tool, args).ok_or("not_grep")?;
+    let mut found = None;
+    let mut unknown = None;
+    for path in &grep.paths {
+        match hit_for(select, cwd, Path::new(path), write_free) {
+            Ok(Some(hit)) => {
+                found = Some(hit);
+                break;
+            }
+            Ok(None) => {}
+            // A later path may still hit.
+            Err(code) => unknown = Some(code),
+        }
+    }
+    let Some(found) = found else {
+        return Err(unknown.unwrap_or("not_indexed"));
+    };
+    Ok(Nudge {
+        hint: nudge_hint(&found),
+        workspace: found.workspace,
+    })
+}
+
+/// Append miss records to the private bounded log of `dir`, ignoring failures.
+fn record_misses(dir: &Path, records: &[serde_json::Value]) {
+    if records.is_empty() {
+        return;
+    }
+    if let Ok(mut log) = open_miss_log(dir) {
+        for record in records {
+            let _ = append_miss(&mut log, record);
+        }
+    }
 }
 
 /// The memory tool called by the event, with the text that names what it looks for.
@@ -358,8 +452,29 @@ fn cwd_workspace(workspace: &config::Workspace) -> Hit {
 
 /// The indexed repository of a workspace that contains `path`, when the index exists.
 fn hit(select: &Select, cwd: &Path, path: &Path) -> Option<Hit> {
+    hit_for(select, cwd, path, false).ok().flatten()
+}
+
+/// [`hit`], optionally without the resident fallback. In write-free mode a local miss that
+/// would need the resident's status probe returns `Err("resident_only")` instead. A probe
+/// that fails returns `Err("probe_failed")`.
+fn hit_for(
+    select: &Select,
+    cwd: &Path,
+    path: &Path,
+    write_free: bool,
+) -> Result<Option<Hit>, &'static str> {
     let path = resolve(cwd, path);
-    local_hit(select, cwd, &path).or_else(|| resident_hit(select, &path))
+    if let Some(hit) = local_hit(select, cwd, &path) {
+        return Ok(Some(hit));
+    }
+    if select.index_dir.is_some() {
+        return Ok(None);
+    }
+    if write_free {
+        return Err("resident_only");
+    }
+    resident_hit(select, &path)
 }
 
 /// The decision of a caller who can read the workspace: its configuration and the index file.
@@ -376,8 +491,8 @@ fn local_hit(select: &Select, cwd: &Path, path: &Path) -> Option<Hit> {
     };
     let workspace = discover(start)
         .or_else(|| discover(cwd).filter(|workspace| workspace.repo_of(path).is_some()))?;
-    // The index file is only readable by its owner: a failure to tell counts as absent, and
-    // the resident decides.
+    // The index file is only readable by its owner: a failure to tell counts as absent, so
+    // the caller decides (legacy consults the resident; write-free refuses it).
     if workspace.db.try_exists().ok() != Some(true) {
         return None;
     }
@@ -398,20 +513,43 @@ fn local_hit(select: &Select, cwd: &Path, path: &Path) -> Option<Hit> {
 
 /// The decision for a caller who cannot read `.agent-memory`, which belongs to the memory
 /// service on a shared host: the resident answers as it does for `hook context`, selecting
-/// the directory among the workspaces it serves. Unreachable, or serving nothing there, is
-/// silence. No private file is read.
-fn resident_hit(select: &Select, path: &Path) -> Option<Hit> {
+/// the directory among the workspaces it serves. Serving nothing there is `None`; no answer
+/// is `Err("probe_failed")`, which `hook search` keeps silent. No private file is read.
+fn resident_hit(select: &Select, path: &Path) -> Result<Option<Hit>, &'static str> {
     if select.index_dir.is_some() {
-        return None;
+        return Ok(None);
     }
     // The resident canonicalizes the directory, so a file is looked up from its own.
-    let dir = if path.is_dir() { path } else { path.parent()? };
-    let (workspace, repo) = crate::resident::serves(select, dir).ok()??;
-    Some(Hit {
-        workspace,
-        repo,
-        indexed: true,
-    })
+    let Some(dir) = (if path.is_dir() {
+        Some(path)
+    } else {
+        path.parent()
+    }) else {
+        return Ok(None);
+    };
+    probed(crate::resident::serves(select, dir))
+}
+
+/// A resident's definite refusal to select a workspace is a miss, not a failed probe.
+fn probed(
+    answer: anyhow::Result<Option<(String, Option<String>)>>,
+) -> Result<Option<Hit>, &'static str> {
+    match answer {
+        Ok(found) => Ok(found.map(|(workspace, repo)| Hit {
+            workspace,
+            repo,
+            indexed: true,
+        })),
+        Err(error)
+            if matches!(
+                error.downcast_ref::<ResidentError>(),
+                Some(ResidentError::Workspace | ResidentError::Cwd | ResidentError::Selection)
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(_) => Err("probe_failed"),
+    }
 }
 
 /// `path` made absolute against `cwd` and resolved through its existing ancestors, so a file
@@ -700,6 +838,305 @@ mod tests {
         // A shared state directory is refused.
         fs::set_permissions(&data, fs::Permissions::from_mode(0o755))?;
         assert!(open_miss_log(&data).is_err());
+        Ok(())
+    }
+
+    /// An indexed workspace `atlas` with a source directory plus a directory outside it.
+    fn indexed() -> io::Result<(tempfile::TempDir, PathBuf, PathBuf)> {
+        let base = testdir()?;
+        let root = base.path().canonicalize()?.join("project");
+        fs::create_dir_all(root.join("src"))?;
+        let data = root.join(".agent-memory");
+        fs::create_dir(&data)?;
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700))?;
+        let config = data.join("config.toml");
+        fs::write(&config, "name = \"atlas\"\n")?;
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+        let db = data.join("index.sqlite");
+        fs::write(&db, "")?;
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o600))?;
+        let outside = base.path().canonicalize()?.join("outside");
+        fs::create_dir(&outside)?;
+        Ok((base, root, outside))
+    }
+
+    fn tool_event(cwd: &Path, session: &str, name: &str, tool: &str, input: Value) -> Value {
+        json!({
+            "cwd": cwd,
+            "session_id": session,
+            "hook_event_name": name,
+            "tool_name": tool,
+            "tool_input": input,
+        })
+    }
+
+    fn parse_event(event: &Value) -> io::Result<Input> {
+        serde_json::from_value(event.clone()).map_err(io::Error::other)
+    }
+
+    /// Replay one event sequence for the collector or the direct hook into `dir`.
+    fn replay(
+        select: &Select,
+        host: Host,
+        events: &[Value],
+        dir: &Path,
+        delivery: Delivery,
+    ) -> io::Result<Vec<Option<Value>>> {
+        events
+            .iter()
+            .map(|event| {
+                let input = parse_event(event)?;
+                let dir = dir.to_path_buf();
+                Ok(observe_and_record(
+                    select,
+                    host,
+                    move || input,
+                    move || Some(dir),
+                    delivery,
+                ))
+            })
+            .collect()
+    }
+
+    /// Per-session state with wall-clock fields normalized across the two runs.
+    fn state_snapshot(dir: &Path) -> io::Result<std::collections::BTreeMap<String, Value>> {
+        let mut states = std::collections::BTreeMap::new();
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name == MISSES || !entry.file_type()?.is_file() {
+                continue;
+            }
+            let mut value: Value =
+                serde_json::from_slice(&fs::read(entry.path())?).map_err(io::Error::other)?;
+            if let Some(ms) = value
+                .get_mut("search")
+                .and_then(|search| search.get_mut("ms"))
+            {
+                *ms = json!(0);
+            }
+            states.insert(name, value);
+        }
+        Ok(states)
+    }
+
+    /// Miss records in order with their wall-clock timestamp normalized.
+    fn miss_records(dir: &Path) -> io::Result<Vec<Value>> {
+        let path = dir.join(MISSES);
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        fs::read_to_string(path)?
+            .lines()
+            .map(|line| {
+                let mut record: Value = serde_json::from_str(line).map_err(io::Error::other)?;
+                if let Some(t) = record.get_mut("t") {
+                    *t = json!(0);
+                }
+                Ok(record)
+            })
+            .collect()
+    }
+
+    /// `collect` and `hook search` leave the same state and misses for identical events in
+    /// separate directories; the collector returns no text for any event.
+    #[test]
+    fn collect_matches_hook_state_and_misses_without_text() -> io::Result<()> {
+        // Unit tests run hermetic; the direct hook still records statistics without a
+        // resident, and the collector behaves the same way.
+        assert!(config::hermetic());
+        let (base, root, outside) = indexed()?;
+        let select = Select {
+            root: None,
+            index_dir: None,
+            workspace: None,
+            service_config: None,
+        };
+        let host = Host::Claude;
+        let grep_first = json!({"command": "rg -n 'fn evaluate' src"});
+        let grep_limit = json!({"command": "rg -n 'LIMIT' src"});
+        let memory = |query: &str| json!({"query": query, "k": 5});
+        let grep_tool = json!({"pattern": "LIMIT", "path": "src/lib.rs", "output_mode": "content"});
+        let outside_log = outside.join("x.log");
+        let mut child = tool_event(
+            &root,
+            "s-child",
+            "PreToolUse",
+            "Grep",
+            json!({"pattern": "evaluate", "path": "src", "output_mode": "content"}),
+        );
+        child["agent_id"] = json!("child-1");
+        child["agent_transcript_path"] = json!(root.join("child.jsonl"));
+        let events = vec![
+            // First grep nudge.
+            tool_event(&root, "s-first", "PreToolUse", "Bash", grep_first.clone()),
+            // Same session and workspace: no second nudge or record.
+            tool_event(&root, "s-first", "PreToolUse", "Bash", grep_first.clone()),
+            // Memory call remembered without output, then grep as a fallback miss.
+            tool_event(
+                &root,
+                "s-first",
+                "PreToolUse",
+                "mcp__agent-memory__memory_search",
+                memory("fn evaluate"),
+            ),
+            tool_event(&root, "s-first", "PreToolUse", "Bash", grep_first),
+            // Memory call then first grep: the nudge records the memory call too.
+            tool_event(
+                &root,
+                "s-memory",
+                "PreToolUse",
+                "mcp__agent-memory__memory_search",
+                memory("limit"),
+            ),
+            tool_event(
+                &root,
+                "s-memory",
+                "PreToolUse",
+                "Bash",
+                json!({"command": "grep -rn 'LIMIT' src"}),
+            ),
+            // A path outside indexed repositories from the workspace cwd is a fallback.
+            tool_event(
+                &root,
+                "s-memory",
+                "PreToolUse",
+                "Bash",
+                json!({"command": format!("grep -n limit '{}'", outside_log.display())}),
+            ),
+            // PreToolUse followed by PostToolUse of the same call: recorded once.
+            tool_event(&root, "s-both", "PreToolUse", "Bash", grep_limit.clone()),
+            tool_event(&root, "s-both", "PostToolUse", "Bash", grep_limit.clone()),
+            tool_event(
+                &root,
+                "s-both",
+                "PreToolUse",
+                "mcp__agent-memory__memory_search",
+                memory("LIMIT token"),
+            ),
+            tool_event(&root, "s-both", "PreToolUse", "Bash", grep_limit.clone()),
+            tool_event(&root, "s-both", "PostToolUse", "Bash", grep_limit),
+            // PostToolUse alone still carries the hint but records no miss.
+            tool_event(&root, "s-post", "PostToolUse", "Grep", grep_tool.clone()),
+            tool_event(&root, "s-post", "PreToolUse", "Grep", grep_tool.clone()),
+            // Child-marked event: handled like any other event today.
+            child,
+            // Hermetic indexed grep still records.
+            tool_event(&root, "s-hermetic", "PreToolUse", "Grep", grep_tool),
+            // Hermetic grep outside any workspace stays silent.
+            tool_event(
+                &outside,
+                "s-hermetic",
+                "PreToolUse",
+                "Grep",
+                json!({"pattern": "secret", "path": "."}),
+            ),
+        ];
+        let collect_dir = base.path().join("collect-state");
+        let direct_dir = base.path().join("direct-state");
+        let collected = replay(&select, host, &events, &collect_dir, Delivery::Collect)?;
+        let directed = replay(&select, host, &events, &direct_dir, Delivery::Hook)?;
+
+        assert_eq!(collected.len(), events.len());
+        assert!(
+            collected.iter().all(Option::is_none),
+            "collect yields no text: {collected:?}"
+        );
+        let hints: Vec<bool> = directed.iter().map(Option::is_some).collect();
+        assert_eq!(
+            hints,
+            [
+                true, false, false, false, false, true, false, true, false, false, false, false,
+                true, false, true, true, false,
+            ]
+        );
+        assert!(
+            directed[0]
+                .as_ref()
+                .and_then(|envelope| {
+                    envelope["hookSpecificOutput"]["additionalContext"].as_str()
+                })
+                .is_some_and(|hint| {
+                    hint.contains("Memory \u{b7} atlas:") && hint.contains("memory_search")
+                }),
+            "{:?}",
+            directed[0]
+        );
+
+        let collect_state = state_snapshot(&collect_dir)?;
+        let direct_state = state_snapshot(&direct_dir)?;
+        assert_eq!(collect_state, direct_state);
+        assert_eq!(
+            collect_state.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "n-s-both",
+                "n-s-child",
+                "n-s-first",
+                "n-s-hermetic",
+                "n-s-memory",
+                "n-s-post",
+            ]
+        );
+        let collect_records = miss_records(&collect_dir)?;
+        let direct_records = miss_records(&direct_dir)?;
+        assert_eq!(collect_records, direct_records);
+        let kinds: Vec<&str> = collect_records
+            .iter()
+            .map(|record| record["kind"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "nudge", "fallback", "nudge", "fallback", "nudge", "fallback", "nudge", "nudge",
+            ]
+        );
+        assert_eq!(collect_records[1]["memory"]["query"], "fn evaluate");
+        assert_eq!(collect_records[2]["memory"]["query"], "limit");
+        assert_eq!(collect_records[3]["indexed"], false);
+        assert_eq!(collect_records[3]["path"], json!([outside_log]));
+        // Child and hermetic events were observed like the others today.
+        assert_eq!(collect_records[6]["workspace"], "atlas");
+        assert_eq!(collect_records[7]["workspace"], "atlas");
+        Ok(())
+    }
+
+    /// A resident that cannot be asked is not a miss, unlike its refusal of the directory.
+    #[test]
+    fn a_failed_probe_is_not_a_miss() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let service = base.join("service.toml");
+        fs::write(
+            &service,
+            format!("[service]\nsocket = {:?}\n", base.join("absent")),
+        )?;
+        let select = Select {
+            root: None,
+            index_dir: None,
+            workspace: None,
+            service_config: Some(service),
+        };
+        let args = serde_json::json!({"command": "rg -n evaluate ."});
+        let detected = |write_free| {
+            detect(&select, &base, "Bash", Some(&args), write_free)
+                .map(|found| found.workspace)
+                .err()
+        };
+        assert_eq!(detected(false), Some("probe_failed"));
+        assert_eq!(detected(true), Some("resident_only"));
+        assert!(hit(&select, &base, Path::new(".")).is_none());
+
+        for refusal in [
+            ResidentError::Workspace,
+            ResidentError::Cwd,
+            ResidentError::Selection,
+        ] {
+            assert!(matches!(probed(Err(refusal.into())), Ok(None)));
+        }
+        assert!(matches!(
+            probed(Err(ResidentError::Unauthorized.into())),
+            Err("probe_failed")
+        ));
         Ok(())
     }
 }
