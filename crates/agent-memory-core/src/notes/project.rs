@@ -88,6 +88,10 @@ pub struct Projection {
     pub repo: Option<String>,
     /// Howto `verified_at`, for the re-verify age check.
     pub verified_at: Option<String>,
+    /// Tracker id, for matching commit messages of an open task.
+    pub external_id: Option<String>,
+    /// Creation time in milliseconds.
+    pub created_at: i64,
     /// Section chunks of a document; empty for other categories.
     pub parts: Vec<super::document::Part>,
 }
@@ -236,6 +240,8 @@ pub fn render(snap: &Snapshot, seq: i64) -> Projection {
         body,
         repo: snap.repo.clone(),
         verified_at: field("verified_at"),
+        external_id: snap.external_id.clone(),
+        created_at: snap.created_at,
         parts,
     }
 }

@@ -211,6 +211,13 @@ pub fn list(
     match state {
         "all" => {}
         "stale" => clauses.push("n.stale_since IS NOT NULL AND n.withdrawn=0".into()),
+        // Stale reasons that say the work of a task or todo may already be merged.
+        "possibly_done" => clauses.push(format!(
+            "n.stale_since IS NOT NULL AND n.withdrawn=0 AND n.state IN ('active','unverified') \
+             AND (n.stale_reason LIKE '{}%' OR n.stale_reason LIKE '{}%')",
+            super::stale::POSSIBLY_DONE,
+            super::stale::MAYBE_DONE
+        )),
         "needs_recheck" => {
             clauses.push(format!("n.workspace={}", bind(workspace.to_owned().into())));
             clauses.push("n.state IN ('active','unverified')".into());
@@ -222,7 +229,7 @@ pub fn list(
         _ => {
             return Err(NoteError::invalid(
                 "state",
-                "use active, unverified, stale, needs_recheck, superseded, forgotten or all",
+                "use active, unverified, stale, possibly_done, needs_recheck, superseded, forgotten or all",
             )
             .into());
         }
@@ -567,10 +574,14 @@ pub fn show(
             .stale_since
             .map(|at| format!(" since {}", super::date(at)))
             .unwrap_or_default();
-        let _ = writeln!(
-            out,
-            "STALE {reason}{since}; re-anchor with memory_note_update add_links or forget the note"
-        );
+        let action = if reason.starts_with(super::stale::POSSIBLY_DONE)
+            || reason.starts_with(super::stale::MAYBE_DONE)
+        {
+            "check the work, then set the status; nothing changes it automatically"
+        } else {
+            "re-anchor with memory_note_update add_links or forget the note"
+        };
+        let _ = writeln!(out, "STALE {reason}{since}; {action}");
     }
     for (name, value) in &snap.fields {
         let _ = writeln!(out, "{name}: {}", display_field(name, value));

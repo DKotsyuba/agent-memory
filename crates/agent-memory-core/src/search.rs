@@ -367,6 +367,8 @@ pub struct Search<'a> {
     labels: Labels,
     fresh: crate::notes::read::Fresh,
     max_note_seeds: usize,
+    /// Member and overlay revision of the caller's own branch.
+    own: Option<(String, String)>,
 }
 
 impl<'a> Search<'a> {
@@ -427,6 +429,7 @@ impl<'a> Search<'a> {
             labels: Labels::from_snapshot(conn)?,
             fresh: crate::notes::read::Fresh::default(),
             max_note_seeds: 2,
+            own: None,
         })
     }
 
@@ -434,6 +437,16 @@ impl<'a> Search<'a> {
     /// earlier overlay; call before each query.
     pub fn set_fresh_notes(&mut self, fresh: crate::notes::read::Fresh) {
         self.fresh = fresh;
+    }
+
+    /// Prefer the indexed overlay of the caller's own checkout, named by `names`: its hits
+    /// are not ranked below the base and win over a matching base copy. Replaces any
+    /// earlier preference; call before each query.
+    pub fn prefer_branch(&mut self, checkout: Option<(&str, &[String])>) {
+        self.own = checkout.and_then(|(repo, names)| {
+            let rev = self.labels.overlay_revision(repo, names)?;
+            Some((repo.to_owned(), rev.to_owned()))
+        });
     }
 
     /// Limit note seeds per page unless the query is about notes.
@@ -829,6 +842,7 @@ impl<'a> Search<'a> {
             }
             if file.as_ref().is_some_and(|file| {
                 !crate::reference::valid_base(file.rev)
+                    && !own_revision(self.own.as_ref(), file)
                     && self.labels.overlay(file.repo, file.rev).is_some()
             }) {
                 score *= OVERLAY_WEIGHT;
@@ -964,7 +978,7 @@ impl<'a> Search<'a> {
         if prefer_code && !explicit {
             refine_file_slots(&mut ranked, &redacted, limit);
         }
-        collapse_duplicates(&mut ranked, &self.labels);
+        collapse_duplicates(&mut ranked, &self.labels, self.own.as_ref());
         collapse_turns(&mut ranked);
         // Label after collapse: the kept copy decides whether the seed is base or overlay.
         for row in &mut ranked {
@@ -1456,10 +1470,20 @@ fn represents(facet: &Facet, terms: &BTreeSet<String>, hit: &RankedHit) -> bool 
     found * 5 >= terms.len() * 3
 }
 
+/// Whether a file ref is at the caller's own overlay revision.
+fn own_revision(own: Option<&(String, String)>, file: &crate::reference::FileRef<'_>) -> bool {
+    own.is_some_and(|(repo, rev)| file.repo == repo && file.rev == rev)
+}
+
 /// Merge seeds that repeat one piece of evidence into the earliest slot: spans of one file
 /// and revision that mostly coincide, and the same declaration in another revision. The kept
-/// copy prefers the current snapshot and short executable code over commentary.
-fn collapse_duplicates(ranked: &mut Vec<(usize, i64, RankedHit)>, labels: &Labels) {
+/// copy prefers the caller's own branch, then the current snapshot, then short executable
+/// code over commentary.
+fn collapse_duplicates(
+    ranked: &mut Vec<(usize, i64, RankedHit)>,
+    labels: &Labels,
+    own: Option<&(String, String)>,
+) {
     let mut kept: Vec<(usize, i64, RankedHit)> = Vec::with_capacity(ranked.len());
     for row in ranked.drain(..) {
         let Some(at) = kept
@@ -1469,7 +1493,7 @@ fn collapse_duplicates(ranked: &mut Vec<(usize, i64, RankedHit)>, labels: &Label
             kept.push(row);
             continue;
         };
-        let loser = if prefer_copy(&row.2, &kept[at].2, labels) {
+        let loser = if prefer_copy(&row.2, &kept[at].2, labels, own) {
             std::mem::replace(&mut kept[at], row)
         } else {
             row
@@ -1545,23 +1569,34 @@ fn same_evidence(a: &RankedHit, b: &RankedHit, labels: &Labels) -> bool {
         && (overlap || declaration)
 }
 
-/// Prefer the current snapshot, then a short executable span over commentary. Otherwise the
-/// earlier, higher-ranked copy stays, so a broad container never displaces a precise span.
-fn prefer_copy(candidate: &RankedHit, current: &RankedHit, labels: &Labels) -> bool {
+/// Prefer the caller's own branch, then the current snapshot, then a short executable span
+/// over commentary. Otherwise the earlier, higher-ranked copy stays, so a broad container
+/// never displaces a precise span.
+fn prefer_copy(
+    candidate: &RankedHit,
+    current: &RankedHit,
+    labels: &Labels,
+    own: Option<&(String, String)>,
+) -> bool {
     use crate::reference::FileRef;
     let facts = |seed: &RankedHit| {
-        FileRef::parse(&seed.hit.reference).map_or((false, usize::MAX), |file| {
+        FileRef::parse(&seed.hit.reference).map_or((0, usize::MAX), |file| {
+            let source = if own_revision(own, &file) {
+                2
+            } else {
+                u8::from(labels.is_primary(file.repo, file.rev))
+            };
             (
-                labels.is_primary(file.repo, file.rev),
+                source,
                 file.lines
                     .map_or(usize::MAX, |lines| lines.last - lines.first),
             )
         })
     };
-    let (new_primary, new_span) = facts(candidate);
-    let (old_primary, _) = facts(current);
-    if new_primary != old_primary {
-        return new_primary;
+    let (new_source, new_span) = facts(candidate);
+    let (old_source, _) = facts(current);
+    if new_source != old_source {
+        return new_source > old_source;
     }
     commentary(current) && !commentary(candidate) && new_span < 40
 }
@@ -2781,7 +2816,7 @@ mod tests {
                 "const LIMIT: u8 = 3;",
             ),
         ];
-        collapse_duplicates(&mut ranked, &labels);
+        collapse_duplicates(&mut ranked, &labels, None);
         let refs: Vec<_> = ranked
             .iter()
             .map(|row| row.2.hit.reference.clone())

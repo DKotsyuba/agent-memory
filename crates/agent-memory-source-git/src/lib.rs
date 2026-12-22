@@ -7,6 +7,7 @@ mod detect;
 mod fetch;
 #[cfg(unix)]
 mod history;
+mod mentions;
 #[cfg(test)]
 mod vanished;
 mod work;
@@ -14,6 +15,7 @@ pub use branches::Discovery;
 use branches::Selection;
 pub use detect::{Checkout, checkout_kind, detect_base};
 pub use fetch::{fetch_base, remote_base};
+pub use mentions::{NamingCommit, commits_naming};
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -62,7 +64,7 @@ impl SourcePlugin for GitSource<'_> {
     fn stamp(&self) -> Result<Option<String>> {
         // The same overlay selection as `collect`, without reading trees: a commit, merge,
         // removed worktree or idle transition changes it, an uncommitted edit does not.
-        let mut selections = self
+        let selections = self
             .repos
             .par_iter()
             .map(|repo| {
@@ -78,7 +80,8 @@ impl SourcePlugin for GitSource<'_> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        branches::cap(&mut selections, self.branches);
+        // Every candidate counts, also those a refresh leaves out: which ones are admitted
+        // depends on their changed files, which are not read here.
         let mut out = String::from("git overlays v1\n");
         for selection in &selections {
             writeln!(out, "{}:{}", selection.repo.name, selection.base)?;
@@ -175,11 +178,13 @@ impl GitSource<'_> {
             })
             .collect::<Result<_>>()?;
         let (mut selections, primaries): (Vec<_>, Vec<_>) = planned.into_iter().unzip();
-        branches::cap(&mut selections, self.branches);
         selections
             .par_iter_mut()
             .zip(primaries.par_iter())
             .for_each(|(selection, primary)| self.changes(selection, primary, redactor));
+        // Squash-merged branches go first, so they never take the slot of an active branch.
+        branches::drop_unchanged(&mut selections);
+        branches::cap(&mut selections, self.branches);
         branches::budget(&mut selections, self.branches);
         let batches: Vec<_> = selections
             .into_par_iter()

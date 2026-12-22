@@ -701,6 +701,19 @@ impl Workspace {
             .map(|(name, _)| name)
     }
 
+    /// The member and overlay names of the linked worktree that contains `cwd`.
+    pub(crate) fn linked_branch(&self, cwd: &Path) -> Option<(&str, Vec<String>)> {
+        #[cfg(feature = "source-git")]
+        {
+            worktree_selection::linked_branch(self, &cwd.canonicalize().ok()?)
+        }
+        #[cfg(not(feature = "source-git"))]
+        {
+            let _ = cwd;
+            None
+        }
+    }
+
     /// Match member paths, giving explicit checkouts priority at equal depth. Discovery
     /// requires an existing canonical caller path.
     fn repo_match(&self, cwd: &Path, _canonical: bool) -> Option<(&str, usize)> {

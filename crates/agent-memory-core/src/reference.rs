@@ -85,6 +85,31 @@ impl fmt::Display for FileRef<'_> {
     }
 }
 
+/// Every file ref written inside `text`, such as a rendered page. A path with spaces is
+/// found when a line range follows it.
+pub fn file_refs(text: &str) -> impl Iterator<Item = FileRef<'_>> {
+    static REF: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?P<repo>[A-Za-z0-9_.-]+)@(?P<rev>[0-9a-f]{7,64}|HEAD|[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+):(?:(?P<spanned>[^\n:⟨⟩()"'`,;]+):[0-9]+-[0-9]+|(?P<bare>[^\s:⟨⟩()"'`,;\[\]]+))"#,
+        )
+        .unwrap_or_else(|error| panic!("checked ref expression: {error}"))
+    });
+    REF.captures_iter(text).filter_map(|found| {
+        let path = found.name("spanned").or_else(|| found.name("bare"))?;
+        let (repo, rev) = (found.name("repo")?.as_str(), found.name("rev")?.as_str());
+        let path = path.as_str().trim_end_matches('.');
+        (valid_repo(repo) && (valid_base(rev) || valid_oid(rev, 7)) && valid_path(path)).then_some(
+            FileRef {
+                repo,
+                rev,
+                path,
+                lines: None,
+                part: None,
+            },
+        )
+    })
+}
+
 /// Normalize a single copied evidence ref, including the legacy pack heading.
 pub fn normalize_copy(text: &str) -> std::borrow::Cow<'_, str> {
     let text = text.trim();
@@ -353,6 +378,17 @@ impl Labels {
             return None;
         }
         self.overlay(file.repo, file.rev)
+    }
+
+    /// The overlay revision recorded under one of `names`, or equal to one.
+    pub fn overlay_revision(&self, repo: &str, names: &[String]) -> Option<&str> {
+        let overlays = self.worktrees.get(repo)?;
+        names.iter().find_map(|name| {
+            overlays
+                .iter()
+                .find(|(rev, label)| *label == name || *rev == name)
+                .map(|(rev, _)| rev.as_str())
+        })
     }
 
     /// The configured checkout name recorded for a worktree revision, if any.

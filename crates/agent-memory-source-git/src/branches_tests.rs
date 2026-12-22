@@ -423,6 +423,61 @@ fn overlay_count_and_file_budget_bound_a_refresh() -> Result<()> {
     Ok(())
 }
 
+/// A squash-merged branch has a newer commit but nothing left to index: it takes no slot
+/// from an active branch, and work on a branch over the limit still moves the stamp.
+#[test]
+fn squash_merged_branches_take_no_overlay_slot() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let active = fixture.roots.join("active");
+    let squashed = fixture.roots.join("squashed");
+    fixture.worktree(&active, "feat/active", "main")?;
+    let date = format!("@{} +0000", now() - 7200);
+    let head = fixture.commit(&active, &[("active.md", "# active\n")], Some(&date))?;
+    fixture.worktree(&squashed, "feat/squashed", "main")?;
+    fixture.commit(&squashed, &[("squashed.md", "# squashed\n")], None)?;
+    // The same content reaches the base as one new commit, so the branch is not merged.
+    fixture.commit(&fixture.repo, &[("squashed.md", "# squashed\n")], None)?;
+    git(
+        &fixture.repo,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    )?;
+    let one = Discovery {
+        max_overlays: 1,
+        ..fixture.discovery()?
+    };
+    let (before, batch) = collect(&[fixture.member()], &one)?;
+    assert_eq!(batch.revisions["member"][1..], [head]);
+    assert!(batch.warnings.is_empty(), "{:?}", batch.warnings);
+
+    fixture.commit(&squashed, &[("more.md", "# more\n")], None)?;
+    let (after, _) = collect(&[fixture.member()], &one)?;
+    assert_ne!(before, after);
+    Ok(())
+}
+
+/// Commit messages are matched as fixed text on the base only.
+#[test]
+fn base_commits_naming_an_id_are_found() -> Result<()> {
+    let fixture = Fixture::new()?;
+    git(
+        &fixture.repo,
+        &["commit", "-q", "--allow-empty", "-m", "Close AB-12"],
+    )?;
+    let base = git(&fixture.repo, &["rev-parse", "HEAD"])?;
+    let dir = fixture.roots.join("work");
+    fixture.worktree(&dir, "feat/work", "main")?;
+    git(
+        &dir,
+        &["commit", "-q", "--allow-empty", "-m", "Close AB-13"],
+    )?;
+    let found = crate::commits_naming(&fixture.repo, &base, &["ab-12".into(), "AB-13".into()])?;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].rev, base);
+    assert!(found[0].message.contains("AB-12"));
+    assert!(crate::commits_naming(&fixture.repo, &base, &[])?.is_empty());
+    Ok(())
+}
+
 fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

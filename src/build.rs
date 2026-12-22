@@ -874,9 +874,18 @@ fn check_notes(
     );
     let reachable =
         |repo: &str, sha: &str| commit_reachable(workspace, &snapshot.revisions, repo, sha);
+    let bases: BTreeMap<String, Vec<String>> = snapshot
+        .revisions
+        .iter()
+        .map(|(repo, revs)| (repo.clone(), revs.iter().take(1).cloned().collect()))
+        .collect();
+    let merged = |repo: &str, sha: &str| commit_reachable(workspace, &bases, repo, sha);
+    let base_commits = base_commits(workspace, &bases, &plan.live);
     let sources = stale::IndexSources {
         conn: tx,
         reachable: &reachable,
+        merged: &merged,
+        base_commits: &base_commits,
     };
     let now = agent_memory_core::notes::now_ms();
     match stale::check(&plan.live, &revisions, &sources, limits, now) {
@@ -893,6 +902,49 @@ fn check_notes(
             );
             Ok(Vec::new())
         }
+    }
+}
+
+/// Base commits of every member that contain the name of an open task. A member whose
+/// history cannot be read contributes none and does not fail the refresh.
+fn base_commits(
+    workspace: &Workspace,
+    bases: &BTreeMap<String, Vec<String>>,
+    notes: &[agent_memory_core::notes::project::Projection],
+) -> Vec<agent_memory_core::notes::stale::BaseCommit> {
+    #[cfg(feature = "source-git")]
+    {
+        let names: Vec<String> = notes
+            .iter()
+            .flat_map(agent_memory_core::notes::stale::task_names)
+            .collect();
+        workspace
+            .repos
+            .iter()
+            .filter_map(|member| Some((member, bases.get(&member.name)?.first()?)))
+            .flat_map(|(member, base)| {
+                agent_memory_source_git::commits_naming(&member.path, base, &names)
+                    .unwrap_or_else(|error| {
+                        eprintln!(
+                            "workspace {} task commit search skipped in {}: {error:#}",
+                            workspace.name, member.name
+                        );
+                        Vec::new()
+                    })
+                    .into_iter()
+                    .map(|commit| agent_memory_core::notes::stale::BaseCommit {
+                        repo: member.name.clone(),
+                        rev: commit.rev,
+                        time: commit.time.saturating_mul(1000),
+                        message: commit.message,
+                    })
+            })
+            .collect()
+    }
+    #[cfg(not(feature = "source-git"))]
+    {
+        let _ = (workspace, bases, notes);
+        Vec::new()
     }
 }
 

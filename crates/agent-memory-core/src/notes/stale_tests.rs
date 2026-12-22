@@ -9,10 +9,13 @@ use sha2::{Digest, Sha256};
 use super::{
     Author, Limits, State, TargetType,
     project::{NoteMeta, Projection, render},
-    stale::{self, Checked, IndexSources, Revisions},
+    stale::{self, BaseCommit, Checked, IndexSources, Outdating, Revisions, Shown},
     write::{self, Change, Context, Draft, LinkInput, LinkRow, UndoTarget, anchor_digest},
 };
-use crate::{redact::Redactor, reference::Labels};
+use crate::{
+    redact::Redactor,
+    reference::{Labels, Lines},
+};
 
 const NOW: i64 = 1_796_000_000_000;
 const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -169,6 +172,8 @@ fn note(category: &str, links: Vec<LinkRow>) -> Projection {
         body: "b\n".into(),
         repo: None,
         verified_at: None,
+        external_id: None,
+        created_at: 0,
         parts: Vec::new(),
     }
 }
@@ -184,6 +189,8 @@ fn check(
     let sources = IndexSources {
         conn: &index.conn,
         reachable: &answer,
+        merged: &answer,
+        base_commits: &[],
     };
     stale::check_note(projection, revisions, &sources, &Limits::default(), NOW)
 }
@@ -502,6 +509,8 @@ impl Store {
         let sources = IndexSources {
             conn: &index.conn,
             reachable: &none,
+            merged: &none,
+            base_commits: &[],
         };
         let checked = stale::check(
             std::slice::from_ref(&projection),
@@ -699,6 +708,8 @@ fn write_back_skips_notes_edited_after_the_check() -> Result<()> {
         &IndexSources {
             conn: &index.conn,
             reachable: &none,
+            merged: &none,
+            base_commits: &[],
         },
         &Limits::default(),
         NOW,
@@ -862,5 +873,351 @@ fn document_code_mentions_go_stale() -> Result<()> {
     let fixed = store.snapshot(id)?;
     assert_eq!(fixed.links[0].status, "fresh");
     assert_eq!(fixed.stale_reason, None);
+    Ok(())
+}
+
+/// A task note with a status and tracker id, as the refresh sees it.
+fn task(status: &str, external_id: Option<&str>, links: Vec<LinkRow>) -> Projection {
+    let mut note = note("task", links);
+    note.id = 12;
+    note.meta.status = Some(status.into());
+    note.external_id = external_id.map(str::to_owned);
+    note.created_at = NOW;
+    note
+}
+
+fn base_commit(rev: &str, time: i64, message: &str) -> BaseCommit {
+    BaseCommit {
+        repo: "repo".into(),
+        rev: rev.into(),
+        time,
+        message: message.into(),
+    }
+}
+
+/// The evidence for one task against a fixed set of base commits; `done` answers whether
+/// its `done_by` commit is in the base.
+fn evidence(
+    index: &Index,
+    note: &Projection,
+    commits: &[BaseCommit],
+    done: bool,
+) -> Result<Option<String>> {
+    let known = |_: &str, _: &str| Some(true);
+    let merged = move |_: &str, _: &str| Some(done);
+    let sources = IndexSources {
+        conn: &index.conn,
+        reachable: &known,
+        merged: &merged,
+        base_commits: commits,
+    };
+    let base = revisions(Some(NEW), &[], Labels::default());
+    Ok(stale::check_note(note, &base, &sources, &Limits::default(), NOW)?.stale)
+}
+
+/// The strongest evidence wins: a merged `done_by` commit, then a commit naming the task,
+/// then changed touched code.
+#[test]
+fn open_tasks_with_merged_work_are_possibly_done() -> Result<()> {
+    let index = Index::new()?;
+    index.file(NEW, "src/lib.rs", &SOURCE.replace("two()", "three()"))?;
+    let mut touches = anchor(TargetType::Code, "src/lib.rs", Some((4, 6)), &BETA, None);
+    touches.kind = "touches".into();
+    let done_by = link("done_by", TargetType::Commit, &format!("repo@{OLD}"), None);
+    let commits = [
+        base_commit(OLD, NOW + 1, "fix(AB-12): handle the retry"),
+        base_commit(NEW, NOW + 2, "Refs note-12, part two"),
+    ];
+    for status in ["open", "in_progress", "blocked"] {
+        let note = task(
+            status,
+            Some("AB-12"),
+            vec![touches.clone(), done_by.clone()],
+        );
+        assert_eq!(
+            evidence(&index, &note, &commits, true)?,
+            Some(format!("possibly-done: done_by repo@{OLD} is in the base"))
+        );
+        // Without the merged commit the newest mention counts.
+        let reason = evidence(&index, &note, &commits, false)?.unwrap_or_default();
+        assert!(
+            reason.starts_with(&format!("possibly-done: merged commit repo@{}", &NEW[..12]))
+                && reason.ends_with("mentions note-12, a hint only"),
+            "{reason}"
+        );
+        // Without any commit the changed code is the weakest hint.
+        let reason = evidence(&index, &note, &[], false)?.unwrap_or_default();
+        assert!(
+            reason.starts_with("code-changed-maybe-done: repo@"),
+            "{reason}"
+        );
+    }
+    // Closed and backlog tasks are not judged, and their status is never changed.
+    for status in ["done", "cancelled", "backlog"] {
+        let note = task(status, Some("AB-12"), Vec::new());
+        assert_eq!(evidence(&index, &note, &commits, true)?, None);
+    }
+    Ok(())
+}
+
+/// Longer numbers and names, common words, bare numbers and commits older than the task
+/// are no evidence.
+#[test]
+fn task_mentions_do_not_match_by_accident() -> Result<()> {
+    let index = Index::new()?;
+    let message = "note-120 keynote-12 note-12x AB-120 XAB-12 AB-12.3 AB-12-followup fix 123";
+    let note = task("open", Some("AB-12"), Vec::new());
+    let commits = [base_commit(OLD, NOW + 1, message)];
+    assert_eq!(evidence(&index, &note, &commits, false)?, None);
+    for external_id in ["fix", "123", "v2", "auth-rework"] {
+        let note = task("open", Some(external_id), Vec::new());
+        assert_eq!(stale::task_names(&note), ["note-12"], "{external_id}");
+    }
+    // A commit made before the task was recorded cannot have completed it.
+    let older = [base_commit(OLD, NOW - 1, "Close AB-12 (note-12)")];
+    assert_eq!(evidence(&index, &note, &older, false)?, None);
+    for text in [
+        "(AB-12)",
+        "closes ab-12.",
+        "note-12: done",
+        "x/AB-12 merged",
+    ] {
+        let commits = [base_commit(OLD, NOW, text)];
+        assert!(
+            evidence(&index, &note, &commits, false)?.is_some(),
+            "{text}"
+        );
+    }
+    Ok(())
+}
+
+/// The hint is listable, survives an edit of an open task and goes once the task is closed.
+#[test]
+fn possibly_done_tasks_are_listed_until_closed() -> Result<()> {
+    let index = Index::new()?;
+    index.publish(OLD, json!({}))?;
+    let mut store = Store::new()?;
+    let id = store.add(
+        &index,
+        &Draft {
+            category: "task".into(),
+            title: "Handle the retry".into(),
+            body: "Retry once.".into(),
+            external_id: Some("AB-12".into()),
+            ..Draft::default()
+        },
+    )?;
+    let commits = [base_commit(OLD, NOW + 1, "fix: AB-12")];
+    let none = |_: &str, _: &str| None;
+    let checked = stale::check(
+        &[render(&store.snapshot(id)?, 1)],
+        &revisions(Some(OLD), &[], Labels::default()),
+        &IndexSources {
+            conn: &index.conn,
+            reachable: &none,
+            merged: &none,
+            base_commits: &commits,
+        },
+        &Limits::default(),
+        NOW,
+    )?;
+    stale::write_back(&mut store.notes, &checked, &[], NOW)?;
+    let listed = |store: &Store| {
+        super::read::list(
+            &store.notes,
+            &super::read::ListQuery {
+                category: Some("task".into()),
+                state: Some("possibly_done".into()),
+                ..Default::default()
+            },
+            None,
+            "ws",
+        )
+    };
+    let page = listed(&store)?;
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].status.as_deref(), Some("open"));
+    let shown = super::read::show(&store.notes, id, None)?;
+    assert!(
+        shown.contains("nothing changes it automatically"),
+        "{shown}"
+    );
+
+    store.update(
+        &index,
+        id,
+        &Change {
+            title: Some("Handle the retry once".into()),
+            ..Change::default()
+        },
+        NOW + 1,
+    )?;
+    assert_eq!(listed(&store)?.total, 1);
+    store.update(
+        &index,
+        id,
+        &Change {
+            fields: json!({"status": "done"}).as_object().cloned(),
+            ..Change::default()
+        },
+        NOW + 2,
+    )?;
+    assert_eq!(listed(&store)?.total, 0);
+    Ok(())
+}
+
+/// Add an accepted decision at `now` that affects `targets`.
+fn decide(
+    store: &mut Store,
+    index: &Index,
+    title: &str,
+    decided_at: Option<&str>,
+    targets: &[&str],
+    now: i64,
+) -> Result<i64> {
+    let ctx = Context {
+        redactor: &index.redactor,
+        index: Some(&index.conn),
+        limits: &store.limits,
+        now,
+        workspace: "ws",
+        batch: None,
+    };
+    let mut draft = Draft {
+        category: "decision".into(),
+        title: title.into(),
+        body: format!("{title}."),
+        links: targets
+            .iter()
+            .map(|target| LinkInput {
+                kind: "affects".into(),
+                target: (*target).to_owned(),
+            })
+            .collect(),
+        ..Draft::default()
+    };
+    if let Some(day) = decided_at {
+        draft.fields.insert("decided_at".into(), day.into());
+    }
+    let tx = write::begin(&mut store.notes)?;
+    let outcome = write::add(&tx, &ctx, &Author::cli(0), &draft)?;
+    tx.commit()?;
+    Ok(outcome.id)
+}
+
+/// Only a decision made after the note was last changed warns; editing the note ends it.
+#[test]
+fn newer_decisions_outdate_notes_by_date() -> Result<()> {
+    const DAY: i64 = 86_400_000;
+    let index = Index::new()?;
+    index.publish(OLD, json!({}))?;
+    let mut store = Store::new()?;
+    let earlier = decide(&mut store, &index, "Stand is stopped", None, &[], NOW - DAY)?;
+    let guide = store.add(
+        &index,
+        &Draft {
+            category: "fact".into(),
+            title: "The test stand works".into(),
+            body: "Run tests on the stand.".into(),
+            ..Draft::default()
+        },
+    )?;
+    let link = format!("note-{guide}");
+    let shown = |store: &Store| stale::outdated_by(&store.notes, Shown::Note(guide));
+    assert_eq!(shown(&store)?, None);
+    // Recorded before the note was written: not newer.
+    store.update(
+        &index,
+        earlier,
+        &Change {
+            add_links: vec![LinkInput {
+                kind: "affects".into(),
+                target: link.clone(),
+            }],
+            ..Change::default()
+        },
+        NOW + 1,
+    )?;
+    assert_eq!(shown(&store)?, None);
+    // Recorded later but decided before the note was written: not newer either.
+    decide(
+        &mut store,
+        &index,
+        "Old ruling",
+        Some("2000-01-01"),
+        &[&link],
+        NOW + 2,
+    )?;
+    assert_eq!(shown(&store)?, None);
+    let newer = decide(
+        &mut store,
+        &index,
+        "Stop the stand",
+        None,
+        &[&link],
+        NOW + 3,
+    )?;
+    assert_eq!(
+        shown(&store)?,
+        Some(Outdating {
+            decision: newer,
+            date: super::date(NOW + 3)
+        })
+    );
+    store.update(
+        &index,
+        guide,
+        &Change {
+            body: Some("The stand is stopped.".into()),
+            ..Change::default()
+        },
+        NOW + 4,
+    )?;
+    assert_eq!(shown(&store)?, None);
+    Ok(())
+}
+
+/// A file or glob link warns for the linked lines while their text is unchanged.
+#[test]
+fn newer_decisions_outdate_linked_files_until_edited() -> Result<()> {
+    let index = Index::new()?;
+    index.publish(OLD, json!({}))?;
+    index.file(OLD, "docs/stand.md", "# Stand\nIt works.\n")?;
+    let mut store = Store::new()?;
+    let target = format!("repo@{OLD}:docs/stand.md:1-2");
+    let id = decide(&mut store, &index, "Stop the stand", None, &[&target], NOW)?;
+    let file = |store: &Store, path: &str, lines: Option<Lines>| {
+        stale::outdated_by(
+            &store.notes,
+            Shown::File {
+                repo: "repo",
+                path,
+                lines,
+            },
+        )
+    };
+    let found = file(&store, "docs/stand.md", None)?;
+    assert_eq!(found.map(|found| found.decision), Some(id));
+    assert_eq!(file(&store, "docs/other.md", None)?, None);
+    let apart = Lines {
+        first: 40,
+        last: 50,
+    };
+    assert_eq!(file(&store, "docs/stand.md", Some(apart))?, None);
+    index.file(NEW, "docs/stand.md", "# Stand\nIt is stopped.\n")?;
+    store.refresh(&index, id, NEW, NOW + 1)?;
+    assert_eq!(file(&store, "docs/stand.md", None)?, None);
+
+    let glob = decide(
+        &mut store,
+        &index,
+        "Guides moved",
+        None,
+        &["repo:docs/*.md"],
+        NOW,
+    )?;
+    let found = file(&store, "docs/other.md", None)?;
+    assert_eq!(found.map(|found| found.decision), Some(glob));
+    assert_eq!(file(&store, "src/lib.rs", None)?, None);
     Ok(())
 }

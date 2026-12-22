@@ -32,6 +32,9 @@ pub const REPO_REMOVED: &str = "repo-removed";
 pub const BRANCH_GONE: &str = "branch-gone";
 /// A linked commit is no longer reachable from any indexed revision.
 pub const COMMIT_UNREACHABLE: &str = "commit-unreachable";
+/// An open task with merged commit evidence: its `done_by` commit is in the base, or a base
+/// commit names it. The reason continues with the evidence.
+pub const POSSIBLY_DONE: &str = "possibly-done";
 /// A path glob matches no file of the member.
 pub const SCOPE_EMPTY: &str = "scope-empty";
 /// A todo whose touched code changed: the work may be done.
@@ -75,6 +78,19 @@ impl Revisions {
     }
 }
 
+/// A base commit whose message contains the name of an open task.
+#[derive(Debug, Clone)]
+pub struct BaseCommit {
+    /// Member repository.
+    pub repo: String,
+    /// Full commit ID.
+    pub rev: String,
+    /// Committer time in milliseconds.
+    pub time: i64,
+    /// Commit message; used for matching only, never stored or shown.
+    pub message: String,
+}
+
 /// Read access to the snapshot being published.
 pub trait Sources {
     /// Redacted text of a file at a revision.
@@ -91,6 +107,11 @@ pub trait Sources {
     fn paths(&self, repo: &str, rev: &str) -> Result<Vec<String>>;
     /// Whether a commit ref is reachable from an indexed revision; `None` when unknown.
     fn commit(&self, repo: &str, target: &str) -> Result<Option<bool>>;
+    /// Whether a commit ref is in its member's base, so its work is merged; `false` when
+    /// unknown.
+    fn merged(&self, repo: &str, target: &str) -> bool;
+    /// Base commits that contain the name of an open task.
+    fn base_commits(&self) -> &[BaseCommit];
 }
 
 /// [`Sources`] over the main index inside a refresh transaction: the new `source_files`
@@ -100,6 +121,10 @@ pub struct IndexSources<'a> {
     pub conn: &'a Connection,
     /// Git reachability of `(repo, commit sha)` for commits missing from the graph.
     pub reachable: &'a dyn Fn(&str, &str) -> Option<bool>,
+    /// Git reachability of `(repo, commit sha)` from the member's base alone.
+    pub merged: &'a dyn Fn(&str, &str) -> Option<bool>,
+    /// Base commits that contain the name of an open task, see [`task_names`].
+    pub base_commits: &'a [BaseCommit],
 }
 
 impl Sources for IndexSources<'_> {
@@ -161,6 +186,15 @@ impl Sources for IndexSources<'_> {
         }
         let sha = target.split_once('@').map_or(target, |(_, sha)| sha);
         Ok((self.reachable)(repo, sha))
+    }
+
+    fn merged(&self, repo: &str, target: &str) -> bool {
+        let sha = target.split_once('@').map_or(target, |(_, sha)| sha);
+        (self.merged)(repo, sha) == Some(true)
+    }
+
+    fn base_commits(&self) -> &[BaseCommit] {
+        self.base_commits
     }
 }
 
@@ -500,6 +534,200 @@ fn howto_aged(verified_at: Option<&str>, limits: &Limits, now: i64) -> bool {
     now - at > i64::from(limits.howto_reverify_days) * DAY
 }
 
+/// Whether a note is a task whose work is still expected: open, in progress or blocked.
+fn open_task(category: &str, status: Option<&str>) -> bool {
+    category == "task" && matches!(status, Some("open" | "in_progress" | "blocked"))
+}
+
+/// A tracker id specific enough to search commit messages for: at least four characters,
+/// with both letters and digits. A word or a bare number would match by accident.
+fn distinctive(id: &str) -> bool {
+    id.len() >= 4
+        && id.bytes().any(|b| b.is_ascii_alphabetic())
+        && id.bytes().any(|b| b.is_ascii_digit())
+}
+
+/// The names a commit message can call an open task by: `note-N` and its distinctive
+/// tracker id. Empty for every other note.
+pub fn task_names(note: &Projection) -> Vec<String> {
+    if !open_task(&note.meta.category, note.meta.status.as_deref()) {
+        return Vec::new();
+    }
+    std::iter::once(note.reference())
+        .chain(note.external_id.clone().filter(|id| distinctive(id)))
+        .collect()
+}
+
+/// Whether `message` contains `name` as a whole word, ignoring ASCII case: it is not part of
+/// a longer word, number, hyphenated name or dotted version.
+fn mentions(message: &str, name: &str) -> bool {
+    let (text, name) = (message.to_ascii_lowercase(), name.to_ascii_lowercase());
+    let word = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+    text.match_indices(&name).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let mut after = text[at + name.len()..].chars();
+        let next = after.next();
+        !before.is_some_and(word)
+            && !next.is_some_and(word)
+            && !(next == Some('.') && after.next().is_some_and(|c| c.is_ascii_digit()))
+    })
+}
+
+/// The strongest evidence that an open task's work may already be merged: a `done_by`
+/// commit in the base, else a base commit made after the task was recorded that names it,
+/// else changed touched code. `None` without any of these. Only a hint; the status stays.
+fn possibly_done(note: &Projection, links: &[LinkRow], sources: &dyn Sources) -> Option<String> {
+    if let Some(link) = links.iter().find(|link| {
+        link.kind == "done_by"
+            && link
+                .repo
+                .as_deref()
+                .is_some_and(|repo| sources.merged(repo, &link.target))
+    }) {
+        return Some(format!(
+            "{POSSIBLY_DONE}: done_by {} is in the base",
+            link.target
+        ));
+    }
+    let names = task_names(note);
+    if let Some((commit, name)) = sources
+        .base_commits()
+        .iter()
+        .filter(|commit| commit.time >= note.created_at)
+        .filter_map(|commit| {
+            let name = names.iter().find(|name| mentions(&commit.message, name))?;
+            Some((commit, name))
+        })
+        .max_by(|a, b| (a.0.time, &a.0.rev).cmp(&(b.0.time, &b.0.rev)))
+    {
+        return Some(format!(
+            "{POSSIBLY_DONE}: merged commit {}@{} ({}) mentions {name}, a hint only",
+            commit.repo,
+            commit.rev.get(..12).unwrap_or(&commit.rev),
+            super::date(commit.time),
+        ));
+    }
+    links
+        .iter()
+        .find(|link| link.kind == "touches" && link.status == "stale")
+        .map(|link| format!("{MAYBE_DONE}: {}", link.target))
+}
+
+/// Something an answer shows that a newer decision may make outdated.
+#[derive(Debug, Clone, Copy)]
+pub enum Shown<'a> {
+    /// A note or document, by id.
+    Note(i64),
+    /// A repository file, optionally a line range of it.
+    File {
+        /// Member repository.
+        repo: &'a str,
+        /// Repository-relative path.
+        path: &'a str,
+        /// Shown lines; `None` for the whole file.
+        lines: Option<Lines>,
+    },
+}
+
+/// A newer accepted decision that affects something shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outdating {
+    /// Decision note id.
+    pub decision: i64,
+    /// `decided_at`, else the date the decision was recorded.
+    pub date: String,
+}
+
+/// The newest live accepted decision that links `shown` with `affects` or `about` and is
+/// newer than it. Only declared links count; nothing is inferred from text.
+///
+/// A note is older when it was last changed before the decision was recorded (and not after
+/// the decision date). A file is older while its linked text is unchanged: once a refresh
+/// flags the anchor, the file was edited after the link and the warning stops.
+pub fn outdated_by(notes: &Connection, shown: Shown<'_>) -> Result<Option<Outdating>> {
+    let (target, repo, updated) = match shown {
+        Shown::Note(id) => {
+            let updated: Option<i64> = notes
+                .prepare_cached("SELECT updated_at FROM notes WHERE id=? AND space_slot=1")?
+                .query_row([id], |r| r.get(0))
+                .optional()?;
+            let Some(updated) = updated else {
+                return Ok(None);
+            };
+            (format!("note-{id}"), None, Some(updated))
+        }
+        Shown::File { repo, .. } => (String::new(), Some(repo), None),
+    };
+    let mut statement = notes.prepare_cached(
+        "SELECT n.id,n.created_at,d.decided_at,l.target_type,l.path,l.first_line,l.last_line,
+                l.status
+         FROM note_links l JOIN notes n ON n.id=l.note_id JOIN note_decision d ON d.note_id=n.id
+         WHERE n.space_slot=1 AND n.category='decision' AND n.state='active'
+           AND d.status='accepted' AND l.kind IN ('affects','about')
+           AND ((?2 IS NULL AND l.target_type='note' AND l.target=?1)
+             OR (l.repo=?2 AND l.target_type IN ('file','code','symbol','path_glob')))",
+    )?;
+    let mut rows = statement.query(params![target, repo])?;
+    let mut newest: Option<(i64, Outdating)> = None;
+    while let Some(row) = rows.next()? {
+        let (decision, created): (i64, i64) = (row.get(0)?, row.get(1)?);
+        let decided: Option<String> = row.get(2)?;
+        let decided = decided
+            .as_deref()
+            .and_then(|text| text.get(..10))
+            .and_then(super::parse_date);
+        match shown {
+            Shown::Note(id) => {
+                let Some(updated) = updated else { continue };
+                // Both the record and the stated decision day must not precede the change.
+                if decision == id
+                    || created <= updated
+                    || decided.is_some_and(|day| day + DAY <= updated)
+                {
+                    continue;
+                }
+            }
+            Shown::File { path, lines, .. } => {
+                let target_type: String = row.get(3)?;
+                let linked: Option<String> = row.get(4)?;
+                let Some(linked) = linked else { continue };
+                if target_type == "path_glob" {
+                    if !globset::Glob::new(&linked)
+                        .is_ok_and(|glob| glob.compile_matcher().is_match(path))
+                    {
+                        continue;
+                    }
+                } else {
+                    let status: String = row.get(7)?;
+                    let span: (Option<i64>, Option<i64>) = (row.get(5)?, row.get(6)?);
+                    let apart = matches!(
+                        (lines, span),
+                        (Some(lines), (Some(first), Some(last)))
+                            if (lines.last as i64) < first || (lines.first as i64) > last
+                    );
+                    if linked != path || apart || !matches!(status.as_str(), "fresh" | "moved") {
+                        continue;
+                    }
+                }
+            }
+        }
+        let at = decided.unwrap_or(created);
+        if newest
+            .as_ref()
+            .is_none_or(|(best, found)| (at, decision) > (*best, found.decision))
+        {
+            newest = Some((
+                at,
+                Outdating {
+                    decision,
+                    date: super::date(at),
+                },
+            ));
+        }
+    }
+    Ok(newest.map(|(_, found)| found))
+}
+
 /// Check every link of one live note.
 pub fn check_note(
     note: &Projection,
@@ -526,6 +754,11 @@ pub fn check_note(
             stale = reason.map(str::to_owned);
         }
         after.push(row);
+    }
+    if open_task(&note.meta.category, note.meta.status.as_deref())
+        && let Some(evidence) = possibly_done(note, &after, sources)
+    {
+        stale = Some(evidence);
     }
     if stale.is_none()
         && note.meta.category == "howto"
@@ -567,12 +800,28 @@ pub(crate) fn after_edit(before: &Snapshot, after: &mut Snapshot, limits: &Limit
         .links
         .iter()
         .any(|link| link.status == "stale" || link.status == "gone");
-    let reason = if broken {
-        before
-            .stale_reason
-            .clone()
-            .filter(|reason| reason != UNVERIFIED_AGE)
-            .or_else(|| Some(LINES_CHANGED.to_owned()))
+    // Merged commit evidence survives an edit of a still open task; only a refresh can
+    // recompute it. A closed task drops the hint at once.
+    let open = open_task(
+        &after.category,
+        after
+            .fields
+            .get("status")
+            .and_then(serde_json::Value::as_str),
+    );
+    let previous = before.stale_reason.clone().filter(|reason| {
+        let hint = reason.starts_with(POSSIBLY_DONE)
+            || (after.category == "task" && reason.starts_with(MAYBE_DONE));
+        reason != UNVERIFIED_AGE && (open || !hint)
+    });
+    let reason = if open
+        && previous
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with(POSSIBLY_DONE))
+    {
+        previous
+    } else if broken {
+        previous.or_else(|| Some(LINES_CHANGED.to_owned()))
     } else if after.category == "howto"
         && howto_aged(
             after

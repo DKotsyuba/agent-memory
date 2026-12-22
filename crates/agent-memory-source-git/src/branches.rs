@@ -405,6 +405,16 @@ fn take(selection: &mut Selection<'_>, head: &str) -> Option<Overlay> {
     Some(selection.overlays.remove(index))
 }
 
+/// Drop, silently, discovered overlays without changed files: squash-merged or reverted
+/// branches add nothing to the index.
+pub(crate) fn drop_unchanged(selections: &mut [Selection<'_>]) {
+    for selection in selections {
+        selection
+            .overlays
+            .retain(|overlay| overlay.configured || !overlay.files.is_empty());
+    }
+}
+
 /// Keep at most `max_overlays` per workspace: configured ones always, then discovered ones
 /// most recent first. Each left-out overlay becomes a warning.
 pub(crate) fn cap(selections: &mut [Selection<'_>], discovery: &Discovery) {
@@ -428,8 +438,7 @@ pub(crate) fn cap(selections: &mut [Selection<'_>], discovery: &Discovery) {
 }
 
 /// Admit overlay files into the workspace budget: configured overlays always, then discovered
-/// ones most recent first while their changed files fit. A discovered overlay without changed
-/// files (squash-merged or reverted) adds nothing and is dropped silently.
+/// ones most recent first while their changed files fit.
 pub(crate) fn budget(selections: &mut [Selection<'_>], discovery: &Discovery) {
     let mut used: usize = selections
         .iter()
@@ -443,9 +452,7 @@ pub(crate) fn budget(selections: &mut [Selection<'_>], discovery: &Discovery) {
             continue;
         };
         let count = selection.overlays[index].files.len();
-        if count == 0 {
-            selection.overlays.remove(index);
-        } else if used + count > discovery.max_files {
+        if used + count > discovery.max_files {
             let overlay = selection.overlays.remove(index);
             selection.warnings.push(format!(
                 "{}: skipped branch {}: {count} changed files exceed the remaining budget of {} (max_files {})",
