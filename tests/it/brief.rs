@@ -369,7 +369,7 @@ fn brief_routes_through_the_resident_when_the_index_is_private() -> Result<()> {
     let listener = UnixListener::bind(&socket)?;
     let resident = std::thread::spawn(move || -> Result<Vec<Value>> {
         let mut seen = Vec::new();
-        for call in 0..6 {
+        for call in 0..7 {
             let (mut stream, _) = listener.accept()?;
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line)?;
@@ -391,6 +391,11 @@ fn brief_routes_through_the_resident_when_the_index_is_private() -> Result<()> {
                 5 => {
                     json!({"version":1,"result":{"text":"Memory · atlas: tasks\n","cursor":null,
                     "data":{"overview":true,"workspaces":[]}}})
+                }
+                // An older resident answers a task with its focused sections.
+                6 => {
+                    json!({"version":1,"result":{"text":"Project memory brief — atlas\n","cursor":null,
+                    "data":{"digest":"0123456789abcdef","sections":{"Task focus":[]}}}})
                 }
                 _ => json!({"version":1,"error":"invalid_workspace"}),
             };
@@ -429,12 +434,22 @@ fn brief_routes_through_the_resident_when_the_index_is_private() -> Result<()> {
         overview.starts_with("Focus NOT applied: this directory spans several workspaces."),
         "{overview}"
     );
+    let earlier = run(project.memory().args(["brief", "--task", "note-4"]))?;
+    assert!(
+        earlier.starts_with("Task brief NOT available: the memory service is older")
+            && earlier.ends_with("Project memory brief — atlas\n"),
+        "{earlier}"
+    );
     let seen = resident
         .join()
         .map_err(|_| anyhow::anyhow!("fake resident panicked"))??;
     assert_eq!(seen[4]["arguments"]["query"], "stale counter");
     assert_eq!(seen[4]["arguments"]["files"], json!(["src/brief.rs"]));
     assert_eq!(seen[4]["arguments"].get("budget"), None);
+    assert_eq!(
+        seen[6]["arguments"],
+        json!({"task":"note-4","task_page":true,"counts":false})
+    );
     // A bare brief keeps its wire form.
     assert_eq!(seen[2]["arguments"], json!({"budget":1800,"counts":false}));
     assert_eq!(seen[0]["method"], "brief");
@@ -522,14 +537,25 @@ fn the_resident_serves_the_brief_over_the_socket_and_mcp() -> Result<()> {
     assert_eq!(text, counts);
     let (text, _) = mcp.call("memory_brief", json!({"budget":420,"cwd":project.root}))?;
     assert!(text.len() <= 420 && text.contains("Conventions:"), "{text}");
-    let (focused, _) = mcp.call("memory_brief", json!({"task":"note-4","budget":1200}))?;
+    // A task alone gets its own page, the same over MCP and in the CLI.
+    let (focused, _) = mcp.call("memory_brief", json!({"task":"note-4"}))?;
     assert!(
-        focused.contains("selected note") && focused.contains("Wire the brief"),
+        focused.starts_with("Task brief — atlas")
+            && focused.contains("note-4 [task, in_progress")
+            && focused.contains("Wire the brief"),
         "{focused}"
     );
     assert!(!focused.contains("Fix the stalled outbox"), "{focused}");
-    // An unmatched focus is stated, then the general brief follows.
-    let (fallback, _) = mcp.call("memory_brief", json!({"task":"note-9999"}))?;
+    let cli = run(project.memory().args(["brief", "--task", "note-4"]))?;
+    assert_eq!(cli, focused);
+    let (unknown, _) = mcp.call("memory_brief", json!({"task":"note-9999"}))?;
+    assert!(
+        unknown.contains("No live task or experiment `note-9999`")
+            && !unknown.contains("Conventions:"),
+        "{unknown}"
+    );
+    // A repository nothing matches is still stated above the general brief.
+    let (fallback, _) = mcp.call("memory_brief", json!({"repo":"nowhere"}))?;
     assert_eq!(
         fallback,
         format!("No note matched the focus; this is the general brief.\n{local}")

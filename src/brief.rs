@@ -286,8 +286,9 @@ pub(crate) fn cli(
         Some(cwd) => cwd.to_path_buf(),
         None => cli.root.clone().map_or_else(std::env::current_dir, Ok)?,
     };
-    // A phrase or files get the larger default of the task brief.
-    if !args.by_topic() {
+    args.ask_task_page();
+    // A phrase, files or a task get the larger default of the task brief.
+    if !(args.by_topic() || args.task_page) {
         args.budget.get_or_insert(u64::from(DEFAULT));
     }
     let Some(mut page) = fetch(&Select::of(cli), &cwd, &args)? else {

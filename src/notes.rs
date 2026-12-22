@@ -1155,7 +1155,7 @@ fn brief_page(
     let Some(conn) = open(&notes::path_for(&workspace.db))? else {
         return Ok(empty());
     };
-    let default_budget = if args.by_topic() {
+    let default_budget = if args.by_topic() || args.task_page {
         brief::TOPIC_BUDGET
     } else {
         brief::DEFAULT_BUDGET
@@ -1196,14 +1196,16 @@ fn brief_page(
             path,
         })
         .collect();
-    // An unknown repository voids a task or path focus; a phrase and files still apply.
-    let focus = if known || args.by_topic() {
+    // An unknown repository voids a focused view or path focus; a phrase, files and a task
+    // page still apply.
+    let focus = if known || args.by_topic() || args.task_page {
         brief::Focus {
             task: args.task.as_deref(),
             repo,
             path: args.path.as_deref(),
             query: args.query.as_deref(),
             files: &files,
+            task_page: args.task_page,
         }
     } else {
         brief::Focus::default()

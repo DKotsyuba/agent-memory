@@ -1463,3 +1463,153 @@ fn tasks_of_the_callers_branch_and_repository_come_first() -> Result<()> {
     );
     Ok(())
 }
+
+/// The page of one task, as an explicit request asks for it.
+fn task_page(f: &Fixture, task: &str, budget: usize) -> Result<brief::Brief> {
+    let mut options = options(Some("app"), budget);
+    options.focus.task = Some(task);
+    options.focus.task_page = true;
+    brief::build(&f.notes, &options)?.context("brief")
+}
+
+#[test]
+fn a_task_page_shows_the_task_and_what_is_tied_to_it() -> Result<()> {
+    let mut l = large(200)?;
+    let task = l.task;
+    let ruled = l.scoped;
+    let blocker = l
+        .fixture
+        .add("fact", "Vendor key rotation window", json!({}), Some("app"))?;
+    let child = l.fixture.add(
+        "task",
+        "Write the migration",
+        json!({"status": "open", "parent": format!("note-{task}")}),
+        Some("app"),
+    )?;
+    let back = l
+        .fixture
+        .add("howto", "Replay the queue locally", json!({}), Some("app"))?;
+    l.fixture.sql(&format!(
+        "UPDATE notes SET body='Rework how the number is shown.
+
+2026-12-01: started on the digest.
+
+2026-12-21: the digest is done, the text is not.', external_id='memory-counter-1'
+           WHERE id={task};
+         INSERT INTO note_links(note_id,kind,target_type,target) VALUES
+           ({task},'blocked_by','note','note-{blocker}'),
+           ({back},'see','note','note-{task}');
+         INSERT INTO note_links(note_id,kind,target_type,target,repo,path) VALUES
+           ({task},'touches','file','app@abc:src/render/line.rs','app','src/render/line.rs');"
+    ))?;
+    let brief = task_page(&l.fixture, &note(task), brief::TOPIC_BUDGET)?;
+    let text = &brief.text;
+    let rows = lines(text);
+    assert!(
+        rows[0].starts_with("Task brief — ws (app) · 209 notes"),
+        "{text}"
+    );
+    assert!(
+        rows[1].starts_with(&format!("note-{task} [task, in_progress, p1, owner] 2026-"))
+            || rows[1].starts_with(&format!(
+                "- note-{task} [task, in_progress, p1, owner] 2026-"
+            )),
+        "{text}"
+    );
+    assert!(
+        rows[1].ends_with("Rework the stale counter of the brief"),
+        "{text}"
+    );
+    assert_eq!(rows[2], "  Rework how the number is shown.", "{text}");
+    assert_eq!(
+        rows[3], "  Latest: 2026-12-21: the digest is done, the text is not.",
+        "{text}"
+    );
+    assert!(!text.contains("started on the digest"), "{text}");
+    // Linked both ways, the subtask, the rule scoped to the touched file and the title.
+    let shown = shown(&brief);
+    assert_eq!(shown.len(), 5, "{text}");
+    for id in [blocker, child, back, ruled] {
+        assert!(shown.contains(&note(id)), "note-{id} missing:\n{text}");
+    }
+    assert!(!shown.contains(&note(task)), "{text}");
+    assert!(
+        !text.contains("Sign release tags"),
+        "unrelated rule: {text}"
+    );
+    assert!(!text.contains("Required context"), "{text}");
+    assert_eq!(brief.sections["Task"][0]["id"], note(task).as_str());
+    assert_eq!(
+        brief.focus.as_ref().context("focus")?["task"],
+        note(task).as_str()
+    );
+    // The tracker id names the same task, whatever its case.
+    let named = task_page(&l.fixture, "Memory-Counter-1", brief::TOPIC_BUDGET)?;
+    assert_eq!(named.text, *text);
+    for budget in (256..5000).step_by(211) {
+        let fit = task_page(&l.fixture, &note(task), budget)?;
+        assert!(fit.bytes <= budget, "{} > {budget}", fit.bytes);
+        assert_eq!(fit.bytes, fit.text.len());
+    }
+    // Without the explicit request the focused sections stay.
+    let mut hook = options(Some("app"), 1800);
+    let reference = note(task);
+    hook.focus.task = Some(&reference);
+    let hook = brief::build(&l.fixture.notes, &hook)?.context("brief")?;
+    assert!(hook.text.contains("Required context:"), "{}", hook.text);
+    assert!(!hook.text.contains("Task brief"), "{}", hook.text);
+    Ok(())
+}
+
+#[test]
+fn a_task_page_of_a_lone_or_closed_task_says_what_it_knows() -> Result<()> {
+    let mut l = large(100)?;
+    let lone = l
+        .fixture
+        .add("task", "Renew the parking permit", json!({}), Some("app"))?;
+    let page = task_page(&l.fixture, &note(lone), 4000)?;
+    assert!(page.text.contains("[task, open, owner]"), "{}", page.text);
+    assert!(
+        page.text
+            .contains("No other recorded note is relevant to this task."),
+        "{}",
+        page.text
+    );
+    assert!(!page.text.contains("Related:"), "{}", page.text);
+    assert!(shown(&page).is_empty(), "{}", page.text);
+    let closed = l.fixture.add(
+        "task",
+        "Rework the stale counter once",
+        json!({"status": "done"}),
+        Some("app"),
+    )?;
+    let page = task_page(&l.fixture, &note(closed), 4000)?;
+    assert!(page.text.contains("[task, done, owner]"), "{}", page.text);
+    // Its title still finds what is known about the subject.
+    assert!(shown(&page).contains(&note(l.decision)), "{}", page.text);
+    Ok(())
+}
+
+#[test]
+fn a_task_page_of_no_task_says_so_without_general_notes() -> Result<()> {
+    let l = large(100)?;
+    for reference in ["note-999999", "no-such-tracker-id", "nonsense words here"] {
+        let page = task_page(&l.fixture, reference, 4000)?;
+        assert!(
+            page.text.contains("No live task or experiment"),
+            "{}",
+            page.text
+        );
+        assert!(page.sections.is_empty(), "{}", page.text);
+        assert!(!page.text.contains("Conventions:"), "{}", page.text);
+        assert_eq!(lines(&page.text).len(), 2, "{}", page.text);
+    }
+    let page = task_page(&l.fixture, &note(l.decision), 4000)?;
+    assert!(
+        page.text
+            .contains(&format!("note-{} is a decision, not a task", l.decision)),
+        "{}",
+        page.text
+    );
+    Ok(())
+}

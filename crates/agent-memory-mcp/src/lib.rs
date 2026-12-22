@@ -763,6 +763,10 @@ pub struct BriefArgs {
     /// Files of the task: repository-relative, `repo:path` or absolute.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// Answer a task focus with the page of that task. Set by the explicit front ends
+    /// through [`BriefArgs::ask_task_page`]; hooks and Bridge pull leave it unset.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub task_page: bool,
 }
 
 impl BriefArgs {
@@ -772,6 +776,12 @@ impl BriefArgs {
             .as_deref()
             .is_some_and(|query| !query.trim().is_empty())
             || !self.files.is_empty()
+    }
+
+    /// Mark an explicit request that names a task and no phrase or files, so that it is
+    /// answered with the page of that task.
+    pub fn ask_task_page(&mut self) {
+        self.task_page = self.task.is_some() && self.counts != Some(true) && !self.by_topic();
     }
 }
 
@@ -796,6 +806,9 @@ pub fn state_focus(args: &BriefArgs, page: &mut Page) {
     } else if args.by_topic() {
         "Focus by phrase or files NOT applied: the memory service is older than this client \
          (restart it after an upgrade). The text below ignores them."
+    } else if args.task_page {
+        "Task brief NOT available: the memory service is older than this client (restart it \
+         after an upgrade). The text below is its earlier answer."
     } else if data.is_some_and(|data| {
         ["Required context", "Task focus"]
             .iter()
@@ -2175,12 +2188,12 @@ impl Memory {
             ),
             definition(
                 "memory_brief",
-                "Before changing code, call once with query (a phrase naming the task) or files: up to 5 relevant notes with their text, date and file, or a statement that none are recorded. After a context reset, call without arguments for the general brief of conventions, gotchas, tasks and decisions. counts returns only task counts. An unmatched task, repo or path focus says so and returns the general brief.",
+                "Before changing code, call once with query (a phrase naming the task) or files: up to 5 relevant notes with their text, date and file, or a statement that none are recorded. After a context reset, call without arguments for the general brief of conventions, gotchas, tasks and decisions. counts returns only task counts. An unmatched repo or path focus says so and returns the general brief.",
                 &[],
                 json!({
                     "budget":{"type":"integer","minimum":256,"maximum":16384,"default":1800},
                     "counts":{"type":"boolean","default":false},
-                    "task":{"type":"string","description":"Active task or experiment note reference (note-N)"},
+                    "task":{"type":"string","description":"Task or experiment: note-N or its external_id. Alone, returns it with its latest entry and related notes"},
                     "repo":{"type":"string","description":"Member repository name"},
                     "path":{"type":"string","description":"Literal path relative to the focused repository or the caller's repository"},
                     "query":{"type":"string","description":"A phrase naming the task: returns the relevant notes with their text"},
@@ -2616,6 +2629,9 @@ impl ServerHandler for Memory {
             _ => return Err(ErrorData::invalid_params("unknown memory tool", None)),
         };
         let mut method = method;
+        if let Method::Brief(args) = &mut method {
+            args.ask_task_page();
+        }
         if let Method::ShowBatch(args) = &mut method
             && !self.structured
             && let Some(budget) = args.budget

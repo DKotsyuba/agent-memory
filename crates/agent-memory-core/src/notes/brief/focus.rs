@@ -17,6 +17,9 @@ pub struct Focus<'a> {
     pub query: Option<&'a str>,
     /// Files of the task.
     pub files: &'a [super::FileFocus<'a>],
+    /// Answer a `task` focus with the page of that task instead of the focused sections.
+    /// Explicit requests set it; automatic delivery does not.
+    pub task_page: bool,
 }
 
 /// The sections of a matched focus and the ids of the stale notes it relates to.

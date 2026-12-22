@@ -268,11 +268,10 @@ pub(super) fn build(conn: &Connection, options: &Options<'_>) -> Result<Brief> {
             explicit(&mut matches, id, &metas);
         }
     }
-    let task = focus
-        .task
-        .and_then(|task| task.strip_prefix("note-"))
-        .and_then(super::super::parse_ref)
-        .filter(|id| metas.contains_key(id));
+    let task = match focus.task {
+        Some(task) => named_task(conn, options.workspace, task)?.ok(),
+        None => None,
+    };
     if let Some(task) = task {
         explicit(&mut matches, task, &metas);
         for id in prerequisites(conn, task)? {
@@ -288,43 +287,8 @@ pub(super) fn build(conn: &Connection, options: &Options<'_>) -> Result<Brief> {
     let weights = search_terms(conn, &terms, &metas, &mut matches)?;
     search_symbols(conn, &phrase, &metas, &mut matches)?;
     search_files(conn, &files, &metas, &mut matches)?;
-
-    // The caller works in its own repository and in those of the files it names.
-    let repos: BTreeSet<&str> = repo
-        .into_iter()
-        .chain(files.iter().filter_map(|(repo, _)| repo.as_deref()))
-        .collect();
-    let ranked = rank(conn, &terms, &weights, &matches, &metas, &repos)?;
-    let mut cards = Vec::new();
-    let mut listed = Vec::new();
-    let mut documents = 0;
-    for candidate in &ranked {
-        let unanchored_document = metas
-            .get(&candidate.id)
-            .is_some_and(|meta| meta.category == "document")
-            && matches.get(&candidate.id).is_some_and(|m| m.anchor == 0.0);
-        if unanchored_document {
-            documents += 1;
-            if documents > DOCUMENTS {
-                continue;
-            }
-        }
-        if cards.len() < NOTES {
-            let matched = matches.get(&candidate.id).map_or_else(Vec::new, |m| {
-                m.terms.iter().map(|&i| terms[i].word.clone()).collect()
-            });
-            if let Some(card) = card(conn, candidate.id, &metas, &files, matched)? {
-                cards.push(card);
-            }
-        } else if metas.get(&candidate.id).is_some_and(|meta| meta.stale) {
-            listed.push(candidate.id);
-        }
-    }
-    let inline = cards.iter().filter(|card| card.stale.is_some()).count();
-    let mut stale = Vec::new();
-    for id in listed.into_iter().take(STALE.saturating_sub(inline)) {
-        stale.push((id, stale_line(conn, id)?));
-    }
+    let found = choose(conn, &terms, &weights, &matches, &metas, &files, repo)?;
+    let cards = &found.cards;
 
     let scope = repo.unwrap_or("all repos");
     let workspace = options.workspace;
@@ -350,49 +314,15 @@ pub(super) fn build(conn: &Connection, options: &Options<'_>) -> Result<Brief> {
         notice.push('\n');
     }
 
-    let layout = fit(&cards, &stale, &terms, {
+    let room = {
         let fixed = head(&"0".repeat(16), cards.len()).len() + notice.len() + tail.len();
         options.budget.saturating_sub(fixed)
-    });
+    };
     let mut body = notice;
     let mut sections = Map::new();
     let mut hasher = Sha256::new();
     hasher.update(format!("{workspace}\0{scope}\0"));
-    let shown = &cards[..layout.notes];
-    for card in shown {
-        let _ = writeln!(body, "{}", card.render(&terms, layout.allowance));
-        hasher.update(format!(":{}@{}", card.id, card.revision));
-    }
-    if !shown.is_empty() {
-        sections.insert(
-            "Notes".to_owned(),
-            shown
-                .iter()
-                .map(|card| card.entry(&terms, layout.allowance))
-                .collect(),
-        );
-    }
-    if layout.stale && !stale.is_empty() {
-        body.push_str("Also relevant but stale (check before relying):\n");
-        for (id, line) in &stale {
-            let _ = writeln!(body, "{line}");
-            hasher.update(format!(":stale {id}"));
-        }
-        sections.insert(
-            "Stale".to_owned(),
-            stale
-                .iter()
-                .map(|(id, line)| json!({"id": format!("note-{id}"), "line": line}))
-                .collect(),
-        );
-    }
-    if layout.notes < cards.len() {
-        let ids: Vec<String> = cards[layout.notes..]
-            .iter()
-            .map(|card| format!("note-{}", card.id))
-            .collect();
-        let _ = writeln!(body, "Also relevant, no room here: {}", ids.join(", "));
-    }
+    found.lay(&terms, room, &mut body, &mut sections, &mut hasher);
     hasher.update(&body);
     let digest = hex(&hasher.finalize())[..16].to_owned();
     let mut text = format!("{}{body}{tail}", head(&digest, cards.len()));
@@ -417,6 +347,333 @@ pub(super) fn build(conn: &Connection, options: &Options<'_>) -> Result<Brief> {
         })),
         text,
     })
+}
+
+/// The chosen notes of a task brief and the stale ones that did not make the page.
+struct Found {
+    cards: Vec<Card>,
+    stale: Vec<(i64, String)>,
+}
+
+impl Found {
+    /// Append the notes that fit within `room` bytes to the text, its JSON form and digest.
+    fn lay(
+        &self,
+        terms: &[Term],
+        room: usize,
+        body: &mut String,
+        sections: &mut Map<String, Value>,
+        hasher: &mut Sha256,
+    ) {
+        let Self { cards, stale } = self;
+        let layout = fit(cards, stale, terms, room);
+        let shown = &cards[..layout.notes];
+        for card in shown {
+            let _ = writeln!(body, "{}", card.render(terms, layout.allowance));
+            hasher.update(format!(":{}@{}", card.id, card.revision));
+        }
+        if !shown.is_empty() {
+            sections.insert(
+                "Notes".to_owned(),
+                shown
+                    .iter()
+                    .map(|card| card.entry(terms, layout.allowance))
+                    .collect(),
+            );
+        }
+        if layout.stale && !stale.is_empty() {
+            body.push_str("Also relevant but stale (check before relying):\n");
+            for (id, line) in stale {
+                let _ = writeln!(body, "{line}");
+                hasher.update(format!(":stale {id}"));
+            }
+            sections.insert(
+                "Stale".to_owned(),
+                stale
+                    .iter()
+                    .map(|(id, line)| json!({"id": format!("note-{id}"), "line": line}))
+                    .collect(),
+            );
+        }
+        if layout.notes < cards.len() {
+            let ids: Vec<String> = cards[layout.notes..]
+                .iter()
+                .map(|card| format!("note-{}", card.id))
+                .collect();
+            let _ = writeln!(body, "Also relevant, no room here: {}", ids.join(", "));
+        }
+    }
+}
+
+/// Rank the matched notes and load the ones to show.
+fn choose(
+    conn: &Connection,
+    terms: &[Term],
+    weights: &[(f64, usize)],
+    matches: &HashMap<i64, Match>,
+    metas: &BTreeMap<i64, Meta>,
+    files: &[(Option<String>, String)],
+    repo: Option<&str>,
+) -> Result<Found> {
+    // The caller works in its own repository and in those of the files it names.
+    let repos: BTreeSet<&str> = repo
+        .into_iter()
+        .chain(files.iter().filter_map(|(repo, _)| repo.as_deref()))
+        .collect();
+    let ranked = rank(conn, terms, weights, matches, metas, &repos)?;
+    let mut cards = Vec::new();
+    let mut listed = Vec::new();
+    let mut documents = 0;
+    for candidate in &ranked {
+        let unanchored_document = metas
+            .get(&candidate.id)
+            .is_some_and(|meta| meta.category == "document")
+            && matches.get(&candidate.id).is_some_and(|m| m.anchor == 0.0);
+        if unanchored_document {
+            documents += 1;
+            if documents > DOCUMENTS {
+                continue;
+            }
+        }
+        if cards.len() < NOTES {
+            let matched = matches.get(&candidate.id).map_or_else(Vec::new, |m| {
+                m.terms.iter().map(|&i| terms[i].word.clone()).collect()
+            });
+            if let Some(card) = card(conn, candidate.id, metas, files, matched)? {
+                cards.push(card);
+            }
+        } else if metas.get(&candidate.id).is_some_and(|meta| meta.stale) {
+            listed.push(candidate.id);
+        }
+    }
+    let inline = cards.iter().filter(|card| card.stale.is_some()).count();
+    let mut stale = Vec::new();
+    for id in listed.into_iter().take(STALE.saturating_sub(inline)) {
+        stale.push((id, stale_line(conn, id)?));
+    }
+    Ok(Found { cards, stale })
+}
+
+/// Text allowances of the named task, richest first: its opening, then its latest entry.
+const TASK_ALLOWANCES: [(usize, usize); 6] = [
+    (600, 900),
+    (400, 600),
+    (250, 400),
+    (150, 250),
+    (80, 120),
+    (0, 0),
+];
+
+/// The named task as it heads its page: the note line, what it is and where it stands.
+fn task_head(card: &Card, latest: Option<&str>, allowance: (usize, usize)) -> String {
+    let mut out = card.render(&[], 0);
+    let mut extra = String::new();
+    let opening = cut_words(&card.text.join(" "), allowance.0);
+    if allowance.0 > 0 && !card.text.is_empty() {
+        let _ = write!(extra, "\n  {opening}");
+    }
+    if let Some(latest) = latest
+        && allowance.1 > 0
+    {
+        let _ = write!(extra, "\n  Latest: {}", cut_words(latest, allowance.1));
+    }
+    // The text follows the note line, before the stale, file and warning lines.
+    let at = out.find('\n').unwrap_or(out.len());
+    out.insert_str(at, &extra);
+    out
+}
+
+/// Resolve `note-N` or a tracker id to a live task or experiment. The error says what the
+/// reference is instead.
+fn named_task(
+    conn: &Connection,
+    workspace: &str,
+    reference: &str,
+) -> Result<std::result::Result<i64, String>> {
+    let reference = reference.trim();
+    let row = if let Some(id) = reference
+        .strip_prefix("note-")
+        .and_then(super::super::parse_ref)
+    {
+        conn.query_row(
+            "SELECT id,category FROM notes
+             WHERE id=?1 AND space_slot=1 AND state IN ('active','unverified')",
+            [id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    } else {
+        conn.query_row(
+            "SELECT id,category FROM notes
+             WHERE space_slot=1 AND workspace=?1 AND external_id=?2 COLLATE NOCASE
+               AND state IN ('active','unverified')",
+            [workspace, reference],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    };
+    // The reference is caller text: one short line of it is echoed.
+    let shown: String = flat(reference).chars().take(80).collect();
+    Ok(match row {
+        Some((id, category)) if matches!(category.as_str(), "task" | "experiment") => Ok(id),
+        Some((id, category)) => Err(format!(
+            "note-{id} is a {category}, not a task or experiment: open it with \
+             memory_show(note-{id}) or `agent-memory show note-{id}`."
+        )),
+        None => Err(format!(
+            "No live task or experiment `{shown}` in this workspace. Ask with a phrase \
+             instead: memory_brief(query=\"…\") or `agent-memory brief \"…\"`."
+        )),
+    })
+}
+
+/// Notes the task links to or that link to it, its parent and subtasks. Returns the strength
+/// of each tie: a document that only mentions the task says little.
+fn linked_notes(conn: &Connection, task: i64) -> Result<Vec<(i64, f64)>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT target.id,k.kind FROM note_links k
+           JOIN notes target ON target.space_slot=1 AND k.target='note-' || target.id
+           WHERE k.note_id=?1 AND k.target_type='note'
+         UNION ALL
+         SELECT k.note_id,k.kind FROM note_links k
+           WHERE k.target_type='note' AND k.target='note-' || ?1
+         UNION ALL
+         SELECT note_id,'subtask' FROM note_task WHERE parent=?1
+         UNION ALL
+         SELECT parent,'parent' FROM note_task WHERE note_id=?1 AND parent IS NOT NULL",
+    )?;
+    let rows = statement.query_map([task], |r| {
+        let kind: String = r.get(1)?;
+        Ok((
+            r.get::<_, i64>(0)?,
+            if kind == "mentions" { 3.0 } else { 50.0 },
+        ))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The files and globs a note is anchored to.
+fn touched_files(conn: &Connection, id: i64) -> Result<Vec<(Option<String>, String)>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT DISTINCT repo,path FROM note_links
+         WHERE note_id=?1 AND path IS NOT NULL
+           AND target_type IN ('code','file','symbol','path_glob') ORDER BY repo,path",
+    )?;
+    let rows = statement.query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The brief of one named task: the task itself, then the notes tied to it by its links, its
+/// files and its title, with the rules that apply to them. It shows no other mandatory rules
+/// and never falls back to the general brief.
+pub(super) fn task(conn: &Connection, options: &Options<'_>) -> Result<Brief> {
+    let focus = options.focus;
+    let workspace = options.workspace;
+    let repo = focus.repo.or(options.repo);
+    let scope = repo.unwrap_or("all repos");
+    let metas = metas(conn)?;
+    let live = metas.len();
+    let applied = json!({"task": focus.task, "repo": focus.repo, "path": focus.path});
+    let head = |digest: &str| {
+        format!("Task brief — {workspace} ({scope}) · {live} notes · digest {digest}\n")
+    };
+    let finish = |body: String, mut hasher: Sha256, sections: Map<String, Value>| {
+        hasher.update(&body);
+        let digest = hex(&hasher.finalize())[..16].to_owned();
+        let mut text = format!("{}{body}", head(&digest));
+        if text.len() > options.budget {
+            let end = text.floor_char_boundary(options.budget);
+            text.truncate(end);
+        }
+        Brief {
+            workspace: workspace.to_owned(),
+            repo: repo.map(str::to_owned),
+            digest,
+            bytes: text.len(),
+            notes: live,
+            sections,
+            focus: Some(applied.clone()),
+            text,
+        }
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(format!("{workspace}\0{scope}\0"));
+    let reference = focus.task.unwrap_or_default();
+    let id = match named_task(conn, workspace, reference)? {
+        Ok(id) => id,
+        Err(why) => return Ok(finish(format!("{why}\n"), hasher, Map::new())),
+    };
+
+    let mut files = touched_files(conn, id)?;
+    files.truncate(FILES);
+    if let Some(path) = focus.path.filter(|path| valid_path(path)) {
+        files.push((repo.map(str::to_owned), path.to_owned()));
+    }
+    let Some(card) = card(conn, id, &metas, &files, Vec::new())? else {
+        let why = format!("note-{id} cannot be read.\n");
+        return Ok(finish(why, hasher, Map::new()));
+    };
+    let (title, body): (String, String) =
+        conn.query_row("SELECT title,body FROM notes WHERE id=?1", [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+    // A task body is a journal: `append` adds paragraphs after the description.
+    let paragraphs: Vec<String> = body
+        .split("\n\n")
+        .map(flat)
+        .filter(|paragraph| !paragraph.is_empty())
+        .collect();
+    let latest = paragraphs
+        .last()
+        .filter(|_| paragraphs.len() > 1)
+        .map(String::as_str);
+    let mut card = card;
+    card.text = paragraphs.first().cloned().into_iter().collect();
+
+    let mut matches: HashMap<i64, Match> = HashMap::new();
+    for (other, strength) in linked_notes(conn, id)? {
+        if metas.contains_key(&other) {
+            let entry = matches.entry(other).or_default();
+            entry.anchor = entry.anchor.max(strength);
+        }
+    }
+    let terms = terms(&title);
+    let weights = search_terms(conn, &terms, &metas, &mut matches)?;
+    search_symbols(conn, &title, &metas, &mut matches)?;
+    search_files(conn, &files, &metas, &mut matches)?;
+    matches.remove(&id);
+    let found = choose(conn, &terms, &weights, &matches, &metas, &files, repo)?;
+
+    let tail = "Full note: memory_show(note-N) or `agent-memory show note-N`.\n";
+    let fixed = head(&"0".repeat(16)).len() + tail.len();
+    let room = options.budget.saturating_sub(fixed);
+    // The task takes at most half of the page while related notes have something to say.
+    let share = if found.cards.is_empty() {
+        room
+    } else {
+        room / 2
+    };
+    let heading = TASK_ALLOWANCES
+        .iter()
+        .map(|&allowance| task_head(&card, latest, allowance))
+        .find(|text| text.len() < share)
+        .unwrap_or_else(|| task_head(&card, latest, (0, 0)));
+    let mut sections = Map::new();
+    let (opening, newest) = TASK_ALLOWANCES[0];
+    let mut entry = card.entry(&[], opening);
+    entry["latest"] = latest.map(|latest| cut_words(latest, newest)).into();
+    sections.insert("Task".to_owned(), Value::Array(vec![entry]));
+    let mut body = format!("{heading}\n");
+    hasher.update(format!(":task {}@{}", card.id, card.revision));
+    if found.cards.is_empty() {
+        body.push_str("No other recorded note is relevant to this task.\n");
+    } else {
+        body.push_str("Related:\n");
+        let room = room.saturating_sub(body.len());
+        found.lay(&terms, room, &mut body, &mut sections, &mut hasher);
+    }
+    body.push_str(tail);
+    Ok(finish(body, hasher, sections))
 }
 
 /// How much of the cards fits: notes, characters of text per note and the stale list.

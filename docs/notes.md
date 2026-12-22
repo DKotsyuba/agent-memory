@@ -616,7 +616,16 @@ The hook shows it at `SessionStart` and at a prompt only for workspaces whose li
 not shown yet. The resident supplies the list of served workspaces; without a running
 resident the command prints nothing.
 
-A brief focused by `task`, `repo` or `path` keeps its two sections and prints no
+An explicit `memory_brief(task=…)` or `agent-memory brief --task …`, with `note-N` or the
+task's external id and no phrase or files, answers with that task: status, date, its
+description and the latest paragraph of its journal, then at most five related notes found
+through its links (both ways, its parent and subtasks), the files it is anchored to and its
+title, with the rules that apply to them. It lists no other mandatory rules. A closed task is
+shown as such; an unknown reference or a note that is not a task is stated, with no general
+notes in its place. A service older than the client has no task brief and the client says so.
+
+A brief focused by `repo` or `path`, and one a hook or Bridge pull asks for with a configured
+`--task`, keeps its two sections and prints no
 workspace-wide counts. It names up to five stale notes that the focus itself matched, each
 with its reason, under `Stale notes for this focus`.
 

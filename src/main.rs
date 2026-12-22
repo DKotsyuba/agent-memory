@@ -424,7 +424,7 @@ enum Operation {
         /// A file of the task (repeatable): relative, `repo:path` or absolute.
         #[arg(long = "file", value_name = "PATH", conflicts_with = "counts")]
         files: Vec<String>,
-        /// Task or experiment note reference (note-N) to focus on.
+        /// Task or experiment to brief: note-N or its external_id.
         #[arg(long, conflicts_with = "counts")]
         task: Option<String>,
         /// Member repository to focus.
@@ -752,6 +752,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             path: path.clone(),
             query: query.clone(),
             files: files.clone(),
+            task_page: false,
         };
         return brief::cli(&cli, out, cwd.as_deref(), args);
     }

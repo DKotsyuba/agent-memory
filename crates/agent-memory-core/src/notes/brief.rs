@@ -311,12 +311,22 @@ impl Section {
     }
 }
 
-/// Build the brief, or `None` when general has no live notes. A focus with a phrase or files
-/// gives the task brief instead, which says so when no note is relevant.
+/// Build the brief, or `None` when general has no live notes. A focus with a phrase or files,
+/// or a task asked for its page, gives the task brief instead, which says so when no note is
+/// relevant.
 pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> {
-    let Focus { query, files, .. } = options.focus;
+    let Focus {
+        query,
+        files,
+        task,
+        task_page,
+        ..
+    } = options.focus;
     if query.is_some_and(|query| !query.trim().is_empty()) || !files.is_empty() {
         return topic::build(conn, options).map(Some);
+    }
+    if task_page && task.is_some() {
+        return topic::task(conn, options).map(Some);
     }
     let live: i64 = conn.query_row(
         "SELECT count(*) FROM notes WHERE space_slot=1 AND state IN ('active','unverified')",
