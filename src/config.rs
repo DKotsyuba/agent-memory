@@ -394,6 +394,23 @@ pub(crate) fn discover(
     Err(NoWorkspace.into())
 }
 
+/// The root of the nearest workspace around `start`, found as by [`discover`] but without
+/// reading its configuration, which may be private or written for another version.
+pub(crate) fn nearest_root(start: &Path) -> Option<PathBuf> {
+    start
+        .canonicalize()
+        .as_deref()
+        .unwrap_or(start)
+        .ancestors()
+        .find(
+            |root| match root.join(DIR).join(CONFIG).symlink_metadata() {
+                Ok(_) => true,
+                Err(error) => error.kind() == io::ErrorKind::PermissionDenied,
+            },
+        )
+        .map(Path::to_path_buf)
+}
+
 /// No directory from the start upward holds a workspace config.
 #[derive(Debug)]
 pub(crate) struct NoWorkspace;

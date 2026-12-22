@@ -131,7 +131,15 @@ resident serves for the working directory, and the reply names it. A directory
 with its own `.agent-memory` is accepted only when the resident serves that very
 root: a private workspace inside a served project, or a namesake of one
 elsewhere, gets `nothing was written`. A resident older than this check cannot
-confirm the root, so pass `--workspace` there. `--index-dir` is refused.
+confirm the root, so pass `--workspace` there. `--index-dir` is refused. The
+launcher commands `notes vacuum` and `notes review-digest` choose their workspace
+the same way, so they also need `--workspace` in a member's worktree that lies
+inside another workspace.
+
+An MCP note or checkpoint write without `workspace` is refused in the same case: its directory
+has its own `.agent-memory`, and the resident serves only the enclosing project.
+Set `workspace` to write there on purpose. MCP reads still answer from the
+enclosing project.
 
 If the resident does not confirm a write, or answers that it could not complete
 it, the command says it may have been saved and does not send it again: check

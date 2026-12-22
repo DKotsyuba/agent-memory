@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.60
+
+- MCP note and checkpoint writes from a workspace the memory service does not serve, inside a project it does serve, no longer land in the enclosing project. They are refused with the name to pass as `workspace` to write there on purpose. MCP servers started before the update keep the old behaviour until they restart.
+- `agent-memory notes vacuum` and `notes review-digest` choose their workspace like other note writes: they refuse `--index-dir` and a directory whose own workspace is not served, and name the workspace they used. Pass `--workspace` in such a directory.
+
 ## 0.8.59
 
 ### Search and reading
