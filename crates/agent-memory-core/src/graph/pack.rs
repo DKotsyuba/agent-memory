@@ -909,7 +909,7 @@ const TABLE_ROW_BYTES: usize = 800;
 
 /// Shorten a long line to about `width` bytes around its first query term, cutting at word
 /// boundaries and marking the cut ends with `…`. A matching Markdown table row is kept whole
-/// up to [`TABLE_ROW_BYTES`], because a cut row loses the columns that carry the answer.
+/// up to `TABLE_ROW_BYTES`, because a cut row loses the columns that carry the answer.
 pub fn clip_line(line: &str, query: &str, width: usize) -> String {
     clip_terms(line, &words(query), width)
 }
