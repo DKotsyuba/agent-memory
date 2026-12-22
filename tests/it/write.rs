@@ -360,6 +360,59 @@ fn cli_writes_notes_through_the_resident() -> Result<()> {
     Ok(())
 }
 
+/// A member's linked worktree inside another workspace is served as its own workspace, so an
+/// unnamed write from there is refused instead of landing in the enclosing one.
+#[test]
+fn a_member_worktree_inside_another_workspace_takes_no_unnamed_write() -> Result<()> {
+    let project = Project::new()?;
+    let other = project.sibling("other")?;
+    member(&project)?;
+    let config = project.root.join(".agent-memory/config.toml");
+    let text = fs::read_to_string(&config)?;
+    ensure!(!text.contains("[branches]"), "{text}");
+    fs::write(
+        &config,
+        format!(
+            "{text}
+[branches]
+roots = [\"../other\"]
+"
+        ),
+    )?;
+    let worktree = other.root.join("wt");
+    let target = worktree.to_str().unwrap_or_default();
+    git(
+        &project.root,
+        &["worktree", "add", "-q", "--detach", target],
+    )?;
+    let (_server, _) = serve(&project, &[&project, &other])?;
+    let add = [
+        "notes",
+        "add",
+        "--category",
+        "fact",
+        "--title",
+        "T",
+        "--body-file",
+        "-",
+    ];
+    let refused = feed(cli(&project, &worktree).args(add), "b")?;
+    let (stdout, stderr) = streams(&refused);
+    assert!(
+        !refused.status.success() && stderr.contains("Nothing was written"),
+        "{stdout}{stderr}"
+    );
+    let named = feed(
+        cli(&project, &worktree)
+            .args(["--workspace", "other"])
+            .args(add),
+        "b",
+    )?;
+    let (stdout, stderr) = streams(&named);
+    assert!(stdout.contains("Added note-1"), "{stdout}{stderr}");
+    Ok(())
+}
+
 /// A note saved before the first index build is readable by its id.
 #[test]
 fn a_note_is_shown_before_the_first_index() -> Result<()> {

@@ -226,16 +226,17 @@ async fn write_target(
         Some((name, root)) => (name.clone(), Some(root.clone())),
         None => (None, None),
     };
-    let request = Request {
+    let status = |workspace, cwd| Request {
         version: VERSION,
         selection: Selection {
-            workspace: name,
-            cwd: Some(root.unwrap_or(cwd)),
+            workspace,
+            cwd: Some(cwd),
         },
         client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
         cursor: None,
         method: Method::Status,
     };
+    let request = status(name, root.unwrap_or_else(|| cwd.clone()));
     let unserved = "the resident does not serve the workspace of this directory; nothing was \
                     written";
     let data = match call(settings, socket, &request).await {
@@ -269,6 +270,24 @@ async fn write_target(
                  Nothing was written"
             ),
         }
+        // A member's linked worktree can lie inside another workspace. Every other tool
+        // follows the member there, so the nearest config alone does not settle the target.
+        let page = call(settings, socket, &status(None, cwd))
+            .await
+            .map_err(|error| match error {
+                ExchangeError::Absent => anyhow::anyhow!("agent-memory resident is not running"),
+                ExchangeError::Failed(error) => error,
+            })
+            .context("nothing was written")?;
+        let data = page.data.unwrap_or_default();
+        let served = data["workspace"]
+            .as_str()
+            .context("the resident named no workspace; nothing was written")?;
+        ensure!(
+            served == name,
+            "this directory lies in workspace `{name}` but belongs to a repository of \
+             `{served}`; add `--workspace NAME` to choose one. Nothing was written"
+        );
     }
     Ok(name.to_owned())
 }
@@ -989,6 +1008,13 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
 /// A resident page as the shell prints it: evidence and note pages name CLI commands.
 fn shell_page<'a>(method: &Method, text: &'a str) -> std::borrow::Cow<'a, str> {
     match method {
+        Method::Show(args)
+            if crate::is_note_ref(&agent_memory_core::reference::normalize_copy(
+                &args.reference,
+            )) =>
+        {
+            crate::presentation::cli_note_pointers(text)
+        }
         Method::Search(_) | Method::Show(_) | Method::Pack(_) => {
             crate::presentation::cli_pointers(text).into()
         }
