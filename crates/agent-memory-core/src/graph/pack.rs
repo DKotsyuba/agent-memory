@@ -825,7 +825,7 @@ pub fn render_excerpt(
     let rows: Vec<&str> = source.body.lines().collect();
     let cost = |line: usize| {
         rows.get(line.wrapping_sub(1)).map_or(0, |text| {
-            clip_terms(text.trim_start(), &terms, 150).len() + 11
+            clip_terms(text.trim_start(), &terms, 150, TABLE_ROW_BYTES).len() + 11
         })
     };
     let center = excerpt.center;
@@ -899,7 +899,12 @@ fn numbered_lines(body: &str, lines: Lines, terms: &BTreeSet<String>, width: usi
     let mut out = String::new();
     for (i, line) in rows {
         let line = line.get(indent..).unwrap_or(line);
-        let _ = writeln!(out, "   {:>5}  {}", i + 1, clip_terms(line, terms, width));
+        let _ = writeln!(
+            out,
+            "   {:>5}  {}",
+            i + 1,
+            clip_terms(line, terms, width, TABLE_ROW_BYTES)
+        );
     }
     out
 }
@@ -911,10 +916,16 @@ const TABLE_ROW_BYTES: usize = 800;
 /// boundaries and marking the cut ends with `…`. A matching Markdown table row is kept whole
 /// up to `TABLE_ROW_BYTES`, because a cut row loses the columns that carry the answer.
 pub fn clip_line(line: &str, query: &str, width: usize) -> String {
-    clip_terms(line, &words(query), width)
+    clip_terms(line, &words(query), width, TABLE_ROW_BYTES)
 }
 
-fn clip_terms(line: &str, terms: &BTreeSet<String>, width: usize) -> String {
+/// [`clip_line`] held to `width` even for a matching table row, for a page that has no room
+/// to keep the row whole.
+pub fn cut_line(line: &str, query: &str, width: usize) -> String {
+    clip_terms(line, &words(query), width, 0)
+}
+
+fn clip_terms(line: &str, terms: &BTreeSet<String>, width: usize, row_bytes: usize) -> String {
     if line.len() <= width + 8 {
         return line.to_owned();
     }
@@ -925,7 +936,7 @@ fn clip_terms(line: &str, terms: &BTreeSet<String>, width: usize) -> String {
         .min();
     let row = line.trim_start().starts_with('|') && line.matches('|').count() >= 3;
     let width = match (row, found) {
-        (true, Some(_)) => width.max(TABLE_ROW_BYTES),
+        (true, Some(_)) => width.max(row_bytes),
         _ => width,
     };
     if line.len() <= width + 8 {
@@ -1120,7 +1131,7 @@ fn render_window(
             let _ = write!(block, "{:>5}  ", i + 1);
         }
         if let Some(terms) = excerpts {
-            let shown = clip_terms(line, terms, 236);
+            let shown = clip_terms(line, terms, 236, TABLE_ROW_BYTES);
             clipped |= shown != line;
             block.push_str(&shown);
         } else {

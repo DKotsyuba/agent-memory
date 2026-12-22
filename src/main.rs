@@ -571,6 +571,9 @@ struct QueryResult {
     /// Index into `hits` of each requested facet's reserved seed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     facets: Vec<Option<usize>>,
+    /// Matches asked for; a result this long may have left others out.
+    #[serde(skip)]
+    limit: usize,
 }
 
 impl QueryResult {
@@ -1033,6 +1036,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                     )?;
                     outdated::Warnings::find(note_store.as_ref(), result.references())
                         .insert(&mut page);
+                    let page = presentation::cli_pointers(&page);
                     write_marked(out, &workspace, &db_snapshot, &page, &[])?;
                 } else {
                     let mut page = presentation::search(&db_snapshot, &result, query, false)?;
@@ -1111,7 +1115,8 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 cursor.as_deref(),
             )?;
             let requested: Vec<&str> = refs.iter().map(String::as_str).collect();
-            write_marked(out, &workspace, &conn, &page.text, &requested)?;
+            let text = presentation::cli_pointers(&page.text);
+            write_marked(out, &workspace, &conn, &text, &requested)?;
             if let Some(next) = page.next {
                 writeln!(out, "Next cursor {next}")?;
             }
@@ -1500,6 +1505,7 @@ fn run_faceted_query(
         related,
         chains,
         facets,
+        limit,
     })
 }
 
