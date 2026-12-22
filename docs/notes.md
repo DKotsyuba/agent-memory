@@ -600,8 +600,11 @@ days (2). Facts (2): owner-confirmed ones or ones anchored in the working direct
 repository. The branch is read from the Git files of the caller's directory; `main`,
 `master` and a detached head do not count.
 
-The brief carries no `(+K more)` markers and no review counts: it ends with how to ask for
-the notes of one task. The default budget is 1,800 bytes. Titles are never cut to fit;
+Every `must` rule that applies to the caller's repository is kept while the budget allows,
+whatever its age, and the other sections are trimmed to one entry before rules are dropped.
+`Conventions` and `Recent decisions` count what they leave out and name the way to list it;
+no other section carries a `(+K more)` marker, and there are no review counts. The brief ends
+with how to ask for the notes of one task. The default budget is 1,800 bytes. Titles are never cut to fit;
 entries are dropped instead, from the bottom section up. The `digest` is a hash of the
 included note ids and revisions, so a deliverer can skip a brief it already showed.
 `--json` adds `workspace`, `repo`, `digest`, `bytes` and the included notes per section
@@ -620,12 +623,22 @@ still reports them.
 An orchestrator whose working directory lies above the served workspaces (for example
 `~/projects` over `~/projects/agent-mcp` and `~/projects/sampledb`) gets an overview
 instead of nothing: `brief` (and `--counts`, and `memory_brief` without a workspace) prints
-one counts line per workspace that has notes, then `More: memory_brief(workspace=<name>)`.
+one counts line per workspace that has notes, then a line naming `memory_brief(workspace=<name>)`
+and `agent-memory brief --workspace <name>`.
 The hook shows it at `SessionStart` and at a prompt only for workspaces whose line was
 not shown yet. The resident supplies the list of served workspaces; without a running
 resident the command prints nothing.
 
-A brief focused by `task`, `repo` or `path` keeps its two sections and prints no
+An explicit `memory_brief(task=…)` or `agent-memory brief --task …`, with `note-N` or the
+task's external id and no phrase or files, answers with that task: status, date, its
+description and the latest paragraph of its journal, then at most five related notes found
+through its links (both ways, its parent and subtasks), the files it is anchored to and its
+title, with the rules that apply to them. It lists no other mandatory rules. A closed task is
+shown as such; an unknown reference or a note that is not a task is stated, with no general
+notes in its place. A service older than the client has no task brief and the client says so.
+
+A brief focused by `repo` or `path`, and one a hook or Bridge pull asks for with a configured
+`--task`, keeps its two sections and prints no
 workspace-wide counts. It names up to five stale notes that the focus itself matched, each
 with its reason, under `Stale notes for this focus`.
 

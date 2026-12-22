@@ -665,7 +665,8 @@ mod tests {
         for index in 0..5 {
             call(
                 Method::CheckpointSave(CheckpointSaveArgs {
-                    task: format!("task-{index}"),
+                    // The longest key a task may have, to bound the restore text.
+                    task: format!("task-{index}-{}", "k".repeat(73)),
                     expect_revision: 0,
                     execution: None,
                     checkpoint: CheckpointDraft {
@@ -697,6 +698,9 @@ mod tests {
                 .contains("Task checkpoints for execution ag-active.")
         );
         assert!(restored.text.contains("More tasks are assigned."));
+        // Part of the `SessionStart` size contract: at most four tasks are listed, so even
+        // with the longest keys (and up to 119 more bytes of execution id) it stays small.
+        assert!(restored.text.len() < 1_100, "{}", restored.text.len());
         assert!(restore(&unmanaged)?.text.is_empty());
         assert!(restore(&Caller::new(peer(None), true))?.text.is_empty());
         assert_eq!(rows()?, saved_rows);

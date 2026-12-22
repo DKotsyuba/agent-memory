@@ -41,3 +41,5 @@ and/or `files`, or `agent-memory brief "<task>" --file <path>`.
 Use `memory_search` for discovery, history and decisions. After a reset, reuse a
 current brief or request `memory_brief`. Update existing tasks at meaningful
 changes. Add notes for new durable findings and decisions. Skip routine steps.
+Record a measurement once, in an `experiment` note, and link documents to it
+instead of repeating the numbers.

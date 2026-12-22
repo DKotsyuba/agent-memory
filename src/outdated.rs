@@ -73,10 +73,7 @@ impl Warnings {
                     break;
                 }
             };
-            let text = format!(
-                "newer decision note-{} ({}) affects this; it may be outdated",
-                outdating.decision, outdating.date
-            );
+            let text = outdating.to_string();
             let note = note.map(|id| format!("note-{id}"));
             let file = file
                 .filter(|_| note.is_none())

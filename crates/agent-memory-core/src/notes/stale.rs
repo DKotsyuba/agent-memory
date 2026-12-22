@@ -638,6 +638,17 @@ pub struct Outdating {
     pub date: String,
 }
 
+/// The warning shown next to what the decision affects.
+impl std::fmt::Display for Outdating {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "newer decision note-{} ({}) affects this; it may be outdated",
+            self.decision, self.date
+        )
+    }
+}
+
 /// The newest live accepted decision that links `shown` with `affects` or `about` and is
 /// newer than it. Only declared links count; nothing is inferred from text.
 ///

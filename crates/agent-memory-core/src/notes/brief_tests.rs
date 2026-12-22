@@ -353,15 +353,23 @@ fn sections_have_caps_and_no_counts_of_what_is_left_out() -> Result<()> {
     f.sql("UPDATE notes SET confirmed_at=1 WHERE title='A confirmed fact'")?;
     f.sql("UPDATE notes SET state='unverified' WHERE title='Working on 5'")?;
     let brief = brief::build(&f.notes, &options(None, 16_384))?.context("brief")?;
-    // Conventions cap at 4 (newest first), tasks at 4; nothing counts the rest.
+    // Should rules cap at 4 (newest first) and count the rest; tasks cap at 4 silently.
     assert_eq!(items(&brief.text, "Conventions").len(), 4, "{}", brief.text);
     assert!(items(&brief.text, "Conventions")[0].contains("Convention number 7"));
+    assert!(
+        brief.text.contains(
+            "(+4 more: memory_note_list(category=convention) or \
+             `agent-memory notes list --category convention`)"
+        ),
+        "{}",
+        brief.text
+    );
     assert_eq!(items(&brief.text, "Tasks in progress").len(), 4);
     assert_eq!(
         section(&brief.text, "Facts"),
         ["- A confirmed fact [note-15]"]
     );
-    assert!(!brief.text.contains(" more)") && !brief.text.contains("Review:"));
+    assert!(brief.text.matches(" more").count() == 1 && !brief.text.contains("Review:"));
     // Tighter and tighter: the text always fits, ends in the pointer, and entries go
     // without a heading being left empty.
     for budget in (256..brief.bytes).step_by(37) {
@@ -369,17 +377,21 @@ fn sections_have_caps_and_no_counts_of_what_is_left_out() -> Result<()> {
         assert!(trimmed.bytes <= budget, "{} > {budget}", trimmed.bytes);
         assert_eq!(trimmed.bytes, trimmed.text.len());
         assert_ne!(trimmed.digest, brief.digest);
-        assert!(!trimmed.text.contains(" more)"), "{}", trimmed.text);
-        if budget >= 400 {
+        assert!(
+            !trimmed.text.contains("Tasks in progress:\n(+"),
+            "{}",
+            trimmed.text
+        );
+        if budget >= 500 {
             assert!(trimmed.text.ends_with(&format!("{}\n", brief::MORE)));
         }
         for name in ["Conventions", "Tasks in progress"] {
-            if trimmed.text.contains(&format!("{name}:\n")) {
+            if name != "Conventions" && trimmed.text.contains(&format!("{name}:\n")) {
                 assert!(!items(&trimmed.text, name).is_empty(), "{}", trimmed.text);
             }
         }
     }
-    let tight = brief::build(&f.notes, &options(None, 520))?.context("brief")?;
+    let tight = brief::build(&f.notes, &options(None, 640))?.context("brief")?;
     for name in ["Conventions", "Tasks in progress"] {
         assert!(
             !items(&tight.text, name).is_empty(),
@@ -462,8 +474,16 @@ fn a_dense_workspace_keeps_every_section_visible_at_the_default_budget() -> Resu
         "Urgent open tasks",
     ] {
         let shown = items(text, name).len();
-        assert!((1..=4).contains(&shown), "{name} shows {shown}:\n{text}");
+        assert!((1..=6).contains(&shown), "{name} shows {shown}:\n{text}");
     }
+    let rules = items(text, "Conventions").len();
+    assert!(
+        text.contains(&format!(
+            "(+{} more: memory_note_list(category=convention)",
+            12 - rules
+        )),
+        "{text}"
+    );
     // Rules are newest first with must before should; tasks keep their assignee.
     assert!(
         items(text, "Conventions")[0].contains("Convention 10"),
@@ -474,7 +494,6 @@ fn a_dense_workspace_keeps_every_section_visible_at_the_default_budget() -> Resu
     for line in items(text, "Conventions") {
         assert!(line.contains("use their full width ["), "{line}");
     }
-    assert!(!text.contains(" more)"), "{text}");
     assert!(text.ends_with(&format!("{}\n", brief::MORE)));
     Ok(())
 }
@@ -1139,7 +1158,7 @@ fn an_irrelevant_phrase_says_that_nothing_is_recorded() -> Result<()> {
             brief::build(&l.fixture.notes, &about(Some(phrase), &[], 4000))?.context("brief")?;
         assert!(shown(&brief).is_empty(), "{}", brief.text);
         assert!(
-            brief.text.contains("No recorded note is relevant"),
+            brief.text.contains("No recorded note matched these words"),
             "{}",
             brief.text
         );
@@ -1458,6 +1477,363 @@ fn tasks_of_the_callers_branch_and_repository_come_first() -> Result<()> {
     );
     assert!(
         rows[3].starts_with(&format!("- note-{mine} ")),
+        "{}",
+        brief.text
+    );
+    Ok(())
+}
+
+/// The page of one task, as an explicit request asks for it.
+fn task_page(f: &Fixture, task: &str, budget: usize) -> Result<brief::Brief> {
+    let mut options = options(Some("app"), budget);
+    options.focus.task = Some(task);
+    options.focus.task_page = true;
+    brief::build(&f.notes, &options)?.context("brief")
+}
+
+#[test]
+fn a_task_page_shows_the_task_and_what_is_tied_to_it() -> Result<()> {
+    let mut l = large(200)?;
+    let task = l.task;
+    let ruled = l.scoped;
+    let blocker = l
+        .fixture
+        .add("fact", "Vendor key rotation window", json!({}), Some("app"))?;
+    let child = l.fixture.add(
+        "task",
+        "Write the migration",
+        json!({"status": "open", "parent": format!("note-{task}")}),
+        Some("app"),
+    )?;
+    let back = l
+        .fixture
+        .add("howto", "Replay the queue locally", json!({}), Some("app"))?;
+    l.fixture.sql(&format!(
+        "UPDATE notes SET body='Rework how the number is shown.
+
+2026-12-01: started on the digest.
+
+2026-12-21: the digest is done, the text is not.', external_id='memory-counter-1'
+           WHERE id={task};
+         INSERT INTO note_links(note_id,kind,target_type,target) VALUES
+           ({task},'blocked_by','note','note-{blocker}'),
+           ({back},'see','note','note-{task}');
+         INSERT INTO note_links(note_id,kind,target_type,target,repo,path) VALUES
+           ({task},'touches','file','app@abc:src/render/line.rs','app','src/render/line.rs');"
+    ))?;
+    let brief = task_page(&l.fixture, &note(task), brief::TOPIC_BUDGET)?;
+    let text = &brief.text;
+    let rows = lines(text);
+    assert!(
+        rows[0].starts_with("Task brief — ws (app) · 209 notes"),
+        "{text}"
+    );
+    assert!(
+        rows[1].starts_with(&format!("note-{task} [task, in_progress, p1, owner] 2026-"))
+            || rows[1].starts_with(&format!(
+                "- note-{task} [task, in_progress, p1, owner] 2026-"
+            )),
+        "{text}"
+    );
+    assert!(
+        rows[1].ends_with("Rework the stale counter of the brief"),
+        "{text}"
+    );
+    assert_eq!(rows[2], "  Rework how the number is shown.", "{text}");
+    assert_eq!(
+        rows[3], "  Latest: 2026-12-21: the digest is done, the text is not.",
+        "{text}"
+    );
+    assert!(!text.contains("started on the digest"), "{text}");
+    // Linked both ways, the subtask, the rule scoped to the touched file and the title.
+    let shown = shown(&brief);
+    assert_eq!(shown.len(), 5, "{text}");
+    for id in [blocker, child, back, ruled] {
+        assert!(shown.contains(&note(id)), "note-{id} missing:\n{text}");
+    }
+    assert!(!shown.contains(&note(task)), "{text}");
+    assert!(
+        !text.contains("Sign release tags"),
+        "unrelated rule: {text}"
+    );
+    assert!(!text.contains("Required context"), "{text}");
+    assert_eq!(brief.sections["Task"][0]["id"], note(task).as_str());
+    assert_eq!(
+        brief.focus.as_ref().context("focus")?["task"],
+        note(task).as_str()
+    );
+    // The tracker id names the same task, whatever its case.
+    let named = task_page(&l.fixture, "Memory-Counter-1", brief::TOPIC_BUDGET)?;
+    assert_eq!(named.text, *text);
+    for budget in (256..5000).step_by(211) {
+        let fit = task_page(&l.fixture, &note(task), budget)?;
+        assert!(fit.bytes <= budget, "{} > {budget}", fit.bytes);
+        assert_eq!(fit.bytes, fit.text.len());
+    }
+    // Without the explicit request the focused sections stay.
+    let mut hook = options(Some("app"), 1800);
+    let reference = note(task);
+    hook.focus.task = Some(&reference);
+    let hook = brief::build(&l.fixture.notes, &hook)?.context("brief")?;
+    assert!(hook.text.contains("Required context:"), "{}", hook.text);
+    assert!(!hook.text.contains("Task brief"), "{}", hook.text);
+    Ok(())
+}
+
+#[test]
+fn a_task_page_of_a_lone_or_closed_task_says_what_it_knows() -> Result<()> {
+    let mut l = large(100)?;
+    let lone = l
+        .fixture
+        .add("task", "Renew the parking permit", json!({}), Some("app"))?;
+    let page = task_page(&l.fixture, &note(lone), 4000)?;
+    assert!(page.text.contains("[task, open, owner]"), "{}", page.text);
+    assert!(
+        page.text.contains("No other note matched this task"),
+        "{}",
+        page.text
+    );
+    assert!(!page.text.contains("Related:"), "{}", page.text);
+    assert!(shown(&page).is_empty(), "{}", page.text);
+    let closed = l.fixture.add(
+        "task",
+        "Rework the stale counter once",
+        json!({"status": "done"}),
+        Some("app"),
+    )?;
+    let page = task_page(&l.fixture, &note(closed), 4000)?;
+    assert!(page.text.contains("[task, done, owner]"), "{}", page.text);
+    // Its title still finds what is known about the subject.
+    assert!(shown(&page).contains(&note(l.decision)), "{}", page.text);
+    Ok(())
+}
+
+#[test]
+fn a_task_page_of_no_task_says_so_without_general_notes() -> Result<()> {
+    let l = large(100)?;
+    for reference in ["note-999999", "no-such-tracker-id", "nonsense words here"] {
+        let page = task_page(&l.fixture, reference, 4000)?;
+        assert!(
+            page.text.contains("No live task or experiment"),
+            "{}",
+            page.text
+        );
+        assert!(page.sections.is_empty(), "{}", page.text);
+        assert!(!page.text.contains("Conventions:"), "{}", page.text);
+        assert_eq!(lines(&page.text).len(), 2, "{}", page.text);
+    }
+    let page = task_page(&l.fixture, &note(l.decision), 4000)?;
+    assert!(
+        page.text
+            .contains(&format!("note-{} is a decision, not a task", l.decision)),
+        "{}",
+        page.text
+    );
+    Ok(())
+}
+
+/// The decision itself, with its prohibitions and figures, comes before the reason for it.
+#[test]
+fn a_decision_card_keeps_the_decision_before_its_rationale() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let id = f.add(
+        "decision",
+        "Export size",
+        json!({"status": "accepted", "rationale": "Keeps the export small."}),
+        Some("app"),
+    )?;
+    let filler = "Background of the exporter. ".repeat(10);
+    f.sql(&format!(
+        "UPDATE notes SET body='Exports are limited to 4000 rows. Never export raw keys.
+{filler}' WHERE id={id}"
+    ))?;
+    for budget in [700, 4000] {
+        let brief =
+            brief::build(&f.notes, &about(Some("export size"), &[], budget))?.context("brief")?;
+        let text = &brief.text;
+        assert!(
+            text.contains("\n  Exports are limited to 4000 rows. Never export raw keys."),
+            "{budget}: {text}"
+        );
+    }
+    let brief = brief::build(&f.notes, &about(Some("export size background"), &[], 4000))?
+        .context("brief")?;
+    let text = &brief.text;
+    let (decided, why) = (
+        text.find("limited to 4000 rows").context("decision")?,
+        text.find("Why: Keeps the export small.")
+            .context("reason")?,
+    );
+    assert!(decided < why, "{text}");
+    Ok(())
+}
+
+/// A long phrase must still find the owner decision whose title names its subject.
+#[test]
+fn a_title_with_two_telling_words_is_found_by_a_long_phrase() -> Result<()> {
+    let mut l = large(200)?;
+    let stopped = l.fixture.add(
+        "decision",
+        "The test stand is stopped",
+        json!({"status": "accepted", "decided_by": "owner"}),
+        Some("app"),
+    )?;
+    let phrase = "Add browser checks for the new settings panel and run them against the test \
+                  stand before the release on the staging host";
+    let brief =
+        brief::build(&l.fixture.notes, &about(Some(phrase), &[], 4000))?.context("brief")?;
+    assert_eq!(
+        shown(&brief).first(),
+        Some(&note(stopped)),
+        "{}",
+        brief.text
+    );
+    Ok(())
+}
+
+/// At a budget too small for any card the header must not claim notes it does not show.
+#[test]
+fn the_header_counts_only_the_notes_on_the_page() -> Result<()> {
+    let mut f = Fixture::new()?;
+    for n in 0..6 {
+        f.add(
+            "fact",
+            &format!("Stale counter detail number {n} with a title long enough to need room"),
+            json!({}),
+            Some("app"),
+        )?;
+    }
+    for budget in (256..2000).step_by(97) {
+        let brief = brief::build(&f.notes, &about(Some("stale counter detail"), &[], budget))?
+            .context("brief")?;
+        let on_page = brief.text.matches("\n- note-").count();
+        assert!(
+            brief.text.contains(&format!("· {on_page} of 6 notes")) || budget < 300,
+            "{budget}: {}",
+            brief.text
+        );
+        assert_eq!(shown(&brief).len(), on_page, "{budget}: {}", brief.text);
+    }
+    Ok(())
+}
+
+/// A newer accepted decision that affects a note is stated on its card.
+#[test]
+fn a_task_brief_warns_of_a_newer_decision() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let old = f.add("howto", "Start the staging stand", json!({}), Some("app"))?;
+    let newer = f.add(
+        "decision",
+        "Staging stays off",
+        json!({"status": "accepted", "decided_by": "owner"}),
+        Some("app"),
+    )?;
+    f.sql(&format!(
+        "UPDATE notes SET updated_at={}, created_at={} WHERE id={old};
+         INSERT INTO note_links(note_id,kind,target_type,target)
+         VALUES({newer},'affects','note','note-{old}')",
+        NOW - 9 * DAY,
+        NOW - 9 * DAY
+    ))?;
+    let brief = brief::build(&f.notes, &about(Some("start the staging stand"), &[], 4000))?
+        .context("brief")?;
+    assert!(
+        brief.text.contains(&format!(
+            "! newer decision note-{newer} (2026-11-30) affects this; it may be outdated"
+        )),
+        "{}",
+        brief.text
+    );
+    let task = f.add(
+        "task",
+        "Start the staging stand again",
+        json!({}),
+        Some("app"),
+    )?;
+    let page = task_page(&f, &note(task), 4000)?;
+    assert!(page.text.contains("! newer decision"), "{}", page.text);
+    Ok(())
+}
+
+/// Old mandatory rules stay on the page while it has room, newer advice gives way to them,
+/// and what does not fit is counted with the way to list it.
+#[test]
+fn the_general_brief_keeps_mandatory_rules_and_counts_what_it_omits() -> Result<()> {
+    let mut f = Fixture::new()?;
+    for n in 0..8 {
+        f.add(
+            "convention",
+            &format!("Mandatory rule {n}"),
+            json!({"strength": "must"}),
+            None,
+        )?;
+    }
+    f.sql("UPDATE notes SET updated_at=1,created_at=1")?;
+    for n in 0..5 {
+        f.add(
+            "convention",
+            &format!("Fresh advice {n}"),
+            json!({"strength": "should"}),
+            None,
+        )?;
+        f.add(
+            "decision",
+            &format!("Recent call {n}"),
+            json!({"status": "accepted"}),
+            None,
+        )?;
+        f.add("fact", &format!("Confirmed detail {n}"), json!({}), None)?;
+    }
+    f.sql("UPDATE notes SET confirmed_at=1 WHERE category='fact'")?;
+    let brief = brief::build(&f.notes, &options(None, brief::DEFAULT_BUDGET))?.context("brief")?;
+    let text = &brief.text;
+    assert!(brief.bytes <= brief::DEFAULT_BUDGET, "{text}");
+    for n in 0..8 {
+        assert!(
+            text.contains(&format!("- Mandatory rule {n} [")),
+            "{n}: {text}"
+        );
+    }
+    assert!(!text.contains("Fresh advice"), "{text}");
+    assert!(
+        text.contains(
+            "(+5 more: memory_note_list(category=convention) or \
+             `agent-memory notes list --category convention`)"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("more: memory_note_list(category=decision) or"),
+        "{text}"
+    );
+    // A short budget trims the other sections first and still counts the rules it drops.
+    let short = brief::build(&f.notes, &options(None, 700))?.context("brief")?;
+    let text = &short.text;
+    assert!(short.bytes <= 700, "{text}");
+    let rules = items(text, "Conventions").len();
+    assert!(rules >= 2, "{text}");
+    assert!(
+        text.contains(&format!(
+            "(+{} more: memory_note_list(category=convention)",
+            13 - rules
+        )),
+        "{text}"
+    );
+    Ok(())
+}
+
+/// The focused brief's last line works with or without MCP tools.
+#[test]
+fn a_focused_brief_points_to_the_shell_command_too() -> Result<()> {
+    let l = large(20)?;
+    let task = note(l.task);
+    let mut options = options(None, 1800);
+    options.focus.task = Some(&task);
+    let brief = brief::build(&l.fixture.notes, &options)?.context("brief")?;
+    assert!(
+        brief
+            .text
+            .ends_with("More: memory_show(note-N) or `agent-memory show note-N`.\n"),
         "{}",
         brief.text
     );

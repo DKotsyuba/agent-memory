@@ -714,6 +714,20 @@ impl Workspace {
         }
     }
 
+    /// The topic branch of the member checkout or linked worktree that contains `cwd`,
+    /// read only from verified Git records.
+    pub(crate) fn topic_branch(&self, cwd: &Path) -> Option<String> {
+        #[cfg(feature = "source-git")]
+        {
+            worktree_selection::topic_branch(self, &cwd.canonicalize().ok()?)
+        }
+        #[cfg(not(feature = "source-git"))]
+        {
+            let _ = cwd;
+            None
+        }
+    }
+
     /// Match member paths, giving explicit checkouts priority at equal depth. Discovery
     /// requires an existing canonical caller path.
     fn repo_match(&self, cwd: &Path, _canonical: bool) -> Option<(&str, usize)> {
@@ -1991,6 +2005,63 @@ mod tests {
         repository(&linked, "main")?;
         assert_eq!(workspace.selection_depth(&linked), None);
         assert_eq!(workspace.repo_of(&linked), None);
+        Ok(())
+    }
+
+    /// A branch is read only from regular Git records of a member: a symlink or a FIFO in
+    /// place of `HEAD` is neither followed nor waited on.
+    #[cfg(feature = "source-git")]
+    #[test]
+    fn topic_branch_reads_only_regular_records_of_members() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let project = temp.path().join("project");
+        let stranger = temp.path().join("stranger");
+        repository(&project, "feat/primary")?;
+        repository(&stranger, "feat/stranger")?;
+        init(Some(&project), None, InitOptions::default())?;
+        let workspace = discover(Some(&project), None, None)?;
+        let linked = temp.path().join("linked");
+        let linked_arg = linked.to_str().context("fixture path is not UTF-8")?;
+        git(
+            &project,
+            &["worktree", "add", "-q", "-b", "feat/linked", linked_arg],
+        )?;
+        let nested = project.join("src");
+        fs::create_dir(&nested)?;
+        assert_eq!(
+            workspace.topic_branch(&nested).as_deref(),
+            Some("feat/primary")
+        );
+        assert_eq!(
+            workspace.topic_branch(&linked).as_deref(),
+            Some("feat/linked")
+        );
+        assert_eq!(workspace.topic_branch(&stranger), None);
+
+        let planted = temp.path().join("planted");
+        fs::write(&planted, "ref: refs/heads/feat/planted\n")?;
+        for head in [
+            project.join(".git/HEAD"),
+            project.join(".git/worktrees/linked/HEAD"),
+        ] {
+            let checkout = if head.starts_with(project.join(".git/worktrees")) {
+                &linked
+            } else {
+                &project
+            };
+            let original = fs::read(&head)?;
+            fs::remove_file(&head)?;
+            std::os::unix::fs::symlink(&planted, &head)?;
+            assert_eq!(workspace.topic_branch(checkout), None, "symlink {head:?}");
+            fs::remove_file(&head)?;
+            let made = std::process::Command::new("mkfifo").arg(&head).status()?;
+            ensure!(made.success(), "mkfifo failed");
+            assert_eq!(workspace.topic_branch(checkout), None, "fifo {head:?}");
+            fs::remove_file(&head)?;
+            fs::write(&head, original)?;
+        }
+        git(&project, &["checkout", "-q", "-b", "main"])?;
+        assert_eq!(workspace.topic_branch(&project), None);
         Ok(())
     }
 
