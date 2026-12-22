@@ -7083,7 +7083,6 @@ mod tests {
     /// The exact v1 Hub request the delegated Hub UID and the service UID send.
     const WORKSPACE_LIST: &str = r#"{"version":1,"method":"workspace_list","selection":{}}"#;
 
-    /// Only the service UID and the delegated Hub UID may list workspaces; any other admitted
     /// A caller the resident does not let list workspaces is told how to select one and
     /// learns no name.
     #[test]
@@ -7097,6 +7096,7 @@ mod tests {
         );
     }
 
+    /// Only the service UID and the delegated Hub UID may list workspaces; any other admitted
     /// reader, a delegate for another UID and a revoked delegate are refused.
     #[tokio::test]
     async fn workspace_list_needs_owner_or_delegate() -> Result<()> {
