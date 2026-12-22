@@ -455,11 +455,19 @@ pub(crate) fn clean_body(
     }
     let max = ctx.limits.body_max_for(category);
     if body.len() > max {
+        let size = body.len();
+        let over = size - max;
         let reason = if category == document::CATEGORY {
-            format!("at most {max} bytes per document; split it into linked documents")
+            format!(
+                "the body would be {size} bytes, {over} over: at most {max} bytes per document; split it into linked documents"
+            )
+        } else if category == "task" {
+            format!(
+                "the body would be {size} bytes, {over} over: at most {max} bytes per task; keep results in their own notes or a document and link them"
+            )
         } else {
             format!(
-                "at most {max} bytes; notes are atomic, longer material belongs in a document (category document)"
+                "the body would be {size} bytes, {over} over: at most {max} bytes; notes are atomic, longer material belongs in a document (category document)"
             )
         };
         return Err(NoteError::too_large("body", reason).into());
@@ -1790,9 +1798,21 @@ pub(crate) fn outcome(
         labels: snap.labels.clone(),
         similar: Vec::new(),
         quota: None,
-        warnings: Vec::new(),
+        warnings: size_warning(ctx, snap).into_iter().collect(),
         workspace: ctx.workspace.to_owned(),
     }
+}
+
+/// Name the room left once a body is within a fifth of its limit.
+fn size_warning(ctx: &Context<'_>, snap: &Snapshot) -> Option<String> {
+    let max = ctx.limits.body_max_for(&snap.category);
+    let size = snap.body.len();
+    (size > max - max / 5).then(|| {
+        format!(
+            "body {size} of {max} bytes, {} left",
+            max.saturating_sub(size)
+        )
+    })
 }
 
 /// Merge labels and links from an exact duplicate into the existing note.
@@ -2047,7 +2067,7 @@ fn create(
     let mut result = outcome("added", &snap, batch, prepared.redacted, ctx);
     result.similar = similar;
     result.quota = quota;
-    result.warnings = warnings;
+    result.warnings.extend(warnings);
     Ok(result)
 }
 
@@ -2201,6 +2221,10 @@ pub(super) fn update_in(
                 format!("{}\n\n{append}", after.body.trim_end())
             };
             after.body = clean_body(ctx, category.name, &body, &mut redacted)?;
+        }
+        // A move to a smaller category must still fit its limit.
+        (None, None) if moved => {
+            after.body = clean_body(ctx, category.name, &after.body, &mut redacted)?;
         }
         (None, None) => {}
     }
@@ -2441,7 +2465,7 @@ pub fn supersede(
         .filter(|s| s.id != id)
         .collect();
     result.quota = quota;
-    result.warnings = warnings;
+    result.warnings.extend(warnings);
     Ok(result)
 }
 

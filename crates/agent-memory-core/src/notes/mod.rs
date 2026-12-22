@@ -404,9 +404,10 @@ pub fn category_names() -> String {
 pub fn limits_help() -> String {
     let limits = Limits::default();
     format!(
-        "title ≤{} chars, body ≤{} bytes (document ≤{}), labels ≤{}, links ≤{}",
+        "title ≤{} chars, body ≤{} bytes (task ≤{}, document ≤{}), labels ≤{}, links ≤{}",
         limits.title_max_chars,
         limits.body_max_bytes,
+        limits.body_max_for("task"),
         limits.document_body_max_bytes,
         limits.max_labels,
         limits.max_links
@@ -548,6 +549,9 @@ impl State {
     }
 }
 
+/// How many atomic notes' worth of body a task holds.
+pub const TASK_BODY_FACTOR: usize = 4;
+
 /// Size limits and quotas, configurable through `[notes]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -641,10 +645,17 @@ impl Default for VacuumSettings {
 }
 
 impl Limits {
-    /// Maximum body size of a note of `category`.
+    /// Maximum body size of a note of `category`. A task keeps a journal of its progress in
+    /// `append` paragraphs, so it holds [`TASK_BODY_FACTOR`] times an atomic note, within
+    /// the document limit and never less than `body_max_bytes`.
     pub fn body_max_for(&self, category: &str) -> usize {
         if category == document::CATEGORY {
             self.document_body_max_bytes
+        } else if category == "task" {
+            self.body_max_bytes
+                .saturating_mul(TASK_BODY_FACTOR)
+                .min(self.document_body_max_bytes)
+                .max(self.body_max_bytes)
         } else {
             self.body_max_bytes
         }

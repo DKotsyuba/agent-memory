@@ -4081,7 +4081,7 @@ mod tests {
     fn note_tool_descriptions_name_limits_fields_links_and_cursor() -> Result<()> {
         let shape = note_shape();
         for part in [
-            "Limits: title ≤120 chars, body ≤4000 bytes (document ≤65536), labels ≤8, links ≤16.",
+            "Limits: title ≤120 chars, body ≤4000 bytes (task ≤16000, document ≤65536), labels ≤8, links ≤16.",
             "document: doc_kind=plan|research|analysis|review|spec (required)",
             "summary (required, ≤300 chars)",
             "[text](mem:note-N), mem:note-N#section",

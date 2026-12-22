@@ -303,7 +303,7 @@ fn validation_and_redaction() -> Result<()> {
     );
     assert_eq!(
         super::limits_help(),
-        "title ≤120 chars, body ≤4000 bytes (document ≤65536), labels ≤8, links ≤16"
+        "title ≤120 chars, body ≤4000 bytes (task ≤16000, document ≤65536), labels ≤8, links ≤16"
     );
     assert_eq!(
         super::target_help(),
