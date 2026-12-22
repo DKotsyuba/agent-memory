@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.58
 
 - Add the opt-in `agent-memory hook bridge-pull --host claude|codex` producer for Agent Bridge Pull v1 on `SessionStart`, `UserPromptSubmit` and `PreToolUse` of root and child actors. It returns the brief, checkpoints, restore evidence, changed counts and grep nudges as items, and keeps shown state in a bounded opaque Bridge cookie. Shadow requests write nothing (SQLite may create an empty `-wal` and a `-shm` next to a closed notes store). Delivered requests may upgrade notes and capture a root `SessionStart` transcript. `--archive-restore-read` lets shadow requests read committed restore evidence.
 - `hook lifecycle` now also handles `SessionStart`, `UserPromptSubmit`, `PreToolUse` and `PostToolUse`. It records state and prints no context. `hook context` and `hook search` still print context.
