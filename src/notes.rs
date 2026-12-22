@@ -4,6 +4,7 @@
 
 #[cfg(target_os = "linux")]
 pub(crate) mod launch;
+pub(crate) mod write_cli;
 
 use std::path::Path;
 
@@ -261,17 +262,86 @@ pub(crate) fn execute(
     inputs: &Inputs<'_>,
     conn: Option<&mut Connection>,
 ) -> Result<Page> {
+    let hint = repository_hint(inputs.workspace, &method).map(|hint| inputs.redactor.text(&hint));
     match run(method, cursor, inputs, conn) {
-        Ok(page) => Ok(page),
+        // A path glob or `repo` naming no member is stored, so say that it matches nothing.
+        Ok(mut page) => {
+            let refused = page
+                .data
+                .as_ref()
+                .is_some_and(|data| data.get("error").is_some());
+            if let Some(hint) = hint.filter(|_| !refused) {
+                page.text.push_str(&format!("Warning: {hint}\n"));
+            }
+            Ok(page)
+        }
         Err(error) => match error.downcast::<NoteError>() {
-            Ok(note) => Ok(Page {
-                text: format!("{note}\n"),
-                cursor: None,
-                data: Some(json!({ "error": note })),
-            }),
+            Ok(mut note) => {
+                if let Some(hint) = hint.filter(|_| note.field.as_deref() == Some("links")) {
+                    note.reason = format!("{}. {hint}", note.reason);
+                }
+                Ok(Page {
+                    text: format!("{note}\n"),
+                    cursor: None,
+                    data: Some(json!({ "error": note })),
+                })
+            }
             Err(error) => Err(error),
         },
     }
+}
+
+/// The hint for a write naming a repository the workspace does not have, in a link target
+/// (`repo@…` or `repo:<glob>`) or as `repo`.
+fn repository_hint(workspace: &Workspace, method: &Method) -> Option<String> {
+    let mut links: Vec<&NoteLink> = Vec::new();
+    let mut repo = None;
+    let added = |args: &'_ NoteUpdateArgs| {
+        args.links
+            .iter()
+            .chain(&args.add_links)
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let mut owned = Vec::new();
+    match method {
+        Method::NoteAdd(args) => {
+            links.extend(args.links.iter().flatten());
+            repo = args.repo.as_deref();
+        }
+        Method::NoteSupersede(args) => {
+            links.extend(args.note.links.iter().flatten());
+            repo = args.note.repo.as_deref();
+        }
+        Method::NoteUpdate(args) => owned = added(args),
+        Method::NoteAddBatch(args) => {
+            for item in &args.items {
+                links.extend(item.note.links.iter().flatten());
+            }
+        }
+        Method::NoteUpdateBatch(args) => {
+            owned = args
+                .items
+                .iter()
+                .flat_map(|item| added(&item.note))
+                .collect();
+        }
+        _ => return None,
+    }
+    links.extend(&owned);
+    links
+        .into_iter()
+        .find_map(|link| {
+            let target = link.target.trim();
+            if target.contains('@') {
+                return workspace.unknown_ref_repo([target]);
+            }
+            let (name, _) = target.split_once(':')?;
+            (name != "symbol" && name != "mem" && agent_memory_core::reference::valid_repo(name))
+                .then(|| workspace.unknown_repo(name))?
+        })
+        .or_else(|| repo.and_then(|name| workspace.unknown_repo(name)))
 }
 
 fn run(
@@ -1456,7 +1526,11 @@ pub(crate) fn cli(
         crate::NotesCommand::Dependencies { action } => {
             dependency_command(workspace, service_config, action)?
         }
-        crate::NotesCommand::Vacuum { .. } | crate::NotesCommand::ReviewDigest { .. } => {
+        crate::NotesCommand::Add(_)
+        | crate::NotesCommand::Update(_)
+        | crate::NotesCommand::Supersede(_)
+        | crate::NotesCommand::Vacuum { .. }
+        | crate::NotesCommand::ReviewDigest { .. } => {
             unreachable!("resident client commands")
         }
     };

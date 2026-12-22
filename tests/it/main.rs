@@ -19,6 +19,7 @@ mod notes;
 mod nudge;
 mod overview;
 mod reply;
+mod write;
 
 const BIN: &str = env!("CARGO_BIN_EXE_agent-memory");
 
@@ -1224,7 +1225,7 @@ fn mcp_evidence_honors_budgets_ranges_and_typed_errors() -> Result<()> {
         (
             "memory_search",
             json!({"query":"marker","scope":{"repo":"missing-member"}}),
-            "Invalid scope",
+            "invalid_scope: Unknown repository `missing-member` in workspace evidence.",
         ),
         (
             "memory_pack",

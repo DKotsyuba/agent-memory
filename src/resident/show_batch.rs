@@ -163,6 +163,9 @@ pub(super) fn render(
                 (None, true)
             } else {
                 writeln!(text, "Reference unavailable in this workspace")?;
+                if let Some(hint) = workspace.unknown_ref_repo([reference]) {
+                    writeln!(text, "{}", redactor.text(&hint))?;
+                }
                 (None, false)
             }
         };

@@ -288,6 +288,88 @@ impl std::fmt::Display for PrivateState {
 
 impl std::error::Error for PrivateState {}
 
+/// Names listed in one hint before the rest are only counted.
+const HINT_NAMES: usize = 12;
+
+/// The candidate most like `name`: one containing the other, else a small edit distance.
+/// Case is ignored. `None` when nothing is close enough to be a likely typo.
+pub(crate) fn closest<'a>(name: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    let name = name.to_lowercase();
+    let limit = (name.chars().count() / 3).max(2);
+    candidates
+        .iter()
+        .filter_map(|candidate| {
+            let other = candidate.to_lowercase();
+            let distance = edit_distance(&name, &other);
+            let contained = name.len().min(other.len()) >= 3
+                && (name.contains(&other) || other.contains(&name));
+            (contained || distance <= limit).then_some((distance, *candidate))
+        })
+        .min()
+        .map(|(_, candidate)| candidate)
+}
+
+/// Levenshtein distance in characters.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, left) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, right) in b.iter().enumerate() {
+            let substituted = diagonal + usize::from(left != *right);
+            diagonal = row[j + 1];
+            row[j + 1] = substituted.min(diagonal + 1).min(row[j] + 1);
+        }
+    }
+    row[b.len()]
+}
+
+/// A short comma-separated list of names, counting those left out.
+pub(crate) fn name_list(names: &[&str]) -> String {
+    let mut text = names[..names.len().min(HINT_NAMES)].join(", ");
+    if names.len() > HINT_NAMES {
+        text.push_str(&format!(" +{} more", names.len() - HINT_NAMES));
+    }
+    text
+}
+
+impl Workspace {
+    /// Say that `name` is no member repository, suggest the closest member and list them.
+    /// `None` for a member. Names only members of this workspace, never paths.
+    pub(crate) fn unknown_repo(&self, name: &str) -> Option<String> {
+        let members: Vec<&str> = self.repos.iter().map(|repo| repo.name.as_str()).collect();
+        if members.contains(&name) {
+            return None;
+        }
+        let shown = agent_memory_core::chunk::prefix(name, 128);
+        let suggestion = closest(shown, &members)
+            .map(|found| format!(" Did you mean `{found}`?"))
+            .unwrap_or_default();
+        let listed = if members.is_empty() {
+            "It has no member repository.".to_owned()
+        } else {
+            format!("Repositories: {}.", name_list(&members))
+        };
+        Some(format!(
+            "Unknown repository `{shown}` in workspace {}.{suggestion} {listed}",
+            self.name
+        ))
+    }
+
+    /// [`Workspace::unknown_repo`] for the first `repo@…` ref naming no member repository.
+    pub(crate) fn unknown_ref_repo<'a>(
+        &self,
+        references: impl IntoIterator<Item = &'a str>,
+    ) -> Option<String> {
+        references.into_iter().find_map(|reference| {
+            let (repo, rest) = reference.trim().split_once('@')?;
+            (!rest.is_empty() && agent_memory_core::reference::valid_repo(repo))
+                .then(|| self.unknown_repo(repo))?
+        })
+    }
+}
+
 /// Resolve settings from the nearest ancestor of the invocation directory or from an explicit state directory.
 pub(crate) fn discover(
     start: Option<&Path>,
@@ -323,6 +405,25 @@ impl std::fmt::Display for NoWorkspace {
 }
 
 impl std::error::Error for NoWorkspace {}
+
+/// The nearest workspace config has another name than `--workspace` asks for. Read
+/// commands then ask the resident for the named one.
+#[derive(Debug)]
+pub(crate) struct NameMismatch;
+
+impl std::fmt::Display for NameMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "workspace name does not match --workspace")
+    }
+}
+
+impl std::error::Error for NameMismatch {}
+
+/// Whether discovery found no workspace of the asked name around the directory, so that
+/// only the resident may still serve it.
+pub(crate) fn elsewhere(error: &anyhow::Error) -> bool {
+    error.is::<NoWorkspace>() || error.is::<NameMismatch>()
+}
 
 /// Choices for creating or revisiting a workspace config.
 #[derive(Clone, Copy, Default)]
@@ -480,10 +581,7 @@ fn load(root: &Path, data: &Path, name: Option<&str>) -> Result<Workspace> {
     settings.embedding.resolve_credential(data)?;
     validate_name(&settings.name)?;
     if let Some(name) = name {
-        ensure!(
-            settings.name == name,
-            "workspace name does not match --workspace"
-        );
+        ensure!(settings.name == name, NameMismatch);
     }
     ensure!(settings.commit_days > 0, "commit_days must be positive");
     ensure!(
@@ -1797,6 +1895,17 @@ mod tests {
         )?;
         assert!(discover(Some(&root), None, None).is_err());
         Ok(())
+    }
+
+    /// Only a likely typo is suggested, and member names are listed within a bound.
+    #[test]
+    fn closest_suggests_only_likely_typos() {
+        let names = ["agent-memory", "agent-run", "analytix"];
+        assert_eq!(closest("agent-memroy", &names), Some("agent-memory"));
+        assert_eq!(closest("Memory", &names), Some("agent-memory"));
+        assert_eq!(closest("billing", &names), None);
+        let many: Vec<&str> = vec!["r"; HINT_NAMES + 3];
+        assert!(name_list(&many).ends_with("r +3 more"));
     }
 
     /// Resident path selection and repository scoping require live, reciprocal Git registration.

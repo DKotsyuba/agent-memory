@@ -57,7 +57,8 @@ struct Cli {
     /// Use a separate data directory for config and SQLite while keeping the logical project root.
     #[arg(long, global = true, requires = "root")]
     index_dir: Option<PathBuf>,
-    /// Require this workspace name, or assign it when initializing.
+    /// Require this workspace name, or assign it when initializing. Read commands and note
+    /// writes reach a workspace the resident serves by this name from any directory.
     #[arg(long, global = true)]
     workspace: Option<String>,
     /// Service-level TOML defaults. Overrides AGENT_MEMORY_CONFIG.
@@ -85,6 +86,17 @@ enum Embeddings {
 /// Agent-notes maintenance on the local private store.
 #[derive(Subcommand)]
 pub(crate) enum NotesCommand {
+    /// Add a note through the running resident, like `memory_note_add`.
+    ///
+    /// When the workspace has embeddings on, the redacted title and the first 1800 bytes of
+    /// the note are sent to the configured embedding provider; `agent-memory status` shows
+    /// `Embeddings off (lexical search only)` when nothing is sent.
+    Add(Box<notes::write_cli::AddArgs>),
+    /// Revise a note through the running resident, like `memory_note_update`.
+    Update(Box<notes::write_cli::UpdateArgs>),
+    /// Replace a note with a new one through the running resident, like
+    /// `memory_note_supersede`.
+    Supersede(Box<notes::write_cli::SupersedeArgs>),
     /// List notes, newest change first (tasks: by priority unless `--sort` says otherwise).
     List {
         /// One category (fact, decision, convention, gotcha, howto, todo, task).
@@ -657,7 +669,12 @@ fn main() -> ExitCode {
         | Operation::Unregister { .. }
         | Operation::Status { follow: true, .. }
         | Operation::Notes {
-            command: NotesCommand::Vacuum { .. } | NotesCommand::ReviewDigest { .. },
+            command:
+                NotesCommand::Vacuum { .. }
+                | NotesCommand::ReviewDigest { .. }
+                | NotesCommand::Add(_)
+                | NotesCommand::Update(_)
+                | NotesCommand::Supersede(_),
         } => resident::run(cli),
         _ => run(cli, &mut io::stdout().lock()),
     };
@@ -740,6 +757,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 Some(page) => {
                     out.write_all(human::status_page(&page, now_unix(), &chrono::Local).as_bytes())?
                 }
+                None if config::elsewhere(&error) => return Err(resident::unserved(&cli)),
                 None => return Err(error),
             },
             Err(error) => return Err(error),
@@ -748,20 +766,26 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
     }
     let workspace = match config::discover(root, index, name) {
         Ok(workspace) => workspace,
+        // The resident serves a private workspace, and a named one from any directory.
         Err(error)
             if index.is_none()
-                && error.downcast_ref::<config::PrivateState>().is_some()
-                && resident_read(&cli.command) =>
+                && resident_read(&cli.command)
+                && (error.downcast_ref::<config::PrivateState>().is_some()
+                    || (name.is_some() && config::elsewhere(&error))) =>
         {
             return resident::read(&cli, out);
+        }
+        Err(error) if resident_read(&cli.command) && error.is::<config::NoWorkspace>() => {
+            return Err(resident::unserved(&cli));
         }
         Err(error) => return Err(error),
     };
     // A readable config over an index only the service can read is served by the resident.
     if index.is_none()
         && resident_read(&cli.command)
-        && fs::File::open(&workspace.db)
-            .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+        && (denied(&workspace.db)
+            || (matches!(cli.command, Operation::Notes { .. })
+                && denied(&agent_memory_core::notes::path_for(&workspace.db))))
     {
         return resident::read(&cli, out);
     }
@@ -1000,17 +1024,25 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             query,
         } => {
             let conn = store::readable(&workspace.db)?;
-            render_trace(
-                out,
-                &workspace,
-                &conn,
-                &redactor,
-                &reference,
-                TraceOptions {
-                    query: &query,
-                    depth,
-                    scope: None,
-                },
+            let hint = workspace.unknown_ref_repo(
+                pack_reference_order(std::slice::from_ref(&reference))
+                    .iter()
+                    .map(String::as_str),
+            );
+            hinted(
+                hint,
+                render_trace(
+                    out,
+                    &workspace,
+                    &conn,
+                    &redactor,
+                    &reference,
+                    TraceOptions {
+                        query: &query,
+                        depth,
+                        scope: None,
+                    },
+                ),
             )?;
         }
         Operation::Pack {
@@ -1023,7 +1055,8 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             ensure!(!refs.is_empty(), "no usable evidence references");
             let conn = store::readable(&workspace.db)?;
             let refs = pack_sources(&conn, refs, &redactor.text(&query), false)?;
-            let sources = evidence_sources(&workspace, &conn, &redactor, &refs)?;
+            let hint = workspace.unknown_ref_repo(refs.iter().map(String::as_str));
+            let sources = hinted(hint, evidence_sources(&workspace, &conn, &redactor, &refs))?;
             let page = graph::evidence_pack(
                 &conn,
                 &sources,
@@ -1044,18 +1077,22 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
         } => {
             let range = range.as_deref().map(str::parse::<Lines>).transpose()?;
             let index = store::readable(&workspace.db).ok();
-            render_show(
-                out,
-                index.as_ref(),
-                |r| SourceCache::default().load(&workspace, index.as_ref(), &redactor, r),
-                &reference,
-                ShowOptions {
-                    query: query.as_deref(),
-                    full,
-                    range,
-                    compact: false,
-                    links: LinkMode::Verbose,
-                },
+            let hint = workspace.unknown_ref_repo([reference.as_str()]);
+            hinted(
+                hint,
+                render_show(
+                    out,
+                    index.as_ref(),
+                    |r| SourceCache::default().load(&workspace, index.as_ref(), &redactor, r),
+                    &reference,
+                    ShowOptions {
+                        query: query.as_deref(),
+                        full,
+                        range,
+                        compact: false,
+                        links: LinkMode::Verbose,
+                    },
+                ),
             )?;
         }
         Operation::Conversations { .. }
@@ -1819,6 +1856,20 @@ fn json_line(out: &mut impl Write, payload: &impl Serialize) -> Result<()> {
 
 /// Print the committed build summary and actual database size.
 /// Commands the resident can answer when the index is not readable by the caller.
+/// Name an unknown repository ahead of the error it caused.
+fn hinted<T>(hint: Option<String>, result: Result<T>) -> Result<T> {
+    match hint {
+        Some(hint) => result.context(hint),
+        None => result,
+    }
+}
+
+/// Whether the file exists but this user may not read it.
+fn denied(path: &Path) -> bool {
+    fs::File::open(path).is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied)
+}
+
+/// Commands the resident can answer for a caller without access to the store.
 fn resident_read(command: &Operation) -> bool {
     matches!(
         command,
@@ -1827,6 +1878,9 @@ fn resident_read(command: &Operation) -> bool {
             | Operation::Trace { .. }
             | Operation::Pack { .. }
             | Operation::Duplicates { .. }
+            | Operation::Notes {
+                command: NotesCommand::List { .. }
+            }
     )
 }
 

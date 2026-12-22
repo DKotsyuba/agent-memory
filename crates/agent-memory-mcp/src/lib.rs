@@ -1731,17 +1731,24 @@ fn identity(value: Option<String>) -> Option<String> {
 
 /// Build the attribution hint from the process environment and MCP clientInfo.
 fn author_hint(ctx: &RequestContext<RoleServer>) -> AuthorHint {
-    let env = |names: &[&str]| {
-        names
-            .iter()
-            .find_map(|name| identity(std::env::var(name).ok()))
-    };
     let client = ctx.peer.peer_info().and_then(|info| {
         identity(Some(format!(
             "{}/{}",
             info.client_info.name, info.client_info.version
         )))
     });
+    environment_author(client, None)
+}
+
+/// The attribution hint of a front end that writes a note for the calling process: the
+/// agent identity found in its environment, the front end's `name/version` and, when the
+/// caller names one, the model. The resident verifies what it can.
+pub fn environment_author(client: Option<String>, model: Option<String>) -> AuthorHint {
+    let env = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| identity(std::env::var(name).ok()))
+    };
     AuthorHint {
         launch_id: env(&["AGENT_RUN_LAUNCH_ID"]),
         agent_id: env(&["AGENT_RUN_AGENT_ID", "AGENT_RUN_EXECUTION_ID"]),
@@ -1751,8 +1758,8 @@ fn author_hint(ctx: &RequestContext<RoleServer>) -> AuthorHint {
             "CLAUDE_CODE_SESSION_ID",
             "CLAUDE_SESSION_ID",
         ]),
-        client,
-        model: None,
+        client: identity(client),
+        model: identity(model),
         batch: None,
     }
 }

@@ -227,6 +227,10 @@ fn fetch_with(
         {
             return through_resident();
         }
+        // `--workspace` names another workspace than the one around this directory.
+        Err(error) if select.index_dir.is_none() && error.is::<config::NameMismatch>() => {
+            return through_resident();
+        }
         Err(error) => return Err(error),
     };
     let denied = |path: &Path| {
