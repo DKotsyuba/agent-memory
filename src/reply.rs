@@ -190,6 +190,7 @@ pub(crate) fn list(page: &ListPage) -> Result<String> {
                 updated => &item.updated,
                 state => (page.state == "all" && item.state != "active").then(|| item.state.to_ascii_uppercase()),
                 stale => &item.stale,
+                possibly_done => &item.possibly_done,
                 dependency_warnings => item.dependency_warnings.iter().map(|warning| warning.line()).collect::<Vec<_>>(),
                 metric => item.metric.as_ref().map(|metric| metric.text()),
                 experiment_conflicts => item.experiment_conflicts.iter().map(|comparison| comparison.text()).collect::<Vec<_>>(),

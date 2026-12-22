@@ -5,8 +5,8 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::Path,
-    process::{Child, Stdio},
-    time::{Duration, Instant},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Result, ensure};
@@ -55,7 +55,21 @@ fn answers_say_what_is_outdated_for_the_caller() -> Result<()> {
         Ok(())
     };
     git(&root, &["init", "-q", "-b", "main"])?;
-    publish("Establish base")?;
+    // The base is some days old: a document changed on the decision day counts as current.
+    fs::write(
+        root.join("current.md"),
+        "# Current\nThe teststand is stopped.\n",
+    )?;
+    let earlier = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() - 10 * 86_400;
+    git(&root, &["add", "guide.md", "release.md"])?;
+    execute(
+        Command::new("git")
+            .current_dir(&root)
+            .env("GIT_COMMITTER_DATE", format!("@{earlier} +0000"))
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.test"])
+            .args(["commit", "-q", "-m", "Establish base"]),
+    )?;
+    publish("Say the stand is stopped")?;
     let target = task
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("non-UTF-8 test path"))?;
@@ -161,11 +175,46 @@ fn answers_say_what_is_outdated_for_the_caller() -> Result<()> {
             "category":"decision",
             "title":"Stop the stand",
             "body":"The stand is stopped.",
-            "links":[{"kind":"affects","target":"atlas@origin/main:guide.md"}]
+            "links":[
+                {"kind":"affects","target":"atlas@origin/main:guide.md"},
+                {"kind":"affects","target":"atlas@origin/main:current.md"}
+            ]
         }),
     )?;
     let warning = format!("newer decision note-{}", decision["id"]);
+    // Changed today, on the decision day: it may well state the decision already.
+    let (page, _) = in_root.call(
+        "memory_show",
+        json!({"reference":"atlas@origin/main:current.md"}),
+    )?;
+    ensure!(!page.contains("newer decision"), "{page}");
+    // A note that a later decision affects warns in a batch read as in a single one.
+    let (_, fact) = in_root.call(
+        "memory_note_add",
+        json!({"category":"fact","title":"Stand runs nightly","body":"Nightly tests."}),
+    )?;
+    let note = format!("note-{}", fact["id"]);
+    std::thread::sleep(Duration::from_millis(10));
+    let (_, later) = in_root.call(
+        "memory_note_add",
+        json!({
+            "category":"decision","title":"No nightly runs","body":"Stop them.",
+            "links":[{"kind":"affects","target":note}]
+        }),
+    )?;
+    let about_note = format!("newer decision note-{}", later["id"]);
     for (tool, arguments) in [
+        ("memory_show", json!({"reference":note})),
+        ("memory_show_batch", json!({"refs":[note]})),
+    ] {
+        let (page, _) = in_root.call(tool, arguments)?;
+        ensure!(page.contains(&about_note), "{tool}: {page}");
+    }
+    for (tool, arguments) in [
+        (
+            "memory_show_batch",
+            json!({"refs":["atlas@origin/main:guide.md"]}),
+        ),
         ("memory_search", json!({"query":"teststand working guide"})),
         (
             "memory_show",
@@ -206,11 +255,25 @@ fn answers_say_what_is_outdated_for_the_caller() -> Result<()> {
     };
     ensure!(data["items"][0]["status"] == "open", "{data}");
     ensure!(
-        data["items"][0]["stale"]
+        data["items"][0]["possibly_done"]
             .as_str()
-            .is_some_and(|reason| reason.contains("mentions AB-12")),
+            .is_some_and(|reason| reason.contains("mentions AB-12"))
+            && data["items"][0].get("stale").is_none(),
         "{data} {added}"
     );
+    // The hint is no staleness: search keeps the task and gives it no label.
+    let (page, _) = in_root.call("memory_search", json!({"query":"Harden the upload"}))?;
+    ensure!(
+        page.contains("Harden the upload") && !page.contains("STALE"),
+        "{page}"
+    );
+    // Updating the task dismisses it.
+    in_root.call(
+        "memory_note_update",
+        json!({"id":format!("note-{}", added["id"]),"append":"Only step one is merged."}),
+    )?;
+    let (_, data) = in_root.call("memory_note_list", listing)?;
+    ensure!(data["total"] == 0, "not dismissed: {data}");
 
     // The main checkout on a side branch: the answer says once why HEAD is not indexed.
     git(&root, &["checkout", "-q", "-b", "side"])?;

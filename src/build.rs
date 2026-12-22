@@ -881,11 +881,13 @@ fn check_notes(
         .collect();
     let merged = |repo: &str, sha: &str| commit_reachable(workspace, &bases, repo, sha);
     let base_commits = base_commits(workspace, &bases, &plan.live);
+    let last_change = |repo: &str, path: &str| last_change(workspace, &bases, repo, path);
     let sources = stale::IndexSources {
         conn: tx,
         reachable: &reachable,
         merged: &merged,
         base_commits: &base_commits,
+        last_change: &last_change,
     };
     let now = agent_memory_core::notes::now_ms();
     match stale::check(&plan.live, &revisions, &sources, limits, now) {
@@ -902,6 +904,30 @@ fn check_notes(
             );
             Ok(Vec::new())
         }
+    }
+}
+
+/// Committer time in milliseconds of the last base commit that changes `path`; `None` when
+/// Git cannot tell.
+fn last_change(
+    workspace: &Workspace,
+    bases: &BTreeMap<String, Vec<String>>,
+    repo: &str,
+    path: &str,
+) -> Option<i64> {
+    #[cfg(feature = "source-git")]
+    {
+        let member = workspace.repos.iter().find(|member| member.name == repo)?;
+        let base = bases.get(repo)?.first()?;
+        agent_memory_source_git::last_change(&member.path, base, path)
+            .ok()
+            .flatten()
+            .map(|time| time.saturating_mul(1000))
+    }
+    #[cfg(not(feature = "source-git"))]
+    {
+        let _ = (workspace, bases, repo, path);
+        None
     }
 }
 

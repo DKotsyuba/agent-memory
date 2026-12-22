@@ -130,7 +130,9 @@ pub(super) fn render(
                 notes::read::show(conn, id, Some(&labels))
             };
             match evidence {
-                Ok(evidence) => {
+                Ok(mut evidence) => {
+                    crate::outdated::Warnings::find(Some(conn), Some(index), [reference])
+                        .insert(&mut evidence);
                     text.push_str(&evidence);
                     (Some(revision), true)
                 }

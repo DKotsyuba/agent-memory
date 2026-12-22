@@ -117,6 +117,9 @@ pub struct ListItem {
     /// Stale reason, when a refresh flagged the note.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stale: Option<String>,
+    /// Why the work of an open task may already be merged; a hint, not staleness.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub possibly_done: Option<String>,
     /// Details of this exact row revision, when requested and this row is a note.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<Value>,
@@ -211,10 +214,10 @@ pub fn list(
     match state {
         "all" => {}
         "stale" => clauses.push("n.stale_since IS NOT NULL AND n.withdrawn=0".into()),
-        // Stale reasons that say the work of a task or todo may already be merged.
+        // Open tasks and todos whose work may already be merged.
         "possibly_done" => clauses.push(format!(
-            "n.stale_since IS NOT NULL AND n.withdrawn=0 AND n.state IN ('active','unverified') \
-             AND (n.stale_reason LIKE '{}%' OR n.stale_reason LIKE '{}%')",
+            "n.withdrawn=0 AND n.state IN ('active','unverified') \
+             AND (n.stale_reason LIKE '{}%' OR n.stale_reason='{}')",
             super::stale::POSSIBLY_DONE,
             super::stale::MAYBE_DONE
         )),
@@ -492,7 +495,8 @@ fn item(conn: &Connection, snap: super::write::Snapshot, include_detail: bool) -
         metric: None,
         comparison: None,
         experiment_conflicts: Vec::new(),
-        stale: snap.stale_reason,
+        possibly_done: snap.stale_reason.clone().filter(|r| super::stale::hint(r)),
+        stale: snap.stale_reason.filter(|r| !super::stale::hint(r)),
         detail,
     })
 }
@@ -570,18 +574,22 @@ pub fn show(
         let _ = writeln!(out, "unverified: {reason}");
     }
     if let Some(reason) = &snap.stale_reason {
-        let since = snap
-            .stale_since
-            .map(|at| format!(" since {}", super::date(at)))
-            .unwrap_or_default();
-        let action = if reason.starts_with(super::stale::POSSIBLY_DONE)
-            || reason.starts_with(super::stale::MAYBE_DONE)
-        {
-            "check the work, then set the status; nothing changes it automatically"
+        if super::stale::hint(reason) {
+            let _ = writeln!(
+                out,
+                "{reason}; check the work, then set the status or update the task to dismiss \
+                 this. Nothing changes it automatically"
+            );
         } else {
-            "re-anchor with memory_note_update add_links or forget the note"
-        };
-        let _ = writeln!(out, "STALE {reason}{since}; {action}");
+            let since = snap
+                .stale_since
+                .map(|at| format!(" since {}", super::date(at)))
+                .unwrap_or_default();
+            let _ = writeln!(
+                out,
+                "STALE {reason}{since}; re-anchor with memory_note_update add_links or forget the note"
+            );
+        }
     }
     for (name, value) in &snap.fields {
         let _ = writeln!(out, "{name}: {}", display_field(name, value));
@@ -625,7 +633,9 @@ fn detail(conn: &Connection, snap: &super::write::Snapshot) -> Result<Value> {
         "revision": snap.revision, "createdAt": super::date(snap.created_at), "updatedAt": super::date(snap.updated_at),
         "authorKind": snap.author.kind, "verified": snap.author.verified, "client": snap.author.client,
         "repo": snap.repo, "unverifiedReason": snap.unverified_reason,
-        "staleReason": snap.stale_reason, "staleSince": snap.stale_since.map(super::date),
+        "staleReason": snap.stale_reason.as_deref().filter(|r| !super::stale::hint(r)),
+        "possiblyDone": snap.stale_reason.as_deref().filter(|r| super::stale::hint(r)),
+        "staleSince": snap.stale_since.map(super::date),
         "priority": field("priority"), "assignee": field("assignee"), "parent": field("parent"),
         "fields": fields, "body": snap.body, "anchors": anchors,
         "revisions": revision_labels(conn, snap.id)?,

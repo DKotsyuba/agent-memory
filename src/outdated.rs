@@ -1,5 +1,6 @@
 //! Warnings next to a shown document or note that a newer accepted decision affects. Only
-//! declared `affects` and `about` links count, see [`outdated_by`].
+//! declared `affects` and `about` links count, see [`outdated_by`]. A link may also say the
+//! decision governs the text, so the warning asks to check and claims nothing more.
 
 use std::fmt::Write as _;
 
@@ -7,11 +8,12 @@ use agent_memory_core::{
     notes::{
         document::parse_section_ref,
         parse_ref,
-        stale::{Shown, outdated_by},
+        stale::{Shown, outdated_by, prose},
     },
-    reference::FileRef,
+    reference::{FileRef, Labels},
 };
-use rusqlite::Connection;
+use anyhow::Result;
+use rusqlite::{Connection, params};
 
 /// Most warnings added to one answer.
 const MAX_WARNINGS: usize = 3;
@@ -27,14 +29,21 @@ struct Warning {
 /// Warnings for the shown references of one answer.
 pub(crate) struct Warnings(Vec<Warning>);
 
-/// Whether a path holds prose a decision can make outdated. Code is left out: a decision
-/// that affects code usually asks for a change, not for distrust of the text.
-fn document(path: &str) -> bool {
-    path.rsplit_once('.').is_some_and(|(_, extension)| {
-        ["md", "mdx", "markdown", "txt", "rst", "adoc"]
-            .iter()
-            .any(|known| extension.eq_ignore_ascii_case(known))
-    })
+/// The day of the last indexed commit that changes a shown file, when the index covers
+/// one. Commits older than the indexed history window are not covered.
+fn last_changed(index: &Connection, reference: &str) -> Result<Option<String>> {
+    let pinned = Labels::from_snapshot(index)?.pin(reference);
+    let file = FileRef::parse(&pinned)?;
+    Ok(index
+        .prepare_cached(
+            "SELECT max(c.date) FROM nodes f
+             JOIN edges e ON e.dst=f.id AND e.type='changes'
+             JOIN nodes k ON k.id=e.src
+             JOIN chunks c ON c.repo=f.repo AND c.rev=substr(k.ref, instr(k.ref,'@')+1)
+                  AND c.source='commit'
+             WHERE f.repo=?1 AND f.rev>=?2 AND f.rev<?2||'g' AND f.path=?3 AND f.kind='file'",
+        )?
+        .query_row(params![file.repo, file.rev, file.path], |row| row.get(0))?)
 }
 
 impl Warnings {
@@ -42,6 +51,7 @@ impl Warnings {
     /// never fails the answer.
     pub(crate) fn find<'a>(
         notes: Option<&Connection>,
+        index: Option<&Connection>,
         refs: impl IntoIterator<Item = &'a str>,
     ) -> Self {
         let mut found: Vec<Warning> = Vec::new();
@@ -58,7 +68,7 @@ impl Warnings {
             let file = FileRef::parse(reference).ok();
             let shown = match (note, &file) {
                 (Some(id), _) => Shown::Note(id),
-                (None, Some(file)) if document(file.path) => Shown::File {
+                (None, Some(file)) if prose(file.path) => Shown::File {
                     repo: file.repo,
                     path: file.path,
                     lines: file.lines,
@@ -73,8 +83,19 @@ impl Warnings {
                     break;
                 }
             };
+            // A file changed on or after the decision day has had its chance to follow it.
+            let followed = note.is_none()
+                && index.is_some_and(|index| {
+                    last_changed(index, reference)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|day| day >= outdating.date)
+                });
+            if followed {
+                continue;
+            }
             let text = format!(
-                "newer decision note-{} ({}) affects this; it may be outdated",
+                "newer decision note-{} ({}) concerns this, check it",
                 outdating.decision, outdating.date
             );
             let note = note.map(|id| format!("note-{id}"));

@@ -4289,7 +4289,7 @@ fn render_method<'a>(
                 search.labels(),
                 &mut |refs| crate::load_sources(workspace, conn, redactor, refs, blobs),
             )?;
-            crate::outdated::Warnings::find(backend.notes, result.references())
+            crate::outdated::Warnings::find(backend.notes, Some(conn), result.references())
                 .insert(&mut evidence);
             text.extend_from_slice(evidence.as_bytes());
             let shown: Vec<String> = result
@@ -4417,8 +4417,11 @@ fn render_method<'a>(
             ensure!(!refs.is_empty(), ResidentError::References);
             let explicit = refs.len();
             // Warnings share the reply bound, so the pack gets correspondingly less room.
-            let warnings =
-                crate::outdated::Warnings::find(backend.notes, refs.iter().map(String::as_str));
+            let warnings = crate::outdated::Warnings::find(
+                backend.notes,
+                Some(conn),
+                refs.iter().map(String::as_str),
+            );
             let budget = budget.min(PAGE_BYTES - warnings.bytes()).max(128);
             let query = redactor.text(&args.query);
             let refs = crate::pack_sources(conn, refs, &query, true)?;

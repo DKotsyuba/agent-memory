@@ -173,7 +173,7 @@ fn note(category: &str, links: Vec<LinkRow>) -> Projection {
         repo: None,
         verified_at: None,
         external_id: None,
-        created_at: 0,
+        updated_at: 0,
         parts: Vec::new(),
     }
 }
@@ -191,6 +191,7 @@ fn check(
         reachable: &answer,
         merged: &answer,
         base_commits: &[],
+        last_change: &|_, _| None,
     };
     stale::check_note(projection, revisions, &sources, &Limits::default(), NOW)
 }
@@ -511,6 +512,7 @@ impl Store {
             reachable: &none,
             merged: &none,
             base_commits: &[],
+            last_change: &|_, _| None,
         };
         let checked = stale::check(
             std::slice::from_ref(&projection),
@@ -710,6 +712,7 @@ fn write_back_skips_notes_edited_after_the_check() -> Result<()> {
             reachable: &none,
             merged: &none,
             base_commits: &[],
+            last_change: &|_, _| None,
         },
         &Limits::default(),
         NOW,
@@ -882,7 +885,7 @@ fn task(status: &str, external_id: Option<&str>, links: Vec<LinkRow>) -> Project
     note.id = 12;
     note.meta.status = Some(status.into());
     note.external_id = external_id.map(str::to_owned);
-    note.created_at = NOW;
+    note.updated_at = NOW;
     note
 }
 
@@ -910,6 +913,8 @@ fn evidence(
         reachable: &known,
         merged: &merged,
         base_commits: commits,
+        // Touched code last changed just after the task's update.
+        last_change: &|_, _| Some(NOW + 1),
     };
     let base = revisions(Some(NEW), &[], Labels::default());
     Ok(stale::check_note(note, &base, &sources, &Limits::default(), NOW)?.stale)
@@ -948,7 +953,7 @@ fn open_tasks_with_merged_work_are_possibly_done() -> Result<()> {
         // Without any commit the changed code is the weakest hint.
         let reason = evidence(&index, &note, &[], false)?.unwrap_or_default();
         assert!(
-            reason.starts_with("code-changed-maybe-done: repo@"),
+            reason.starts_with("possibly-done: touched code changed") && stale::hint(&reason),
             "{reason}"
         );
     }
@@ -960,8 +965,8 @@ fn open_tasks_with_merged_work_are_possibly_done() -> Result<()> {
     Ok(())
 }
 
-/// Longer numbers and names, common words, bare numbers and commits older than the task
-/// are no evidence.
+/// Longer numbers and names, common words, bare numbers and commits older than the task's
+/// last update are no evidence.
 #[test]
 fn task_mentions_do_not_match_by_accident() -> Result<()> {
     let index = Index::new()?;
@@ -973,8 +978,8 @@ fn task_mentions_do_not_match_by_accident() -> Result<()> {
         let note = task("open", Some(external_id), Vec::new());
         assert_eq!(stale::task_names(&note), ["note-12"], "{external_id}");
     }
-    // A commit made before the task was recorded cannot have completed it.
-    let older = [base_commit(OLD, NOW - 1, "Close AB-12 (note-12)")];
+    // A commit the last update already knew about dismisses nothing new.
+    let older = [base_commit(OLD, NOW, "Close AB-12 (note-12)")];
     assert_eq!(evidence(&index, &note, &older, false)?, None);
     for text in [
         "(AB-12)",
@@ -982,7 +987,7 @@ fn task_mentions_do_not_match_by_accident() -> Result<()> {
         "note-12: done",
         "x/AB-12 merged",
     ] {
-        let commits = [base_commit(OLD, NOW, text)];
+        let commits = [base_commit(OLD, NOW + 1, text)];
         assert!(
             evidence(&index, &note, &commits, false)?.is_some(),
             "{text}"
@@ -991,7 +996,7 @@ fn task_mentions_do_not_match_by_accident() -> Result<()> {
     Ok(())
 }
 
-/// The hint is listable, survives an edit of an open task and goes once the task is closed.
+/// The hint is listable without being staleness, and an update of the task dismisses it.
 #[test]
 fn possibly_done_tasks_are_listed_until_closed() -> Result<()> {
     let index = Index::new()?;
@@ -1017,6 +1022,7 @@ fn possibly_done_tasks_are_listed_until_closed() -> Result<()> {
             reachable: &none,
             merged: &none,
             base_commits: &commits,
+            last_change: &|_, _| None,
         },
         &Limits::default(),
         NOW,
@@ -1038,21 +1044,51 @@ fn possibly_done_tasks_are_listed_until_closed() -> Result<()> {
     assert_eq!(page.total, 1);
     assert_eq!(page.items[0].status.as_deref(), Some("open"));
     let shown = super::read::show(&store.notes, id, None)?;
+    assert_eq!(page.items[0].stale, None);
+    assert!(page.items[0].possibly_done.is_some());
     assert!(
-        shown.contains("nothing changes it automatically"),
+        shown.contains("Nothing changes it automatically") && !shown.contains("STALE"),
         "{shown}"
     );
+    // Not staleness: no date, no search label, no count and not in the stale list.
+    let snap = store.snapshot(id)?;
+    assert_eq!(snap.stale_since, None);
+    assert_eq!(render(&snap, 1).meta.stale, None);
+    assert_eq!(super::read::status(&store.notes)?.1["stale"], 0);
+    let stale_only = super::read::ListQuery {
+        state: Some("stale".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        super::read::list(&store.notes, &stale_only, None, "ws")?.total,
+        0
+    );
 
+    // Updating the task dismisses the mention, and the same commit does not raise it again.
     store.update(
         &index,
         id,
         &Change {
-            title: Some("Handle the retry once".into()),
+            append: Some("Only step one is merged.".into()),
             ..Change::default()
         },
-        NOW + 1,
+        NOW + 2,
     )?;
-    assert_eq!(listed(&store)?.total, 1);
+    assert_eq!(listed(&store)?.total, 0);
+    let checked = stale::check(
+        &[render(&store.snapshot(id)?, 1)],
+        &revisions(Some(OLD), &[], Labels::default()),
+        &IndexSources {
+            conn: &index.conn,
+            reachable: &none,
+            merged: &none,
+            base_commits: &commits,
+            last_change: &|_, _| None,
+        },
+        &Limits::default(),
+        NOW + 3,
+    )?;
+    assert_eq!(checked[0].stale, None);
     store.update(
         &index,
         id,
@@ -1060,7 +1096,7 @@ fn possibly_done_tasks_are_listed_until_closed() -> Result<()> {
             fields: json!({"status": "done"}).as_object().cloned(),
             ..Change::default()
         },
-        NOW + 2,
+        NOW + 4,
     )?;
     assert_eq!(listed(&store)?.total, 0);
     Ok(())
@@ -1219,5 +1255,70 @@ fn newer_decisions_outdate_linked_files_until_edited() -> Result<()> {
     let found = file(&store, "docs/other.md", None)?;
     assert_eq!(found.map(|found| found.decision), Some(glob));
     assert_eq!(file(&store, "src/lib.rs", None)?, None);
+    Ok(())
+}
+
+/// Changing a document that a decision affects, as the warning asks, marks only that link.
+/// The same change behind `about`, or of affected code, still flags the note.
+#[test]
+fn an_updated_affected_document_does_not_flag_the_decision() -> Result<()> {
+    let index = Index::new()?;
+    index.publish(OLD, json!({}))?;
+    index.file(OLD, "docs/stand.md", "# Stand\nIt works.\n")?;
+    index.file(OLD, "src/lib.rs", SOURCE)?;
+    let mut store = Store::new()?;
+    let document = format!("repo@{OLD}:docs/stand.md:1-2");
+    let code = format!("repo@{OLD}:src/lib.rs:4-6");
+    let on_document = decide(
+        &mut store,
+        &index,
+        "Stop the stand",
+        None,
+        &[&document],
+        NOW,
+    )?;
+    let on_code = decide(&mut store, &index, "Keep two calls", None, &[&code], NOW)?;
+    index.file(NEW, "docs/stand.md", "# Stand\nIt is stopped.\n")?;
+    index.file(NEW, "src/lib.rs", &SOURCE.replace("two()", "three()"))?;
+    store.refresh(&index, on_document, NEW, NOW + 1)?;
+    let snap = store.snapshot(on_document)?;
+    assert_eq!((snap.stale_reason.clone(), snap.stale_since), (None, None));
+    assert_eq!(snap.links[0].status, "stale");
+    // An edit of the decision does not flag it either.
+    store.update(
+        &index,
+        on_document,
+        &Change {
+            add_labels: vec!["stand".into()],
+            ..Change::default()
+        },
+        NOW + 2,
+    )?;
+    assert_eq!(store.snapshot(on_document)?.stale_reason, None);
+    store.refresh(&index, on_code, NEW, NOW + 1)?;
+    assert_eq!(
+        store.snapshot(on_code)?.stale_reason.as_deref(),
+        Some(stale::LINES_CHANGED)
+    );
+    Ok(())
+}
+
+/// A task's changed `touches` anchor is its work, not staleness: without a base commit
+/// newer than the last update there is no hint either. A backlog task is still flagged.
+#[test]
+fn changed_touched_code_is_no_task_staleness() -> Result<()> {
+    let index = Index::new()?;
+    index.file(NEW, "src/lib.rs", &SOURCE.replace("two()", "three()"))?;
+    let mut touches = anchor(TargetType::Code, "src/lib.rs", Some((4, 6)), &BETA, None);
+    touches.kind = "touches".into();
+    let base = revisions(Some(NEW), &[], Labels::default());
+    for status in ["open", "in_progress", "done"] {
+        let note = task(status, None, vec![touches.clone()]);
+        let checked = check(&index, &base, &note, None)?;
+        assert_eq!(checked.stale, None, "{status}");
+        assert_eq!(checked.after[0].status, "stale");
+    }
+    let checked = check(&index, &base, &task("backlog", None, vec![touches]), None)?;
+    assert_eq!(checked.stale.as_deref(), Some(stale::LINES_CHANGED));
     Ok(())
 }
