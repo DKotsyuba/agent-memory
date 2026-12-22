@@ -72,8 +72,17 @@ fn a_directory_above_the_workspaces_gets_one_counts_line_per_workspace() -> Resu
         lines[1].starts_with("Memory · beta: tasks 0 open / 0 in progress / 1 blocked · digest "),
         "{overview}"
     );
-    assert_eq!(lines[2], "More: memory_brief(workspace=<name>)");
+    assert_eq!(
+        lines[2],
+        "More: memory_brief(workspace=<name>) or `agent-memory brief --workspace <name>`"
+    );
     assert!(!overview.contains("quiet"));
+    // The shell form of the pointer works from this directory.
+    let named = run(alpha
+        .memory()
+        .current_dir(&parent)
+        .args(["brief", "--workspace", "beta"]))?;
+    assert!(named.starts_with("Project memory brief — beta"), "{named}");
     // Counts and the full-brief flavor are the same overview from here.
     assert_eq!(
         run(alpha
@@ -181,7 +190,7 @@ fn a_directory_above_the_workspaces_gets_one_counts_line_per_workspace() -> Resu
         assert!(
             above.starts_with("Memory · beta: tasks")
                 && !above.contains("Memory · atlas:")
-                && above.ends_with("More: memory_brief(workspace=<name>)"),
+                && above.ends_with("More: memory_brief(workspace=<name>) or `agent-memory brief --workspace <name>`"),
             "{above}"
         );
         assert_eq!(prompt(&cwd)?, "");
@@ -200,7 +209,10 @@ fn a_directory_above_the_workspaces_gets_one_counts_line_per_workspace() -> Resu
     let (text, _) = mcp.call("memory_brief", json!({}))?;
     assert!(text.starts_with("Memory · atlas: tasks"), "{text}");
     assert!(
-        text.contains("Memory · beta:") && text.ends_with("More: memory_brief(workspace=<name>)\n")
+        text.contains("Memory · beta:")
+            && text.ends_with(
+                "More: memory_brief(workspace=<name>) or `agent-memory brief --workspace <name>`\n"
+            )
     );
     let (text, _) = mcp.call("memory_brief", json!({"workspace":"beta"}))?;
     assert!(text.starts_with("Project memory brief — beta"), "{text}");

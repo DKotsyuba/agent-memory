@@ -59,7 +59,8 @@ const COOKIE_BYTES: usize = (MAX_PULL_COOKIE_BYTES - PREFIX.len()) * 3 / 4;
 /// Alphabet of the unpadded URL-safe base64 cookie body.
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 /// The last line of a counts overview.
-const POINTER: &str = "More: memory_brief(workspace=<name>)\n";
+const POINTER: &str =
+    "More: memory_brief(workspace=<name>) or `agent-memory brief --workspace <name>`\n";
 
 /// Truncated hash of the host and native actor that own a cookie.
 type Session = [u8; 8];
@@ -973,7 +974,8 @@ mod tests {
         }
     }
 
-    const POINTED: &str = "More: memory_brief(workspace=<name>)";
+    const POINTED: &str =
+        "More: memory_brief(workspace=<name>) or `agent-memory brief --workspace <name>`";
 
     fn line(name: &str, version: u32) -> String {
         format!("Memory \u{b7} {name}: {version} tasks\n")

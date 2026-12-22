@@ -1347,7 +1347,8 @@ fn overview_page(
     budget: Option<u64>,
     read: fn(&BriefArgs, Option<&Path>, &Workspace, bool) -> Result<Page>,
 ) -> Result<Page> {
-    const POINTER: &str = "More: memory_brief(workspace=<name>)\n";
+    const POINTER: &str =
+        "More: memory_brief(workspace=<name>) or `agent-memory brief --workspace <name>`\n";
     let budget = budget.map_or(usize::MAX, brief_budget);
     let mut has_notes = false;
     let counts = BriefArgs {

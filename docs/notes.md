@@ -614,7 +614,8 @@ still reports them.
 An orchestrator whose working directory lies above the served workspaces (for example
 `~/projects` over `~/projects/agent-mcp` and `~/projects/sampledb`) gets an overview
 instead of nothing: `brief` (and `--counts`, and `memory_brief` without a workspace) prints
-one counts line per workspace that has notes, then `More: memory_brief(workspace=<name>)`.
+one counts line per workspace that has notes, then a line naming `memory_brief(workspace=<name>)`
+and `agent-memory brief --workspace <name>`.
 The hook shows it at `SessionStart` and at a prompt only for workspaces whose line was
 not shown yet. The resident supplies the list of served workspaces; without a running
 resident the command prints nothing.

@@ -536,7 +536,9 @@ fn changed(page: &Page, shown: &Shown) -> Option<(String, Shown)> {
         if text.is_empty() {
             return None;
         }
-        text.push_str("More: memory_brief(workspace=<name>)\n");
+        text.push_str(
+            "More: memory_brief(workspace=<name>) or `agent-memory brief --workspace <name>`\n",
+        );
         Some((text, state))
     } else {
         let workspace = data.get("workspace")?.as_str()?;
@@ -922,7 +924,7 @@ mod tests {
         };
         assert_eq!(
             text,
-            "Memory \u{b7} atlas: tasks\nMemory \u{b7} zephyr: tasks\nMore: memory_brief(workspace=<name>)\n"
+            "Memory \u{b7} atlas: tasks\nMemory \u{b7} zephyr: tasks\nMore: memory_brief(workspace=<name>) or `agent-memory brief --workspace <name>`\n"
         );
         assert_eq!(state, shown(&[("atlas", "a1"), ("zephyr", "z1")]));
         // Nothing changed: nothing is printed.
@@ -935,7 +937,7 @@ mod tests {
         };
         assert_eq!(
             text,
-            "Memory \u{b7} atlas: tasks\nMore: memory_brief(workspace=<name>)\n"
+            "Memory \u{b7} atlas: tasks\nMore: memory_brief(workspace=<name>) or `agent-memory brief --workspace <name>`\n"
         );
         assert_eq!(state, shown(&[("atlas", "a1"), ("zephyr", "z1")]));
         // A workspace page is compared by its own name, so an unchanged workspace line is not
