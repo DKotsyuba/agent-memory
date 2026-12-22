@@ -657,6 +657,7 @@ fn wrong_store_space_and_restored_generation_cannot_write() -> Result<()> {
     assert_eq!(f.counts()?, [0; 6]);
     let copy = f.dir.path().join("restore.sqlite");
     f.db.execute("VACUUM INTO ?", [copy.to_str().context("path")?])?;
+    make_private(&copy)?;
     assert_eq!(f.call(ADD, request.clone())["ok"], true);
     let old_read = f.get(1);
     assert_eq!(f.head(1, 1, "active")["data"]["title"], "Check source");
@@ -849,9 +850,17 @@ fn legacy_snapshot(db: &Connection) -> Result<write::Snapshot> {
     }))?)
 }
 
+/// Files SQLite creates follow the umask, while note stores must be private.
+fn make_private(path: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(())
+}
+
 /// Create a pre-upgrade store without depending on the new insert or migration path.
 fn legacy_store(path: &std::path::Path) -> Result<(write::Snapshot, String)> {
     let mut db = Connection::open(path)?;
+    make_private(path)?;
     for ddl in [
         include_str!("../schema.sql"),
         include_str!("../v2.sql"),
@@ -956,6 +965,7 @@ fn exact_backup_retry_accepts_header_changes_and_rejects_stale_receipts() -> Res
         let (old, _) = legacy_store(&path)?;
         let source = Connection::open(&path)?;
         source.execute("VACUUM INTO ?", [backup.to_str().context("backup path")?])?;
+        make_private(&backup)?;
         source.pragma_update(None, "journal_mode", "WAL")?;
         if stale {
             source.execute("UPDATE note_write_receipts SET receipt='newer'", [])?;
