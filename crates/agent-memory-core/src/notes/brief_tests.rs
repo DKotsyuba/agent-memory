@@ -331,7 +331,7 @@ fn items<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
 }
 
 #[test]
-fn sections_have_caps_and_no_counts_of_what_is_left_out() -> Result<()> {
+fn sections_have_caps_and_count_what_is_left_out() -> Result<()> {
     let mut f = Fixture::new()?;
     for n in 0..8 {
         f.add(
@@ -353,7 +353,7 @@ fn sections_have_caps_and_no_counts_of_what_is_left_out() -> Result<()> {
     f.sql("UPDATE notes SET confirmed_at=1 WHERE title='A confirmed fact'")?;
     f.sql("UPDATE notes SET state='unverified' WHERE title='Working on 5'")?;
     let brief = brief::build(&f.notes, &options(None, 16_384))?.context("brief")?;
-    // Should rules cap at 4 (newest first) and count the rest; tasks cap at 4 silently.
+    // Should rules cap at 4 (newest first) and count the rest; so do tasks (one of six is unverified).
     assert_eq!(items(&brief.text, "Conventions").len(), 4, "{}", brief.text);
     assert!(items(&brief.text, "Conventions")[0].contains("Convention number 7"));
     assert!(
@@ -366,28 +366,27 @@ fn sections_have_caps_and_no_counts_of_what_is_left_out() -> Result<()> {
     );
     assert_eq!(items(&brief.text, "Tasks in progress").len(), 4);
     assert_eq!(
+        section(&brief.text, "Tasks in progress").last(),
+        Some(&"(+1 more)")
+    );
+    assert_eq!(
         section(&brief.text, "Facts"),
         ["- A confirmed fact [note-15]"]
     );
-    assert!(brief.text.matches(" more").count() == 1 && !brief.text.contains("Review:"));
-    // Tighter and tighter: the text always fits, ends in the pointer, and entries go
-    // without a heading being left empty.
+    assert!(brief.text.matches(" more").count() == 2 && !brief.text.contains("Review:"));
+    // Tighter and tighter: the text always fits, ends in the pointer, and a heading is
+    // followed by an entry or by the count of what it lost.
     for budget in (256..brief.bytes).step_by(37) {
         let trimmed = brief::build(&f.notes, &options(None, budget))?.context("brief")?;
         assert!(trimmed.bytes <= budget, "{} > {budget}", trimmed.bytes);
         assert_eq!(trimmed.bytes, trimmed.text.len());
         assert_ne!(trimmed.digest, brief.digest);
-        assert!(
-            !trimmed.text.contains("Tasks in progress:\n(+"),
-            "{}",
-            trimmed.text
-        );
         if budget >= 500 {
             assert!(trimmed.text.ends_with(&format!("{}\n", brief::MORE)));
         }
         for name in ["Conventions", "Tasks in progress"] {
             if name != "Conventions" && trimmed.text.contains(&format!("{name}:\n")) {
-                assert!(!items(&trimmed.text, name).is_empty(), "{}", trimmed.text);
+                assert!(!section(&trimmed.text, name).is_empty(), "{}", trimmed.text);
             }
         }
     }

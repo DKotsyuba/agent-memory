@@ -24,7 +24,7 @@
 
 - `memory_brief` and `agent-memory brief` accept a phrase and files. The CLI also accepts a task, repository and path. An explicit task focus returns the task, its latest journal paragraph and related notes.
 - Focused briefs list relevant stale notes, flag newer decisions and say when the focus matched nothing or was not applied. Decision cards show the decision before its rationale.
-- The general brief shows whole titles and the caller's branch and repository tasks first. It keeps `must` conventions while the budget allows and counts omitted conventions and recent decisions.
+- The general brief shows whole titles and the caller's branch and repository tasks first. It keeps `must` conventions while the budget allows and counts the entries each section leaves out, with the listing command for conventions and recent decisions.
 - The counts line appears once per context, without unverified and stale totals. The grep hint names the shell command. The skill, server instructions and tool descriptions give one rule on when to consult memory.
 
 ### Workspaces and notes

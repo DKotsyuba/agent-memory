@@ -226,7 +226,7 @@ fn brief_prints_the_sample_json_counts_and_budget() -> Result<()> {
         json["digest"].as_str().unwrap_or_default()
     )));
 
-    // A small budget drops entries from the bottom and never counts them.
+    // A small budget drops entries from the bottom; a count takes no place from an entry.
     let small = run(project.memory().args(["brief", "--budget", "420"]))?;
     assert!(small.len() <= 420, "{} bytes:\n{small}", small.len());
     assert!(
