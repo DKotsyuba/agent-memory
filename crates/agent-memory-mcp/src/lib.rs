@@ -2119,7 +2119,7 @@ impl Memory {
         let tools = vec![
             definition(
                 "memory_search",
-                "Find unknown locations, history and prior decisions. Skip when current evidence is sufficient. Searches workspace code, docs, commits, Run/Pool reports and notes. Pass the whole question and up to 3 facets with optional repo/symbol hints. Retry only missing facets. An exact external_id finds its note first. Read repo@commit:path:A-B snapshot refs (inclusive lines) with memory_show or memory_pack. Local files may differ.",
+                "Find unknown locations, history and prior decisions. Known files need no discovery search; before changing them call memory_brief once with query or files. Searches workspace code, docs, commits, Run/Pool reports and notes. Pass the whole question and up to 3 facets with optional repo/symbol hints. Retry only missing facets. An exact external_id finds its note first. Read repo@commit:path:A-B snapshot refs (inclusive lines) with memory_show or memory_pack. Local files may differ.",
                 &["query"],
                 json!({
                     "query":{"type":"string"}, "k":{"type":"integer","minimum":1,"maximum":20,"default":5}, "graph":{"type":"boolean","default":true}, "scope":scope_schema(),
@@ -2168,7 +2168,7 @@ impl Memory {
             ),
             definition(
                 "memory_brief",
-                "Read after context reset or compaction. Summarizes active conventions, top gotchas, in-progress and urgent open tasks, recent decisions, confirmed facts and review counts. counts returns only task and review counts. With no matching focus, returns the general brief. Empty when there are no notes.",
+                "Before changing code, call once with query (a phrase naming the task) or files: up to 5 relevant notes with their text, date and file, or a statement that none are recorded. After a context reset, call without arguments for the general brief of conventions, gotchas, tasks and decisions. counts returns only task and review counts. An unmatched task, repo or path focus says so and returns the general brief.",
                 &[],
                 json!({
                     "budget":{"type":"integer","minimum":256,"maximum":16384,"default":1800},
@@ -2649,7 +2649,7 @@ impl ServerHandler for Memory {
             );
         }
         server.with_instructions(
-            "Agent-memory is the project's indexed memory: code of every repository, docs, commits, Agent Run/Pool work history and notes left by earlier agents (conventions, gotchas, decisions, tasks). Skip memory lookups when current evidence is sufficient. Read known files, local changes and live state directly. Use memory_search for discovery, history and decisions. Answer from the shown lines, batch remaining refs in one memory_pack, use memory_trace for callers/callees and cross-repo links, and search again only for a missing facet. After a reset, reuse a current brief or request memory_brief. Update existing tasks for meaningful changes. Use memory_note_add for new durable findings. Skip routine steps. Select a workspace explicitly when you have multiple roots.",
+            "Agent-memory is the project's indexed memory: code of every repository, docs, commits, Agent Run/Pool work history and notes left by earlier agents (conventions, gotchas, decisions, tasks). Known files need no discovery search: read them, local changes and live state directly. Before changing them, call memory_brief once with the task phrase (query) or files, because decisions and pitfalls are not visible in code. Use memory_search for discovery, history and decisions. Answer from the shown lines, batch remaining refs in one memory_pack, use memory_trace for callers/callees and cross-repo links, and search again only for a missing facet. After a reset, reuse a current brief or request memory_brief. Update existing tasks for meaningful changes. Use memory_note_add for new durable findings. Skip routine steps. Select a workspace explicitly when you have multiple roots.",
         )
     }
 }
