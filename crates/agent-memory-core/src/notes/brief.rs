@@ -5,9 +5,10 @@
 //! English, bounded by a byte budget, and carries a digest of what it includes so a deliverer
 //! can skip a brief it already showed.
 //!
-//! Neutral sections keep their top entries when space allows. Focused briefs put owner decisions
-//! and critical constraints before task evidence. Both shorten detail before dropping entries
-//! and count dependency warnings omitted for space.
+//! The general brief shows few entries with whole titles and drops entries rather than cutting
+//! them further. A brief focused by task, repository or path puts owner decisions and critical
+//! constraints before task evidence and shortens detail before dropping entries. Both count
+//! dependency warnings omitted for space.
 
 use std::fmt::Write as _;
 
@@ -30,15 +31,17 @@ pub const MIN_BUDGET: usize = 256;
 /// Largest budget a caller may ask for.
 pub const MAX_BUDGET: usize = 16_384;
 
-/// Longest shown title, and the shorter limit applied before items are dropped.
+/// Longest title of the general brief; note titles are limited to 120 characters.
+const GENERAL_TITLE_CHARS: usize = 120;
+/// Longest shown title of a focused brief, and the shorter limit applied before items are
+/// dropped.
 const TITLE_CHARS: usize = 100;
 const SHORT_TITLE_CHARS: usize = 80;
 /// Items every non-empty section keeps while the budget allows anything at all.
 const FLOOR: usize = 2;
 const DECISION_DAYS: i64 = 7;
-const MORE: &str = "More: memory_note_list(category=…) / memory_search.";
-/// Shown once in the full brief, under the `Review:` line, only when stale notes are counted.
-pub const STALE_HINT: &str = "Stale: live notes whose anchored code changed since they were written. Triage with memory_note_list(state=stale), then re-anchor with memory_note_update add_links, or supersede or forget them.";
+/// Last line of the general brief: how to get the notes of one task, with or without MCP.
+pub const MORE: &str = "For your task: memory_brief(query=\"…\", files=[…]) or `agent-memory brief \"…\" --file <path>`.";
 
 /// Heading of the stale notes a focused brief names, and how many it names at most.
 const STALE_HEADING: &str = "Stale notes for this focus (check before relying):";
@@ -46,12 +49,12 @@ const STALE_SHOWN: usize = 5;
 
 /// Most items each section shows by default.
 const CAPS: [(&str, usize); 7] = [
-    ("Conventions", 6),
-    ("Gotchas", 3),
+    ("Conventions", 4),
+    ("Gotchas", 2),
     ("Tasks in progress", 4),
-    ("Urgent open tasks", 3),
-    ("Recent decisions", 3),
-    ("Facts", 3),
+    ("Urgent open tasks", 2),
+    ("Recent decisions", 2),
+    ("Facts", 2),
     ("Task focus", 12),
 ];
 
@@ -68,6 +71,8 @@ pub struct Options<'a> {
     pub now: i64,
     /// Explicit focus, if one is available.
     pub focus: Focus<'a>,
+    /// Branch checked out in the caller's directory, when it is a topic branch.
+    pub branch: Option<&'a str>,
 }
 
 /// One note in a section, as returned in the JSON form.
@@ -154,6 +159,8 @@ struct Item {
     provenance: Option<String>,
     warnings: Vec<String>,
     warning_count: usize,
+    /// Cut text between words, as the general brief does.
+    words: bool,
 }
 
 impl Item {
@@ -173,19 +180,29 @@ impl Item {
             provenance: None,
             warnings: Vec::new(),
             warning_count: 0,
+            words: false,
+        }
+    }
+
+    /// At most `limit` characters of a text of this item.
+    fn cut(&self, text: &str, limit: usize) -> String {
+        if self.words {
+            cut_words(text, limit)
+        } else {
+            cut(text, limit)
         }
     }
 
     /// The text line with titles cut to `limit` characters.
     fn line(&self, limit: usize) -> String {
-        let title = cut(&self.title, limit);
+        let title = self.cut(&self.title, limit);
         let id = self.id;
         let mut line = match self.kind {
             Kind::Rule => format!("- {title} [note-{id}]"),
             Kind::Gotcha => match &self.workaround {
                 Some(fix) => format!(
                     "- {title} [note-{id}] → {}",
-                    cut(fix, limit.saturating_mul(3) / 4)
+                    self.cut(fix, limit.saturating_mul(3) / 4)
                 ),
                 None => format!("- {title} [note-{id}]"),
             },
@@ -201,7 +218,7 @@ impl Item {
             let _ = write!(line, " · {reason} · {}", cut(provenance, limit));
         }
         for warning in &self.warnings {
-            let _ = write!(line, "\n  ! {}", cut(warning, limit.max(64)));
+            let _ = write!(line, "\n  ! {}", self.cut(warning, limit.max(64)));
         }
         line
     }
@@ -209,12 +226,12 @@ impl Item {
     fn entry(&self, limit: usize) -> Entry {
         Entry {
             id: format!("note-{}", self.id),
-            title: cut(&self.title, limit),
+            title: self.cut(&self.title, limit),
             strength: self.strength.clone(),
             workaround: self
                 .workaround
                 .as_deref()
-                .map(|fix| cut(fix, limit.saturating_mul(3) / 4)),
+                .map(|fix| self.cut(fix, limit.saturating_mul(3) / 4)),
             status: self.status.clone(),
             priority: self.priority.clone(),
             assignee: self.assignee.clone(),
@@ -224,7 +241,7 @@ impl Item {
             warnings: self
                 .warnings
                 .iter()
-                .map(|warning| cut(warning, limit.max(64)))
+                .map(|warning| self.cut(warning, limit.max(64)))
                 .collect(),
         }
     }
@@ -237,6 +254,8 @@ struct Section {
     keep: usize,
     /// Dropped entirely when even the marker does not fit.
     hidden: bool,
+    /// Count what is not shown in a `(+K more)` line; the general brief does not.
+    counted: bool,
 }
 
 impl Section {
@@ -250,17 +269,30 @@ impl Section {
             keep: items.len().min(cap),
             items,
             hidden: false,
+            counted: true,
+        }
+    }
+
+    /// A section of the general brief: whole words and no count of what is left out.
+    fn general(name: &'static str, mut items: Vec<Item>) -> Self {
+        for item in &mut items {
+            item.words = true;
+        }
+        Self {
+            counted: false,
+            ..Self::new(name, items)
         }
     }
 
     /// Whether the section appears: it has notes (shown or counted in its marker).
     fn shown(&self) -> bool {
-        !self.hidden && !self.items.is_empty()
+        !self.hidden && !self.items.is_empty() && (self.counted || self.keep > 0)
     }
 
     /// The `(+K more)` line, after the shown items.
     fn marker(&self) -> Option<String> {
         match self.items.len() - self.keep {
+            _ if !self.counted => None,
             0 => None,
             more => Some(format!("(+{more} more)")),
         }
@@ -307,17 +339,29 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         }
         selection.sections
     } else {
-        vec![
-            Section::new("Conventions", conventions(conn, repo)?),
-            Section::new("Gotchas", gotchas(conn, repo)?),
-            Section::new("Tasks in progress", tasks(conn, "e.status='in_progress'")?),
-            Section::new(
+        let (working, linked) = tasks(conn, "e.status='in_progress'", repo, options.branch)?;
+        let mut sections = vec![
+            Section::general("Conventions", conventions(conn, repo)?),
+            Section::general("Gotchas", gotchas(conn, repo)?),
+            Section::general("Tasks in progress", working),
+            Section::general(
                 "Urgent open tasks",
-                tasks(conn, "e.status='open' AND e.priority IN ('p0','p1')")?,
+                tasks(
+                    conn,
+                    "e.status='open' AND e.priority IN ('p0','p1')",
+                    repo,
+                    options.branch,
+                )?
+                .0,
             ),
-            Section::new("Recent decisions", decisions(conn, since)?),
-            Section::new("Facts", facts(conn, repo)?),
-        ]
+            Section::general("Recent decisions", decisions(conn, since)?),
+            Section::general("Facts", facts(conn, repo)?),
+        ];
+        // Work in progress that concerns the caller leads.
+        if linked {
+            sections[..3].rotate_right(1);
+        }
+        sections
     };
     for section in &mut sections {
         for item in &mut section.items[..section.keep] {
@@ -337,26 +381,6 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
             }
         }
     }
-    let (unverified, stale): (i64, i64) = conn.query_row(
-        "SELECT coalesce(sum(state='unverified'),0),
-                coalesce(sum(stale_since IS NOT NULL),0)
-         FROM notes WHERE space_slot=1 AND state IN ('active','unverified')",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let backlog: i64 = conn.query_row(
-        "SELECT count(*) FROM notes n JOIN note_task e ON e.note_id=n.id
-         WHERE n.space_slot=1 AND n.state='active' AND e.status='backlog'",
-        [],
-        |r| r.get(0),
-    )?;
-    let review = if focused {
-        None
-    } else {
-        review_line(unverified, stale, backlog)
-    };
-    // The stale hint belongs to the review line: both go together when the budget is tight.
-    let hint = (!focused && stale > 0).then_some(STALE_HINT);
     let repo = if focused {
         options.focus.repo.or(repo)
     } else {
@@ -376,10 +400,11 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         format!("{MORE}\n")
     };
     let fixed = head(&"0".repeat(16)).len() + tail.len();
-    let review_bytes =
-        review.as_ref().map_or(0, |line| line.len() + 1) + hint.map_or(0, |hint| hint.len() + 1);
-    let mut keep_review = review.is_some();
-    let mut limit = TITLE_CHARS;
+    let mut limit = if focused {
+        TITLE_CHARS
+    } else {
+        GENERAL_TITLE_CHARS
+    };
     let stale_size = |count: usize| {
         if count == 0 {
             0
@@ -393,48 +418,42 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         }
     };
     let mut stale_kept = stale_lines.len();
-    let size = |sections: &[Section], keep_review: bool, limit: usize| {
+    let size = |sections: &[Section], limit: usize| {
         fixed
             + sections.iter().map(|s| s.size(limit)).sum::<usize>()
             + omitted_warning_line(sections).map_or(0, |line| line.len() + 1)
-            + if keep_review { review_bytes } else { 0 }
     };
     // The stale list gives up lines before any note loses its place.
     while stale_kept > 0
-        && size(&sections, keep_review, SHORT_TITLE_CHARS) + stale_size(stale_kept) > options.budget
+        && size(&sections, SHORT_TITLE_CHARS) + stale_size(stale_kept) > options.budget
     {
         stale_kept = if stale_kept > 3 { 3 } else { 0 };
         stale_kept = stale_kept.min(stale_lines.len());
     }
     let stale_bytes = stale_size(stale_kept);
-    let size = |sections: &[Section], keep_review: bool, limit: usize| {
-        size(sections, keep_review, limit) + stale_bytes
-    };
+    let size = |sections: &[Section], limit: usize| size(sections, limit) + stale_bytes;
 
-    // 1. Shorter titles, before any item goes.
-    if size(&sections, keep_review, limit) > options.budget {
+    // 1. Shorter titles in a focused brief, before any item goes. General titles stay whole.
+    if focused && size(&sections, limit) > options.budget {
         limit = SHORT_TITLE_CHARS;
     }
-    // 2. The review line, then items from the bottom section up, never below the floor.
-    if size(&sections, keep_review, limit) > options.budget {
-        keep_review = false;
-    }
+    // 2. Items from the bottom section up, never below the floor.
     let warned = sections.iter().any(|section| {
         section.items[..section.keep]
             .iter()
             .any(|item| !item.warnings.is_empty())
     });
-    if (focused || warned) && size(&sections, keep_review, limit) > options.budget {
+    if (focused || warned) && size(&sections, limit) > options.budget {
         // Fit the required entries and warnings before spending context on optional detail.
         for compact_limit in [48, 24] {
-            if size(&sections, keep_review, limit) > options.budget {
+            if focused && size(&sections, limit) > options.budget {
                 limit = compact_limit;
             }
         }
         for section in sections.iter_mut().rev() {
             section.items[..section.keep].sort_by_key(|item| item.warnings.is_empty());
         }
-        while size(&sections, keep_review, limit) > options.budget {
+        while size(&sections, limit) > options.budget {
             let candidate = sections.iter_mut().rev().find(|section| {
                 section.keep > 0
                     && !matches!(
@@ -454,7 +473,7 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         }
     } else {
         for floor in [FLOOR, 1, 0] {
-            while size(&sections, keep_review, limit) > options.budget {
+            while size(&sections, limit) > options.budget {
                 match sections
                     .iter_mut()
                     .rev()
@@ -467,7 +486,7 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         }
     }
     // 3. Not even the markers fit: drop sections from the bottom.
-    while size(&sections, keep_review, limit) > options.budget {
+    while size(&sections, limit) > options.budget {
         match sections.iter_mut().rev().find(|s| s.shown()) {
             Some(section) => section.hidden = true,
             None => break,
@@ -497,17 +516,6 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
             let entries: Vec<Entry> = kept.iter().map(|item| item.entry(limit)).collect();
             object.insert(section.name.to_owned(), serde_json::to_value(entries)?);
         }
-    }
-    if keep_review && let Some(line) = &review {
-        let _ = writeln!(body, "{line}");
-        hasher.update(format!("review {unverified} {stale} {backlog}"));
-        if let Some(hint) = hint {
-            let _ = writeln!(body, "{hint}");
-        }
-        object.insert(
-            "Review".to_owned(),
-            json!([{"unverified": unverified, "stale": stale, "backlog": backlog}]),
-        );
     }
     if stale_kept > 0 {
         let _ = writeln!(body, "{STALE_HEADING}");
@@ -567,24 +575,6 @@ fn omitted_warning_line(sections: &[Section]) -> Option<String> {
         })
         .sum();
     (count > 0).then(|| format!("Warnings omitted: {count}. Open relevant notes to review."))
-}
-
-/// `Review:` line of the unverified and stale counts, with the backlog task count as a
-/// one-line pointer (backlog tasks are never listed). `None` when all three are zero.
-fn review_line(unverified: i64, stale: i64, backlog: i64) -> Option<String> {
-    let mut parts = Vec::new();
-    if unverified > 0 {
-        parts.push(format!("{unverified} unverified"));
-    }
-    if stale > 0 {
-        parts.push(format!("{stale} stale"));
-    }
-    let review = (!parts.is_empty()).then(|| format!("Review: {}", parts.join(", ")));
-    match (review, backlog > 0) {
-        (Some(review), true) => Some(format!("{review} · Backlog: {backlog} tasks")),
-        (None, true) => Some(format!("Backlog: {backlog} tasks")),
-        (review, false) => review,
-    }
 }
 
 /// Whitespace collapsed to single spaces: one line.
@@ -686,15 +676,29 @@ fn gotchas(conn: &Connection, repo: Option<&str>) -> Result<Vec<Item>> {
     Ok(out)
 }
 
-/// Active general tasks matching `filter`, most urgent first.
-fn tasks(conn: &Connection, filter: &str) -> Result<Vec<Item>> {
+/// Active general tasks matching `filter`: those that name the caller's branch, then those of
+/// the caller's repository, each most urgent first. Also whether any task is so linked.
+fn tasks(
+    conn: &Connection,
+    filter: &str,
+    repo: Option<&str>,
+    branch: Option<&str>,
+) -> Result<(Vec<Item>, bool)> {
     let mut statement = conn.prepare(&format!(
-        "SELECT n.id,n.revision,n.title,e.status,e.priority,e.assignee FROM notes n
-         JOIN note_task e ON e.note_id=n.id WHERE n.space_slot=1 AND n.state='active' AND {filter}
-         ORDER BY CASE e.priority WHEN 'p0' THEN 0 WHEN 'p1' THEN 1 WHEN 'p2' THEN 2
+        "SELECT n.id,n.revision,n.title,e.status,e.priority,e.assignee,
+                (?2 IS NOT NULL AND instr(lower(n.title || ' ' || n.body), lower(?2))>0)
+                  AS on_branch,
+                coalesce({MATCHES_REPO}
+                  OR EXISTS(SELECT 1 FROM note_links k WHERE k.note_id=n.id AND k.repo=?1), 0)
+                  AS in_repo
+         FROM notes n JOIN note_task e ON e.note_id=n.id
+         WHERE n.space_slot=1 AND n.state='active' AND {filter}
+         ORDER BY on_branch DESC, in_repo DESC,
+                  CASE e.priority WHEN 'p0' THEN 0 WHEN 'p1' THEN 1 WHEN 'p2' THEN 2
                   WHEN 'p3' THEN 3 ELSE 4 END, n.id"
     ))?;
-    let rows = statement.query_map([], |r| {
+    let mut linked = false;
+    let rows = statement.query_map(params![repo, branch], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, i64>(1)?,
@@ -702,11 +706,13 @@ fn tasks(conn: &Connection, filter: &str) -> Result<Vec<Item>> {
             r.get::<_, Option<String>>(3)?,
             r.get::<_, Option<String>>(4)?,
             r.get::<_, Option<String>>(5)?,
+            r.get::<_, bool>(6)? || r.get::<_, bool>(7)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, revision, title, status, priority, assignee) = row?;
+        let (id, revision, title, status, priority, assignee, concerns) = row?;
+        linked |= concerns;
         let mut item = Item::new(Kind::Task, id, revision, &title);
         item.status = status;
         item.priority = priority;
@@ -715,7 +721,7 @@ fn tasks(conn: &Connection, filter: &str) -> Result<Vec<Item>> {
             .filter(|text| !text.is_empty());
         out.push(item);
     }
-    Ok(out)
+    Ok((out, linked))
 }
 
 /// Titles of the simple kinds: id, revision and title.

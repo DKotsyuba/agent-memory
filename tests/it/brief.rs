@@ -198,14 +198,13 @@ fn brief_prints_the_sample_json_counts_and_budget() -> Result<()> {
             "Recent decisions:",
             "- Brief text is capped by bytes, not tokens [note-8]",
             "Facts:",
-            "- The resident answers brief without embeddings [note-9]",
-            "Review: 1 unverified"
+            "- The resident answers brief without embeddings [note-9]"
         ],
         "{text}"
     );
     assert_eq!(
         rows[rows.len() - 1],
-        "More: memory_note_list(category=…) / memory_search."
+        "For your task: memory_brief(query=\"…\", files=[…]) or `agent-memory brief \"…\" --file <path>`."
     );
     assert!(text.len() <= 1800 && !text.contains('\u{1b}'));
     assert_eq!(text, run(project.memory().arg("brief"))?, "deterministic");
@@ -227,14 +226,17 @@ fn brief_prints_the_sample_json_counts_and_budget() -> Result<()> {
         json["digest"].as_str().unwrap_or_default()
     )));
 
-    // A small budget trims from the bottom and says so.
+    // A small budget drops entries from the bottom and never counts them.
     let small = run(project.memory().args(["brief", "--budget", "420"]))?;
     assert!(small.len() <= 420, "{} bytes:\n{small}", small.len());
     assert!(
         small.contains("Conventions:") && !small.contains("Review:"),
         "{small}"
     );
-    assert!(small.contains("(+") && small.contains(" more)"), "{small}");
+    assert!(
+        !small.contains(" more)") && !small.contains("Facts:"),
+        "{small}"
+    );
     assert!(!small.contains(json["digest"].as_str().unwrap_or_default()));
     let rejected = project
         .memory()

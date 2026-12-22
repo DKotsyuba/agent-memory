@@ -5,6 +5,8 @@
 #[cfg(target_os = "linux")]
 pub(crate) mod launch;
 
+use std::io::Read as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use agent_memory_core::{
@@ -1136,12 +1138,14 @@ fn brief_page(
     } else {
         brief::Focus::default()
     };
+    let branch = cwd.and_then(topic_branch);
     let options = brief::Options {
         workspace: &workspace.name,
         repo: caller_repo,
         budget,
         now: notes::now_ms(),
         focus,
+        branch: branch.as_deref(),
     };
     Ok(match brief::build(&conn, &options)? {
         Some(brief) => Page {
@@ -1151,6 +1155,34 @@ fn brief_page(
         },
         None => empty(),
     })
+}
+
+/// The branch checked out at `cwd`, unless it is a main branch or detached, read from the Git
+/// files without running Git. Only small regular files are read, never waiting on one.
+fn topic_branch(cwd: &Path) -> Option<String> {
+    let small = |path: &Path| {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(path)
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut text = String::new();
+        file.take(4096).read_to_string(&mut text).ok()?;
+        Some(text)
+    };
+    let dir = cwd.ancestors().find(|dir| dir.join(".git").exists())?;
+    let dot = dir.join(".git");
+    let git = if dot.is_dir() {
+        dot
+    } else {
+        dir.join(small(&dot)?.strip_prefix("gitdir:")?.trim())
+    };
+    let head = small(&git.join("HEAD"))?;
+    let branch = head.trim().strip_prefix("ref: refs/heads/")?;
+    (!matches!(branch, "main" | "master")).then(|| branch.to_owned())
 }
 
 /// Read one file argument of a brief as its member repository and relative path. It may be
@@ -1754,6 +1786,7 @@ mod tests {
             budget: brief::DEFAULT_BUDGET,
             now: ctx.now,
             focus: brief::Focus::default(),
+            branch: None,
         };
         assert_eq!(write::live_note_count(&db)?, 2);
         assert!(brief::counts(&db, ctx.workspace)?.is_none());

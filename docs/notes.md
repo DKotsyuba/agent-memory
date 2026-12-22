@@ -487,23 +487,26 @@ Recent decisions:
 - Brief text is capped by bytes, not tokens [note-8]
 Facts:
 - The resident answers brief without embeddings [note-9]
-Review: 1 unverified
-More: memory_note_list(category=…) / memory_search.
+For your task: memory_brief(query="…", files=[…]) or `agent-memory brief "…" --file <path>`.
 ```
 
-Sections appear in this order and are omitted when empty, and each has a cap so a long
-list cannot starve the others. Conventions (up to 6): `must` first, then the working
-directory's repository (or a label of its name), then newest; rules scoped to another
-repository come last. Gotchas (3): that repository's and workspace-wide ones, high severity
-first, with their workaround. Tasks in progress (4) and open `p0`/`p1` tasks (3), most urgent
-first. Decisions accepted in the last seven days (3). Facts (3): owner-confirmed ones or ones
-anchored in the working directory's repository. `Review:` counts unverified and stale notes.
-`(+K more)` follows the shown items and counts every note a section does not show. The
-default budget is 1,800 bytes. Over budget, titles are first cut from about 100 to 80
-characters, then the review line goes, then the bottom sections shrink toward their top two
-items (and only below that, further). The `digest` is a hash of the included note ids and
-revisions, so a deliverer can skip a brief it already showed. `--json` adds `workspace`,
-`repo`, `digest`, `bytes` and the included notes per section next to `text`.
+Sections appear in this order and are omitted when empty, and each has a small cap.
+Conventions (up to 4): `must` first, then the working directory's repository (or a label of
+its name), then newest; rules scoped to another repository come last. Gotchas (2): that
+repository's and workspace-wide ones, high severity first, with their workaround. Tasks in
+progress (4): those whose title or body names the caller's branch, then those of the
+caller's repository, then by priority; when any task is so linked, this section comes
+first. Open `p0`/`p1` tasks (2), ordered the same way. Decisions accepted in the last seven
+days (2). Facts (2): owner-confirmed ones or ones anchored in the working directory's
+repository. The branch is read from the Git files of the caller's directory; `main`,
+`master` and a detached head do not count.
+
+The brief carries no `(+K more)` markers and no review counts: it ends with how to ask for
+the notes of one task. The default budget is 1,800 bytes. Titles are never cut to fit;
+entries are dropped instead, from the bottom section up. The `digest` is a hash of the
+included note ids and revisions, so a deliverer can skip a brief it already showed.
+`--json` adds `workspace`, `repo`, `digest`, `bytes` and the included notes per section
+next to `text`.
 
 The same text is the socket method `brief` and the MCP tool `memory_brief` (`cwd`,
 `workspace`, `budget`, `counts`). `--counts` prints

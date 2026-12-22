@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::{
     Author, Limits,
-    brief::{self, Options, STALE_HINT},
+    brief::{self, Options},
     write::{self, Context, Draft},
 };
 use crate::redact::Redactor;
@@ -81,6 +81,7 @@ fn options<'a>(repo: Option<&'a str>, budget: usize) -> Options<'a> {
         budget,
         now: NOW,
         focus: brief::Focus::default(),
+        branch: None,
     }
 }
 
@@ -194,10 +195,7 @@ fn selection_and_ordering() -> Result<()> {
         rows[0]
     );
     assert_eq!(rows[0].rsplit(' ').next().map(str::len), Some(16));
-    assert_eq!(
-        *rows.last().context("last")?,
-        "More: memory_note_list(category=…) / memory_search."
-    );
+    assert_eq!(*rows.last().context("last")?, brief::MORE);
     let heads: Vec<&str> = rows.iter().copied().filter(|l| l.ends_with(':')).collect();
     assert_eq!(
         heads,
@@ -256,7 +254,7 @@ fn repo_scopes_gotchas_and_facts_and_workspace_view_shows_all() -> Result<()> {
 }
 
 #[test]
-fn old_decisions_and_non_active_notes_are_left_out_and_review_counts_show() -> Result<()> {
+fn old_decisions_and_non_active_notes_are_left_out_without_review_counts() -> Result<()> {
     let mut f = populated()?;
     f.sql(&format!(
         "UPDATE notes SET created_at={} WHERE title='Use sockets'",
@@ -278,16 +276,13 @@ fn old_decisions_and_non_active_notes_are_left_out_and_review_counts_show() -> R
     assert!(brief.text.contains(&format!("Fresh call [note-{fresh}]")));
     assert!(!brief.text.contains("Doubtful rule"));
     assert!(
-        brief.text.contains(&format!(
-            "Review: 1 unverified, 1 stale\n{STALE_HINT}\nMore:"
-        )),
-        "{}",
+        !brief.text.contains("Review:") && !brief.text.contains("stale"),
+        "no bare counts: {}",
         brief.text
     );
-    assert_eq!(
-        brief.text.matches("Stale:").count(),
-        1,
-        "once: {}",
+    assert!(
+        brief.text.contains("agent-memory brief \"…\""),
+        "{}",
         brief.text
     );
     let counts = brief::counts(&f.notes, "ws")?.context("counts")?;
@@ -297,23 +292,17 @@ fn old_decisions_and_non_active_notes_are_left_out_and_review_counts_show() -> R
         "the one-line counts carry no hint: {}",
         counts.text
     );
-    // The hint leaves with the review line when the budget is tight, and the text still fits.
-    let tight = brief::build(&f.notes, &options(None, 1800))?.context("brief")?;
-    assert!(tight.bytes <= 1800, "{}", tight.bytes);
-    if !tight.text.contains("Review:") {
-        assert!(!tight.text.contains("Stale:"), "{}", tight.text);
-    }
-    assert_eq!(brief.sections["Review"][0]["unverified"], 1);
     Ok(())
 }
 
 #[test]
-fn long_titles_and_workarounds_are_cut_to_one_line() -> Result<()> {
+fn titles_stay_whole_and_workarounds_are_cut_between_words() -> Result<()> {
     let mut f = Fixture::new()?;
+    let title = "word ".repeat(24).trim_end().to_owned();
     f.add(
         "gotcha",
-        &"word ".repeat(24),
-        json!({"workaround": format!("first\nsecond {}", "x".repeat(300))}),
+        &title,
+        json!({"workaround": format!("first\nsecond {}", "tail ".repeat(60))}),
         None,
     )?;
     let brief = brief::build(&f.notes, &options(None, 4000))?.context("brief")?;
@@ -321,13 +310,10 @@ fn long_titles_and_workarounds_are_cut_to_one_line() -> Result<()> {
         .into_iter()
         .find(|l| l.starts_with("- word"))
         .context("gotcha line")?;
-    assert!(line.contains("…"), "{line}");
-    let (title, fix) = line.split_once(" → ").context("workaround")?;
-    assert!(
-        title.chars().count() <= 2 + 100 + " [note-1]".len(),
-        "{title}"
-    );
-    assert!(fix.starts_with("first second") && fix.chars().count() <= 100);
+    let (shown, fix) = line.split_once(" → ").context("workaround")?;
+    assert_eq!(shown, format!("- {title} [note-1]"));
+    assert!(fix.starts_with("first second") && fix.chars().count() <= 90);
+    assert!(fix.ends_with("tail…"), "cut between words: {fix}");
     Ok(())
 }
 
@@ -349,7 +335,7 @@ fn items<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
 }
 
 #[test]
-fn sections_have_caps_and_markers_count_what_is_not_shown() -> Result<()> {
+fn sections_have_caps_and_no_counts_of_what_is_left_out() -> Result<()> {
     let mut f = Fixture::new()?;
     for n in 0..8 {
         f.add(
@@ -371,54 +357,37 @@ fn sections_have_caps_and_markers_count_what_is_not_shown() -> Result<()> {
     f.sql("UPDATE notes SET confirmed_at=1 WHERE title='A confirmed fact'")?;
     f.sql("UPDATE notes SET state='unverified' WHERE title='Working on 5'")?;
     let brief = brief::build(&f.notes, &options(None, 16_384))?.context("brief")?;
-    // Conventions cap at 6 (newest first), tasks at 4; the markers count the rest.
-    assert_eq!(items(&brief.text, "Conventions").len(), 6, "{}", brief.text);
-    assert_eq!(
-        section(&brief.text, "Conventions").last(),
-        Some(&"(+2 more)")
-    );
+    // Conventions cap at 4 (newest first), tasks at 4; nothing counts the rest.
+    assert_eq!(items(&brief.text, "Conventions").len(), 4, "{}", brief.text);
     assert!(items(&brief.text, "Conventions")[0].contains("Convention number 7"));
     assert_eq!(items(&brief.text, "Tasks in progress").len(), 4);
-    assert_eq!(
-        section(&brief.text, "Tasks in progress").last(),
-        Some(&"(+1 more)")
-    );
     assert_eq!(
         section(&brief.text, "Facts"),
         ["- A confirmed fact [note-15]"]
     );
-    assert!(brief.text.contains("Review: 1 unverified"));
-    // Tighter and tighter: the text always fits, ends in the pointer, and the bottom goes
-    // first, down to each section's top two.
+    assert!(!brief.text.contains(" more)") && !brief.text.contains("Review:"));
+    // Tighter and tighter: the text always fits, ends in the pointer, and entries go
+    // without a heading being left empty.
     for budget in (256..brief.bytes).step_by(37) {
         let trimmed = brief::build(&f.notes, &options(None, budget))?.context("brief")?;
         assert!(trimmed.bytes <= budget, "{} > {budget}", trimmed.bytes);
         assert_eq!(trimmed.bytes, trimmed.text.len());
-        assert!(trimmed.text.ends_with("memory_search.\n"));
         assert_ne!(trimmed.digest, brief.digest);
+        assert!(!trimmed.text.contains(" more)"), "{}", trimmed.text);
+        if budget >= 400 {
+            assert!(trimmed.text.ends_with(&format!("{}\n", brief::MORE)));
+        }
         for name in ["Conventions", "Tasks in progress"] {
-            let lines = section(&trimmed.text, name);
-            if let Some(marker) = lines.iter().position(|l| l.starts_with("(+")) {
-                assert_eq!(
-                    marker,
-                    lines.len() - 1,
-                    "marker comes after the items: {lines:?}"
-                );
+            if trimmed.text.contains(&format!("{name}:\n")) {
+                assert!(!items(&trimmed.text, name).is_empty(), "{}", trimmed.text);
             }
         }
     }
-    let roomy = brief::build(&f.notes, &options(None, brief.bytes - 1))?.context("brief")?;
-    assert!(
-        !roomy.text.contains("Review:"),
-        "the review line goes first: {}",
-        roomy.text
-    );
-    assert_eq!(items(&roomy.text, "Conventions").len(), 6);
-    let tight = brief::build(&f.notes, &options(None, 420))?.context("brief")?;
+    let tight = brief::build(&f.notes, &options(None, 520))?.context("brief")?;
     for name in ["Conventions", "Tasks in progress"] {
         assert!(
-            items(&tight.text, name).len() >= 2,
-            "{name} keeps its top two: {}",
+            !items(&tight.text, name).is_empty(),
+            "{name} keeps an entry: {}",
             tight.text
         );
     }
@@ -490,26 +459,14 @@ fn a_dense_workspace_keeps_every_section_visible_at_the_default_budget() -> Resu
     let brief = brief::build(&f.notes, &options(None, 1800))?.context("brief")?;
     let text = &brief.text;
     assert!(brief.bytes <= 1800, "{} bytes:\n{text}", brief.bytes);
-    let expected = [
-        ("Conventions", 12),
-        ("Gotchas", 5),
-        ("Tasks in progress", 10),
-        ("Urgent open tasks", 7),
-        ("Recent decisions", 14),
-        ("Facts", 6),
-    ];
-    for (name, total) in expected {
+    for name in [
+        "Conventions",
+        "Gotchas",
+        "Tasks in progress",
+        "Urgent open tasks",
+    ] {
         let shown = items(text, name).len();
-        assert!((2..=6).contains(&shown), "{name} shows {shown}:\n{text}");
-        let lines = section(text, name);
-        match lines.last().filter(|l| l.starts_with("(+")) {
-            Some(marker) => assert_eq!(
-                *marker,
-                format!("(+{} more)", total - shown),
-                "{name}: the marker counts what is not shown"
-            ),
-            None => assert_eq!(shown, total, "{name}: nothing hidden without a marker"),
-        }
+        assert!((1..=4).contains(&shown), "{name} shows {shown}:\n{text}");
     }
     // Rules are newest first with must before should; tasks keep their assignee.
     assert!(
@@ -517,14 +474,12 @@ fn a_dense_workspace_keeps_every_section_visible_at_the_default_budget() -> Resu
         "{text}"
     );
     assert!(items(text, "Tasks in progress")[0].contains("(in_progress, ag-worker)"));
-    // Titles were shortened before items were dropped.
-    assert!(
-        items(text, "Conventions")
-            .iter()
-            .all(|line| line.contains('…') || line.len() < 100),
-        "{text}"
-    );
-    assert!(text.ends_with("memory_search.\n"));
+    // Entries went before any title was cut.
+    for line in items(text, "Conventions") {
+        assert!(line.contains("use their full width ["), "{line}");
+    }
+    assert!(!text.contains(" more)"), "{text}");
+    assert!(text.ends_with(&format!("{}\n", brief::MORE)));
     Ok(())
 }
 
@@ -592,8 +547,6 @@ fn the_callers_repo_comes_first_among_conventions_and_gotchas() -> Result<()> {
             "Workspace must",
             "Labelled should",
             "App should",
-            "Workspace should",
-            "Elsewhere must"
         ]
     );
     assert!(
@@ -727,7 +680,7 @@ fn counts_line_shows_backlog_separately() -> Result<()> {
 }
 
 #[test]
-fn brief_never_lists_backlog_tasks_only_counts_them() -> Result<()> {
+fn brief_never_lists_backlog_tasks() -> Result<()> {
     let mut f = Fixture::new()?;
     f.add(
         "task",
@@ -746,17 +699,7 @@ fn brief_never_lists_backlog_tasks_only_counts_them() -> Result<()> {
     assert!(brief.text.contains("Urgent real work"), "{}", brief.text);
     assert!(!brief.text.contains("Urgent wish"), "{}", brief.text);
     assert!(!brief.text.contains("Another wish"), "{}", brief.text);
-    assert!(brief.text.contains("Backlog: 2 tasks"), "{}", brief.text);
-    // A workspace without backlog keeps the old output.
-    let mut g = Fixture::new()?;
-    g.add(
-        "task",
-        "Only open",
-        json!({"status": "open", "priority": "p1"}),
-        None,
-    )?;
-    let plain = brief::build(&g.notes, &options(None, 1800))?.context("brief")?;
-    assert!(!plain.text.contains("Backlog"), "{}", plain.text);
+    assert!(!brief.text.contains("Backlog"), "{}", brief.text);
     Ok(())
 }
 
@@ -999,9 +942,9 @@ fn focused_brief_reports_warnings_even_when_their_entry_does_not_fit() -> Result
     Ok(())
 }
 
-/// The neutral brief of the selection fixture, byte for byte, as released in 0.8.58.
+/// The general brief of the selection fixture, byte for byte.
 #[test]
-fn neutral_brief_of_the_selection_fixture_is_unchanged() -> Result<()> {
+fn general_brief_of_the_selection_fixture() -> Result<()> {
     let f = populated()?;
     f.sql("UPDATE notes SET stale_since=1 WHERE title='Must rule'")?;
     let brief = brief::build(&f.notes, &options(Some("app"), 1800))?.context("brief")?;
@@ -1011,7 +954,7 @@ fn neutral_brief_of_the_selection_fixture_is_unchanged() -> Result<()> {
     Ok(())
 }
 
-const NEUTRAL_GOLDEN: &str = "Project memory brief — ws (app) · 17 notes · digest bc86c9829351ba6b\n\
+const NEUTRAL_GOLDEN: &str = "Project memory brief — ws (app) · 17 notes · digest bcdbf60c186939f7\n\
 Conventions:\n\
 - Second must [note-3]\n\
 - Must rule [note-2]\n\
@@ -1029,9 +972,7 @@ Recent decisions:\n\
 Facts:\n\
 - Confirmed fact [note-16]\n\
 - App fact [note-15]\n\
-Review: 1 stale\n\
-Stale: live notes whose anchored code changed since they were written. Triage with memory_note_list(state=stale), then re-anchor with memory_note_update add_links, or supersede or forget them.\n\
-More: memory_note_list(category=…) / memory_search.\n";
+For your task: memory_brief(query=\"…\", files=[…]) or `agent-memory brief \"…\" --file <path>`.\n";
 
 /// A workspace of `noise` unrelated notes plus the few a task about the stale counter needs.
 struct Large {
@@ -1481,5 +1422,51 @@ fn a_focused_brief_lists_its_stale_notes_instead_of_counts() -> Result<()> {
     let after = build(&l.fixture)?;
     let body = |text: &str| text.lines().skip(1).collect::<Vec<_>>().join("\n");
     assert_eq!(body(&after.text), body(text));
+    Ok(())
+}
+
+/// Work in progress of the caller's branch, then of its repository, leads the general brief.
+#[test]
+fn tasks_of_the_callers_branch_and_repository_come_first() -> Result<()> {
+    let mut f = populated()?;
+    f.add(
+        "task",
+        "Elsewhere urgent",
+        json!({"status": "in_progress", "priority": "p0"}),
+        Some("lib"),
+    )?;
+    let mine = f.add(
+        "task",
+        "Repository work",
+        json!({"status": "in_progress", "priority": "p3"}),
+        Some("app"),
+    )?;
+    let branch = f.add(
+        "task",
+        "Branch work on feat/survey-brief",
+        json!({"status": "in_progress"}),
+        None,
+    )?;
+    let plain = brief::build(&f.notes, &options(None, 1800))?.context("brief")?;
+    assert!(
+        lines(&plain.text)[1] == "Conventions:",
+        "nothing is linked: {}",
+        plain.text
+    );
+    let mut linked = options(Some("app"), 1800);
+    linked.branch = Some("feat/survey-brief");
+    let brief = brief::build(&f.notes, &linked)?.context("brief")?;
+    let rows = lines(&brief.text);
+    assert_eq!(rows[1], "Tasks in progress:", "{}", brief.text);
+    assert!(
+        rows[2].starts_with(&format!("- note-{branch} ")),
+        "{}",
+        brief.text
+    );
+    assert!(
+        rows[3].starts_with(&format!("- note-{mine} ")),
+        "{}",
+        brief.text
+    );
     Ok(())
 }
