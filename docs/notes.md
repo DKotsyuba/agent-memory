@@ -591,8 +591,11 @@ days (2). Facts (2): owner-confirmed ones or ones anchored in the working direct
 repository. The branch is read from the Git files of the caller's directory; `main`,
 `master` and a detached head do not count.
 
-The brief carries no `(+K more)` markers and no review counts: it ends with how to ask for
-the notes of one task. The default budget is 1,800 bytes. Titles are never cut to fit;
+Every `must` rule that applies to the caller's repository is kept while the budget allows,
+whatever its age, and the other sections are trimmed to one entry before rules are dropped.
+`Conventions` and `Recent decisions` count what they leave out and name the way to list it;
+no other section carries a `(+K more)` marker, and there are no review counts. The brief ends
+with how to ask for the notes of one task. The default budget is 1,800 bytes. Titles are never cut to fit;
 entries are dropped instead, from the bottom section up. The `digest` is a hash of the
 included note ids and revisions, so a deliverer can skip a brief it already showed.
 `--json` adds `workspace`, `repo`, `digest`, `bytes` and the included notes per section

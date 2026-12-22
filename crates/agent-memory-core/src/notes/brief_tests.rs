@@ -353,15 +353,23 @@ fn sections_have_caps_and_no_counts_of_what_is_left_out() -> Result<()> {
     f.sql("UPDATE notes SET confirmed_at=1 WHERE title='A confirmed fact'")?;
     f.sql("UPDATE notes SET state='unverified' WHERE title='Working on 5'")?;
     let brief = brief::build(&f.notes, &options(None, 16_384))?.context("brief")?;
-    // Conventions cap at 4 (newest first), tasks at 4; nothing counts the rest.
+    // Should rules cap at 4 (newest first) and count the rest; tasks cap at 4 silently.
     assert_eq!(items(&brief.text, "Conventions").len(), 4, "{}", brief.text);
     assert!(items(&brief.text, "Conventions")[0].contains("Convention number 7"));
+    assert!(
+        brief.text.contains(
+            "(+4 more: memory_note_list(category=convention) or \
+             `agent-memory notes list --category convention`)"
+        ),
+        "{}",
+        brief.text
+    );
     assert_eq!(items(&brief.text, "Tasks in progress").len(), 4);
     assert_eq!(
         section(&brief.text, "Facts"),
         ["- A confirmed fact [note-15]"]
     );
-    assert!(!brief.text.contains(" more)") && !brief.text.contains("Review:"));
+    assert!(brief.text.matches(" more").count() == 1 && !brief.text.contains("Review:"));
     // Tighter and tighter: the text always fits, ends in the pointer, and entries go
     // without a heading being left empty.
     for budget in (256..brief.bytes).step_by(37) {
@@ -369,17 +377,21 @@ fn sections_have_caps_and_no_counts_of_what_is_left_out() -> Result<()> {
         assert!(trimmed.bytes <= budget, "{} > {budget}", trimmed.bytes);
         assert_eq!(trimmed.bytes, trimmed.text.len());
         assert_ne!(trimmed.digest, brief.digest);
-        assert!(!trimmed.text.contains(" more)"), "{}", trimmed.text);
-        if budget >= 400 {
+        assert!(
+            !trimmed.text.contains("Tasks in progress:\n(+"),
+            "{}",
+            trimmed.text
+        );
+        if budget >= 500 {
             assert!(trimmed.text.ends_with(&format!("{}\n", brief::MORE)));
         }
         for name in ["Conventions", "Tasks in progress"] {
-            if trimmed.text.contains(&format!("{name}:\n")) {
+            if name != "Conventions" && trimmed.text.contains(&format!("{name}:\n")) {
                 assert!(!items(&trimmed.text, name).is_empty(), "{}", trimmed.text);
             }
         }
     }
-    let tight = brief::build(&f.notes, &options(None, 520))?.context("brief")?;
+    let tight = brief::build(&f.notes, &options(None, 640))?.context("brief")?;
     for name in ["Conventions", "Tasks in progress"] {
         assert!(
             !items(&tight.text, name).is_empty(),
@@ -462,8 +474,16 @@ fn a_dense_workspace_keeps_every_section_visible_at_the_default_budget() -> Resu
         "Urgent open tasks",
     ] {
         let shown = items(text, name).len();
-        assert!((1..=4).contains(&shown), "{name} shows {shown}:\n{text}");
+        assert!((1..=6).contains(&shown), "{name} shows {shown}:\n{text}");
     }
+    let rules = items(text, "Conventions").len();
+    assert!(
+        text.contains(&format!(
+            "(+{} more: memory_note_list(category=convention)",
+            12 - rules
+        )),
+        "{text}"
+    );
     // Rules are newest first with must before should; tasks keep their assignee.
     assert!(
         items(text, "Conventions")[0].contains("Convention 10"),
@@ -474,7 +494,6 @@ fn a_dense_workspace_keeps_every_section_visible_at_the_default_budget() -> Resu
     for line in items(text, "Conventions") {
         assert!(line.contains("use their full width ["), "{line}");
     }
-    assert!(!text.contains(" more)"), "{text}");
     assert!(text.ends_with(&format!("{}\n", brief::MORE)));
     Ok(())
 }
@@ -1733,5 +1752,72 @@ fn a_task_brief_warns_of_a_newer_decision() -> Result<()> {
     )?;
     let page = task_page(&f, &note(task), 4000)?;
     assert!(page.text.contains("! newer decision"), "{}", page.text);
+    Ok(())
+}
+
+/// Old mandatory rules stay on the page while it has room, newer advice gives way to them,
+/// and what does not fit is counted with the way to list it.
+#[test]
+fn the_general_brief_keeps_mandatory_rules_and_counts_what_it_omits() -> Result<()> {
+    let mut f = Fixture::new()?;
+    for n in 0..8 {
+        f.add(
+            "convention",
+            &format!("Mandatory rule {n}"),
+            json!({"strength": "must"}),
+            None,
+        )?;
+    }
+    f.sql("UPDATE notes SET updated_at=1,created_at=1")?;
+    for n in 0..5 {
+        f.add(
+            "convention",
+            &format!("Fresh advice {n}"),
+            json!({"strength": "should"}),
+            None,
+        )?;
+        f.add(
+            "decision",
+            &format!("Recent call {n}"),
+            json!({"status": "accepted"}),
+            None,
+        )?;
+        f.add("fact", &format!("Confirmed detail {n}"), json!({}), None)?;
+    }
+    f.sql("UPDATE notes SET confirmed_at=1 WHERE category='fact'")?;
+    let brief = brief::build(&f.notes, &options(None, brief::DEFAULT_BUDGET))?.context("brief")?;
+    let text = &brief.text;
+    assert!(brief.bytes <= brief::DEFAULT_BUDGET, "{text}");
+    for n in 0..8 {
+        assert!(
+            text.contains(&format!("- Mandatory rule {n} [")),
+            "{n}: {text}"
+        );
+    }
+    assert!(!text.contains("Fresh advice"), "{text}");
+    assert!(
+        text.contains(
+            "(+5 more: memory_note_list(category=convention) or \
+             `agent-memory notes list --category convention`)"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("more: memory_note_list(category=decision) or"),
+        "{text}"
+    );
+    // A short budget trims the other sections first and still counts the rules it drops.
+    let short = brief::build(&f.notes, &options(None, 700))?.context("brief")?;
+    let text = &short.text;
+    assert!(short.bytes <= 700, "{text}");
+    let rules = items(text, "Conventions").len();
+    assert!(rules >= 2, "{text}");
+    assert!(
+        text.contains(&format!(
+            "(+{} more: memory_note_list(category=convention)",
+            13 - rules
+        )),
+        "{text}"
+    );
     Ok(())
 }

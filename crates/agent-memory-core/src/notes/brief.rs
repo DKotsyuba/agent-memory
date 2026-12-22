@@ -161,6 +161,8 @@ struct Item {
     warning_count: usize,
     /// Cut text between words, as the general brief does.
     words: bool,
+    /// A `must` rule that applies to the caller's repository.
+    mandatory: bool,
 }
 
 impl Item {
@@ -181,6 +183,7 @@ impl Item {
             warnings: Vec::new(),
             warning_count: 0,
             words: false,
+            mandatory: false,
         }
     }
 
@@ -254,8 +257,20 @@ struct Section {
     keep: usize,
     /// Dropped entirely when even the marker does not fit.
     hidden: bool,
-    /// Count what is not shown in a `(+K more)` line; the general brief does not.
-    counted: bool,
+    /// What the section says about the entries it does not show.
+    omitted: Omitted,
+}
+
+/// How a section accounts for entries that did not fit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Omitted {
+    /// A `(+K more)` line, as focused briefs do.
+    Counted,
+    /// Nothing: the general brief does not count what nobody has to read.
+    Silent,
+    /// The count and the exact way to list the category: rules and decisions must not
+    /// disappear unnoticed.
+    Listed(&'static str),
 }
 
 impl Section {
@@ -269,32 +284,40 @@ impl Section {
             keep: items.len().min(cap),
             items,
             hidden: false,
-            counted: true,
+            omitted: Omitted::Counted,
         }
     }
 
-    /// A section of the general brief: whole words and no count of what is left out.
+    /// A section of the general brief: whole words, and only rules and decisions count what
+    /// is left out.
     fn general(name: &'static str, mut items: Vec<Item>) -> Self {
         for item in &mut items {
             item.words = true;
         }
         Self {
-            counted: false,
+            omitted: match name {
+                "Conventions" => Omitted::Listed("convention"),
+                "Recent decisions" => Omitted::Listed("decision"),
+                _ => Omitted::Silent,
+            },
             ..Self::new(name, items)
         }
     }
 
     /// Whether the section appears: it has notes (shown or counted in its marker).
     fn shown(&self) -> bool {
-        !self.hidden && !self.items.is_empty() && (self.counted || self.keep > 0)
+        !self.hidden && !self.items.is_empty() && (self.omitted != Omitted::Silent || self.keep > 0)
     }
 
-    /// The `(+K more)` line, after the shown items.
+    /// The line after the shown items that counts the others.
     fn marker(&self) -> Option<String> {
-        match self.items.len() - self.keep {
-            _ if !self.counted => None,
-            0 => None,
-            more => Some(format!("(+{more} more)")),
+        match (self.items.len() - self.keep, self.omitted) {
+            (0, _) | (_, Omitted::Silent) => None,
+            (more, Omitted::Counted) => Some(format!("(+{more} more)")),
+            (more, Omitted::Listed(category)) => Some(format!(
+                "(+{more} more: memory_note_list(category={category}) or \
+                 `agent-memory notes list --category {category}`)"
+            )),
         }
     }
 
@@ -350,8 +373,14 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         selection.sections
     } else {
         let (working, linked) = tasks(conn, "e.status='in_progress'", repo, options.branch)?;
+        let rules = conventions(conn, repo)?;
+        // Age alone must not push a mandatory rule off the page: every one that applies here
+        // is kept while the budget allows.
+        let mandatory = rules.iter().filter(|rule| rule.mandatory).count();
+        let mut ruled = Section::general("Conventions", rules);
+        ruled.keep = ruled.keep.max(mandatory);
         let mut sections = vec![
-            Section::general("Conventions", conventions(conn, repo)?),
+            ruled,
             Section::general("Gotchas", gotchas(conn, repo)?),
             Section::general("Tasks in progress", working),
             Section::general(
@@ -482,13 +511,32 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
             }
         }
     } else {
-        for floor in [FLOOR, 1, 0] {
+        // Entries go from the bottom up, never below a floor. In the general brief the rules
+        // give way only after the other sections are down to one entry, work in progress
+        // keeping two until then.
+        let steps: &[(bool, usize, usize)] = if focused {
+            &[(false, FLOOR, FLOOR), (false, 1, 1), (false, 0, 0)]
+        } else {
+            &[
+                (false, FLOOR, FLOOR),
+                (false, 1, FLOOR),
+                (true, FLOOR, FLOOR),
+                (false, 1, 1),
+                (false, 0, 0),
+                (true, 0, 0),
+            ]
+        };
+        for &(rules, floor, working) in steps {
             while size(&sections, limit) > options.budget {
-                match sections
-                    .iter_mut()
-                    .rev()
-                    .find(|section| section.keep > floor.min(section.items.len()))
-                {
+                let candidate = sections.iter_mut().rev().find(|section| {
+                    let floor = match section.name {
+                        "Tasks in progress" => working,
+                        _ => floor,
+                    };
+                    (focused || (section.name == "Conventions") == rules)
+                        && section.keep > floor.min(section.items.len())
+                });
+                match candidate {
                     Some(section) => section.keep -= 1,
                     None => break,
                 }
@@ -627,7 +675,9 @@ const MATCHES_REPO: &str = "(?1 IS NOT NULL AND (n.repo=?1
 /// Rules scoped to another repository come last.
 fn conventions(conn: &Connection, repo: Option<&str>) -> Result<Vec<Item>> {
     let sql = format!(
-        "SELECT n.id,n.revision,n.title,c.strength FROM notes n
+        "SELECT n.id,n.revision,n.title,c.strength,
+                c.strength='must' AND (?1 IS NULL OR n.repo IS NULL OR n.repo=?1)
+         FROM notes n
          JOIN note_convention c ON c.note_id=n.id WHERE n.space_slot=1 AND n.state='active'
          ORDER BY (?1 IS NOT NULL AND n.repo IS NOT NULL AND n.repo<>?1) ASC,
                   (c.strength='must') DESC, {MATCHES_REPO} DESC,
@@ -640,13 +690,15 @@ fn conventions(conn: &Connection, repo: Option<&str>) -> Result<Vec<Item>> {
             r.get::<_, i64>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<bool>>(4)?.unwrap_or(false),
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, revision, title, strength) = row?;
+        let (id, revision, title, strength, mandatory) = row?;
         let mut item = Item::new(Kind::Rule, id, revision, &title);
         item.strength = strength;
+        item.mandatory = mandatory;
         out.push(item);
     }
     Ok(out)
