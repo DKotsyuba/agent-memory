@@ -69,8 +69,8 @@ impl Host {
 pub(crate) enum HookCommand {
     /// Print memory context for a host hook, reading its JSON from stdin. `SessionStart`
     /// (startup, resume, compact or clear) emits the full brief; `UserPromptSubmit` emits the
-    /// one-line counts only when they differ from the last line shown in the session. Never
-    /// fails: any error prints nothing and exits 0, within two seconds.
+    /// one-line task counts once after that, however they change later. Never fails: any
+    /// error prints nothing and exits 0, within two seconds.
     Context {
         /// Host harness; both consume the same `additionalContext` envelope.
         #[arg(long, value_enum, default_value = "claude")]
@@ -227,6 +227,10 @@ fn fetch_with(
         {
             return through_resident();
         }
+        // `--workspace` names another workspace than the one around this directory.
+        Err(error) if select.index_dir.is_none() && error.is::<config::NameMismatch>() => {
+            return through_resident();
+        }
         Err(error) => return Err(error),
     };
     let denied = |path: &Path| {
@@ -270,26 +274,27 @@ fn local_brief_read(
     })
 }
 
-/// `agent-memory brief`: print the brief, or its JSON with `--json`; nothing when empty.
+/// `agent-memory brief`: print the brief, or its JSON with `--json`; nothing when empty. A
+/// requested focus that was not applied is stated instead.
 pub(crate) fn cli(
     cli: &Cli,
     out: &mut impl Write,
     cwd: Option<&Path>,
-    budget: u32,
-    counts: bool,
+    mut args: BriefArgs,
 ) -> Result<()> {
     let cwd = match cwd {
         Some(cwd) => cwd.to_path_buf(),
         None => cli.root.clone().map_or_else(std::env::current_dir, Ok)?,
     };
-    let args = BriefArgs {
-        budget: Some(u64::from(budget)),
-        counts: Some(counts),
-        ..BriefArgs::default()
-    };
-    let Some(page) = fetch(&Select::of(cli), &cwd, &args)? else {
+    args.ask_task_page();
+    // A phrase, files or a task get the larger default of the task brief.
+    if !(args.by_topic() || args.task_page) {
+        args.budget.get_or_insert(u64::from(DEFAULT));
+    }
+    let Some(mut page) = fetch(&Select::of(cli), &cwd, &args)? else {
         return Ok(());
     };
+    agent_memory_mcp::state_focus(&args, &mut page);
     if page.text.is_empty() {
         return Ok(());
     }
@@ -531,7 +536,9 @@ fn changed(page: &Page, shown: &Shown) -> Option<(String, Shown)> {
         if text.is_empty() {
             return None;
         }
-        text.push_str("More: memory_brief(workspace=<name>)\n");
+        text.push_str(
+            "More: memory_brief(workspace=<name>) or `agent-memory brief --workspace <name>`\n",
+        );
         Some((text, state))
     } else {
         let workspace = data.get("workspace")?.as_str()?;
@@ -917,7 +924,7 @@ mod tests {
         };
         assert_eq!(
             text,
-            "Memory \u{b7} atlas: tasks\nMemory \u{b7} zephyr: tasks\nMore: memory_brief(workspace=<name>)\n"
+            "Memory \u{b7} atlas: tasks\nMemory \u{b7} zephyr: tasks\nMore: memory_brief(workspace=<name>) or `agent-memory brief --workspace <name>`\n"
         );
         assert_eq!(state, shown(&[("atlas", "a1"), ("zephyr", "z1")]));
         // Nothing changed: nothing is printed.
@@ -930,7 +937,7 @@ mod tests {
         };
         assert_eq!(
             text,
-            "Memory \u{b7} atlas: tasks\nMore: memory_brief(workspace=<name>)\n"
+            "Memory \u{b7} atlas: tasks\nMore: memory_brief(workspace=<name>) or `agent-memory brief --workspace <name>`\n"
         );
         assert_eq!(state, shown(&[("atlas", "a1"), ("zephyr", "z1")]));
         // A workspace page is compared by its own name, so an unchanged workspace line is not

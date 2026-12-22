@@ -355,6 +355,17 @@ impl Labels {
         self.overlay(file.repo, file.rev)
     }
 
+    /// The overlay revision recorded under one of `names`, or equal to one.
+    pub fn overlay_revision(&self, repo: &str, names: &[String]) -> Option<&str> {
+        let overlays = self.worktrees.get(repo)?;
+        names.iter().find_map(|name| {
+            overlays
+                .iter()
+                .find(|(rev, label)| *label == name || *rev == name)
+                .map(|(rev, _)| rev.as_str())
+        })
+    }
+
     /// The configured checkout name recorded for a worktree revision, if any.
     pub fn worktree_name(&self, repo: &str, rev: &str) -> Option<&str> {
         self.worktrees

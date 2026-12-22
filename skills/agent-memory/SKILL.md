@@ -22,7 +22,8 @@ agents leave for each other: decisions, conventions, pitfalls and open tasks.
 
 - Ranked search results with exact file and line references.
 - Several references read in one call, and links between code across repositories.
-- A short brief: current decisions, conventions, open tasks.
+- A short brief: the notes that matter for your task, or current decisions,
+  conventions and open tasks.
 - Notes you can add, update or close; they become part of future searches.
 
 ## When not to use it
@@ -32,7 +33,13 @@ agents leave for each other: decisions, conventions, pitfalls and open tasks.
 
 ## Start here
 
-Skip memory lookups when current evidence already answers the question. Use `memory_search` for discovery, history and decisions. Read known paths,
-local changes and live state directly. After a reset, reuse a current brief or
-request `memory_brief`. Update existing tasks at meaningful changes. Add notes
-for new durable findings and decisions. Skip routine steps.
+Known files need no discovery search: read them, local changes and live state
+directly. Before changing them, request a brief once for the task, because
+decisions and pitfalls are not visible in code: `memory_brief` with `query`
+and/or `files`, or `agent-memory brief "<task>" --file <path>`.
+
+Use `memory_search` for discovery, history and decisions. After a reset, reuse a
+current brief or request `memory_brief`. Update existing tasks at meaningful
+changes. Add notes for new durable findings and decisions. Skip routine steps.
+Record a measurement once, in an `experiment` note, and link documents to it
+instead of repeating the numbers.

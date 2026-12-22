@@ -200,7 +200,7 @@ fn every_note_tool_replies_with_templated_text_and_structured_content_on_request
     );
     let error = tools.client.raw(
         "memory_note_update",
-        json!({"id":"note-4","append":"x".repeat(4000)}),
+        json!({"id":"note-4","append":"x".repeat(16_000)}),
     )?;
     assert!(error["result"]["isError"] == true, "{error}");
     assert_eq!(
@@ -210,7 +210,7 @@ fn every_note_tool_replies_with_templated_text_and_structured_content_on_request
     assert!(
         error["result"]["content"][0]["text"]
             .as_str()
-            .is_some_and(|text| text.contains("4000 bytes")),
+            .is_some_and(|text| text.contains("16000 bytes per task")),
         "{error}"
     );
 

@@ -757,6 +757,68 @@ pub struct BriefArgs {
     /// Literal repository-relative file or directory prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Free phrase that names the task: the brief shows the notes relevant to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// Files of the task: repository-relative, `repo:path` or absolute.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    /// Answer a task focus with the page of that task. Set by the explicit front ends
+    /// through [`BriefArgs::ask_task_page`]; hooks and Bridge pull leave it unset.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub task_page: bool,
+}
+
+impl BriefArgs {
+    /// Whether the brief is asked for a phrase or files.
+    pub fn by_topic(&self) -> bool {
+        self.query
+            .as_deref()
+            .is_some_and(|query| !query.trim().is_empty())
+            || !self.files.is_empty()
+    }
+
+    /// Mark an explicit request that names a task and no phrase or files, so that it is
+    /// answered with the page of that task.
+    pub fn ask_task_page(&mut self) {
+        self.task_page = self.task.is_some() && self.counts != Some(true) && !self.by_topic();
+    }
+}
+
+/// Say plainly in the answer of an explicit brief when the requested focus did not reach it.
+/// An older resident ignores argument fields it does not know and answers with the general
+/// brief, so the client checks what came back. Automatic delivery does not use this.
+pub fn state_focus(args: &BriefArgs, page: &mut Page) {
+    let scoped = args.task.is_some() || args.repo.is_some() || args.path.is_some();
+    if args.counts == Some(true) || !(args.by_topic() || scoped) {
+        return;
+    }
+    if page.text.is_empty() {
+        page.text = "No notes to brief here: none are recorded, or notes are disabled.\n".into();
+        return;
+    }
+    let data = page.data.as_ref();
+    if data.is_some_and(|data| data.get("focus").is_some_and(|focus| !focus.is_null())) {
+        return;
+    }
+    let notice = if data.is_some_and(|data| data.get("overview").is_some()) {
+        "Focus NOT applied: this directory spans several workspaces. Pass a workspace."
+    } else if args.by_topic() {
+        "Focus by phrase or files NOT applied: the memory service is older than this client \
+         (restart it after an upgrade). The text below ignores them."
+    } else if args.task_page {
+        "Task brief NOT available: the memory service is older than this client (restart it \
+         after an upgrade). The text below is its earlier answer."
+    } else if data.is_some_and(|data| {
+        ["Required context", "Task focus"]
+            .iter()
+            .any(|name| data["sections"].get(name).is_some())
+    }) {
+        return;
+    } else {
+        "No note matched the focus; this is the general brief."
+    };
+    page.text.insert_str(0, &format!("{notice}\n"));
 }
 
 /// Arguments of the socket method `duplicates` (the CLI's `agent-memory duplicates`). Not an
@@ -1731,17 +1793,24 @@ fn identity(value: Option<String>) -> Option<String> {
 
 /// Build the attribution hint from the process environment and MCP clientInfo.
 fn author_hint(ctx: &RequestContext<RoleServer>) -> AuthorHint {
-    let env = |names: &[&str]| {
-        names
-            .iter()
-            .find_map(|name| identity(std::env::var(name).ok()))
-    };
     let client = ctx.peer.peer_info().and_then(|info| {
         identity(Some(format!(
             "{}/{}",
             info.client_info.name, info.client_info.version
         )))
     });
+    environment_author(client, None)
+}
+
+/// The attribution hint of a front end that writes a note for the calling process: the
+/// agent identity found in its environment, the front end's `name/version` and, when the
+/// caller names one, the model. The resident verifies what it can.
+pub fn environment_author(client: Option<String>, model: Option<String>) -> AuthorHint {
+    let env = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| identity(std::env::var(name).ok()))
+    };
     AuthorHint {
         launch_id: env(&["AGENT_RUN_LAUNCH_ID"]),
         agent_id: env(&["AGENT_RUN_AGENT_ID", "AGENT_RUN_EXECUTION_ID"]),
@@ -1751,8 +1820,8 @@ fn author_hint(ctx: &RequestContext<RoleServer>) -> AuthorHint {
             "CLAUDE_CODE_SESSION_ID",
             "CLAUDE_SESSION_ID",
         ]),
-        client,
-        model: None,
+        client: identity(client),
+        model: identity(model),
         batch: None,
     }
 }
@@ -1807,6 +1876,9 @@ impl Memory {
             method,
         };
         let result = (self.backend)(request.clone()).await.and_then(|mut page| {
+            if let Method::Brief(args) = &request.method {
+                state_focus(args, &mut page);
+            }
             let data = page.data.take();
             let failed = data
                 .as_ref()
@@ -2067,7 +2139,7 @@ impl Memory {
         let tools = vec![
             definition(
                 "memory_search",
-                "Find unknown locations, history and prior decisions. Skip when current evidence is sufficient. Searches workspace code, docs, commits, Run/Pool reports and notes. Pass the whole question and up to 3 facets with optional repo/symbol hints. Retry only missing facets. An exact external_id finds its note first. Read repo@commit:path:A-B snapshot refs (inclusive lines) with memory_show or memory_pack. Local files may differ.",
+                "Find unknown locations, history and prior decisions. Known files need no discovery search; before changing them call memory_brief once with query or files. Searches workspace code, docs, commits, Run/Pool reports and notes. Pass the whole question and up to 3 facets with optional repo/symbol hints. Retry only missing facets. An exact external_id finds its note first. Returns the best few matches, not every occurrence; use exact text search for a full list. graph adds up to two related refs and one path after them; memory_trace lists chains. Read repo@commit:path:A-B snapshot refs (inclusive lines) with memory_show or memory_pack. Local files may differ.",
                 &["query"],
                 json!({
                     "query":{"type":"string"}, "k":{"type":"integer","minimum":1,"maximum":20,"default":5}, "graph":{"type":"boolean","default":true}, "scope":scope_schema(),
@@ -2116,14 +2188,16 @@ impl Memory {
             ),
             definition(
                 "memory_brief",
-                "Read after context reset or compaction. Summarizes active conventions, top gotchas, in-progress and urgent open tasks, recent decisions, confirmed facts and review counts. counts returns only task and review counts. With no matching focus, returns the general brief. Empty when there are no notes.",
+                "Before changing code, call once with query (a phrase naming the task) or files: up to 5 relevant notes with their text, date and file, or a statement that none are recorded. After a context reset, call without arguments for the general brief of conventions, gotchas, tasks and decisions. counts returns only task counts. An unmatched repo or path focus says so and returns the general brief.",
                 &[],
                 json!({
-                    "budget":{"type":"integer","minimum":256,"maximum":16384,"default":1800},
+                    "budget":{"type":"integer","minimum":256,"maximum":16384,"description":"Text bytes; 1800 when omitted, 4000 with query, files or task"},
                     "counts":{"type":"boolean","default":false},
-                    "task":{"type":"string","description":"Active task or experiment note reference (note-N)"},
+                    "task":{"type":"string","description":"Task or experiment: note-N or its external_id. Alone, returns it with its latest entry and related notes"},
                     "repo":{"type":"string","description":"Member repository name"},
-                    "path":{"type":"string","description":"Literal path relative to the focused repository or the caller's repository"}
+                    "path":{"type":"string","description":"Literal path relative to the focused repository or the caller's repository"},
+                    "query":{"type":"string","description":"A phrase naming the task: returns the relevant notes with their text"},
+                    "files":{"type":"array","items":{"type":"string"},"description":"Files of the task (relative, repo:path or absolute)"}
                 }),
             ),
             definition(
@@ -2228,7 +2302,7 @@ impl Memory {
                 &[],
                 json!({
                     "category": category_schema(&self.categories),
-                    "state":{"type":"string","enum":["active","unverified","stale","needs_recheck","superseded","forgotten","all"]},
+                    "state":{"type":"string","enum":["active","unverified","stale","possibly_done","needs_recheck","superseded","forgotten","all"],"description":"possibly_done lists open tasks and todos whose work looks merged; verify before closing"},
                     "status":{"type":"string"}, "assignee":{"type":"string"}, "parent":{"type":"string"},
                     "label":{"type":"string"}, "author":{"type":"string"}, "repo":{"type":"string"},
                     "ref":{"type":"string"}, "query":{"type":"string"}, "since":{"type":"string","description":"YYYY-MM-DD"},
@@ -2555,6 +2629,9 @@ impl ServerHandler for Memory {
             _ => return Err(ErrorData::invalid_params("unknown memory tool", None)),
         };
         let mut method = method;
+        if let Method::Brief(args) = &mut method {
+            args.ask_task_page();
+        }
         if let Method::ShowBatch(args) = &mut method
             && !self.structured
             && let Some(budget) = args.budget
@@ -2595,7 +2672,7 @@ impl ServerHandler for Memory {
             );
         }
         server.with_instructions(
-            "Agent-memory is the project's indexed memory: code of every repository, docs, commits, Agent Run/Pool work history and notes left by earlier agents (conventions, gotchas, decisions, tasks). Skip memory lookups when current evidence is sufficient. Read known files, local changes and live state directly. Use memory_search for discovery, history and decisions. Answer from the shown lines, batch remaining refs in one memory_pack, use memory_trace for callers/callees and cross-repo links, and search again only for a missing facet. After a reset, reuse a current brief or request memory_brief. Update existing tasks for meaningful changes. Use memory_note_add for new durable findings. Skip routine steps. Select a workspace explicitly when you have multiple roots.",
+            "Agent-memory is the project's indexed memory: code of every repository, docs, commits, Agent Run/Pool work history and notes left by earlier agents (conventions, gotchas, decisions, tasks). Known files need no discovery search: read them, local changes and live state directly. Before changing them, call memory_brief once with the task phrase (query) or files, because decisions and pitfalls are not visible in code. Use memory_search for discovery, history and decisions. Answer from the shown lines, batch remaining refs in one memory_pack, use memory_trace for callers/callees and cross-repo links, and search again only for a missing facet. After a reset, reuse a current brief or request memory_brief. Update existing tasks for meaningful changes. Use memory_note_add for new durable findings. Skip routine steps. Select a workspace explicitly when you have multiple roots.",
         )
     }
 }
@@ -4081,7 +4158,7 @@ mod tests {
     fn note_tool_descriptions_name_limits_fields_links_and_cursor() -> Result<()> {
         let shape = note_shape();
         for part in [
-            "Limits: title ≤120 chars, body ≤4000 bytes (document ≤65536), labels ≤8, links ≤16.",
+            "Limits: title ≤120 chars, body ≤4000 bytes (task ≤16000, document ≤65536), labels ≤8, links ≤16.",
             "document: doc_kind=plan|research|analysis|review|spec (required)",
             "summary (required, ≤300 chars)",
             "[text](mem:note-N), mem:note-N#section",
@@ -4157,6 +4234,19 @@ mod tests {
         let supersede = vacuum_description("memory_note_supersede")?;
         assert!(supersede.contains("memory_note_update"));
         assert!(!supersede.contains("Limits:"));
+        // A schema default would be filled in by some clients and shrink a task brief.
+        let brief_budget = tools
+            .iter()
+            .find(|tool| tool.name == "memory_brief")
+            .map(|tool| tool.input_schema["properties"]["budget"].clone())
+            .context("memory_brief budget")?;
+        assert!(brief_budget.get("default").is_none(), "{brief_budget}");
+        assert!(
+            brief_budget["description"]
+                .as_str()
+                .is_some_and(|text| text.contains("1800") && text.contains("4000")),
+            "{brief_budget}"
+        );
         // Count every description and serialized schema for the default tool set.
         let total: usize = tools
             .iter()

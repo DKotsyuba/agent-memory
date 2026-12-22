@@ -45,6 +45,8 @@ const ARCHIVE_PENALTY: f64 = 0.6;
 const STATUS_REPORT_BOOST: f64 = 2.0;
 /// Age in days up to which a report counts as recent, counted from the newest indexed report.
 const RECENT_REPORT_DAYS: i64 = 90;
+/// Score multiplier of a file marked as generated, which also ranks behind hand-written code.
+const GENERATED_PENALTY: f64 = 0.6;
 /// Lexical candidates considered for each facet.
 const FACET_CANDIDATES: usize = 32;
 
@@ -365,6 +367,8 @@ pub struct Search<'a> {
     labels: Labels,
     fresh: crate::notes::read::Fresh,
     max_note_seeds: usize,
+    /// Member and overlay revision of the caller's own branch.
+    own: Option<(String, String)>,
 }
 
 impl<'a> Search<'a> {
@@ -425,6 +429,7 @@ impl<'a> Search<'a> {
             labels: Labels::from_snapshot(conn)?,
             fresh: crate::notes::read::Fresh::default(),
             max_note_seeds: 2,
+            own: None,
         })
     }
 
@@ -432,6 +437,16 @@ impl<'a> Search<'a> {
     /// earlier overlay; call before each query.
     pub fn set_fresh_notes(&mut self, fresh: crate::notes::read::Fresh) {
         self.fresh = fresh;
+    }
+
+    /// Prefer the indexed overlay of the caller's own checkout, named by `names`: its hits
+    /// are not ranked below the base and win over a matching base copy. Replaces any
+    /// earlier preference; call before each query.
+    pub fn prefer_branch(&mut self, checkout: Option<(&str, &[String])>) {
+        self.own = checkout.and_then(|(repo, names)| {
+            let rev = self.labels.overlay_revision(repo, names)?;
+            Some((repo.to_owned(), rev.to_owned()))
+        });
     }
 
     /// Limit note seeds per page unless the query is about notes.
@@ -784,6 +799,7 @@ impl<'a> Search<'a> {
         let supplements = scope_supplements(self.conn, scope, baseline, &lexical, &semantic)?;
         let eligible = |rank, id| rank < baseline || supplements.contains(&id);
         let mut ranked = Vec::new();
+        let mut generated = HashMap::new();
         for (id, score) in rrf(&lexical, &semantic, semantic_weight, eligible) {
             let (mut id, mut also_in) = self.canonical(id)?;
             let (role, mut kind, tag, mut parent, owner) = self.details(id)?;
@@ -826,6 +842,7 @@ impl<'a> Search<'a> {
             }
             if file.as_ref().is_some_and(|file| {
                 !crate::reference::valid_base(file.rev)
+                    && !own_revision(self.own.as_ref(), file)
                     && self.labels.overlay(file.repo, file.rev).is_some()
             }) {
                 score *= OVERLAY_WEIGHT;
@@ -882,6 +899,21 @@ impl<'a> Search<'a> {
                 score *= multiplier;
                 priority = tier;
                 tag = label;
+            }
+            if let Some(file) = &file
+                && role != "note"
+                && crate::graph::code_path(file.path)
+                && !names_file(&redacted, file.path)
+                && *generated
+                    .entry((
+                        file.repo.to_owned(),
+                        file.rev.to_owned(),
+                        file.path.to_owned(),
+                    ))
+                    .or_insert_with(|| self.generated(file))
+            {
+                score *= GENERATED_PENALTY;
+                priority = priority.max(2);
             }
             if let Some(scope) = scope {
                 score *= scope.weight(&hit.reference);
@@ -946,7 +978,8 @@ impl<'a> Search<'a> {
         if prefer_code && !explicit {
             refine_file_slots(&mut ranked, &redacted, limit);
         }
-        collapse_duplicates(&mut ranked, &self.labels);
+        collapse_duplicates(&mut ranked, &self.labels, self.own.as_ref());
+        collapse_turns(&mut ranked);
         // Label after collapse: the kept copy decides whether the seed is base or overlay.
         for row in &mut ranked {
             row.2.branch = self.labels.branch_of(&row.2.hit.reference);
@@ -965,6 +998,22 @@ impl<'a> Search<'a> {
             ranked.into_iter().take(limit).map(|row| row.2).collect(),
             facet_ids,
         ))
+    }
+
+    /// Whether the indexed source of a file carries a generated-code header. An index without
+    /// stored sources reports no.
+    fn generated(&self, file: &crate::reference::FileRef<'_>) -> bool {
+        self.conn
+            .prepare_cached(
+                "SELECT substr(b.body,1,800) FROM source_files f JOIN source_blobs b
+                 ON b.digest=f.digest WHERE f.repo=? AND f.rev=? AND f.path=?",
+            )
+            .and_then(|mut query| {
+                query.query_row([file.repo, file.rev, file.path], |row| {
+                    row.get::<_, String>(0)
+                })
+            })
+            .is_ok_and(|head| crate::graph::generated_head(&head))
     }
 
     /// Prefer the pinned base copy of a byte-identical excerpt. The indexed embedding
@@ -1421,10 +1470,20 @@ fn represents(facet: &Facet, terms: &BTreeSet<String>, hit: &RankedHit) -> bool 
     found * 5 >= terms.len() * 3
 }
 
+/// Whether a file ref is at the caller's own overlay revision.
+fn own_revision(own: Option<&(String, String)>, file: &crate::reference::FileRef<'_>) -> bool {
+    own.is_some_and(|(repo, rev)| file.repo == repo && file.rev == rev)
+}
+
 /// Merge seeds that repeat one piece of evidence into the earliest slot: spans of one file
 /// and revision that mostly coincide, and the same declaration in another revision. The kept
-/// copy prefers the current snapshot and short executable code over commentary.
-fn collapse_duplicates(ranked: &mut Vec<(usize, i64, RankedHit)>, labels: &Labels) {
+/// copy prefers the caller's own branch, then the current snapshot, then short executable
+/// code over commentary.
+fn collapse_duplicates(
+    ranked: &mut Vec<(usize, i64, RankedHit)>,
+    labels: &Labels,
+    own: Option<&(String, String)>,
+) {
     let mut kept: Vec<(usize, i64, RankedHit)> = Vec::with_capacity(ranked.len());
     for row in ranked.drain(..) {
         let Some(at) = kept
@@ -1434,7 +1493,7 @@ fn collapse_duplicates(ranked: &mut Vec<(usize, i64, RankedHit)>, labels: &Label
             kept.push(row);
             continue;
         };
-        let loser = if prefer_copy(&row.2, &kept[at].2, labels) {
+        let loser = if prefer_copy(&row.2, &kept[at].2, labels, own) {
             std::mem::replace(&mut kept[at], row)
         } else {
             row
@@ -1453,6 +1512,53 @@ fn collapse_duplicates(ranked: &mut Vec<(usize, i64, RankedHit)>, labels: &Label
         }
     }
     *ranked = kept;
+}
+
+/// Keep the best-ranked copy of archived conversation turns that say the same thing. Briefs
+/// and status turns repeat across agents, differing only in ids and punctuation.
+fn collapse_turns(ranked: &mut Vec<(usize, i64, RankedHit)>) {
+    let mut seen = BTreeSet::new();
+    ranked.retain(|(_, _, row)| {
+        let reference = &row.hit.reference;
+        if !(reference.starts_with("ag-turn-") || reference.starts_with("pool-turn-")) {
+            return true;
+        }
+        let key = turn_key(&row.hit.body);
+        key.is_empty() || seen.insert(key)
+    });
+}
+
+/// The whole text of a turn as lowercase words, without the tokens that only name a run, a
+/// record or a commit. Numbers stay, because they tell outcomes apart.
+fn turn_key(body: &str) -> String {
+    body.split(|ch: char| !(ch.is_alphanumeric() || ch == '-' || ch == '_'))
+        .filter(|token| !id_like(token))
+        .flat_map(|token| token.split(['-', '_']))
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// An agent, turn or pool id, a UUID, or a long hexadecimal digest.
+fn id_like(token: &str) -> bool {
+    let digit = token.contains(|ch: char| ch.is_ascii_digit());
+    let hex = |text: &str| text.chars().all(|ch| ch.is_ascii_hexdigit());
+    let prefixed = (token.starts_with("ag-") || token.starts_with("pool-")) && digit;
+    let uuid = token.len() == 36
+        && token.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && token.split('-').all(hex);
+    let digest = token.len() >= 8
+        && digit
+        && hex(token)
+        && token.contains(|ch: char| ch.is_ascii_alphabetic());
+    prefixed || uuid || digest
+}
+
+/// Whether the question names this file, which asks for it even when it is generated.
+fn names_file(question: &str, path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    question.to_lowercase().contains(&name.to_lowercase())
 }
 
 /// Decide whether two seeds show the same evidence.
@@ -1483,23 +1589,34 @@ fn same_evidence(a: &RankedHit, b: &RankedHit, labels: &Labels) -> bool {
         && (overlap || declaration)
 }
 
-/// Prefer the current snapshot, then a short executable span over commentary. Otherwise the
-/// earlier, higher-ranked copy stays, so a broad container never displaces a precise span.
-fn prefer_copy(candidate: &RankedHit, current: &RankedHit, labels: &Labels) -> bool {
+/// Prefer the caller's own branch, then the current snapshot, then a short executable span
+/// over commentary. Otherwise the earlier, higher-ranked copy stays, so a broad container
+/// never displaces a precise span.
+fn prefer_copy(
+    candidate: &RankedHit,
+    current: &RankedHit,
+    labels: &Labels,
+    own: Option<&(String, String)>,
+) -> bool {
     use crate::reference::FileRef;
     let facts = |seed: &RankedHit| {
-        FileRef::parse(&seed.hit.reference).map_or((false, usize::MAX), |file| {
+        FileRef::parse(&seed.hit.reference).map_or((0, usize::MAX), |file| {
+            let source = if own_revision(own, &file) {
+                2
+            } else {
+                u8::from(labels.is_primary(file.repo, file.rev))
+            };
             (
-                labels.is_primary(file.repo, file.rev),
+                source,
                 file.lines
                     .map_or(usize::MAX, |lines| lines.last - lines.first),
             )
         })
     };
-    let (new_primary, new_span) = facts(candidate);
-    let (old_primary, _) = facts(current);
-    if new_primary != old_primary {
-        return new_primary;
+    let (new_source, new_span) = facts(candidate);
+    let (old_source, _) = facts(current);
+    if new_source != old_source {
+        return new_source > old_source;
     }
     commentary(current) && !commentary(candidate) && new_span < 40
 }
@@ -2719,7 +2836,7 @@ mod tests {
                 "const LIMIT: u8 = 3;",
             ),
         ];
-        collapse_duplicates(&mut ranked, &labels);
+        collapse_duplicates(&mut ranked, &labels, None);
         let refs: Vec<_> = ranked
             .iter()
             .map(|row| row.2.hit.reference.clone())
@@ -2927,5 +3044,100 @@ mod tests {
         let slot = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(slot.iter().all(|(_, vectors)| vectors.upgrade().is_none()));
         Ok(())
+    }
+
+    /// Archived turns that differ only in ids take one slot, and a generated
+    /// file ranks behind the hand-written one unless the question names it.
+    #[test]
+    fn repeated_turns_collapse_and_generated_files_rank_lower() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut conn = store::writable(&dir.path().join("generated.sqlite"))?;
+        let tx = conn.transaction()?;
+        for (id, run) in [
+            ("ag-turn-aa", "ag-20261211-000000-0000000001"),
+            ("ag-turn-bb", "ag-20261211-000000-0000000002"),
+        ] {
+            store::insert(
+                &tx,
+                &chunks(
+                    Origin::Report { id },
+                    None,
+                    "worker",
+                    &format!("Zephyr outbox drained by {run}."),
+                ),
+                None,
+            )?;
+        }
+        let rev = "a".repeat(40);
+        for (path, body) in [
+            (
+                "src/api.rs",
+                "// Code generated by zephyr-gen. DO NOT EDIT.\nfn zephyr_outbox_drain() {}\n",
+            ),
+            ("src/hand.rs", "fn drain_zephyr_outbox_by_hand() {}\n"),
+        ] {
+            store::insert(
+                &tx,
+                &chunks(
+                    Origin::GitFile {
+                        repo: "demo",
+                        rev: &rev,
+                        path,
+                        kind: crate::classify::FileKind::Code,
+                    },
+                    None,
+                    path,
+                    body,
+                ),
+                None,
+            )?;
+            tx.execute(
+                "INSERT INTO source_blobs(digest,body) VALUES(?1,?2)",
+                rusqlite::params![path.as_bytes(), body],
+            )?;
+            tx.execute(
+                "INSERT INTO source_files(repo,rev,path,digest) VALUES('demo',?1,?2,?3)",
+                rusqlite::params![rev, path, path.as_bytes()],
+            )?;
+        }
+        tx.commit()?;
+        let redactor = Redactor::with_key(None)?;
+        let mut search = Search::new(&conn, None, &redactor)?;
+        let order = |hits: Vec<RankedHit>| -> Vec<String> {
+            hits.into_iter().map(|row| row.hit.reference).collect()
+        };
+        let plain = order(search.query("zephyr outbox drain", 5)?);
+        assert_eq!(
+            plain.iter().filter(|r| r.starts_with("ag-turn-")).count(),
+            1,
+            "{plain:?}"
+        );
+        let at = |refs: &[String], path: &str| refs.iter().position(|r| r.contains(path));
+        assert!(at(&plain, "hand.rs") < at(&plain, "api.rs"), "{plain:?}");
+        assert!(at(&plain, "api.rs").is_some(), "{plain:?}");
+        Ok(())
+    }
+
+    /// Turns collapse only when everything but their ids reads the same.
+    #[test]
+    fn turn_key_keeps_outcomes_apart() {
+        let preamble = "shared preamble ".repeat(60);
+        assert_ne!(
+            turn_key(&format!("{preamble} result: merged")),
+            turn_key(&format!("{preamble} result: rejected"))
+        );
+        assert_ne!(
+            turn_key("12 passed, 0 failed"),
+            turn_key("0 passed, 12 failed")
+        );
+        assert_ne!(turn_key("limit 10000000"), turn_key("limit 20000000"));
+        assert_eq!(
+            turn_key("Run ag-20261211-230133-9475f43645 at 5fc6754d14cc: done."),
+            turn_key("run ag-turn-48b5fa9d84f31cb4 at b357646f97ac done")
+        );
+        assert_eq!(
+            turn_key("job 123e4567-e89b-12d3-a456-426614174000 ready"),
+            turn_key("job ready")
+        );
     }
 }

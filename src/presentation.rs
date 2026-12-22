@@ -13,26 +13,63 @@ use serde::Serialize;
 use crate::QueryResult;
 
 const DEFAULT_BYTES: usize = 3 * 1024;
+/// Width of one preview line on the plain page.
+const PREVIEW_BYTES: usize = 96;
+/// Largest note body shown whole on a result page instead of a preview.
+const NOTE_BYTES: usize = 700;
+/// Said wherever the page cannot be read as a complete list of matches.
+const TOP_ONLY: &str = "Best matches only, not every occurrence; use rg for a complete list.";
 
-/// Keep the ranked seeds, then spend the remaining output budget on evidence and links.
-pub(crate) fn search(result: &QueryResult, mcp: bool) -> Result<String> {
+/// List the ranked sources first, then any requested relations, within the output budget.
+pub(crate) fn search(
+    conn: &rusqlite::Connection,
+    result: &QueryResult,
+    query: &str,
+    mcp: bool,
+) -> Result<String> {
     let env = crate::reply::environment()?;
     let template = env.get_template("search")?;
     let mut hits: Vec<_> = result
         .hits
         .iter()
-        .map(|row| Hit {
-            reference: &row.hit.reference,
-            role: &row.role,
-            branch: row.branch.as_deref(),
-            also_in: row.also_in.join(", "),
-            preview: preview(&row.hit.body),
-            parent: row
-                .parent
-                .as_deref()
-                .filter(|_| row.kind.as_deref() == Some("source span")),
+        .filter(|row| readable(row))
+        .map(|row| {
+            let file = FileRef::parse(&row.hit.reference).is_ok();
+            let (role, title) = if row.role == "note" {
+                let (category, claim) = note_title(&row.hit.title);
+                let detail = note_detail(conn, &row.hit.reference);
+                let marker = note_marker(row);
+                (
+                    format!("note:{category}"),
+                    format!("{claim}{detail}{marker}"),
+                )
+            } else if file {
+                (row.role.clone(), String::new())
+            } else {
+                (row.role.clone(), graph::clip_line(&row.hit.title, "", 80))
+            };
+            Hit {
+                reference: &row.hit.reference,
+                file,
+                role,
+                title,
+                branch: row.branch.as_deref(),
+                also_in: row.also_in.join(", "),
+                preview: preview(row, query),
+                parent: row
+                    .parent
+                    .as_deref()
+                    .filter(|_| row.kind.as_deref() == Some("source span")),
+            }
         })
         .collect();
+    let terms = query_terms(query);
+    let weak = !terms.is_empty()
+        && !hits.is_empty()
+        && !hits.iter().any(|hit| {
+            let text = format!("{}\n{}\n{}", hit.reference, hit.title, hit.preview).to_lowercase();
+            terms.iter().any(|term| text.contains(term.as_str()))
+        });
     let mut positions = BTreeMap::new();
     let mut related: Vec<Related<'_>> = Vec::new();
     for row in &result.related {
@@ -61,7 +98,8 @@ pub(crate) fn search(result: &QueryResult, mcp: bool) -> Result<String> {
             .iter()
             .map(|row| (row.edges.join(", "), row.reference))
             .collect();
-        template.render(minijinja::context! {hits=>hits,related=>links,chain=>chain,mcp=>mcp})
+        let first = hits.first().map(|hit| shell(hit.reference));
+        template.render(minijinja::context! {hits=>hits,related=>links,chain=>chain,mcp=>mcp,weak=>weak,top_only=>TOP_ONLY,first=>first})
     };
     let mut output = render(&hits, &related, chain.as_deref())?;
     if hits.len() <= 5 && output.len() > DEFAULT_BYTES {
@@ -71,8 +109,7 @@ pub(crate) fn search(result: &QueryResult, mcp: bool) -> Result<String> {
         }
         if output.len() > DEFAULT_BYTES {
             for hit in &mut hits {
-                hit.preview
-                    .truncate(hit.preview.find('\n').unwrap_or(hit.preview.len()));
+                hit.preview = best_line(&hit.preview, &terms).to_owned();
             }
             output = render(&hits, &related, chain.as_deref())?;
         }
@@ -80,9 +117,22 @@ pub(crate) fn search(result: &QueryResult, mcp: bool) -> Result<String> {
             related.pop();
             output = render(&hits, &related, chain.as_deref())?;
         }
+        // Long table rows give up their width before any ref gives up its text. The top
+        // hit keeps its full row while the rest can make the page fit.
+        for keep in [1, 0] {
+            if output.len() > DEFAULT_BYTES {
+                for hit in hits.iter_mut().skip(keep) {
+                    hit.preview = graph::cut_line(&hit.preview, query, PREVIEW_BYTES);
+                }
+                output = render(&hits, &related, chain.as_deref())?;
+            }
+        }
         if output.len() > DEFAULT_BYTES {
+            // A ref without a path says nothing by itself, so it keeps its line.
             for hit in &mut hits {
-                hit.preview.clear();
+                if hit.file {
+                    hit.preview.clear();
+                }
                 hit.parent = None;
                 hit.also_in.truncate(prefix(&hit.also_in, 96).len());
             }
@@ -111,15 +161,89 @@ fn with_dependency_warnings(result: &QueryResult, output: String) -> String {
     text
 }
 
-/// Use the first two meaningful lines, with bounded UTF-8 snippets.
-fn preview(body: &str) -> String {
-    body.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .take(2)
-        .map(|line| prefix(line, 96))
-        .collect::<Vec<_>>()
-        .join("\n   ")
+/// A row is worth a slot when its ref names a file or it has text to show.
+fn readable(row: &agent_memory_core::search::RankedHit) -> bool {
+    FileRef::parse(&row.hit.reference).is_ok()
+        || !row.hit.body.trim().is_empty()
+        || (row.role == "note" && !row.hit.title.trim().is_empty())
+}
+
+/// A short note whole, otherwise the lines that match the question best.
+fn preview(row: &agent_memory_core::search::RankedHit, query: &str) -> String {
+    let body = &row.hit.body;
+    let lines: Vec<String> = if row.role == "note" && body.len() <= NOTE_BYTES {
+        body.lines()
+            .map(str::trim_end)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
+    } else {
+        decisive_lines(body, query)
+            .into_iter()
+            .map(|(_, line)| graph::clip_line(line.trim(), query, PREVIEW_BYTES))
+            .filter(|line| !line.is_empty())
+            .collect()
+    };
+    lines.join("\n   ")
+}
+
+/// The preview line with most query terms, the first of equals.
+fn best_line<'a>(preview: &'a str, terms: &[String]) -> &'a str {
+    preview
+        .lines()
+        .map(str::trim_start)
+        .rev()
+        .max_by_key(|line| {
+            let lower = line.to_lowercase();
+            terms
+                .iter()
+                .filter(|term| lower.contains(term.as_str()))
+                .count()
+        })
+        .unwrap_or_default()
+}
+
+/// The ` UNVERIFIED …` or ` STALE …` warning of a note hit, empty for a trusted one.
+fn note_marker(row: &agent_memory_core::search::RankedHit) -> String {
+    row.tag
+        .as_deref()
+        .filter(|tag| tag.starts_with("UNVERIFIED") || tag.starts_with("STALE"))
+        .map(|tag| format!(" {tag}"))
+        .unwrap_or_default()
+}
+
+/// Category and claim of a projected note title, `[category] claim`.
+fn note_title(title: &str) -> (&str, String) {
+    let (category, claim) = title
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once("] "))
+        .unwrap_or(("note", title));
+    (category, graph::clip_line(claim, "", 160))
+}
+
+/// Status and date of a projected note, such as ` (accepted, 2026-12-01)`. A note that is
+/// not projected yet has neither.
+fn note_detail(conn: &rusqlite::Connection, reference: &str) -> String {
+    let note = reference
+        .split_once('#')
+        .map_or(reference, |(note, _)| note);
+    let body: Option<String> = conn
+        .prepare_cached("SELECT body FROM nodes WHERE ref=? AND kind LIKE 'note:%'")
+        .and_then(|mut statement| statement.query_row([note], |row| row.get(0)))
+        .ok();
+    let Some(meta) = agent_memory_core::notes::project::NoteMeta::parse(body.as_deref()) else {
+        return String::new();
+    };
+    let parts: Vec<_> = meta
+        .status
+        .into_iter()
+        .chain((!meta.date.is_empty()).then_some(meta.date))
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
 }
 
 /// Keep the alternate route when both compact paths fit the chain allowance.
@@ -182,7 +306,12 @@ pub(crate) fn compact_chain(chain: &Chain) -> String {
 #[derive(Serialize)]
 struct Hit<'a> {
     reference: &'a str,
-    role: &'a str,
+    /// Whether the ref names a file path, which is readable on its own.
+    #[serde(skip)]
+    file: bool,
+    role: String,
+    /// Note claim with status and date, or the title of a record without a path.
+    title: String,
     /// Branch label of an active work branch overlay hit.
     branch: Option<&'a str>,
     also_in: String,
@@ -242,8 +371,173 @@ pub(crate) fn show_navigation(
     Ok(())
 }
 
+/// Name the shell command in the outline line of a note page. Only its header, which ends
+/// at the first empty line, is generated: the body below is the author's text and may quote
+/// any pointer.
+pub(crate) fn cli_note_pointers(page: &str) -> std::borrow::Cow<'_, str> {
+    const OUTLINE: &str = "\nOutline (memory_show ";
+    let header = page.find("\n\n").unwrap_or(page.len());
+    match page[..header].find(OUTLINE) {
+        Some(at) => format!(
+            "{}\nOutline (agent-memory show {}",
+            &page[..at],
+            &page[at + OUTLINE.len()..]
+        )
+        .into(),
+        None => page.into(),
+    }
+}
+
+/// Name the shell command wherever a search or pack page printed by the CLI points at an
+/// MCP tool. Pages are built for agents and rewritten as they are printed. Source lines are
+/// numbered or indented there, so none starts like a pointer. Note pages print their body
+/// as written and use [`cli_note_pointers`].
+pub(crate) fn cli_pointers(page: &str) -> String {
+    let mut lines = page.lines().peekable();
+    let mut out = String::new();
+    while let Some(line) = lines.next() {
+        if let Some(target) = line
+            .strip_prefix(CUT_POINTER)
+            .or_else(|| line.strip_prefix("Nearby lines: memory_show "))
+        {
+            let reference = target.trim_end().trim_end_matches(" full=true");
+            let reference = reference.trim_start_matches('⟨').trim_end_matches('⟩');
+            let label = line.split(':').next().unwrap_or_default();
+            let label = if line.starts_with(CUT_POINTER) {
+                "Cut lines; read them whole"
+            } else {
+                label
+            };
+            let _ = writeln!(
+                out,
+                "{label}: agent-memory show {} --full",
+                shell(reference)
+            );
+        } else if let Some(reference) = line
+            .strip_prefix("Next memory_show ")
+            .and_then(|args| serde_json::from_str::<serde_json::Value>(args).ok())
+            .and_then(|args| args["reference"].as_str().map(str::to_owned))
+        {
+            let _ = writeln!(out, "Next: agent-memory show {} --full", shell(&reference));
+        } else if line == "Next `memory_pack`" {
+            let (mut refs, mut query) = (Vec::new(), String::new());
+            lines.next_if(|line| line.is_empty());
+            while let Some(line) = lines.next_if(|line| line.starts_with("- `")) {
+                if let Some(value) = line.strip_prefix("- `query`: ") {
+                    query = code_values(value).concat();
+                } else if let Some(values) = line.strip_prefix("- `refs`: ") {
+                    refs = code_values(values);
+                }
+                // The command line has no `seen`; a repeated window costs only space.
+            }
+            let refs: Vec<_> = refs.iter().map(|reference| shell(reference)).collect();
+            let _ = writeln!(
+                out,
+                "Next: agent-memory pack {} --query {}",
+                refs.join(" "),
+                shell(&query)
+            );
+        } else if let Some(lead) = line.strip_suffix("Next `memory_search`") {
+            let mut command = String::from("agent-memory search --evidence");
+            lines.next_if(|line| line.is_empty());
+            while let Some(line) = lines.next_if(|line| {
+                line.starts_with("- `query`: ")
+                    || *line == "- `facets`:"
+                    || line.starts_with("  - `query`: ")
+            }) {
+                if let Some(value) = line.strip_prefix("- `query`: ") {
+                    let _ = write!(command, " {}", shell(&code_values(value).concat()));
+                } else if let Some(facet) = line.strip_prefix("  - ") {
+                    let _ = write!(command, " --facet {}", shell(&facet_text(facet)));
+                }
+            }
+            let _ = writeln!(out, "{lead}Next: {command}");
+        } else if let Some((lead, id)) = line
+            .starts_with("External id ")
+            .then(|| line.strip_suffix(')')?.rsplit_once(" (memory_show "))
+            .flatten()
+        {
+            let _ = writeln!(out, "{lead} (agent-memory show {id})");
+        } else if line.trim_start() == CUT_SHOW_HINT {
+            let _ = writeln!(out, "{}", line.replace("full=true", "--full"));
+        } else {
+            let line = match line.strip_prefix("Weak evidence:") {
+                Some(_) => line.replace("with facets naming", "with --facet naming"),
+                None => line.to_owned(),
+            };
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    if !page.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+/// Quote one shell argument.
+fn shell(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// The arguments of a list of inline code spans as [`follow_up_value`] wrote them.
+fn code_values(mut list: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    while let Some((value, rest)) = code_span(list) {
+        values.push(value);
+        list = rest.strip_prefix(", ").unwrap_or(rest);
+    }
+    values
+}
+
+/// The leading inline code span of `text` and what follows it.
+fn code_span(text: &str) -> Option<(String, &str)> {
+    let fence = &text[..text.len() - text.trim_start_matches('`').len()];
+    if fence.is_empty() {
+        return None;
+    }
+    let (value, rest) = text[fence.len()..]
+        .strip_prefix(' ')?
+        .split_once(&format!(" {fence}"))?;
+    // A value with control characters was written escaped.
+    let escaped = value.starts_with('"') && ["\\n", "\\r", "\\t"].iter().any(|e| value.contains(e));
+    let value = escaped
+        .then(|| serde_json::from_str::<String>(value).ok())
+        .flatten()
+        .unwrap_or_else(|| value.to_owned());
+    Some((value, rest))
+}
+
+/// One facet line as the single text `--facet` takes: its query, symbol and repository.
+fn facet_text(mut line: &str) -> String {
+    let (mut query, mut repo, mut symbol) = (String::new(), String::new(), String::new());
+    while let Some((name, rest)) = line
+        .strip_prefix('`')
+        .and_then(|line| line.split_once("`: "))
+    {
+        let Some((value, rest)) = code_span(rest) else {
+            break;
+        };
+        match name {
+            "query" => query = value,
+            "repo" => repo = format!(" in {value}"),
+            _ => symbol = format!(" {value}"),
+        }
+        line = rest.strip_prefix(", ").unwrap_or(rest);
+    }
+    format!("{query}{symbol}{repo}")
+}
+
 /// Bytes for the whole answer-ready search page.
 const ANSWER_BYTES: usize = 4400;
+/// Size of the shortest text of a listed row without a source window. Every row gets at
+/// least this, so a long result list can pass [`ANSWER_BYTES`] by about that much per row.
+const SNIPPET_BYTES: usize = 64;
+/// Start of the line that names how to read cut lines, as an MCP call.
+const CUT_POINTER: &str = "Cut lines; read them whole: memory_show ";
+/// The note compact `show` leaves under lines it cut.
+pub(crate) const CUT_SHOW_HINT: &str =
+    "… cut lines: show the same ref with their range and full=true";
 /// Leading seeds whose source windows compete for evidence slots.
 const EVIDENCE_CANDIDATES: usize = 8;
 /// Distinct refs given numbered source lines on one page, beyond reserved facet seeds that
@@ -326,8 +620,14 @@ pub(crate) fn evidence_search(
     let excerpts = graph::excerpt_candidates(conn, &sources, &borrowed, 2)?;
     let order = evidence_order(&seeds, &owners, &excerpts, &sources);
 
-    let headers: Vec<String> = seeds.iter().enumerate().map(header).collect();
+    let headers: Vec<String> = seeds
+        .iter()
+        .enumerate()
+        .map(|seed| header(conn, seed))
+        .collect();
     let related = related_lines(result, labels, &seeds, query);
+    // Source windows are sized before the other rows' text, which only takes what is left:
+    // reserving for every row here would starve the windows on a long result list.
     let fixed = headers.iter().map(String::len).sum::<usize>()
         + related.iter().map(|row| row.0.len()).sum::<usize>()
         + 300
@@ -404,27 +704,15 @@ pub(crate) fn evidence_search(
         .filter(|(_, reference, _)| !visible(&displayed, reference))
         .collect();
 
-    let mut out = String::new();
-    for (at, seed) in seeds.iter().enumerate() {
-        out.push_str(&headers[at]);
-        if let Some(item) = shown.iter().find(|item| item.seed == at) {
-            out.push_str(&item.text);
-        } else if at < 3 && !owners.contains(&at) {
-            fallback_lines(&mut out, seed, query)?;
-        }
-    }
-    out.push_str(&path);
-    for (line, _, _) in &related {
-        if out.len() + line.len() <= ANSWER_BYTES {
-            out.push_str(line);
-        }
-    }
+    // The footer and source windows are fixed first; the other rows' text shares the rest.
+    let mut tail = String::new();
     footer(
-        &mut out,
+        &mut tail,
         &FooterInputs {
             seeds: &seeds,
             shown: &shown,
             sources: &sources,
+            queries: &queries,
             owners: &owners,
             excerpts: &excerpts,
             facets,
@@ -434,8 +722,47 @@ pub(crate) fn evidence_search(
             definitions,
             labels,
             query,
+            full: result.hits.len() >= result.limit,
         },
     )?;
+    let texts: Vec<Vec<String>> = seeds
+        .iter()
+        .enumerate()
+        .map(
+            |(at, seed)| match shown.iter().find(|item| item.seed == at) {
+                Some(item) => Ok(vec![item.text.clone()]),
+                None => fallback_texts(seed, query, at < 3 && !owners.contains(&at)),
+            },
+        )
+        .collect::<Result<_>>()?;
+    // Ranks take their longest text that leaves every later row its shortest one.
+    let mut reserved: usize = texts
+        .iter()
+        .map(|forms| forms.last().map_or(0, String::len))
+        .sum();
+    let mut room = ANSWER_BYTES
+        .saturating_sub(headers.iter().map(String::len).sum::<usize>() + path.len() + tail.len());
+    let mut out = String::new();
+    for (header, forms) in headers.iter().zip(&texts) {
+        out.push_str(header);
+        reserved -= forms.last().map_or(0, String::len);
+        let spare = room.saturating_sub(reserved);
+        if let Some(text) = forms
+            .iter()
+            .find(|text| text.len() <= spare)
+            .or_else(|| forms.last())
+        {
+            room = room.saturating_sub(text.len());
+            out.push_str(text);
+        }
+    }
+    out.push_str(&path);
+    for (line, _, _) in &related {
+        if out.len() + line.len() + tail.len() <= ANSWER_BYTES {
+            out.push_str(line);
+        }
+    }
+    out.push_str(&tail);
     Ok(with_dependency_warnings(result, out))
 }
 
@@ -445,6 +772,7 @@ fn list_seeds<'a>(result: &'a QueryResult, labels: &Labels) -> Vec<Seed<'a>> {
         .hits
         .iter()
         .enumerate()
+        .filter(|(_, row)| readable(row))
         .filter_map(|(hit, row)| {
             let reference = labels.canonical(&row.hit.reference);
             agent_memory_core::reference::openable(&reference).then(|| Seed {
@@ -526,29 +854,16 @@ fn evidence_order(
 }
 
 /// The seed's list line with its role, current marker, facet and collapsed revisions.
-fn header((at, seed): (usize, &Seed<'_>)) -> String {
+fn header(conn: &rusqlite::Connection, (at, seed): (usize, &Seed<'_>)) -> String {
     // A note seed names its category and claim; unverified and stale notes say so.
     if seed.row.role == "note" {
-        let title = seed.row.hit.title.as_str();
-        let (category, claim) = match title
-            .strip_prefix('[')
-            .and_then(|rest| rest.split_once("] "))
-        {
-            Some((category, claim)) => (category, claim),
-            None => ("note", title),
-        };
-        let marker = seed
-            .row
-            .tag
-            .as_deref()
-            .filter(|tag| tag.starts_with("UNVERIFIED") || tag.starts_with("STALE"))
-            .map(|tag| format!(" {tag}"))
-            .unwrap_or_default();
+        let (category, claim) = note_title(&seed.row.hit.title);
+        let detail = note_detail(conn, &seed.reference);
+        let marker = note_marker(seed.row);
         return format!(
-            "{}. [note:{category}] {} {}{marker}\n",
+            "{}. [note:{category}] {} {claim}{detail}{marker}\n",
             at + 1,
-            seed.reference,
-            prefix(claim, 160)
+            seed.reference
         );
     }
     // Displayed refs name the pinned base snapshot by its alias rather than a hash.
@@ -576,28 +891,84 @@ fn header((at, seed): (usize, &Seed<'_>)) -> String {
     } else {
         format!(" (also changed in {})", seed.row.variants.join(", "))
     };
+    // A report or turn id says nothing by itself, so name the record.
+    let title = match FileRef::parse(&seed.reference) {
+        Ok(_) => String::new(),
+        Err(_) if seed.row.hit.title.is_empty() => String::new(),
+        Err(_) => format!(" {}", graph::clip_line(&seed.row.hit.title, "", 80)),
+    };
     format!(
-        "{}. [{}] {}{current}{branch}{facet}{variants}\n",
+        "{}. [{}] {}{title}{current}{branch}{facet}{variants}\n",
         at + 1,
         seed.row.role,
         seed.reference
     )
 }
 
-/// Keep the 0.5 two-line preview for a leading seed without readable source.
-fn fallback_lines(out: &mut String, seed: &Seed<'_>, query: &str) -> Result<()> {
+/// The text of a seed without a source window, longest first: a short note whole, then the
+/// best indexed lines in ever narrower cuts. A leading seed may take two lines.
+fn fallback_texts(seed: &Seed<'_>, query: &str, leading: bool) -> Result<Vec<String>> {
+    let note = seed.row.role == "note";
+    let mut forms = Vec::new();
+    if note && seed.row.hit.body.len() <= NOTE_BYTES {
+        let mut whole = String::new();
+        for line in seed.row.hit.body.lines().map(str::trim_end) {
+            if !line.is_empty() {
+                writeln!(whole, "     {line}")?;
+            }
+        }
+        forms.push(whole);
+    }
+    if leading || note {
+        forms.push(fallback_lines(seed, query, 2, |line| {
+            graph::clip_line(line, query, 144)
+        })?);
+    }
+    forms.push(fallback_lines(seed, query, 1, |line| {
+        graph::clip_line(line, query, 144)
+    })?);
+    for width in [96, SNIPPET_BYTES - 16] {
+        forms.push(fallback_lines(seed, query, 1, |line| {
+            graph::cut_line(line, query, width)
+        })?);
+    }
+    Ok(forms)
+}
+
+/// The best `count` indexed lines of a seed, numbered when its ref names lines.
+fn fallback_lines(
+    seed: &Seed<'_>,
+    query: &str,
+    count: usize,
+    clip: impl Fn(&str) -> String,
+) -> Result<String> {
     let first = FileRef::parse(&seed.reference)
         .ok()
         .and_then(|file| file.lines)
         .map(|lines| lines.first);
-    for (relative, line) in decisive_lines(&seed.row.hit.body, query) {
+    let mut lines = decisive_lines(&seed.row.hit.body, query);
+    if count == 1 {
+        let terms = query_terms(query);
+        lines.sort_by_key(|(_, line)| {
+            let lower = line.to_ascii_lowercase();
+            std::cmp::Reverse(
+                terms
+                    .iter()
+                    .filter(|term| lower.contains(term.as_str()))
+                    .count(),
+            )
+        });
+    }
+    let mut out = String::new();
+    for (relative, line) in lines.into_iter().take(count) {
+        let line = clip(line);
         if let Some(first) = first {
-            writeln!(out, "   {:>5}  {}", first + relative, prefix(line, 144))?;
+            writeln!(out, "   {:>5}  {line}", first + relative)?;
         } else {
-            writeln!(out, "     {}", prefix(line, 144))?;
+            writeln!(out, "     {line}")?;
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Up to two related refs outside the seeds, follow-up candidates first. A candidate is a
@@ -866,7 +1237,7 @@ fn attach_definitions(
             site_line = format!(
                 "      …\n   {:>5}  {}\n",
                 site.first,
-                prefix(text.trim(), 150)
+                graph::clip_line(text.trim(), query, 150)
             );
         }
         let block = format!("{site_line}   = {} ⟨{reference}⟩\n{lines}", definition.name);
@@ -1063,6 +1434,8 @@ struct FooterInputs<'a> {
     seeds: &'a [Seed<'a>],
     shown: &'a [Shown],
     sources: &'a [EvidenceSource],
+    /// Query each source's window was scored and clipped with.
+    queries: &'a [String],
     owners: &'a [usize],
     excerpts: &'a [Vec<Excerpt>],
     facets: &'a [FacetView<'a>],
@@ -1072,6 +1445,8 @@ struct FooterInputs<'a> {
     definitions: usize,
     labels: &'a Labels,
     query: &'a str,
+    /// The search returned as many matches as were asked for, so more may exist.
+    full: bool,
 }
 
 /// Display a tool argument as inline code, with control characters escaped.
@@ -1153,6 +1528,37 @@ fn footer(out: &mut String, page: &FooterInputs<'_>) -> Result<()> {
             seed.reference
         )?;
     }
+    // A clipped line names the exact range that reads it whole.
+    if let Some((reference, lines)) = page.shown.iter().find_map(|item| {
+        let source = &page.sources[item.source];
+        let query = &page.queries[item.source];
+        let cut: Vec<usize> = source
+            .body
+            .lines()
+            .enumerate()
+            .map(|(at, line)| (at + 1, line.trim()))
+            .filter(|(number, line)| {
+                item.lines
+                    .iter()
+                    .any(|lines| lines.first <= *number && *number <= lines.last)
+                    && graph::clip_line(line, query, 150) != *line
+            })
+            .map(|(number, _)| number)
+            .collect();
+        let lines = Lines {
+            first: *cut.first()?,
+            last: *cut.last()?,
+        };
+        Some((page.labels.canonical(&source.reference), lines))
+    }) && let Ok(file) = FileRef::parse(&reference)
+    {
+        let range = FileRef {
+            lines: Some(lines),
+            part: None,
+            ..file
+        };
+        writeln!(out, "{CUT_POINTER}{range} full=true")?;
+    }
     // A facet is answered when any substantive block on the page covers it, not only the
     // block of the seed reserved for it.
     let weak: Vec<usize> = page
@@ -1212,11 +1618,16 @@ fn footer(out: &mut String, page: &FooterInputs<'_>) -> Result<()> {
                 writeln!(out)?;
             }
         }
-    } else if page.facets.is_empty() && !page.shown.iter().any(|item| item.substantive) {
-        writeln!(
-            out,
-            "Weak evidence: no shown line is a code match. Search again with facets naming the distinct parts or exact symbols."
-        )?;
+    }
+    if !page.shown.iter().any(|item| item.substantive) {
+        out.push_str("Weak evidence: no shown line is a code match.");
+        if page.facets.is_empty() {
+            out.push_str(" Search again with facets naming the distinct parts or exact symbols.");
+        }
+        out.push('\n');
+    }
+    if page.full {
+        writeln!(out, "{TOP_ONLY}")?;
     }
     // Outstanding refs: topical related refs, unshown path endpoints and substantive seeds
     // that did not fit. Generic hits without evidence are not worth a follow-up read.
@@ -1452,6 +1863,7 @@ mod tests {
                 seeds: &[],
                 shown: &[],
                 sources: &[],
+                queries: &[],
                 owners: &[],
                 excerpts: &[],
                 facets: &[
@@ -1472,6 +1884,7 @@ mod tests {
                 definitions: 0,
                 labels: &Labels::default(),
                 query: "queue recovery\nwith retries",
+                full: false,
             },
         )?;
         assert!(out.contains(
@@ -1498,5 +1911,287 @@ mod tests {
         assert!(!visible(&shown, "demo@abcdef123456:src/a.rs:21-30"));
         assert!(!visible(&shown, "demo@abcdef123456:src/b.rs:10-20"));
         assert!(test_path("demo@abcdef123456:src/web/test/tables.test.tsx"));
+    }
+
+    /// A hit on a record without a file path, such as an archived turn.
+    fn hit(
+        reference: &str,
+        role: &str,
+        title: &str,
+        body: &str,
+    ) -> agent_memory_core::search::RankedHit {
+        agent_memory_core::search::RankedHit {
+            score: 1.0,
+            hit: agent_memory_core::store::Hit {
+                reference: reference.into(),
+                source: role.into(),
+                title: title.into(),
+                body: body.into(),
+            },
+            role: role.into(),
+            kind: None,
+            tag: None,
+            parent: None,
+            also_in: Vec::new(),
+            variants: Vec::new(),
+            branch: None,
+        }
+    }
+
+    /// Both pages give every listed row its own text, drop rows without any, show a matching
+    /// table row and a short note whole, and keep relations after the sources.
+    #[test]
+    fn pages_list_readable_sources_before_relations() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let conn = agent_memory_core::store::writable(&dir.path().join("page.sqlite"))?;
+        conn.execute(
+            "INSERT INTO nodes(ref,kind,title,body) VALUES('note-7','note:decision','Retention',?1)",
+            [r#"{"category":"decision","state":"active","status":"accepted","seq":1,"date":"2026-12-01"}"#],
+        )?;
+        let row = format!("| retention | {} | 4000 bytes |", "reason ".repeat(30));
+        let note = format!(
+            "Retention stays short. {}\nstatus: accepted",
+            "why ".repeat(60)
+        );
+        let turn = |n: usize| format!("ag-turn-{}", n.to_string().repeat(64));
+        let result = QueryResult {
+            elapsed_ms: 0.0,
+            embedding_ms: None,
+            hits: vec![
+                hit("demo@abcdef123456:docs/table.md:1-3", "doc", "table", &row),
+                hit("note-7", "note", "[decision] Retention", &note),
+                hit(&turn(1), "agent", "scout", "Checked the retention limit."),
+                hit(
+                    &turn(2),
+                    "agent",
+                    "scout",
+                    "Retention agreed with the owner.",
+                ),
+                hit(&turn(3), "agent", "", ""),
+            ],
+            dependency_warnings: BTreeMap::new(),
+            related: Vec::new(),
+            chains: vec![Chain {
+                root: "demo@abcdef123456:src/a.rs:1-2".into(),
+                hops: Vec::new(),
+                unresolved: Some("none".into()),
+            }],
+            facets: Vec::new(),
+            limit: 5,
+        };
+        let page = search(&conn, &result, "retention", false)?;
+        assert!(page.starts_with("1. [doc] "), "{page}");
+        assert!(page.contains(&row), "{page}");
+        assert!(
+            page.contains("note-7 Retention (accepted, 2026-12-01)"),
+            "{page}"
+        );
+        assert!(
+            page.contains(note.lines().next().unwrap_or_default().trim_end()),
+            "{page}"
+        );
+        assert!(
+            page.contains("scout\n   Checked the retention limit."),
+            "{page}"
+        );
+        assert!(!page.contains(&turn(3)), "{page}");
+        assert!(page.find("chain:") > page.find("4. ["), "{page}");
+        assert!(page.contains("not every occurrence"), "{page}");
+
+        let page = evidence_search(
+            &conn,
+            &result,
+            &[],
+            "retention",
+            &Labels::default(),
+            &mut |refs| Ok(refs.iter().map(|_| None).collect()),
+        )?;
+        assert!(page.contains(&row), "{page}");
+        assert!(
+            page.contains("[note:decision] note-7 Retention (accepted, 2026-12-01)"),
+            "{page}"
+        );
+        assert!(page.contains("status: accepted"), "{page}");
+        assert!(
+            page.contains("scout\n     Retention agreed with the owner."),
+            "{page}"
+        );
+        assert!(!page.contains(&turn(3)), "{page}");
+        Ok(())
+    }
+
+    /// A result of `count` table-row hits, each about `width` bytes, asked for as `count`.
+    fn table_rows(count: usize, width: usize) -> QueryResult {
+        let hits = (1..=count)
+            .map(|n| {
+                let row = format!(
+                    "| retention {n} | {} | {n}000 bytes |",
+                    "why ".repeat(width / 4)
+                );
+                hit(
+                    &format!("demo@abcdef123456:docs/table{n}.md:1-3"),
+                    "doc",
+                    "table",
+                    &row,
+                )
+            })
+            .collect();
+        QueryResult {
+            elapsed_ms: 0.0,
+            embedding_ms: None,
+            hits,
+            dependency_warnings: BTreeMap::new(),
+            related: Vec::new(),
+            chains: Vec::new(),
+            facets: Vec::new(),
+            limit: count,
+        }
+    }
+
+    /// Long table rows are re-cut on a crowded plain page, never dropped to bare refs.
+    #[test]
+    fn crowded_plain_page_keeps_every_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let conn = agent_memory_core::store::writable(&dir.path().join("page.sqlite"))?;
+        let result = table_rows(5, 640);
+        let page = search(&conn, &result, "retention", false)?;
+        assert!(page.len() <= DEFAULT_BYTES, "{}", page.len());
+        assert!(page.contains(&result.hits[0].hit.body), "{page}");
+        for n in 1..=5 {
+            assert!(page.contains(&format!("| retention {n} |")), "{page}");
+        }
+        Ok(())
+    }
+
+    /// A trust warning follows a note on both pages.
+    #[test]
+    fn untrusted_notes_are_tagged_on_both_pages() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let conn = agent_memory_core::store::writable(&dir.path().join("page.sqlite"))?;
+        let mut result = table_rows(1, 40);
+        result.hits = vec![hit(
+            "note-7",
+            "note",
+            "[decision] Retention",
+            "Keep it short.",
+        )];
+        result.hits[0].tag = Some("STALE: code changed".into());
+        let plain = search(&conn, &result, "retention", false)?;
+        assert!(plain.contains("Retention STALE: code changed"), "{plain}");
+        let evidence = evidence_search(
+            &conn,
+            &result,
+            &[],
+            "retention",
+            &Labels::default(),
+            &mut |refs| Ok(refs.iter().map(|_| None).collect()),
+        )?;
+        assert!(
+            evidence.contains("Retention STALE: code changed"),
+            "{evidence}"
+        );
+        Ok(())
+    }
+
+    /// Twenty long rows share the answer budget, each keeps its own text, and a full page
+    /// says it is weak and partial also when facets were asked for.
+    #[test]
+    fn full_answer_page_stays_in_budget() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let conn = agent_memory_core::store::writable(&dir.path().join("page.sqlite"))?;
+        let mut result = table_rows(20, 640);
+        let facets = [FacetView {
+            query: "retention",
+            repo: None,
+            symbol: None,
+        }];
+        let mut load = |refs: &[String]| Ok(refs.iter().map(|_| None).collect());
+        let labels = Labels::default();
+        let page = evidence_search(&conn, &result, &facets, "retention", &labels, &mut load)?;
+        assert!(page.len() <= ANSWER_BYTES, "{}: {page}", page.len());
+        for n in 1..=20 {
+            assert!(page.contains(&format!("| retention {n} |")), "{page}");
+        }
+        assert!(page.contains("Weak evidence: no shown line"), "{page}");
+        assert!(page.contains(TOP_ONLY), "{page}");
+        result.limit = 21;
+        let page = evidence_search(&conn, &result, &facets, "retention", &labels, &mut load)?;
+        assert!(!page.contains(TOP_ONLY), "{page}");
+        Ok(())
+    }
+
+    /// Every tool pointer a page can carry becomes a shell command, from the footer's own text.
+    #[test]
+    fn cli_pages_name_shell_commands() -> Result<()> {
+        let reference = "demo@abcdef123456:src/a.rs:10-20";
+        let mut page = format!(
+            "   5  Next `memory_pack`\n{CUT_POINTER}{reference} full=true\n\
+             {CUT_POINTER}⟨demo@abcdef123456:b.md:1-2⟩ full=true\n\
+             Nearby lines: memory_show {reference} full=true\n\
+             Next memory_show {{\"full\":true,\"reference\":\"{reference}\"}}\n"
+        );
+        footer(
+            &mut page,
+            &FooterInputs {
+                seeds: &[],
+                shown: &[],
+                sources: &[],
+                queries: &[],
+                owners: &[],
+                excerpts: &[],
+                facets: &[
+                    FacetView {
+                        query: "read the queue",
+                        repo: Some("demo"),
+                        symbol: Some("read"),
+                    },
+                    FacetView {
+                        query: "retry `later`",
+                        repo: None,
+                        symbol: Some("retry"),
+                    },
+                ],
+                related: &[],
+                bridge_refs: &[reference.to_owned()],
+                displayed: &[],
+                definitions: 0,
+                labels: &Labels::default(),
+                query: "queue's recovery\nwith retries",
+                full: false,
+            },
+        )?;
+        let page = cli_pointers(&page);
+        for command in [
+            format!("Cut lines; read them whole: agent-memory show '{reference}' --full\n"),
+            "read them whole: agent-memory show 'demo@abcdef123456:b.md:1-2' --full\n".into(),
+            format!("Nearby lines: agent-memory show '{reference}' --full\n"),
+            format!("Next: agent-memory show '{reference}' --full\n"),
+            "Next: agent-memory search --evidence 'read the queue read in demo' \
+             --facet 'retry `later` retry'\n"
+                .into(),
+            format!(
+                "Next: agent-memory pack '{reference}' --query 'queue'\\''s recovery\nwith retries'\n"
+            ),
+        ] {
+            assert!(page.contains(&command), "{command}: {page}");
+        }
+        assert!(page.starts_with("   5  Next `memory_pack`\n"), "{page}");
+        assert_eq!(page.matches("memory_").count(), 1, "{page}");
+        Ok(())
+    }
+
+    /// Only the header of a note page is generated; its body stays as the author wrote it.
+    #[test]
+    fn note_bodies_keep_quoted_pointers() {
+        let body = "\n\nNext `memory_pack`\n\n- `refs`: ` a `\n- `rollback`: keep\n\
+                    Outline (memory_show note-9#<slug> reads one section):\n";
+        let head =
+            "note-3 · document\nOutline (memory_show note-3#<slug> reads one section):\n  #a A";
+        assert_eq!(
+            cli_note_pointers(&format!("{head}{body}")),
+            format!("{}{body}", head.replace("memory_show", "agent-memory show"))
+        );
+        let plain = format!("note-3 · fact{body}");
+        assert_eq!(cli_note_pointers(&plain), plain);
     }
 }

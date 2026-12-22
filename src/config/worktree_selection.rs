@@ -50,6 +50,68 @@ pub(super) fn matching_member<'a>(
         })
 }
 
+/// The member, administration directory and checkout of the verified linked worktree
+/// containing a canonical caller path.
+fn linked_admin<'a, 'b>(
+    workspace: &'a Workspace,
+    cwd: &'b Path,
+) -> Option<(&'a str, PathBuf, &'b Path)> {
+    let checkout = cwd.ancestors().find(|dir| dir.join(".git").exists())?;
+    let forward = path_record(&checkout.join(".git"), b"gitdir: ")?;
+    let admin = checkout.join(forward).canonicalize().ok()?;
+    let registrations = admin.parent()?;
+    if registrations.file_name()? != "worktrees" {
+        return None;
+    }
+    let members = primary_members(workspace);
+    let (name, common) = members
+        .iter()
+        .rfind(|(_, common)| registrations.parent() == Some(common.as_path()))?;
+    valid_registration(common, &admin, checkout).then_some((*name, admin, checkout))
+}
+
+/// The member of the linked worktree containing a canonical caller path, and the names an
+/// overlay of it can be recorded under: its branch and directory, or its detached head.
+/// Only Git's administration records are read; no Git runs in the caller's checkout.
+pub(super) fn linked_branch<'a>(
+    workspace: &'a Workspace,
+    cwd: &Path,
+) -> Option<(&'a str, Vec<String>)> {
+    let (name, admin, checkout) = linked_admin(workspace, cwd)?;
+    let head = read_record(&admin.join("HEAD"))?;
+    let head = record_content(&head);
+    let mut names = Vec::new();
+    match head.strip_prefix(b"ref: refs/heads/") {
+        Some(branch) => {
+            names.push(std::str::from_utf8(branch).ok()?.to_owned());
+            names.extend(checkout.file_name()?.to_str().map(str::to_owned));
+        }
+        None => names.push(std::str::from_utf8(head).ok()?.to_owned()),
+    }
+    Some((name, names))
+}
+
+/// The topic branch checked out around a canonical caller path, in a member's primary
+/// checkout or a verified linked worktree of one. `None` for `main`, `master`, a detached
+/// head and anything that cannot be verified or read from a regular file.
+pub(super) fn topic_branch(workspace: &Workspace, cwd: &Path) -> Option<String> {
+    let admin = match linked_admin(workspace, cwd) {
+        Some((_, admin, _)) => admin,
+        None => {
+            let checkout = cwd.ancestors().find(|dir| dir.join(".git").exists())?;
+            let member = workspace
+                .repos
+                .iter()
+                .any(|repo| repo.path.canonicalize().is_ok_and(|path| path == checkout));
+            member.then(|| primary_git_dir(checkout, &workspace.root))??
+        }
+    };
+    let head = read_record(&admin.join("HEAD"))?;
+    let branch = record_content(&head).strip_prefix(b"ref: refs/heads/")?;
+    let branch = std::str::from_utf8(branch).ok()?;
+    (!matches!(branch, "main" | "master")).then(|| branch.to_owned())
+}
+
 /// Resolve configured primary administration directories once for a lookup with candidates.
 fn primary_members(workspace: &Workspace) -> Vec<(&str, PathBuf)> {
     let project = &workspace.root;

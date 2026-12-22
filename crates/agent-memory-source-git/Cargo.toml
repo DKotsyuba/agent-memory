@@ -12,8 +12,6 @@ anyhow.workspace = true
 rayon = "1"
 rusqlite.workspace = true
 sha2.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true
 
 [lints]

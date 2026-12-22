@@ -234,11 +234,13 @@ fn observe(select: &Select, host: Host, input: &Input, dir: &Path) -> Option<Out
     })
 }
 
-/// The suggestion line for a grep inside an indexed workspace.
+/// The suggestion line for a grep inside an indexed workspace. A hook event does not say
+/// which tools the session has, so each step names the MCP tool and the shell command.
 fn nudge_hint(found: &Hit) -> String {
     format!(
         "Memory \u{b7} {}: this grep targets {}, which agent-memory indexes; `memory_search` \
-         finds the same code with numbered lines and `memory_show` reads nearby ones \
+         (without the MCP tool: `agent-memory search \"<words>\"`) finds the same code with \
+         numbered lines, and `memory_show` or `agent-memory show <ref>` reads nearby ones \
          (grep stays right for logs and uncommitted files).",
         found.workspace,
         found.repo.as_deref().unwrap_or("an indexed repository")

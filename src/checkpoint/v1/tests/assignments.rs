@@ -273,15 +273,27 @@ fn receipt_failure_and_writer_contention_preserve_the_head() -> Result<()> {
 fn concurrent_create_and_update_are_serialized() -> Result<()> {
     let mut f = Fixture::new()?;
     f.provision()?;
+    // A writer that waits too long for the lock gets the retryable `busy`; a client repeats
+    // the same intent, and so does this one.
+    let save = |intent: Value| {
+        let mut reply = f.owner(SAVE, intent.clone());
+        for _ in 0..20 {
+            if reply["error"]["code"] != "busy" {
+                break;
+            }
+            reply = f.owner(SAVE, intent.clone());
+        }
+        reply
+    };
     let race = |a: Value, b: Value| -> Result<[Value; 2]> {
         let barrier = std::sync::Barrier::new(2);
         std::thread::scope(|s| {
             let other = s.spawn(|| {
                 barrier.wait();
-                f.owner(SAVE, b)
+                save(b)
             });
             barrier.wait();
-            let mine = f.owner(SAVE, a);
+            let mine = save(a);
             Ok([
                 mine,
                 other.join().map_err(|_| anyhow::anyhow!("writer failed"))?,

@@ -3,10 +3,12 @@
 mod branches;
 #[cfg(test)]
 mod branches_tests;
+mod contained;
 mod detect;
 mod fetch;
 #[cfg(unix)]
 mod history;
+mod mentions;
 #[cfg(test)]
 mod vanished;
 mod work;
@@ -14,6 +16,7 @@ pub use branches::Discovery;
 use branches::Selection;
 pub use detect::{Checkout, checkout_kind, detect_base};
 pub use fetch::{fetch_base, remote_base};
+pub use mentions::{NamingCommit, commits_naming, last_change};
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -62,7 +65,7 @@ impl SourcePlugin for GitSource<'_> {
     fn stamp(&self) -> Result<Option<String>> {
         // The same overlay selection as `collect`, without reading trees: a commit, merge,
         // removed worktree or idle transition changes it, an uncommitted edit does not.
-        let mut selections = self
+        let selections = self
             .repos
             .par_iter()
             .map(|repo| {
@@ -78,7 +81,8 @@ impl SourcePlugin for GitSource<'_> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        branches::cap(&mut selections, self.branches);
+        // Every candidate counts, also those a refresh leaves out: which ones are admitted
+        // depends on their changed files, which are not read here.
         let mut out = String::from("git overlays v1\n");
         for selection in &selections {
             writeln!(out, "{}:{}", selection.repo.name, selection.base)?;
@@ -175,11 +179,13 @@ impl GitSource<'_> {
             })
             .collect::<Result<_>>()?;
         let (mut selections, primaries): (Vec<_>, Vec<_>) = planned.into_iter().unzip();
-        branches::cap(&mut selections, self.branches);
         selections
             .par_iter_mut()
             .zip(primaries.par_iter())
             .for_each(|(selection, primary)| self.changes(selection, primary, redactor));
+        // Squash-merged branches go first, so they never take the slot of an active branch.
+        branches::drop_unchanged(&mut selections);
+        branches::cap(&mut selections, self.branches);
         branches::budget(&mut selections, self.branches);
         let batches: Vec<_> = selections
             .into_par_iter()
@@ -253,9 +259,31 @@ impl GitSource<'_> {
         let repo = selection.repo;
         let base = selection.base.as_str();
         let mut warnings = Vec::new();
+        // Built on first use: most refreshes have no discovered branch to test.
+        let mut scratch = None;
         selection.overlays.retain_mut(|overlay| {
             match self.overlay_files(repo, base, primary, &overlay.head, redactor) {
-                Ok(files) => {
+                Ok(mut files) => {
+                    if !overlay.configured && !files.is_empty() {
+                        let merged = scratch
+                            .get_or_insert_with(|| {
+                                contained::Scratch::new(&repo.path).map_err(|error| {
+                                    eprintln!(
+                                        "{}: squash-merged branches stay indexed: {error:#}",
+                                        repo.name
+                                    );
+                                })
+                            })
+                            .as_ref()
+                            .is_ok_and(|scratch| {
+                                scratch
+                                    .contains(&repo.path, base, &overlay.head)
+                                    .unwrap_or(false)
+                            });
+                        if merged {
+                            files.clear();
+                        }
+                    }
                     overlay.files = files;
                     true
                 }
@@ -528,12 +556,16 @@ impl GitSource<'_> {
 }
 
 /// Run local Git object reads without lazy fetches, replacements, or global trust changes.
+/// The overrides keep a repository's configuration from starting a program: signature
+/// verification of `log`, `show` and `reflog`, and the filesystem monitor.
 pub(crate) fn git(path: &Path) -> Command {
     let mut safe_dir = std::ffi::OsString::from("safe.directory=");
     safe_dir.push(path.canonicalize().as_deref().unwrap_or(path));
     let mut command = Command::new("git");
     command
-        .args(["--no-replace-objects", "--no-pager", "-c"])
+        .args(["--no-replace-objects", "--no-pager"])
+        .args(["-c", "log.showSignature=false"])
+        .args(["-c", "core.fsmonitor=false", "-c"])
         .arg(safe_dir)
         .arg("-C")
         .arg(path)

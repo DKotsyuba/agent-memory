@@ -245,7 +245,7 @@ pub fn work(conn: &Connection, settings: &VacuumSettings, now: i64) -> Result<Ve
         let mut detail = None;
         let mut bucket = 4;
         if live {
-            if let Some(reason) = stale {
+            if let Some(reason) = stale.filter(|reason| !super::stale::hint(reason)) {
                 why.push("stale".to_owned());
                 detail = Some(reason);
                 bucket = 0;

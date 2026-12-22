@@ -4,6 +4,7 @@
 
 #[cfg(target_os = "linux")]
 pub(crate) mod launch;
+pub(crate) mod write_cli;
 
 use std::path::Path;
 
@@ -261,17 +262,86 @@ pub(crate) fn execute(
     inputs: &Inputs<'_>,
     conn: Option<&mut Connection>,
 ) -> Result<Page> {
+    let hint = repository_hint(inputs.workspace, &method).map(|hint| inputs.redactor.text(&hint));
     match run(method, cursor, inputs, conn) {
-        Ok(page) => Ok(page),
+        // A path glob or `repo` naming no member is stored, so say that it matches nothing.
+        Ok(mut page) => {
+            let refused = page
+                .data
+                .as_ref()
+                .is_some_and(|data| data.get("error").is_some());
+            if let Some(hint) = hint.filter(|_| !refused) {
+                page.text.push_str(&format!("Warning: {hint}\n"));
+            }
+            Ok(page)
+        }
         Err(error) => match error.downcast::<NoteError>() {
-            Ok(note) => Ok(Page {
-                text: format!("{note}\n"),
-                cursor: None,
-                data: Some(json!({ "error": note })),
-            }),
+            Ok(mut note) => {
+                if let Some(hint) = hint.filter(|_| note.field.as_deref() == Some("links")) {
+                    note.reason = format!("{}. {hint}", note.reason);
+                }
+                Ok(Page {
+                    text: format!("{note}\n"),
+                    cursor: None,
+                    data: Some(json!({ "error": note })),
+                })
+            }
             Err(error) => Err(error),
         },
     }
+}
+
+/// The hint for a write naming a repository the workspace does not have, in a link target
+/// (`repo@…` or `repo:<glob>`) or as `repo`.
+fn repository_hint(workspace: &Workspace, method: &Method) -> Option<String> {
+    let mut links: Vec<&NoteLink> = Vec::new();
+    let mut repo = None;
+    let added = |args: &'_ NoteUpdateArgs| {
+        args.links
+            .iter()
+            .chain(&args.add_links)
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let mut owned = Vec::new();
+    match method {
+        Method::NoteAdd(args) => {
+            links.extend(args.links.iter().flatten());
+            repo = args.repo.as_deref();
+        }
+        Method::NoteSupersede(args) => {
+            links.extend(args.note.links.iter().flatten());
+            repo = args.note.repo.as_deref();
+        }
+        Method::NoteUpdate(args) => owned = added(args),
+        Method::NoteAddBatch(args) => {
+            for item in &args.items {
+                links.extend(item.note.links.iter().flatten());
+            }
+        }
+        Method::NoteUpdateBatch(args) => {
+            owned = args
+                .items
+                .iter()
+                .flat_map(|item| added(&item.note))
+                .collect();
+        }
+        _ => return None,
+    }
+    links.extend(&owned);
+    links
+        .into_iter()
+        .find_map(|link| {
+            let target = link.target.trim();
+            if target.contains('@') {
+                return workspace.unknown_ref_repo([target]);
+            }
+            let (name, _) = target.split_once(':')?;
+            (name != "symbol" && name != "mem" && agent_memory_core::reference::valid_repo(name))
+                .then(|| workspace.unknown_repo(name))?
+        })
+        .or_else(|| repo.and_then(|name| workspace.unknown_repo(name)))
 }
 
 fn run(
@@ -1083,7 +1153,12 @@ fn brief_page(
     let Some(conn) = open(&notes::path_for(&workspace.db))? else {
         return Ok(empty());
     };
-    let budget = args.budget.map_or(brief::DEFAULT_BUDGET, brief_budget);
+    let default_budget = if args.by_topic() || args.task_page {
+        brief::TOPIC_BUDGET
+    } else {
+        brief::DEFAULT_BUDGET
+    };
+    let budget = args.budget.map_or(default_budget, brief_budget);
     if args.counts == Some(true) {
         return Ok(match brief::counts(&conn, &workspace.name)? {
             Some(mut counts) => {
@@ -1102,25 +1177,45 @@ fn brief_page(
         });
     }
     let caller_repo = cwd.and_then(|cwd| workspace.repo_of(cwd));
-    let focus = if args
+    let known = args
         .repo
         .as_deref()
-        .is_none_or(|name| workspace.repos.iter().any(|repo| repo.name == name))
-    {
+        .is_none_or(|name| workspace.repos.iter().any(|repo| repo.name == name));
+    let repo = args.repo.as_deref().filter(|_| known);
+    let files: Vec<(Option<String>, String)> = args
+        .files
+        .iter()
+        .map(|file| focus_file(workspace, cwd, repo.or(caller_repo), file))
+        .collect();
+    let files: Vec<brief::FileFocus<'_>> = files
+        .iter()
+        .map(|(repo, path)| brief::FileFocus {
+            repo: repo.as_deref(),
+            path,
+        })
+        .collect();
+    // An unknown repository voids a focused view or path focus; a phrase, files and a task
+    // page still apply.
+    let focus = if known || args.by_topic() || args.task_page {
         brief::Focus {
             task: args.task.as_deref(),
-            repo: args.repo.as_deref(),
+            repo,
             path: args.path.as_deref(),
+            query: args.query.as_deref(),
+            files: &files,
+            task_page: args.task_page,
         }
     } else {
         brief::Focus::default()
     };
+    let branch = cwd.and_then(|cwd| workspace.topic_branch(cwd));
     let options = brief::Options {
         workspace: &workspace.name,
         repo: caller_repo,
         budget,
         now: notes::now_ms(),
         focus,
+        branch: branch.as_deref(),
     };
     Ok(match brief::build(&conn, &options)? {
         Some(brief) => Page {
@@ -1130,6 +1225,62 @@ fn brief_page(
         },
         None => empty(),
     })
+}
+
+/// Read one file argument of a brief as its member repository and relative path. It may be
+/// absolute, `repo:path` or `repo@rev:path` with an optional line range, start with a member
+/// name, or be relative to the caller's directory or repository. What cannot be placed is
+/// returned as written, for the brief to match or refuse.
+fn focus_file(
+    workspace: &Workspace,
+    cwd: Option<&Path>,
+    repo: Option<&str>,
+    file: &str,
+) -> (Option<String>, String) {
+    let member = |name: &str| workspace.repos.iter().any(|repo| repo.name == name);
+    let mut file = file.trim();
+    // A trailing `:12` or `:12-20` is a line range.
+    while let Some((rest, lines)) = file.rsplit_once(':')
+        && !lines.is_empty()
+        && lines.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    {
+        file = rest;
+    }
+    if let Some((prefix, path)) = file.split_once(':') {
+        let name = prefix.split('@').next().unwrap_or(prefix);
+        if member(name) {
+            return (Some(name.to_owned()), path.to_owned());
+        }
+    }
+    let path = Path::new(file);
+    if path.is_absolute() {
+        return locate(workspace, path).unwrap_or_else(|| (None, file.to_owned()));
+    }
+    let file = file.trim_start_matches("./").trim_end_matches('/');
+    if let Some(found) = cwd
+        .map(|cwd| cwd.join(file))
+        .filter(|path| path.exists())
+        .and_then(|path| locate(workspace, &path))
+    {
+        return found;
+    }
+    match file.split_once('/') {
+        Some((first, rest)) if member(first) => (Some(first.to_owned()), rest.to_owned()),
+        _ => (repo.map(str::to_owned), file.to_owned()),
+    }
+}
+
+/// The member repository holding an absolute path and the path inside it.
+fn locate(workspace: &Workspace, path: &Path) -> Option<(Option<String>, String)> {
+    let (held, repo) = path
+        .ancestors()
+        .find_map(|dir| Some((dir, workspace.repo_of(dir)?)))?;
+    let root = held
+        .ancestors()
+        .take_while(|dir| workspace.repo_of(dir) == Some(repo))
+        .last()?;
+    let inside = path.strip_prefix(root).ok()?.to_str()?;
+    (!inside.is_empty()).then(|| (Some(repo.to_owned()), inside.to_owned()))
 }
 
 /// Cap the requested text budget at the service limit without raising a caller's limit.
@@ -1166,7 +1317,8 @@ fn overview_page(
     budget: Option<u64>,
     read: fn(&BriefArgs, Option<&Path>, &Workspace, bool) -> Result<Page>,
 ) -> Result<Page> {
-    const POINTER: &str = "More: memory_brief(workspace=<name>)\n";
+    const POINTER: &str =
+        "More: memory_brief(workspace=<name>) or `agent-memory brief --workspace <name>`\n";
     let budget = budget.map_or(usize::MAX, brief_budget);
     let mut has_notes = false;
     let counts = BriefArgs {
@@ -1456,7 +1608,11 @@ pub(crate) fn cli(
         crate::NotesCommand::Dependencies { action } => {
             dependency_command(workspace, service_config, action)?
         }
-        crate::NotesCommand::Vacuum { .. } | crate::NotesCommand::ReviewDigest { .. } => {
+        crate::NotesCommand::Add(_)
+        | crate::NotesCommand::Update(_)
+        | crate::NotesCommand::Supersede(_)
+        | crate::NotesCommand::Vacuum { .. }
+        | crate::NotesCommand::ReviewDigest { .. } => {
             unreachable!("resident client commands")
         }
     };
@@ -1677,6 +1833,7 @@ mod tests {
             budget: brief::DEFAULT_BUDGET,
             now: ctx.now,
             focus: brief::Focus::default(),
+            branch: None,
         };
         assert_eq!(write::live_note_count(&db)?, 2);
         assert!(brief::counts(&db, ctx.workspace)?.is_none());

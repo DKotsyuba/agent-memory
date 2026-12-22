@@ -279,8 +279,8 @@ fn validation_and_redaction() -> Result<()> {
         "fact: source_hint; links about(code|file|symbol|path_glob) source(report|pool|commit|code|file) \
          see(note|code|file). \
          decision: status=accepted|rejected|proposed (default accepted), decided_by=owner|orchestrator|agent, \
-         decided_at, rationale, alternatives; links affects(code|file|symbol|path_glob) \
-         decided_in(report|pool|code|file) implemented_by(commit) see(note|code|file). \
+         decided_at, rationale, alternatives; links affects(code|file|symbol|path_glob|note) \
+         decided_in(report|pool|code|file) implemented_by(commit) see(note|code|file). Link each document or note this decision makes outdated with affects. \
          convention: strength=must|should (default should); links applies_to(path_glob|file|symbol) \
          example(code) see(note|code|file). \
          gotcha: symptom, trigger, workaround, severity=low|med|high; links triggered_by(code|symbol) \
@@ -303,7 +303,7 @@ fn validation_and_redaction() -> Result<()> {
     );
     assert_eq!(
         super::limits_help(),
-        "title ≤120 chars, body ≤4000 bytes (document ≤65536), labels ≤8, links ≤16"
+        "title ≤120 chars, body ≤4000 bytes (task ≤16000, document ≤65536), labels ≤8, links ≤16"
     );
     assert_eq!(
         super::target_help(),

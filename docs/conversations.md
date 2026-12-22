@@ -206,7 +206,7 @@ can be lost.
 | Event | Items, in order | Root actor | Child actor |
 |---|---|---|---|
 | `SessionStart` | `memory.brief`, `memory.checkpoints`, `memory.restore` | all three | no `memory.restore` |
-| `UserPromptSubmit` | `memory.counts`, only for changed counts | yes | yes |
+| `UserPromptSubmit` | `memory.counts`, once per context for each workspace | yes | yes |
 | `PreToolUse` | `memory.nudge`, for a grep of an indexed workspace | yes | yes |
 
 An item with nothing to say is left out. Other events get `unqualified_event`.

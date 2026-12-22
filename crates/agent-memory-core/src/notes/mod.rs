@@ -208,6 +208,8 @@ impl Category {
 }
 
 const ABOUT: &[TargetType] = &[Code, File, Symbol, PathGlob];
+/// What a decision governs, including notes and documents it makes outdated.
+const AFFECTS: &[TargetType] = &[Code, File, Symbol, PathGlob, Note];
 /// Where something was decided or came from: an archived Run report or Pool record, or a
 /// repository document such as an ADR or a report file (`repo@rev:path[:A-B]`).
 const RECORD: &[TargetType] = &[Report, Pool, Code, File];
@@ -243,7 +245,7 @@ pub const CATEGORIES: &[Category] = &[
             text("alternatives", true),
         ],
         links: &[
-            ("affects", ABOUT),
+            ("affects", AFFECTS),
             ("decided_in", RECORD),
             ("implemented_by", &[Commit]),
             ("see", SEE),
@@ -404,9 +406,10 @@ pub fn category_names() -> String {
 pub fn limits_help() -> String {
     let limits = Limits::default();
     format!(
-        "title ≤{} chars, body ≤{} bytes (document ≤{}), labels ≤{}, links ≤{}",
+        "title ≤{} chars, body ≤{} bytes (task ≤{}, document ≤{}), labels ≤{}, links ≤{}",
         limits.title_max_chars,
         limits.body_max_bytes,
+        limits.body_max_for("task"),
         limits.document_body_max_bytes,
         limits.max_labels,
         limits.max_links
@@ -492,8 +495,13 @@ pub fn shape_help() -> String {
                 })
                 .collect::<Vec<_>>()
                 .join(" ");
+            let advice = if category.name == "decision" {
+                " Link each document or note this decision makes outdated with affects."
+            } else {
+                ""
+            };
             format!(
-                "{name}: {fields}; links {links}.",
+                "{name}: {fields}; links {links}.{advice}",
                 name = category.name,
                 fields = if fields.is_empty() {
                     "no fields"
@@ -547,6 +555,9 @@ impl State {
         matches!(self, Self::Active | Self::Unverified)
     }
 }
+
+/// How many atomic notes' worth of body a task holds.
+pub const TASK_BODY_FACTOR: usize = 4;
 
 /// Size limits and quotas, configurable through `[notes]`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -641,10 +652,17 @@ impl Default for VacuumSettings {
 }
 
 impl Limits {
-    /// Maximum body size of a note of `category`.
+    /// Maximum body size of a note of `category`. A task keeps a journal of its progress in
+    /// `append` paragraphs, so it holds [`TASK_BODY_FACTOR`] times an atomic note, within
+    /// the document limit and never less than `body_max_bytes`.
     pub fn body_max_for(&self, category: &str) -> usize {
         if category == document::CATEGORY {
             self.document_body_max_bytes
+        } else if category == "task" {
+            self.body_max_bytes
+                .saturating_mul(TASK_BODY_FACTOR)
+                .min(self.document_body_max_bytes)
+                .max(self.body_max_bytes)
         } else {
             self.body_max_bytes
         }

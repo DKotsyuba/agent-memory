@@ -5,9 +5,10 @@
 //! English, bounded by a byte budget, and carries a digest of what it includes so a deliverer
 //! can skip a brief it already showed.
 //!
-//! Neutral sections keep their top entries when space allows. Focused briefs put owner decisions
-//! and critical constraints before task evidence. Both shorten detail before dropping entries
-//! and count dependency warnings omitted for space.
+//! The general brief shows few entries with whole titles and drops entries rather than cutting
+//! them further. A brief focused by task, repository or path puts owner decisions and critical
+//! constraints before task evidence and shortens detail before dropping entries. Both count
+//! dependency warnings omitted for space.
 
 use std::fmt::Write as _;
 
@@ -18,7 +19,10 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 mod focus;
+mod topic;
 pub use focus::Focus;
+use focus::valid_path;
+pub use topic::{FileFocus, TOPIC_BUDGET};
 
 /// Default byte budget of the brief.
 pub const DEFAULT_BUDGET: usize = 1800;
@@ -27,24 +31,30 @@ pub const MIN_BUDGET: usize = 256;
 /// Largest budget a caller may ask for.
 pub const MAX_BUDGET: usize = 16_384;
 
-/// Longest shown title, and the shorter limit applied before items are dropped.
+/// Longest title of the general brief; note titles are limited to 120 characters.
+const GENERAL_TITLE_CHARS: usize = 120;
+/// Longest shown title of a focused brief, and the shorter limit applied before items are
+/// dropped.
 const TITLE_CHARS: usize = 100;
 const SHORT_TITLE_CHARS: usize = 80;
 /// Items every non-empty section keeps while the budget allows anything at all.
 const FLOOR: usize = 2;
 const DECISION_DAYS: i64 = 7;
-const MORE: &str = "More: memory_note_list(category=…) / memory_search.";
-/// Shown once in the full brief, under the `Review:` line, only when stale notes are counted.
-pub const STALE_HINT: &str = "Stale: live notes whose anchored code changed since they were written. Triage with memory_note_list(state=stale), then re-anchor with memory_note_update add_links, or supersede or forget them.";
+/// Last line of the general brief: how to get the notes of one task, with or without MCP.
+pub const MORE: &str = "For your task: memory_brief(query=\"…\", files=[…]) or `agent-memory brief \"…\" --file <path>`.";
+
+/// Heading of the stale notes a focused brief names, and how many it names at most.
+const STALE_HEADING: &str = "Stale notes for this focus (check before relying):";
+const STALE_SHOWN: usize = 5;
 
 /// Most items each section shows by default.
 const CAPS: [(&str, usize); 7] = [
-    ("Conventions", 6),
-    ("Gotchas", 3),
+    ("Conventions", 4),
+    ("Gotchas", 2),
     ("Tasks in progress", 4),
-    ("Urgent open tasks", 3),
-    ("Recent decisions", 3),
-    ("Facts", 3),
+    ("Urgent open tasks", 2),
+    ("Recent decisions", 2),
+    ("Facts", 2),
     ("Task focus", 12),
 ];
 
@@ -61,6 +71,8 @@ pub struct Options<'a> {
     pub now: i64,
     /// Explicit focus, if one is available.
     pub focus: Focus<'a>,
+    /// Branch checked out in the caller's directory, when it is a topic branch.
+    pub branch: Option<&'a str>,
 }
 
 /// One note in a section, as returned in the JSON form.
@@ -114,6 +126,9 @@ pub struct Brief {
     pub notes: usize,
     /// Included notes per section, in text order; sections without notes are absent.
     pub sections: Map<String, Value>,
+    /// The focus that was applied, absent for the general brief.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus: Option<Value>,
     /// The brief as plain text.
     pub text: String,
 }
@@ -144,6 +159,10 @@ struct Item {
     provenance: Option<String>,
     warnings: Vec<String>,
     warning_count: usize,
+    /// Cut text between words, as the general brief does.
+    words: bool,
+    /// A `must` rule that applies to the caller's repository.
+    mandatory: bool,
 }
 
 impl Item {
@@ -163,19 +182,30 @@ impl Item {
             provenance: None,
             warnings: Vec::new(),
             warning_count: 0,
+            words: false,
+            mandatory: false,
+        }
+    }
+
+    /// At most `limit` characters of a text of this item.
+    fn cut(&self, text: &str, limit: usize) -> String {
+        if self.words {
+            cut_words(text, limit)
+        } else {
+            cut(text, limit)
         }
     }
 
     /// The text line with titles cut to `limit` characters.
     fn line(&self, limit: usize) -> String {
-        let title = cut(&self.title, limit);
+        let title = self.cut(&self.title, limit);
         let id = self.id;
         let mut line = match self.kind {
             Kind::Rule => format!("- {title} [note-{id}]"),
             Kind::Gotcha => match &self.workaround {
                 Some(fix) => format!(
                     "- {title} [note-{id}] → {}",
-                    cut(fix, limit.saturating_mul(3) / 4)
+                    self.cut(fix, limit.saturating_mul(3) / 4)
                 ),
                 None => format!("- {title} [note-{id}]"),
             },
@@ -191,7 +221,7 @@ impl Item {
             let _ = write!(line, " · {reason} · {}", cut(provenance, limit));
         }
         for warning in &self.warnings {
-            let _ = write!(line, "\n  ! {}", cut(warning, limit.max(64)));
+            let _ = write!(line, "\n  ! {}", self.cut(warning, limit.max(64)));
         }
         line
     }
@@ -199,12 +229,12 @@ impl Item {
     fn entry(&self, limit: usize) -> Entry {
         Entry {
             id: format!("note-{}", self.id),
-            title: cut(&self.title, limit),
+            title: self.cut(&self.title, limit),
             strength: self.strength.clone(),
             workaround: self
                 .workaround
                 .as_deref()
-                .map(|fix| cut(fix, limit.saturating_mul(3) / 4)),
+                .map(|fix| self.cut(fix, limit.saturating_mul(3) / 4)),
             status: self.status.clone(),
             priority: self.priority.clone(),
             assignee: self.assignee.clone(),
@@ -214,7 +244,7 @@ impl Item {
             warnings: self
                 .warnings
                 .iter()
-                .map(|warning| cut(warning, limit.max(64)))
+                .map(|warning| self.cut(warning, limit.max(64)))
                 .collect(),
         }
     }
@@ -227,6 +257,20 @@ struct Section {
     keep: usize,
     /// Dropped entirely when even the marker does not fit.
     hidden: bool,
+    /// What the section says about the entries it does not show.
+    omitted: Omitted,
+}
+
+/// How a section accounts for entries that did not fit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Omitted {
+    /// A `(+K more)` line, as focused briefs do.
+    Counted,
+    /// Nothing: the general brief does not count what nobody has to read.
+    Silent,
+    /// The count and the exact way to list the category: rules and decisions must not
+    /// disappear unnoticed.
+    Listed(&'static str),
 }
 
 impl Section {
@@ -240,19 +284,40 @@ impl Section {
             keep: items.len().min(cap),
             items,
             hidden: false,
+            omitted: Omitted::Counted,
+        }
+    }
+
+    /// A section of the general brief: whole words, and only rules and decisions count what
+    /// is left out.
+    fn general(name: &'static str, mut items: Vec<Item>) -> Self {
+        for item in &mut items {
+            item.words = true;
+        }
+        Self {
+            omitted: match name {
+                "Conventions" => Omitted::Listed("convention"),
+                "Recent decisions" => Omitted::Listed("decision"),
+                _ => Omitted::Silent,
+            },
+            ..Self::new(name, items)
         }
     }
 
     /// Whether the section appears: it has notes (shown or counted in its marker).
     fn shown(&self) -> bool {
-        !self.hidden && !self.items.is_empty()
+        !self.hidden && !self.items.is_empty() && (self.omitted != Omitted::Silent || self.keep > 0)
     }
 
-    /// The `(+K more)` line, after the shown items.
+    /// The line after the shown items that counts the others.
     fn marker(&self) -> Option<String> {
-        match self.items.len() - self.keep {
-            0 => None,
-            more => Some(format!("(+{more} more)")),
+        match (self.items.len() - self.keep, self.omitted) {
+            (0, _) | (_, Omitted::Silent) => None,
+            (more, Omitted::Counted) => Some(format!("(+{more} more)")),
+            (more, Omitted::Listed(category)) => Some(format!(
+                "(+{more} more: memory_note_list(category={category}) or \
+                 `agent-memory notes list --category {category}`)"
+            )),
         }
     }
 
@@ -269,8 +334,23 @@ impl Section {
     }
 }
 
-/// Build the brief, or `None` when general has no live notes.
+/// Build the brief, or `None` when general has no live notes. A focus with a phrase or files,
+/// or a task asked for its page, gives the task brief instead, which says so when no note is
+/// relevant.
 pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> {
+    let Focus {
+        query,
+        files,
+        task,
+        task_page,
+        ..
+    } = options.focus;
+    if query.is_some_and(|query| !query.trim().is_empty()) || !files.is_empty() {
+        return topic::build(conn, options).map(Some);
+    }
+    if task_page && task.is_some() {
+        return topic::task(conn, options).map(Some);
+    }
     let live: i64 = conn.query_row(
         "SELECT count(*) FROM notes WHERE space_slot=1 AND state IN ('active','unverified')",
         [],
@@ -283,20 +363,44 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
     let since = options.now - DECISION_DAYS * 86_400_000;
     let selection = focus::select(conn, options)?;
     let focused = selection.is_some();
-    let mut sections = if let Some(sections) = selection {
-        sections
+    // A focused brief names its own stale notes; workspace-wide counts would repeat for
+    // changes that do not concern it.
+    let mut stale_lines = Vec::new();
+    let mut sections = if let Some(selection) = selection {
+        for &id in selection.stale.iter().take(STALE_SHOWN) {
+            stale_lines.push((id, topic::stale_line(conn, id)?));
+        }
+        selection.sections
     } else {
-        vec![
-            Section::new("Conventions", conventions(conn, repo)?),
-            Section::new("Gotchas", gotchas(conn, repo)?),
-            Section::new("Tasks in progress", tasks(conn, "e.status='in_progress'")?),
-            Section::new(
+        let (working, linked) = tasks(conn, "e.status='in_progress'", repo, options.branch)?;
+        let rules = conventions(conn, repo)?;
+        // Age alone must not push a mandatory rule off the page: every one that applies here
+        // is kept while the budget allows.
+        let mandatory = rules.iter().filter(|rule| rule.mandatory).count();
+        let mut ruled = Section::general("Conventions", rules);
+        ruled.keep = ruled.keep.max(mandatory);
+        let mut sections = vec![
+            ruled,
+            Section::general("Gotchas", gotchas(conn, repo)?),
+            Section::general("Tasks in progress", working),
+            Section::general(
                 "Urgent open tasks",
-                tasks(conn, "e.status='open' AND e.priority IN ('p0','p1')")?,
+                tasks(
+                    conn,
+                    "e.status='open' AND e.priority IN ('p0','p1')",
+                    repo,
+                    options.branch,
+                )?
+                .0,
             ),
-            Section::new("Recent decisions", decisions(conn, since)?),
-            Section::new("Facts", facts(conn, repo)?),
-        ]
+            Section::general("Recent decisions", decisions(conn, since)?),
+            Section::general("Facts", facts(conn, repo)?),
+        ];
+        // Work in progress that concerns the caller leads.
+        if linked {
+            sections[..3].rotate_right(1);
+        }
+        sections
     };
     for section in &mut sections {
         for item in &mut section.items[..section.keep] {
@@ -316,22 +420,6 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
             }
         }
     }
-    let (unverified, stale): (i64, i64) = conn.query_row(
-        "SELECT coalesce(sum(state='unverified'),0),
-                coalesce(sum(stale_since IS NOT NULL),0)
-         FROM notes WHERE space_slot=1 AND state IN ('active','unverified')",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let backlog: i64 = conn.query_row(
-        "SELECT count(*) FROM notes n JOIN note_task e ON e.note_id=n.id
-         WHERE n.space_slot=1 AND n.state='active' AND e.status='backlog'",
-        [],
-        |r| r.get(0),
-    )?;
-    let review = review_line(unverified, stale, backlog);
-    // The stale hint belongs to the review line: both go together when the budget is tight.
-    let hint = (stale > 0).then_some(STALE_HINT);
     let repo = if focused {
         options.focus.repo.or(repo)
     } else {
@@ -346,46 +434,65 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         )
     };
     let tail = if focused {
-        "More: memory_show(note-N) / memory_search / larger brief budget.\n".to_owned()
+        "More: memory_show(note-N) or `agent-memory show note-N`.\n".to_owned()
     } else {
         format!("{MORE}\n")
     };
     let fixed = head(&"0".repeat(16)).len() + tail.len();
-    let review_bytes =
-        review.as_ref().map_or(0, |line| line.len() + 1) + hint.map_or(0, |hint| hint.len() + 1);
-    let mut keep_review = review.is_some();
-    let mut limit = TITLE_CHARS;
-    let size = |sections: &[Section], keep_review: bool, limit: usize| {
+    let mut limit = if focused {
+        TITLE_CHARS
+    } else {
+        GENERAL_TITLE_CHARS
+    };
+    let stale_size = |count: usize| {
+        if count == 0 {
+            0
+        } else {
+            STALE_HEADING.len()
+                + 1
+                + stale_lines[..count]
+                    .iter()
+                    .map(|(_, line)| line.len() + 1)
+                    .sum::<usize>()
+        }
+    };
+    let mut stale_kept = stale_lines.len();
+    let size = |sections: &[Section], limit: usize| {
         fixed
             + sections.iter().map(|s| s.size(limit)).sum::<usize>()
             + omitted_warning_line(sections).map_or(0, |line| line.len() + 1)
-            + if keep_review { review_bytes } else { 0 }
     };
+    // The stale list gives up lines before any note loses its place.
+    while stale_kept > 0
+        && size(&sections, SHORT_TITLE_CHARS) + stale_size(stale_kept) > options.budget
+    {
+        stale_kept = if stale_kept > 3 { 3 } else { 0 };
+        stale_kept = stale_kept.min(stale_lines.len());
+    }
+    let stale_bytes = stale_size(stale_kept);
+    let size = |sections: &[Section], limit: usize| size(sections, limit) + stale_bytes;
 
-    // 1. Shorter titles, before any item goes.
-    if size(&sections, keep_review, limit) > options.budget {
+    // 1. Shorter titles in a focused brief, before any item goes. General titles stay whole.
+    if focused && size(&sections, limit) > options.budget {
         limit = SHORT_TITLE_CHARS;
     }
-    // 2. The review line, then items from the bottom section up, never below the floor.
-    if size(&sections, keep_review, limit) > options.budget {
-        keep_review = false;
-    }
+    // 2. Items from the bottom section up, never below the floor.
     let warned = sections.iter().any(|section| {
         section.items[..section.keep]
             .iter()
             .any(|item| !item.warnings.is_empty())
     });
-    if (focused || warned) && size(&sections, keep_review, limit) > options.budget {
+    if (focused || warned) && size(&sections, limit) > options.budget {
         // Fit the required entries and warnings before spending context on optional detail.
         for compact_limit in [48, 24] {
-            if size(&sections, keep_review, limit) > options.budget {
+            if focused && size(&sections, limit) > options.budget {
                 limit = compact_limit;
             }
         }
         for section in sections.iter_mut().rev() {
             section.items[..section.keep].sort_by_key(|item| item.warnings.is_empty());
         }
-        while size(&sections, keep_review, limit) > options.budget {
+        while size(&sections, limit) > options.budget {
             let candidate = sections.iter_mut().rev().find(|section| {
                 section.keep > 0
                     && !matches!(
@@ -404,13 +511,32 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
             }
         }
     } else {
-        for floor in [FLOOR, 1, 0] {
-            while size(&sections, keep_review, limit) > options.budget {
-                match sections
-                    .iter_mut()
-                    .rev()
-                    .find(|section| section.keep > floor.min(section.items.len()))
-                {
+        // Entries go from the bottom up, never below a floor. In the general brief the rules
+        // give way only after the other sections are down to one entry, work in progress
+        // keeping two until then.
+        let steps: &[(bool, usize, usize)] = if focused {
+            &[(false, FLOOR, FLOOR), (false, 1, 1), (false, 0, 0)]
+        } else {
+            &[
+                (false, FLOOR, FLOOR),
+                (false, 1, FLOOR),
+                (true, FLOOR, FLOOR),
+                (false, 1, 1),
+                (false, 0, 0),
+                (true, 0, 0),
+            ]
+        };
+        for &(rules, floor, working) in steps {
+            while size(&sections, limit) > options.budget {
+                let candidate = sections.iter_mut().rev().find(|section| {
+                    let floor = match section.name {
+                        "Tasks in progress" => working,
+                        _ => floor,
+                    };
+                    (focused || (section.name == "Conventions") == rules)
+                        && section.keep > floor.min(section.items.len())
+                });
+                match candidate {
                     Some(section) => section.keep -= 1,
                     None => break,
                 }
@@ -418,7 +544,7 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         }
     }
     // 3. Not even the markers fit: drop sections from the bottom.
-    while size(&sections, keep_review, limit) > options.budget {
+    while size(&sections, limit) > options.budget {
         match sections.iter_mut().rev().find(|s| s.shown()) {
             Some(section) => section.hidden = true,
             None => break,
@@ -449,15 +575,19 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
             object.insert(section.name.to_owned(), serde_json::to_value(entries)?);
         }
     }
-    if keep_review && let Some(line) = &review {
-        let _ = writeln!(body, "{line}");
-        hasher.update(format!("review {unverified} {stale} {backlog}"));
-        if let Some(hint) = hint {
-            let _ = writeln!(body, "{hint}");
+    if stale_kept > 0 {
+        let _ = writeln!(body, "{STALE_HEADING}");
+        let lines = &stale_lines[..stale_kept];
+        for (_, line) in lines {
+            let _ = writeln!(body, "{line}");
+            hasher.update(line);
         }
         object.insert(
-            "Review".to_owned(),
-            json!([{"unverified": unverified, "stale": stale, "backlog": backlog}]),
+            "Stale".to_owned(),
+            lines
+                .iter()
+                .map(|(id, line)| json!({"id": format!("note-{id}"), "line": line}))
+                .collect(),
         );
     }
     let omitted = omitted_warning_line(&sections);
@@ -485,6 +615,7 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         bytes: text.len(),
         notes: usize::try_from(live)?,
         sections: object,
+        focus: focused.then(|| json!({"task": options.focus.task, "repo": options.focus.repo, "path": options.focus.path})),
         text,
     }))
 }
@@ -504,26 +635,8 @@ fn omitted_warning_line(sections: &[Section]) -> Option<String> {
     (count > 0).then(|| format!("Warnings omitted: {count}. Open relevant notes to review."))
 }
 
-/// `Review:` line of the unverified and stale counts, with the backlog task count as a
-/// one-line pointer (backlog tasks are never listed). `None` when all three are zero.
-fn review_line(unverified: i64, stale: i64, backlog: i64) -> Option<String> {
-    let mut parts = Vec::new();
-    if unverified > 0 {
-        parts.push(format!("{unverified} unverified"));
-    }
-    if stale > 0 {
-        parts.push(format!("{stale} stale"));
-    }
-    let review = (!parts.is_empty()).then(|| format!("Review: {}", parts.join(", ")));
-    match (review, backlog > 0) {
-        (Some(review), true) => Some(format!("{review} · Backlog: {backlog} tasks")),
-        (None, true) => Some(format!("Backlog: {backlog} tasks")),
-        (review, false) => review,
-    }
-}
-
 /// Whitespace collapsed to single spaces: one line.
-fn flat(text: &str) -> String {
+pub(super) fn flat(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -536,6 +649,24 @@ fn cut(text: &str, limit: usize) -> String {
     format!("{}…", kept.trim_end())
 }
 
+/// At most `limit` characters, cut between words and ending in `…` when cut. A single word
+/// longer than half the limit is cut inside.
+fn cut_words(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().take(limit.saturating_sub(1)).collect();
+    let next_is_space = text
+        .chars()
+        .nth(limit.saturating_sub(1))
+        .is_some_and(char::is_whitespace);
+    let end = match kept.rfind(char::is_whitespace) {
+        Some(space) if !next_is_space && space > kept.len() / 2 => space,
+        _ => kept.len(),
+    };
+    format!("{}…", kept[..end].trim_end())
+}
+
 /// Whether a note belongs to the caller's repository: its `repo`, or a label of that name.
 const MATCHES_REPO: &str = "(?1 IS NOT NULL AND (n.repo=?1
     OR EXISTS(SELECT 1 FROM note_labels l WHERE l.note_id=n.id AND l.label=lower(?1))))";
@@ -544,7 +675,9 @@ const MATCHES_REPO: &str = "(?1 IS NOT NULL AND (n.repo=?1
 /// Rules scoped to another repository come last.
 fn conventions(conn: &Connection, repo: Option<&str>) -> Result<Vec<Item>> {
     let sql = format!(
-        "SELECT n.id,n.revision,n.title,c.strength FROM notes n
+        "SELECT n.id,n.revision,n.title,c.strength,
+                c.strength='must' AND (?1 IS NULL OR n.repo IS NULL OR n.repo=?1)
+         FROM notes n
          JOIN note_convention c ON c.note_id=n.id WHERE n.space_slot=1 AND n.state='active'
          ORDER BY (?1 IS NOT NULL AND n.repo IS NOT NULL AND n.repo<>?1) ASC,
                   (c.strength='must') DESC, {MATCHES_REPO} DESC,
@@ -557,13 +690,15 @@ fn conventions(conn: &Connection, repo: Option<&str>) -> Result<Vec<Item>> {
             r.get::<_, i64>(1)?,
             r.get::<_, String>(2)?,
             r.get::<_, Option<String>>(3)?,
+            r.get::<_, Option<bool>>(4)?.unwrap_or(false),
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, revision, title, strength) = row?;
+        let (id, revision, title, strength, mandatory) = row?;
         let mut item = Item::new(Kind::Rule, id, revision, &title);
         item.strength = strength;
+        item.mandatory = mandatory;
         out.push(item);
     }
     Ok(out)
@@ -603,15 +738,29 @@ fn gotchas(conn: &Connection, repo: Option<&str>) -> Result<Vec<Item>> {
     Ok(out)
 }
 
-/// Active general tasks matching `filter`, most urgent first.
-fn tasks(conn: &Connection, filter: &str) -> Result<Vec<Item>> {
+/// Active general tasks matching `filter`: those that name the caller's branch, then those of
+/// the caller's repository, each most urgent first. Also whether any task is so linked.
+fn tasks(
+    conn: &Connection,
+    filter: &str,
+    repo: Option<&str>,
+    branch: Option<&str>,
+) -> Result<(Vec<Item>, bool)> {
     let mut statement = conn.prepare(&format!(
-        "SELECT n.id,n.revision,n.title,e.status,e.priority,e.assignee FROM notes n
-         JOIN note_task e ON e.note_id=n.id WHERE n.space_slot=1 AND n.state='active' AND {filter}
-         ORDER BY CASE e.priority WHEN 'p0' THEN 0 WHEN 'p1' THEN 1 WHEN 'p2' THEN 2
+        "SELECT n.id,n.revision,n.title,e.status,e.priority,e.assignee,
+                (?2 IS NOT NULL AND instr(lower(n.title || ' ' || n.body), lower(?2))>0)
+                  AS on_branch,
+                coalesce({MATCHES_REPO}
+                  OR EXISTS(SELECT 1 FROM note_links k WHERE k.note_id=n.id AND k.repo=?1), 0)
+                  AS in_repo
+         FROM notes n JOIN note_task e ON e.note_id=n.id
+         WHERE n.space_slot=1 AND n.state='active' AND {filter}
+         ORDER BY on_branch DESC, in_repo DESC,
+                  CASE e.priority WHEN 'p0' THEN 0 WHEN 'p1' THEN 1 WHEN 'p2' THEN 2
                   WHEN 'p3' THEN 3 ELSE 4 END, n.id"
     ))?;
-    let rows = statement.query_map([], |r| {
+    let mut linked = false;
+    let rows = statement.query_map(params![repo, branch], |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, i64>(1)?,
@@ -619,11 +768,13 @@ fn tasks(conn: &Connection, filter: &str) -> Result<Vec<Item>> {
             r.get::<_, Option<String>>(3)?,
             r.get::<_, Option<String>>(4)?,
             r.get::<_, Option<String>>(5)?,
+            r.get::<_, bool>(6)? || r.get::<_, bool>(7)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, revision, title, status, priority, assignee) = row?;
+        let (id, revision, title, status, priority, assignee, concerns) = row?;
+        linked |= concerns;
         let mut item = Item::new(Kind::Task, id, revision, &title);
         item.status = status;
         item.priority = priority;
@@ -632,7 +783,7 @@ fn tasks(conn: &Connection, filter: &str) -> Result<Vec<Item>> {
             .filter(|text| !text.is_empty());
         out.push(item);
     }
-    Ok(out)
+    Ok((out, linked))
 }
 
 /// Titles of the simple kinds: id, revision and title.
@@ -698,13 +849,17 @@ pub struct Counts {
     pub unverified: i64,
     /// Live notes whose anchored code changed.
     pub stale: i64,
-    /// Sixteen hex digits of the counts alone.
+    /// Sixteen hex digits naming the workspace's line. It does not follow the counts, so a
+    /// deliverer that skips a digest it already showed prints the line once per context.
     pub digest: String,
     /// The one line.
     pub text: String,
 }
 
-/// Count tasks, todos and the review queue, or `None` when general has no live notes.
+/// Count tasks, todos and the review queue, or `None` when general has no live notes. The line
+/// shows tasks and todos only: review totals name nothing, and a focused brief lists the stale
+/// notes that concern its reader. The digest identifies the workspace, not the totals, which
+/// change with every agent's writes and say nothing about the one reading.
 pub fn counts(conn: &Connection, workspace: &str) -> Result<Option<Counts>> {
     let (live, unverified, stale): (i64, i64, i64) = conn.query_row(
         "SELECT count(*),coalesce(sum(state='unverified'),0),
@@ -733,10 +888,7 @@ pub fn counts(conn: &Connection, workspace: &str) -> Result<Option<Counts>> {
         count("note_task", "backlog")?,
     );
     let todo = count("note_todo", "open")?;
-    let digest = hex(&Sha256::digest(format!(
-        "{workspace}\0{open}\0{in_progress}\0{blocked}\0{backlog}\0{todo}\0{unverified}\0{stale}"
-    )))[..16]
-        .to_owned();
+    let digest = hex(&Sha256::digest(format!("counts\0{workspace}")))[..16].to_owned();
     let mut text = format!(
         "Memory · {workspace}: tasks {open} open / {in_progress} in progress / {blocked} blocked"
     );
@@ -745,12 +897,6 @@ pub fn counts(conn: &Connection, workspace: &str) -> Result<Option<Counts>> {
     }
     if todo > 0 {
         let _ = write!(text, " · todo {todo} open");
-    }
-    if unverified > 0 {
-        let _ = write!(text, " · unverified {unverified}");
-    }
-    if stale > 0 {
-        let _ = write!(text, " · stale {stale}");
     }
     let _ = write!(text, " · digest {digest}");
     text.push('\n');

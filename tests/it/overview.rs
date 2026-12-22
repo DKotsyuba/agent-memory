@@ -16,10 +16,6 @@ use super::{
     notes::{Client, IDENTITY},
 };
 
-fn digest_of(line: &str) -> &str {
-    line.rsplit(' ').next().unwrap_or_default().trim()
-}
-
 #[test]
 fn a_directory_above_the_workspaces_gets_one_counts_line_per_workspace() -> Result<()> {
     let alpha = Project::new()?;
@@ -76,8 +72,17 @@ fn a_directory_above_the_workspaces_gets_one_counts_line_per_workspace() -> Resu
         lines[1].starts_with("Memory · beta: tasks 0 open / 0 in progress / 1 blocked · digest "),
         "{overview}"
     );
-    assert_eq!(lines[2], "More: memory_brief(workspace=<name>)");
+    assert_eq!(
+        lines[2],
+        "More: memory_brief(workspace=<name>) or `agent-memory brief --workspace <name>`"
+    );
     assert!(!overview.contains("quiet"));
+    // The shell form of the pointer works from this directory.
+    let named = run(alpha
+        .memory()
+        .current_dir(&parent)
+        .args(["brief", "--workspace", "beta"]))?;
+    assert!(named.starts_with("Project memory brief — beta"), "{named}");
     // Counts and the full-brief flavor are the same overview from here.
     assert_eq!(
         run(alpha
@@ -102,8 +107,8 @@ fn a_directory_above_the_workspaces_gets_one_counts_line_per_workspace() -> Resu
         "{inside}"
     );
 
-    // Hooks: SessionStart shows the overview; prompts show only the workspace lines whose
-    // counts changed, whether the cwd sits above the workspaces or inside one of them.
+    // Hooks: SessionStart shows the overview; prompts show only the workspace lines not yet
+    // shown, whether the cwd sits above the workspaces or inside one of them.
     let state = parent.join("state");
     let cwd = parent.to_str().unwrap_or_default().to_owned();
     let inside = alpha.root.to_str().unwrap_or_default().to_owned();
@@ -113,10 +118,8 @@ fn a_directory_above_the_workspaces_gets_one_counts_line_per_workspace() -> Resu
                 .to_string()
         };
         let session = format!("orchestrator-{host}");
-        // The first host's change is part of the second host's starting point.
+        // The first host's changes are part of the second host's starting point.
         let overview = run(alpha.memory().args(["brief", "--cwd"]).arg(&parent))?;
-        let lines: Vec<&str> = overview.lines().collect();
-        let beta_line = lines[1];
         let start = hook(&alpha, host, &input(&cwd, "SessionStart", &session), &state)?;
         assert_eq!(
             envelope(&start, "SessionStart")?,
@@ -144,91 +147,53 @@ fn a_directory_above_the_workspaces_gets_one_counts_line_per_workspace() -> Resu
             "",
             "{host}: nor inside a workspace it listed"
         );
-        // A count in one workspace prints only that workspace's line.
+        // Writes move the totals; nothing repeats, above the workspaces or inside one.
         beta.add(&[(
             "task",
             &format!("Beta {host} open"),
             json!({"status":"open"}),
         )])?;
-        let changed = hook(
-            &alpha,
-            host,
-            &input(&cwd, "UserPromptSubmit", &session),
-            &state,
-        )?;
-        let text = envelope(&changed, "UserPromptSubmit")?;
-        assert_eq!(text.lines().count(), 2, "{text}");
-        assert!(
-            text.starts_with("Memory · beta: tasks")
-                && text.ends_with("More: memory_brief(workspace=<name>)"),
-            "{text}"
-        );
-        assert_ne!(
-            digest_of(text.lines().next().unwrap_or_default()),
-            digest_of(beta_line)
-        );
-        assert_eq!(
-            hook(
-                &alpha,
-                host,
-                &input(&cwd, "UserPromptSubmit", &session),
-                &state
-            )?,
-            ""
-        );
-        // Its own change prints its own line.
         alpha.add(&[(
             "task",
             &format!("Atlas {host} open"),
             json!({"status":"open"}),
         )])?;
-        let own = hook(
-            &alpha,
-            host,
-            &input(&inside, "UserPromptSubmit", &session),
-            &state,
-        )?;
-        let own = envelope(&own, "UserPromptSubmit")?;
+        for dir in [&cwd, &inside] {
+            assert_eq!(
+                hook(
+                    &alpha,
+                    host,
+                    &input(dir, "UserPromptSubmit", &session),
+                    &state
+                )?,
+                ""
+            );
+        }
+        // A session that first prompts inside a workspace sees its line, and above the
+        // workspaces only the lines it has not seen.
+        let member = format!("member-{host}");
+        let prompt = |dir: &str| {
+            hook(
+                &alpha,
+                host,
+                &input(dir, "UserPromptSubmit", &member),
+                &state,
+            )
+        };
+        let own = envelope(&prompt(&inside)?, "UserPromptSubmit")?;
         assert!(
             own.starts_with("Memory · atlas: tasks") && !own.contains("beta"),
             "{own}"
         );
-        assert_eq!(
-            hook(
-                &alpha,
-                host,
-                &input(&inside, "UserPromptSubmit", &session),
-                &state
-            )?,
-            ""
-        );
-        // Back above the workspaces, neither the line just shown nor the earlier one repeats;
-        // the next change shows its own line only.
-        assert_eq!(
-            hook(
-                &alpha,
-                host,
-                &input(&cwd, "UserPromptSubmit", &session),
-                &state
-            )?,
-            ""
-        );
-        alpha.add(&[(
-            "task",
-            &format!("Atlas {host} follow-up"),
-            json!({"status":"open"}),
-        )])?;
-        let above = hook(
-            &alpha,
-            host,
-            &input(&cwd, "UserPromptSubmit", &session),
-            &state,
-        )?;
-        let above = envelope(&above, "UserPromptSubmit")?;
+        assert_eq!(prompt(&inside)?, "");
+        let above = envelope(&prompt(&cwd)?, "UserPromptSubmit")?;
         assert!(
-            above.starts_with("Memory · atlas: tasks") && !above.contains("Memory · beta:"),
+            above.starts_with("Memory · beta: tasks")
+                && !above.contains("Memory · atlas:")
+                && above.ends_with("More: memory_brief(workspace=<name>) or `agent-memory brief --workspace <name>`"),
             "{above}"
         );
+        assert_eq!(prompt(&cwd)?, "");
     }
 
     // MCP: memory_brief without a workspace, from the same directory, is the overview.
@@ -244,7 +209,10 @@ fn a_directory_above_the_workspaces_gets_one_counts_line_per_workspace() -> Resu
     let (text, _) = mcp.call("memory_brief", json!({}))?;
     assert!(text.starts_with("Memory · atlas: tasks"), "{text}");
     assert!(
-        text.contains("Memory · beta:") && text.ends_with("More: memory_brief(workspace=<name>)\n")
+        text.contains("Memory · beta:")
+            && text.ends_with(
+                "More: memory_brief(workspace=<name>) or `agent-memory brief --workspace <name>`\n"
+            )
     );
     let (text, _) = mcp.call("memory_brief", json!({"workspace":"beta"}))?;
     assert!(text.starts_with("Project memory brief — beta"), "{text}");

@@ -198,14 +198,13 @@ fn brief_prints_the_sample_json_counts_and_budget() -> Result<()> {
             "Recent decisions:",
             "- Brief text is capped by bytes, not tokens [note-8]",
             "Facts:",
-            "- The resident answers brief without embeddings [note-9]",
-            "Review: 1 unverified"
+            "- The resident answers brief without embeddings [note-9]"
         ],
         "{text}"
     );
     assert_eq!(
         rows[rows.len() - 1],
-        "More: memory_note_list(category=…) / memory_search."
+        "For your task: memory_brief(query=\"…\", files=[…]) or `agent-memory brief \"…\" --file <path>`."
     );
     assert!(text.len() <= 1800 && !text.contains('\u{1b}'));
     assert_eq!(text, run(project.memory().arg("brief"))?, "deterministic");
@@ -227,14 +226,17 @@ fn brief_prints_the_sample_json_counts_and_budget() -> Result<()> {
         json["digest"].as_str().unwrap_or_default()
     )));
 
-    // A small budget trims from the bottom and says so.
+    // A small budget drops entries from the bottom and never counts them.
     let small = run(project.memory().args(["brief", "--budget", "420"]))?;
     assert!(small.len() <= 420, "{} bytes:\n{small}", small.len());
     assert!(
         small.contains("Conventions:") && !small.contains("Review:"),
         "{small}"
     );
-    assert!(small.contains("(+") && small.contains(" more)"), "{small}");
+    assert!(
+        !small.contains(" more)") && !small.contains("Facts:"),
+        "{small}"
+    );
     assert!(!small.contains(json["digest"].as_str().unwrap_or_default()));
     let rejected = project
         .memory()
@@ -242,13 +244,13 @@ fn brief_prints_the_sample_json_counts_and_budget() -> Result<()> {
         .output()?;
     assert!(!rejected.status.success());
 
-    // --counts is one line whose digest covers the counts only.
+    // --counts is one line of task totals whose digest names the workspace.
     let counts = run(project.memory().args(["brief", "--counts"]))?;
     let digest = counts.rsplit(' ').next().unwrap_or_default().trim();
     assert_eq!(
         counts,
         format!(
-            "Memory · atlas: tasks 1 open / 1 in progress / 1 blocked · todo 1 open · unverified 1 · digest {digest}\n"
+            "Memory · atlas: tasks 1 open / 1 in progress / 1 blocked · todo 1 open · digest {digest}\n"
         )
     );
     let counts_json: Value = serde_json::from_str(&run(project
@@ -367,7 +369,7 @@ fn brief_routes_through_the_resident_when_the_index_is_private() -> Result<()> {
     let listener = UnixListener::bind(&socket)?;
     let resident = std::thread::spawn(move || -> Result<Vec<Value>> {
         let mut seen = Vec::new();
-        for call in 0..4 {
+        for call in 0..7 {
             let (mut stream, _) = listener.accept()?;
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line)?;
@@ -381,6 +383,20 @@ fn brief_routes_through_the_resident_when_the_index_is_private() -> Result<()> {
                     json!({"version":1,"result":{"text":"Memory · atlas: tasks 0 open / 0 in progress / 0 blocked · digest 0123456789abcdef\n","cursor":null}})
                 }
                 2 => json!({"version":1,"result":{"text":"","cursor":null}}),
+                // An older resident ignores the phrase and files and answers as usual.
+                4 => {
+                    json!({"version":1,"result":{"text":"Project memory brief — atlas\n","cursor":null,
+                    "data":{"digest":"0123456789abcdef","sections":{}}}})
+                }
+                5 => {
+                    json!({"version":1,"result":{"text":"Memory · atlas: tasks\n","cursor":null,
+                    "data":{"overview":true,"workspaces":[]}}})
+                }
+                // An older resident answers a task with its focused sections.
+                6 => {
+                    json!({"version":1,"result":{"text":"Project memory brief — atlas\n","cursor":null,
+                    "data":{"digest":"0123456789abcdef","sections":{"Task focus":[]}}}})
+                }
                 _ => json!({"version":1,"error":"invalid_workspace"}),
             };
             writeln!(stream, "{reply}")?;
@@ -405,9 +421,37 @@ fn brief_routes_through_the_resident_when_the_index_is_private() -> Result<()> {
         unserved.status.success() && unserved.stdout.is_empty(),
         "{unserved:?}"
     );
+    let ignored = run(project
+        .memory()
+        .args(["brief", "stale counter", "--file", "src/brief.rs"]))?;
+    assert!(
+        ignored.starts_with("Focus by phrase or files NOT applied: the memory service is older")
+            && ignored.ends_with("Project memory brief — atlas\n"),
+        "{ignored}"
+    );
+    let overview = run(project.memory().args(["brief", "stale counter"]))?;
+    assert!(
+        overview.starts_with("Focus NOT applied: this directory spans several workspaces."),
+        "{overview}"
+    );
+    let earlier = run(project.memory().args(["brief", "--task", "note-4"]))?;
+    assert!(
+        earlier.starts_with("Task brief NOT available: the memory service is older")
+            && earlier.ends_with("Project memory brief — atlas\n"),
+        "{earlier}"
+    );
     let seen = resident
         .join()
         .map_err(|_| anyhow::anyhow!("fake resident panicked"))??;
+    assert_eq!(seen[4]["arguments"]["query"], "stale counter");
+    assert_eq!(seen[4]["arguments"]["files"], json!(["src/brief.rs"]));
+    assert_eq!(seen[4]["arguments"].get("budget"), None);
+    assert_eq!(
+        seen[6]["arguments"],
+        json!({"task":"note-4","task_page":true,"counts":false})
+    );
+    // A bare brief keeps its wire form.
+    assert_eq!(seen[2]["arguments"], json!({"budget":1800,"counts":false}));
     assert_eq!(seen[0]["method"], "brief");
     assert_eq!(seen[0]["arguments"]["budget"], 900);
     assert_eq!(seen[0]["arguments"]["counts"], false);
@@ -493,14 +537,51 @@ fn the_resident_serves_the_brief_over_the_socket_and_mcp() -> Result<()> {
     assert_eq!(text, counts);
     let (text, _) = mcp.call("memory_brief", json!({"budget":420,"cwd":project.root}))?;
     assert!(text.len() <= 420 && text.contains("Conventions:"), "{text}");
-    let (focused, _) = mcp.call("memory_brief", json!({"task":"note-4","budget":1200}))?;
+    // A task alone gets its own page, the same over MCP and in the CLI.
+    let (focused, _) = mcp.call("memory_brief", json!({"task":"note-4"}))?;
     assert!(
-        focused.contains("selected note") && focused.contains("Wire the brief"),
+        focused.starts_with("Task brief — atlas")
+            && focused.contains("note-4 [task, in_progress")
+            && focused.contains("Wire the brief"),
         "{focused}"
     );
     assert!(!focused.contains("Fix the stalled outbox"), "{focused}");
-    let (fallback, _) = mcp.call("memory_brief", json!({"task":"note-9999"}))?;
-    assert_eq!(fallback, local);
+    let cli = run(project.memory().args(["brief", "--task", "note-4"]))?;
+    assert_eq!(cli, focused);
+    let (unknown, _) = mcp.call("memory_brief", json!({"task":"note-9999"}))?;
+    assert!(
+        unknown.contains("No live task or experiment `note-9999`")
+            && !unknown.contains("Conventions:"),
+        "{unknown}"
+    );
+    // A repository nothing matches is still stated above the general brief.
+    let (fallback, _) = mcp.call("memory_brief", json!({"repo":"nowhere"}))?;
+    assert_eq!(
+        fallback,
+        format!("No note matched the focus; this is the general brief.\n{local}")
+    );
+    // A phrase and files reach the notes over the same resident, in MCP and the CLI.
+    let (topic, _) = mcp.call(
+        "memory_brief",
+        json!({"query":"stalled outbox","files":["README.md"]}),
+    )?;
+    assert!(
+        topic.starts_with("Task brief — ") && topic.contains("Fix the stalled outbox"),
+        "{topic}"
+    );
+    assert!(!topic.contains("Wire the brief"), "{topic}");
+    let cli = run(project
+        .memory()
+        .args(["brief", "stalled outbox", "--file", "README.md"]))?;
+    assert_eq!(cli, topic);
+    let (nothing, _) = mcp.call(
+        "memory_brief",
+        json!({"query":"kubernetes certificate rotation"}),
+    )?;
+    assert!(
+        nothing.contains("No recorded note matched these words") && !nothing.contains("[note-"),
+        "{nothing}"
+    );
     drop(server);
     Ok(())
 }
@@ -722,9 +803,9 @@ pub(super) fn denied(reply: &PullReplyV1, status: PullStatus, code: &str) -> Res
 }
 
 /// Both hosts get the same envelope: SessionStart (every source) carries the brief, and
-/// UserPromptSubmit the counts line only when it changed since the last one shown.
+/// UserPromptSubmit the counts line once per session context, however the totals change.
 #[test]
-fn hooks_deliver_the_brief_at_session_start_and_changed_counts_at_prompts() -> Result<()> {
+fn hooks_deliver_the_brief_at_session_start_and_counts_once_per_context() -> Result<()> {
     for host in ["claude", "codex"] {
         let project = Project::new()?;
         project.populate()?;
@@ -795,24 +876,12 @@ fn hooks_deliver_the_brief_at_session_start_and_changed_counts_at_prompts() -> R
             &state,
         )?;
         assert_eq!(envelope(&other, "UserPromptSubmit")?, counts.trim_end());
-        // A change brings the line back, with the new digest.
+        // Another agent's write changes the totals, not what this reader already saw.
         project.add(&[(
             "task",
             &format!("New work for {host}"),
             json!({"status":"open"}),
         )])?;
-        let changed = hook(
-            &project,
-            host,
-            &input("UserPromptSubmit", None, "s-1"),
-            &state,
-        )?;
-        let line = envelope(&changed, "UserPromptSubmit")?;
-        assert!(
-            line.contains("tasks 2 open / 1 in progress / 1 blocked"),
-            "{line}"
-        );
-        assert_ne!(line, counts.trim_end());
         assert_eq!(
             hook(
                 &project,
@@ -822,6 +891,13 @@ fn hooks_deliver_the_brief_at_session_start_and_changed_counts_at_prompts() -> R
             )?,
             ""
         );
+        let line = run(project.memory().args(["brief", "--counts"]))?;
+        let line = line.trim_end().to_owned();
+        assert!(
+            line.contains("tasks 2 open / 1 in progress / 1 blocked"),
+            "{line}"
+        );
+        assert_ne!(line, counts.trim_end());
         // A new SessionStart (compaction) shows the counts again at the next prompt.
         hook(
             &project,
@@ -869,6 +945,87 @@ fn hooks_deliver_the_brief_at_session_start_and_changed_counts_at_prompts() -> R
     Ok(())
 }
 
+/// The `SessionStart` contract with Bridge and Run in a crowded workspace: the general brief
+/// keeps the 1800-byte default, both routes give the same bytes including the last line, and
+/// the counts line is due again after every kind of context reset. With checkpoint restore
+/// (under 1.3 KB) and archive evidence (at most 2 KB) the whole answer stays far below 9,900.
+#[test]
+fn session_start_contract_holds_for_every_source() -> Result<()> {
+    const LAST: &str = "For your task: memory_brief(query=\"…\", files=[…]) or \
+                        `agent-memory brief \"…\" --file <path>`.";
+    let p = Project::new()?;
+    p.populate()?;
+    let titles: Vec<String> = (0..30)
+        .map(|n| format!("Entry {n:02} {}", "with long wording ".repeat(5)))
+        .collect();
+    let crowd: Vec<_> = titles
+        .iter()
+        .enumerate()
+        .map(|(n, title)| match n % 3 {
+            0 => ("convention", title.as_str(), json!({"strength": "must"})),
+            1 => ("task", title.as_str(), json!({"status": "in_progress"})),
+            _ => ("decision", title.as_str(), json!({"status": "accepted"})),
+        })
+        .collect();
+    p.add(&crowd)?;
+    let cwd = p.root.clone();
+    for h in ["claude", "codex"] {
+        let (old, new) = (
+            p.base.join(format!("old-{h}")),
+            p.base.join(format!("new-{h}")),
+        );
+        let mut cookie = None;
+        for (generation, source) in ["startup", "resume", "compact", "clear"]
+            .into_iter()
+            .enumerate()
+        {
+            let generation = u64::try_from(generation)? + 1;
+            let direct = hook(
+                &p,
+                h,
+                &hook_input(&cwd, "SessionStart", Some(source), "s-1"),
+                &old,
+            )?;
+            let brief = envelope(&direct, "SessionStart")?;
+            assert!(brief.len() <= 1800, "{h} {source}: {}", brief.len());
+            assert!(brief.ends_with(LAST), "{h} {source}: {brief}");
+            assert!(
+                brief.contains("more: memory_note_list(category=convention)"),
+                "{brief}"
+            );
+            // Byte for byte what `agent-memory brief` prints, and what Bridge pull returns.
+            assert_eq!(brief, run(p.memory().arg("brief"))?.trim_end());
+            let start = replay(
+                request(h, "SessionStart", Some(source), "s-1", &cwd),
+                cookie.as_deref(),
+                true,
+                generation,
+            );
+            let reply = pull(&p, h, &new, &start)?;
+            ok_item(&reply, Some("memory.brief"), Some(&brief))?;
+            cookie = carry(&reply, cookie.as_deref());
+            // The counts line returns after this reset, once, on both routes.
+            let counts = run(p.memory().args(["brief", "--counts"]))?;
+            let prompt = hook_input(&cwd, "UserPromptSubmit", None, "s-1");
+            assert_eq!(
+                envelope(&hook(&p, h, &prompt, &old)?, "UserPromptSubmit")?,
+                counts.trim_end(),
+                "{h} {source}"
+            );
+            assert_eq!(hook(&p, h, &prompt, &old)?, "", "{h} {source}");
+            let ask = |cookie: Option<&str>| {
+                let request = request(h, "UserPromptSubmit", None, "s-1", &cwd);
+                pull(&p, h, &new, &replay(request, cookie, true, generation))
+            };
+            let reply = ask(cookie.as_deref())?;
+            ok_item(&reply, None, Some(counts.trim_end()))?;
+            cookie = carry(&reply, cookie.as_deref());
+            quiet(&ask(cookie.as_deref())?)?;
+        }
+    }
+    Ok(())
+}
+
 /// The hook never fails the host: garbage input, no workspace, a missing or unusable state
 /// directory and unknown events all print nothing (or the counts) and exit 0.
 #[test]
@@ -907,7 +1064,7 @@ fn hooks_never_fail() -> Result<()> {
     Ok(())
 }
 
-/// Bridge pull pairs with `hook context`: brief, changed-only counts and re-emission after reset.
+/// Bridge pull pairs with `hook context`: brief, counts once and re-emission after reset.
 #[test]
 fn bridge_pull_pairs_with_hook_context_and_reemits_after_reset() -> Result<()> {
     for h in ["claude", "codex"] {
@@ -934,7 +1091,7 @@ fn bridge_pull_pairs_with_hook_context_and_reemits_after_reset() -> Result<()> {
         let reply = ask("SessionStart", Some("startup"), None, true, 1)?;
         ok_item(&reply, Some("memory.brief"), Some(&mb))?;
         let cookie = Some(replaced(&reply)?);
-        // First prompt shows changed counts; replaying the opaque cookie stays quiet.
+        // First prompt shows the counts; replaying the opaque cookie stays quiet.
         let mc = envelope(&legacy("UserPromptSubmit", None)?, "UserPromptSubmit")?;
         assert_eq!(mc, counts.trim_end(), "{h}");
         let reply = ask("UserPromptSubmit", None, cookie.as_deref(), true, 1)?;
@@ -942,21 +1099,17 @@ fn bridge_pull_pairs_with_hook_context_and_reemits_after_reset() -> Result<()> {
         let cookie = Some(replaced(&reply)?);
         assert_eq!(legacy("UserPromptSubmit", None)?, "", "{h}");
         quiet(&ask("UserPromptSubmit", None, cookie.as_deref(), true, 1)?)?;
-        // A change re-emits counts; a reset re-emits them with the same opaque state.
+        // Changed totals stay quiet on both routes; a reset emits the current line.
         p.add(&[(
             "task",
             &format!("New work for {h}"),
             json!({"status":"open"}),
         )])?;
-        let changed = envelope(&legacy("UserPromptSubmit", None)?, "UserPromptSubmit")?;
+        assert_eq!(legacy("UserPromptSubmit", None)?, "", "{h}");
+        quiet(&ask("UserPromptSubmit", None, cookie.as_deref(), true, 1)?)?;
+        let changed = run(p.memory().args(["brief", "--counts"]))?;
+        let changed = changed.trim_end().to_owned();
         assert_ne!(changed, mc);
-        assert_eq!(
-            changed,
-            run(p.memory().args(["brief", "--counts"]))?.trim_end()
-        );
-        let reply = ask("UserPromptSubmit", None, cookie.as_deref(), true, 1)?;
-        ok_item(&reply, None, Some(&changed))?;
-        let cookie = Some(replaced(&reply)?);
         let reset = ask("UserPromptSubmit", None, cookie.as_deref(), false, 2)?;
         ok_item(&reset, None, Some(&changed))?;
         let cookie = carry(&reset, cookie.as_deref());
@@ -1043,8 +1196,8 @@ fn bridge_pull_shadow_matches_deliver_without_mutating_the_legacy_ledger() -> Re
             "shadow {event} returned no cookie: {shadow:?}"
         );
     }
-    // The context hook next to it still considers the counts shown, and still reports the
-    // next change itself.
+    // The context hook next to it still considers the counts shown; a shadow reset does not
+    // change that either.
     let prompt = hook_input(&cwd, "UserPromptSubmit", None, "s-1");
     assert_eq!(hook(&p, "claude", &prompt, &st)?, "");
     p.add(&[("task", "Work after the shadow", json!({"status":"open"}))])?;
@@ -1055,11 +1208,7 @@ fn bridge_pull_shadow_matches_deliver_without_mutating_the_legacy_ledger() -> Re
         Some("memory.counts"),
         None,
     )?;
-    let next = envelope(&hook(&p, "claude", &prompt, &st)?, "UserPromptSubmit")?;
-    assert_eq!(
-        next,
-        run(p.memory().args(["brief", "--counts"]))?.trim_end()
-    );
+    assert_eq!(hook(&p, "claude", &prompt, &st)?, "");
     Ok(())
 }
 
@@ -1159,19 +1308,13 @@ fn bridge_pull_does_not_advance_the_cookie_when_an_item_exceeds_budget() -> Resu
         Some("memory.brief"),
         None,
     )?;
-    // The first prompt stores a cookie; a changed counts line over budget must not replace it.
-    let reply = pull(&p, "claude", &st, &prompt)?;
-    let old = ok_item(&reply, None, None)?.to_owned();
-    let cookie = replaced(&reply)?;
-    p.add(&[("task", "New work over budget", json!({"status":"open"}))])?;
-    let changed = run(p.memory().args(["brief", "--counts"]))?;
-    assert_ne!(changed.trim_end(), old);
-    let mut tiny = replay(prompt.clone(), Some(&cookie), true, 1);
+    // A counts line over budget stores nothing; with room it is sent and then stays quiet.
+    let mut tiny = prompt.clone();
     tiny["max_bytes"] = 64.into();
     over_budget(&pull(&p, "claude", &st, &tiny)?)?;
-    // Replaying the unchanged cookie with room recovers the item; its cookie then stays quiet.
-    let reply = pull(&p, "claude", &st, &replay(prompt, Some(&cookie), true, 1))?;
-    ok_item(&reply, None, Some(changed.trim_end()))?;
+    let counts = run(p.memory().args(["brief", "--counts"]))?;
+    let reply = pull(&p, "claude", &st, &prompt)?;
+    ok_item(&reply, None, Some(counts.trim_end()))?;
     let cookie = replaced(&reply)?;
     let repeat = replay(
         request("claude", "UserPromptSubmit", None, "s-1", &cwd),

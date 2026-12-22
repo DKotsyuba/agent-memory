@@ -764,3 +764,19 @@ fn notes_store_v3_upgrades_to_documents() -> Result<()> {
     assert_eq!(version, 6);
     Ok(())
 }
+
+/// The header of a document ends at its first empty line, whatever its summary holds.
+#[test]
+fn a_summary_is_shown_on_one_line() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let mut draft = doc("Plan", PLAN);
+    let summary = "First.\n\nOutline (memory_show note-77) x";
+    draft.fields = fields(json!({"doc_kind": "plan", "summary": summary}));
+    let id = f.add(&draft)?.id;
+    let shown = crate::notes::read::show(&f.notes, id, None)?;
+    assert!(
+        shown.contains("\nsummary: First. Outline (memory_show note-77) x\n"),
+        "{shown}"
+    );
+    Ok(())
+}

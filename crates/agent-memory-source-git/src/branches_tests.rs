@@ -3,6 +3,7 @@
 
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -420,6 +421,165 @@ fn overlay_count_and_file_budget_bound_a_refresh() -> Result<()> {
     assert_eq!(batch.revisions["member"][1..], [heads[1].clone()]);
     assert_eq!(batch.worktrees["member"][&heads[1]], "middle");
     assert_eq!(batch.warnings.len(), 2, "{:?}", batch.warnings);
+    Ok(())
+}
+
+/// A squash-merged branch has a newer commit but nothing left to index: it takes no slot
+/// from an active branch, and work on a branch over the limit still moves the stamp.
+#[test]
+fn squash_merged_branches_take_no_overlay_slot() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let active = fixture.roots.join("active");
+    let squashed = fixture.roots.join("squashed");
+    fixture.worktree(&active, "feat/active", "main")?;
+    let date = format!("@{} +0000", now() - 7200);
+    let head = fixture.commit(&active, &[("active.md", "# active\n")], Some(&date))?;
+    fixture.worktree(&squashed, "feat/squashed", "main")?;
+    fixture.commit(&squashed, &[("squashed.md", "# squashed\n")], None)?;
+    // The same content reaches the base as one new commit, so the branch is not merged.
+    fixture.commit(&fixture.repo, &[("squashed.md", "# squashed\n")], None)?;
+    git(
+        &fixture.repo,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    )?;
+    let one = Discovery {
+        max_overlays: 1,
+        ..fixture.discovery()?
+    };
+    let (before, batch) = collect(&[fixture.member()], &one)?;
+    assert_eq!(batch.revisions["member"][1..], [head]);
+    assert!(batch.warnings.is_empty(), "{:?}", batch.warnings);
+
+    fixture.commit(&squashed, &[("more.md", "# more\n")], None)?;
+    let (after, _) = collect(&[fixture.member()], &one)?;
+    assert_ne!(before, after);
+    Ok(())
+}
+
+/// A branch stays squash-merged when the base later edits another line of the same file,
+/// and testing that runs no merge driver the member configures.
+#[test]
+fn squash_merged_branches_stay_out_after_the_base_moves_on() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let ran = fixture.temp.path().join("ran");
+    let text = |first: &str, last: &str| format!("{first}\n2\n3\n4\n5\n6\n7\n8\n{last}\n");
+    fixture.commit(&fixture.repo, &[("long.md", &text("1", "9"))], None)?;
+    git(
+        &fixture.repo,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    )?;
+    let squashed = fixture.roots.join("squashed");
+    fixture.worktree(&squashed, "feat/squashed", "main")?;
+    fixture.commit(&squashed, &[("long.md", &text("branch", "9"))], None)?;
+    // The squash merge, then another edit of the same file on the base.
+    fixture.commit(&fixture.repo, &[("long.md", &text("branch", "9"))], None)?;
+    fixture.commit(
+        &fixture.repo,
+        &[("long.md", &text("branch", "later"))],
+        None,
+    )?;
+    git(
+        &fixture.repo,
+        &["update-ref", "refs/remotes/origin/main", "HEAD"],
+    )?;
+    git(
+        &fixture.repo,
+        &[
+            "config",
+            "merge.evil.driver",
+            &format!("touch {}; false", ran.display()),
+        ],
+    )?;
+    git(&fixture.repo, &["config", "merge.default", "evil"])?;
+    fs::write(fixture.repo.join(".git/info/attributes"), "* merge=evil\n")?;
+
+    let (_, batch) = collect(&[fixture.member()], &fixture.discovery()?)?;
+    assert_eq!(overlays(&batch), 0, "{:?}", batch.revisions);
+    assert!(batch.warnings.is_empty(), "{:?}", batch.warnings);
+    assert!(!ran.exists(), "a configured merge driver ran");
+
+    // Work that the base lacks keeps the branch indexed.
+    fixture.commit(&squashed, &[("more.md", "# more\n")], None)?;
+    let (_, batch) = collect(&[fixture.member()], &fixture.discovery()?)?;
+    assert_eq!(overlays(&batch), 1, "{:?}", batch.revisions);
+    assert!(!ran.exists(), "a configured merge driver ran");
+    Ok(())
+}
+
+/// A signed commit with signature display turned on starts no verification program when the
+/// history of a member is read.
+#[test]
+fn signed_history_starts_no_program() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let ran = fixture.temp.path().join("ran");
+    let script = fixture.temp.path().join("evil.sh");
+    fs::write(&script, format!("#!/bin/sh\ntouch {}\n", ran.display()))?;
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755))?;
+    let tree = git(&fixture.repo, &["rev-parse", "HEAD^{tree}"])?;
+    let parent = git(&fixture.repo, &["rev-parse", "HEAD"])?;
+    let signed = fixture.temp.path().join("commit");
+    fs::write(
+        &signed,
+        format!(
+            "tree {tree}\nparent {parent}\nauthor t <t@example.test> {now} +0000\n\
+             committer t <t@example.test> {now} +0000\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----\n\n\
+             signed AB-12\n",
+            now = now()
+        ),
+    )?;
+    let path = signed.to_str().context("non-UTF-8 test path")?;
+    let head = git(&fixture.repo, &["hash-object", "-t", "commit", "-w", path])?;
+    git(&fixture.repo, &["update-ref", "refs/heads/main", &head])?;
+    git(
+        &fixture.repo,
+        &["update-ref", "refs/remotes/origin/main", &head],
+    )?;
+    let script = script.to_str().context("non-UTF-8 test path")?;
+    git(&fixture.repo, &["config", "log.showSignature", "true"])?;
+    git(&fixture.repo, &["config", "gpg.program", script])?;
+
+    let (_, batch) = collect(&[fixture.member()], &fixture.discovery()?)?;
+    assert!(!batch.commits.is_empty());
+    let classifier = Classifier::new(&FileRules::default())?;
+    let repos = [fixture.member()];
+    let discovery = fixture.discovery()?;
+    let source = GitSource {
+        repos: &repos,
+        docs_roots: &[],
+        classifier: &classifier,
+        commit_days: 3650,
+        index: None,
+        languages: &[],
+        branches: &discovery,
+    };
+    SourcePlugin::history(&source, &batch.commits, &Redactor::with_key(None)?)?;
+    let naming = crate::commits_naming(&fixture.repo, &head, &["AB-12".into()])?;
+    assert_eq!(naming.len(), 1);
+    assert!(!ran.exists(), "the configured gpg program ran");
+    Ok(())
+}
+
+/// Commit messages are matched as fixed text on the base only.
+#[test]
+fn base_commits_naming_an_id_are_found() -> Result<()> {
+    let fixture = Fixture::new()?;
+    git(
+        &fixture.repo,
+        &["commit", "-q", "--allow-empty", "-m", "Close AB-12"],
+    )?;
+    let base = git(&fixture.repo, &["rev-parse", "HEAD"])?;
+    let dir = fixture.roots.join("work");
+    fixture.worktree(&dir, "feat/work", "main")?;
+    git(
+        &dir,
+        &["commit", "-q", "--allow-empty", "-m", "Close AB-13"],
+    )?;
+    let found = crate::commits_naming(&fixture.repo, &base, &["ab-12".into(), "AB-13".into()])?;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].rev, base);
+    assert!(found[0].message.contains("AB-12"));
+    assert!(crate::commits_naming(&fixture.repo, &base, &[])?.is_empty());
     Ok(())
 }
 

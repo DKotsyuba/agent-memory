@@ -819,7 +819,9 @@ pub(crate) fn show_head(conn: &Connection, snap: &Snapshot, out: &mut String) ->
         super::date(snap.created_at),
         super::date(snap.updated_at)
     );
-    let _ = writeln!(out, "summary: {}", field(snap, "summary"));
+    // One line, so that the header ends at the first empty line whatever the author wrote.
+    let summary = super::brief::flat(field(snap, "summary"));
+    let _ = writeln!(out, "summary: {summary}");
     if let Some(external_id) = &snap.external_id {
         let _ = writeln!(out, "external_id: {external_id}");
     }

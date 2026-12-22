@@ -338,17 +338,21 @@ fn notes_are_written_found_listed_superseded_forgotten_and_undone() -> Result<()
     )?;
     ensure!(
         page.starts_with(
-            "zephyr is not indexed in workspace atlas\nnimbus is not indexed in workspace atlas\n"
+            "Unknown repository `zephyr` in workspace atlas. Repositories: atlas.\n\
+             Unknown repository `nimbus` in workspace atlas. Repositories: atlas.\n"
         ),
         "{page}"
     );
-    ensure!(page.matches("zephyr is not indexed").count() == 1, "{page}");
+    ensure!(
+        page.matches("Unknown repository `zephyr`").count() == 1,
+        "{page}"
+    );
     // A member repository is not called out.
     let (page, _) = owner.call(
         "memory_search",
         json!({"query":"upload retry","facets":[{"query":"retry budget","repo":"atlas"}]}),
     )?;
-    ensure!(!page.contains("is not indexed in workspace"), "{page}");
+    ensure!(!page.contains("Unknown repository"), "{page}");
 
     // Code pages mention notes attached to the shown code unless the note is a seed itself.
     let (page, _) = owner.call("memory_search", json!({"query":"saturating_mul"}))?;

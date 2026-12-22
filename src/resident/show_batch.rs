@@ -130,7 +130,9 @@ pub(super) fn render(
                 notes::read::show(conn, id, Some(&labels))
             };
             match evidence {
-                Ok(evidence) => {
+                Ok(mut evidence) => {
+                    crate::outdated::Warnings::find(Some(conn), Some(index), [reference])
+                        .insert(&mut evidence);
                     text.push_str(&evidence);
                     (Some(revision), true)
                 }
@@ -163,6 +165,9 @@ pub(super) fn render(
                 (None, true)
             } else {
                 writeln!(text, "Reference unavailable in this workspace")?;
+                if let Some(hint) = workspace.unknown_ref_repo([reference]) {
+                    writeln!(text, "{}", redactor.text(&hint))?;
+                }
                 (None, false)
             }
         };

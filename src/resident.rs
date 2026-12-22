@@ -24,9 +24,9 @@ use agent_memory_core::{
     store,
 };
 use agent_memory_mcp::{
-    ExchangeError, MAX_FRAME, MAX_TEXT, Method, Mismatch, NoteVacuumArgs, Notice, PACKAGE_VERSION,
-    Page, Profile, RegisterArgs, Request, ResidentError, Response, ReviewDigestArgs, Selection,
-    UnregisterArgs, VERSION,
+    ExchangeError, MAX_FRAME, MAX_TEXT, Method, Mismatch, NoteListArgs, NoteVacuumArgs, Notice,
+    PACKAGE_VERSION, Page, Profile, RegisterArgs, Request, ResidentError, Response,
+    ReviewDigestArgs, Selection, UnregisterArgs, VERSION,
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::OptionalExtension;
@@ -81,6 +81,7 @@ pub(super) fn run(mut cli: Cli) -> Result<()> {
                 | Operation::Status { socket, .. }
                 | Operation::Mode { socket, .. }
                 | Operation::Unregister { socket, .. } => socket.clone(),
+                Operation::Notes { command } => command.write_socket(),
                 _ => unreachable!(),
             };
             let socket = socket_override
@@ -149,6 +150,15 @@ pub(super) fn run(mut cli: Cli) -> Result<()> {
                 }
                 Operation::Mcp { .. } => mcp(cli, settings, socket).await,
                 Operation::Notes { command } => {
+                    if let Some(method) = command.write_method()? {
+                        ensure!(
+                            cli.index_dir.is_none(),
+                            "--index-dir does not apply to note writes, which go to the workspace \
+                             the resident serves; nothing was written"
+                        );
+                        let target = write_target(&cli, &settings, &socket).await?;
+                        return notes_call(&cli, &settings, &socket, method, Some(target)).await;
+                    }
                     let method = match command {
                         NotesCommand::Vacuum { action, .. } => {
                             Method::NoteVacuum(match action {
@@ -180,28 +190,133 @@ pub(super) fn run(mut cli: Cli) -> Result<()> {
                         }
                         _ => unreachable!(),
                     };
-                    notes_call(&cli, &settings, &socket, method).await
+                    notes_call(&cli, &settings, &socket, method, None).await
                 }
                 _ => unreachable!(),
             }
         })
 }
 
-/// Send a notes maintenance method to the resident and print its page: the JSON result
-/// with `--json`, else the text. A refused call (`data.error`) exits nonzero.
+/// The workspace a CLI note write goes to: the one `--workspace` names, else the one the
+/// resident says serves this directory. A directory with its own config is accepted only
+/// when that workspace has the very same root, so a note never lands in an enclosing
+/// project or a namesake elsewhere.
+async fn write_target(
+    cli: &Cli,
+    settings: &config::ResidentSettings,
+    socket: &Path,
+) -> Result<String> {
+    if let Some(name) = &cli.workspace {
+        return Ok(name.clone());
+    }
+    let cwd = cli.cwd()?;
+    // The root of the directory's own config, with its name when this user can read it.
+    let local = match config::discover(Some(&cwd), None, None) {
+        Ok(workspace) => Some((Some(workspace.name), workspace.root)),
+        Err(error) => match error.downcast_ref::<config::PrivateState>() {
+            Some(config::PrivateState(state)) => {
+                let root = state.parent().context("state directory has no parent")?;
+                Some((None, root.to_owned()))
+            }
+            None if error.is::<config::NoWorkspace>() => None,
+            None => return Err(error.context("nothing was written")),
+        },
+    };
+    let (name, root) = match &local {
+        Some((name, root)) => (name.clone(), Some(root.clone())),
+        None => (None, None),
+    };
+    let status = |workspace, cwd| Request {
+        version: VERSION,
+        selection: Selection {
+            workspace,
+            cwd: Some(cwd),
+        },
+        client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
+        cursor: None,
+        method: Method::Status,
+    };
+    let request = status(name, root.unwrap_or_else(|| cwd.clone()));
+    let unserved = "the resident does not serve the workspace of this directory; nothing was \
+                    written";
+    let data = match call(settings, socket, &request).await {
+        Ok(page) => page.data.unwrap_or_default(),
+        Err(ExchangeError::Absent) => {
+            bail!("agent-memory resident is not running; nothing was written")
+        }
+        Err(ExchangeError::Failed(error)) => match error.downcast_ref::<ResidentError>() {
+            Some(ResidentError::Workspace | ResidentError::Cwd | ResidentError::Selection) => {
+                if local.is_some() {
+                    bail!(unserved);
+                }
+                return Err(unserved_at(cli, settings, socket).await);
+            }
+            _ => return Err(error.context("nothing was written")),
+        },
+    };
+    let name = data["workspace"]
+        .as_str()
+        .context("the resident named no workspace; nothing was written")?;
+    if local.is_some() {
+        match data["root_match"].as_bool() {
+            Some(true) => {}
+            Some(false) => bail!(
+                "the resident serves another directory as workspace `{name}`: {unserved}. \
+                 Add `--workspace NAME` to write to a served workspace on purpose"
+            ),
+            None => bail!(
+                "the running resident is older than this command and cannot confirm which \
+                 workspace serves this directory; add `--workspace {name}` if that is the one. \
+                 Nothing was written"
+            ),
+        }
+        // A member's linked worktree can lie inside another workspace. Every other tool
+        // follows the member there, so the nearest config alone does not settle the target.
+        let page = match call(settings, socket, &status(None, cwd)).await {
+            Ok(page) => page,
+            // A directory the service account cannot open resolves to no member for any
+            // tool; the root confirmed above stands.
+            Err(ExchangeError::Failed(error))
+                if matches!(error.downcast_ref(), Some(ResidentError::Cwd)) =>
+            {
+                return Ok(name.to_owned());
+            }
+            Err(ExchangeError::Absent) => {
+                bail!("agent-memory resident is not running; nothing was written")
+            }
+            Err(ExchangeError::Failed(error)) => return Err(error.context("nothing was written")),
+        };
+        let data = page.data.unwrap_or_default();
+        let served = data["workspace"]
+            .as_str()
+            .context("the resident named no workspace; nothing was written")?;
+        ensure!(
+            served == name,
+            "this directory lies in workspace `{name}` but belongs to a repository of \
+             `{served}`; add `--workspace NAME` to choose one. Nothing was written"
+        );
+    }
+    Ok(name.to_owned())
+}
+
+/// Send a notes method to the resident and print its page: the JSON result with `--json`,
+/// else the text. A note write names its `target` workspace and the reply repeats it. A
+/// refused call (`data.error`) exits nonzero.
 async fn notes_call(
     cli: &Cli,
     settings: &config::ResidentSettings,
     socket: &Path,
     method: Method,
+    target: Option<String>,
 ) -> Result<()> {
+    let writes = method.writes_notes();
     let page = call(
         settings,
         socket,
         &Request {
             version: VERSION,
             selection: Selection {
-                workspace: cli.workspace.clone(),
+                workspace: target.clone().or_else(|| cli.workspace.clone()),
                 cwd: Some(cli.cwd()?),
             },
             client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
@@ -209,22 +324,47 @@ async fn notes_call(
             method,
         },
     )
-    .await
-    .map_err(|error| match error {
-        ExchangeError::Absent => anyhow::anyhow!("agent-memory resident is not running"),
-        ExchangeError::Failed(error) => error,
-    })?;
+    .await;
+    let page = match page {
+        Ok(page) => page,
+        Err(ExchangeError::Absent) => {
+            bail!("agent-memory resident is not running; nothing was written")
+        }
+        Err(ExchangeError::Failed(error)) => match error.downcast_ref::<ResidentError>() {
+            Some(ResidentError::Workspace | ResidentError::Cwd | ResidentError::Selection)
+                if target.is_some() =>
+            {
+                return Err(unserved_at(cli, settings, socket).await);
+            }
+            // `request_unavailable` is also what a failure after the commit reports.
+            None | Some(ResidentError::RequestFailed) if writes => {
+                return Err(error.context(
+                    "the resident did not confirm the write, which may have been saved; check \
+                     `agent-memory notes list --state all` before repeating it",
+                ));
+            }
+            _ => return Err(error),
+        },
+    };
     let error = page
         .data
         .as_ref()
         .and_then(|data| data.get("error"))
         .map(ToString::to_string);
+    let written = target.filter(|_| error.is_none());
     let mut out = io::stdout().lock();
     if cli.json {
-        serde_json::to_writer_pretty(&mut out, &page.data.unwrap_or_default())?;
+        let mut data = page.data.unwrap_or_default();
+        if let Some(name) = written {
+            data["workspace"] = name.into();
+        }
+        serde_json::to_writer_pretty(&mut out, &data)?;
         writeln!(out)?;
     } else {
         out.write_all(page.text.as_bytes())?;
+        if let Some(name) = written {
+            writeln!(out, "Workspace: {name}")?;
+        }
     }
     if let Some(error) = error {
         bail!("refused: {error}");
@@ -506,8 +646,8 @@ fn local_init(
     } else if let Ok(embedding) = EmbeddingConfig::service_default(cli.service_config.as_deref()) {
         writeln!(
             out,
-            "Embeddings: on. `agent-memory build` sends redacted code, documentation and \
-             commit text to {} (model {}). Use `build --bm25` or `init --embeddings off` to \
+            "Embeddings: on. `agent-memory build` sends redacted code, documentation, \
+             commit and note text to {} (model {}). Use `build --bm25` or `init --embeddings off` to \
              keep the project local.",
             embedding.provider.base_url, embedding.provider.model
         )?;
@@ -545,6 +685,91 @@ async fn unregister(
     Ok(())
 }
 
+/// The error for a directory outside every workspace, or an unknown `--workspace` name:
+/// the workspaces this caller may list, and the option that selects one.
+pub(super) fn unserved(cli: &Cli) -> anyhow::Error {
+    let ask = || -> Result<anyhow::Error> {
+        let settings = config::resident_settings(cli.service_config.as_deref())?;
+        let socket = match &cli.command {
+            Operation::Status {
+                socket: Some(socket),
+                ..
+            } => socket.clone(),
+            _ => settings.socket.clone().unwrap_or_else(default_socket),
+        };
+        Ok(tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(unserved_at(cli, &settings, &socket)))
+    };
+    ask().unwrap_or_else(|error| error)
+}
+
+/// [`unserved`] on a running runtime. The names come from `workspace_list`, so the
+/// resident alone decides who sees them.
+async fn unserved_at(
+    cli: &Cli,
+    settings: &config::ResidentSettings,
+    socket: &Path,
+) -> anyhow::Error {
+    let request = Request {
+        version: VERSION,
+        selection: Selection::default(),
+        client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
+        cursor: None,
+        method: Method::WorkspaceList,
+    };
+    let listed = match call(settings, socket, &request).await {
+        Ok(page) => Ok(page
+            .data
+            .and_then(|mut data| serde_json::from_value(data["workspaces"].take()).ok())
+            .unwrap_or_else(Vec::<String>::new)),
+        Err(ExchangeError::Absent) => Err(format!(
+            "the memory service is not answering at {}",
+            socket.display()
+        )),
+        Err(ExchangeError::Failed(_)) => Err("this account may not list the served \
+             workspaces; use the `name` from the project's .agent-memory/config.toml, by \
+             default its directory name"
+            .into()),
+    };
+    anyhow::anyhow!(unserved_text(cli.workspace.as_deref(), listed))
+}
+
+/// Text of [`unserved`]: `listed` holds the served names, or why they are not shown.
+fn unserved_text(
+    requested: Option<&str>,
+    listed: std::result::Result<Vec<String>, String>,
+) -> String {
+    let mut text = match requested {
+        Some(name) => format!("no workspace named `{name}` is available here"),
+        None => format!(
+            "no {}/{WORKSPACE_CONFIG} found from this directory upward",
+            config::DIR
+        ),
+    };
+    match listed {
+        Ok(names) if !names.is_empty() => {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            if let Some(found) = requested.and_then(|name| config::closest(name, &names)) {
+                text.push_str(&format!(". Did you mean `{found}`?"));
+            } else {
+                text.push('.');
+            }
+            text.push_str(&format!(
+                " Add `--workspace NAME` with one of: {}",
+                config::name_list(&names)
+            ));
+        }
+        Ok(_) => text.push_str(". The memory service serves no workspace yet"),
+        Err(why) => text.push_str(&format!(
+            ". Add `--workspace NAME` to read a workspace the memory service serves; {why}"
+        )),
+    }
+    text.push_str(". `agent-memory init` creates a workspace here.");
+    text
+}
+
 /// Answer `search`, `show`, `trace` or `pack` through the resident, for a caller who cannot
 /// read the index. The text is the resident's (the MCP evidence format). `--bm25`,
 /// `--evidence` and the resident's embedding settings are the service's choice here.
@@ -575,7 +800,7 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
                 scope: None,
             }),
             None,
-            false,
+            true,
         ),
         Operation::Show {
             reference,
@@ -620,7 +845,7 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
                 scope: None,
             }),
             None,
-            false,
+            true,
         ),
         Operation::Pack {
             refs,
@@ -654,6 +879,32 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
             cursor.clone(),
             false,
         ),
+        Operation::Notes {
+            command:
+                NotesCommand::List {
+                    category,
+                    state,
+                    status,
+                    label,
+                    query,
+                    sort,
+                    limit,
+                    cursor,
+                },
+        } => (
+            Method::NoteList(NoteListArgs {
+                category: category.clone(),
+                state: state.clone(),
+                status: status.clone(),
+                label: label.clone(),
+                query: query.clone(),
+                sort: sort.clone(),
+                limit: Some(*limit),
+                ..NoteListArgs::default()
+            }),
+            cursor.clone(),
+            false,
+        ),
         _ => bail!("this command cannot run through the resident"),
     };
     let settings = config::resident_settings(cli.service_config.as_deref())?;
@@ -667,11 +918,13 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
         cwd: Some(cli.cwd()?),
     };
     let root = cli.cwd()?;
+    let marked = crate::local_changes::requested(&method);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
             let mut cursor = cursor;
+            let mut printed = String::new();
             for _ in 0..50 {
                 let request = Request {
                     version: VERSION,
@@ -680,17 +933,71 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
                     cursor: cursor.take(),
                     method: method.clone(),
                 };
-                let page = call(&settings, &socket, &request).await.map_err(
-                    |error| match error {
-                        ExchangeError::Absent => anyhow::anyhow!(
-                            "the project's index is private to the memory service and no resident \
-                             answers at {}. Start the service, or run this as the service user",
-                            socket.display()
-                        ),
-                        other => explain(other, &root, &socket),
-                    },
-                )?;
-                out.write_all(page.text.as_bytes())?;
+                let page = match call(&settings, &socket, &request).await {
+                    Ok(page) => page,
+                    Err(ExchangeError::Absent) => bail!(
+                        "this workspace is read through the memory service and no resident \
+                         answers at {}. Start the service, or run this as the service user",
+                        socket.display()
+                    ),
+                    Err(ExchangeError::Failed(error))
+                        if matches!(
+                            error.downcast_ref::<ResidentError>(),
+                            Some(ResidentError::Workspace)
+                        ) =>
+                    {
+                        return Err(unserved_at(cli, &settings, &socket).await);
+                    }
+                    Err(other) => return Err(explain(other, &root, &socket)),
+                };
+                let refused = page
+                    .data
+                    .as_ref()
+                    .is_some_and(|data| data.get("error").is_some());
+                if !refused
+                    && let Some(requested) = &marked
+                    && let Ok(caller) = env::current_dir()
+                {
+                    let requested: Vec<&str> = requested.iter().map(String::as_str).collect();
+                    if let Some(scan) =
+                        crate::local_changes::Scan::new(&page.text, &requested, &caller)
+                    {
+                        let facts = Request {
+                            selection: Selection {
+                                workspace: selection.workspace.clone(),
+                                cwd: Some(caller),
+                            },
+                            cursor: None,
+                            method: Method::Status,
+                            ..request.clone()
+                        };
+                        let facts = match scan.needs_facts() {
+                            true => call(&settings, &socket, &facts)
+                                .await
+                                .ok()
+                                .and_then(|page| page.data),
+                            false => None,
+                        };
+                        let marker = scan.finish(facts.as_ref());
+                        eprint!("{}", marker.lines(usize::MAX));
+                    }
+                }
+                let listing = matches!(method, Method::NoteList(_));
+                match &page.data {
+                    Some(data) if cli.json && listing && !refused => {
+                        serde_json::to_writer_pretty(&mut *out, data)?;
+                        writeln!(out)?;
+                    }
+                    _ => printed.push_str(&page.text),
+                }
+                // A pointer block can span two pages, so translate the joined text.
+                let last = refused || !(all_pages && page.cursor.is_some());
+                if last {
+                    out.write_all(shell_page(&method, &std::mem::take(&mut printed)).as_bytes())?;
+                }
+                if refused {
+                    bail!("the request was refused");
+                }
                 match page.cursor {
                     Some(next) if all_pages => cursor = Some(next),
                     Some(next) => {
@@ -700,8 +1007,26 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
                     None => return Ok(()),
                 }
             }
+            out.write_all(shell_page(&method, &printed).as_bytes())?;
             Ok(())
         })
+}
+
+/// A resident page as the shell prints it: evidence and note pages name CLI commands.
+fn shell_page<'a>(method: &Method, text: &'a str) -> std::borrow::Cow<'a, str> {
+    match method {
+        Method::Show(args)
+            if crate::is_note_ref(&agent_memory_core::reference::normalize_copy(
+                &args.reference,
+            )) =>
+        {
+            crate::presentation::cli_note_pointers(text)
+        }
+        Method::Search(_) | Method::Show(_) | Method::Pack(_) => {
+            crate::presentation::cli_pointers(text).into()
+        }
+        _ => text.into(),
+    }
 }
 
 /// Read the brief from the resident for a project whose notes are private to the service.
@@ -1239,7 +1564,9 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
     // The resident's package version from its latest reply: `None` until known, `Some(None)`
     // for a resident older than the version handshake.
     let service: Arc<Mutex<Option<Option<String>>>> = Arc::default();
+    let caller = cwd.clone();
     let backend: agent_memory_mcp::Backend = Arc::new(move |mut request| {
+        let caller = caller.clone();
         let socket = socket.clone();
         let cli = Arc::clone(&cli);
         let settings = settings.clone();
@@ -1250,6 +1577,12 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
                 request.selection.workspace.clone_from(&cli.workspace);
             }
             let status = matches!(request.method, Method::Status);
+            // Reads that show files are compared with the caller's checkout afterwards.
+            let marked = crate::local_changes::requested(&request.method).map(|requested| {
+                let mut selection = request.selection.clone();
+                selection.cwd.get_or_insert_with(|| caller.clone());
+                (requested, selection)
+            });
             let remember = |version: Option<Option<String>>| {
                 if let Ok(mut known) = service.lock() {
                     *known = version;
@@ -1333,11 +1666,40 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
                 }
             }
             .await?;
-            let page = if status {
+            let mut page = if status {
                 crate::human::status_reply(page)
             } else {
                 page
             };
+            if let Some((requested, selection)) = marked {
+                let checkout = selection.cwd.clone().unwrap_or_default();
+                let facts = Request {
+                    version: VERSION,
+                    selection,
+                    cursor: None,
+                    client: Some(PACKAGE_VERSION.into()),
+                    method: Method::Status,
+                };
+                let facts = async {
+                    let answered = match resident_uid(&settings, &socket) {
+                        Ok(owner) => agent_memory_mcp::exchange(&socket, owner, &facts).await,
+                        Err(_) => Err(ExchangeError::Absent),
+                    };
+                    match answered {
+                        Ok(page) => page.data,
+                        Err(ExchangeError::Absent) => {
+                            fallback(&cli, &settings, configured, &capacity, facts.clone())
+                                .await
+                                .ok()
+                                .and_then(|page| page.data)
+                        }
+                        Err(ExchangeError::Failed(_)) => None,
+                    }
+                };
+                let reserved = notice.as_ref().map_or(0, |notice| notice.len() + 1);
+                crate::local_changes::mark_page(&mut page, requested, checkout, reserved, facts)
+                    .await;
+            }
             Ok(match notice {
                 Some(notice) => page.with_notice(&notice),
                 None => page,
@@ -2261,7 +2623,23 @@ fn read_worker(
                 let scheduler = refresh.vacuum_snapshot();
                 let page = (|| {
                     let is_search = matches!(request.method, Method::Search(_));
-                    let request_key = page_key(&request)?;
+                    // A search ranks the caller's own branch first, so its page is
+                    // cached for that branch only.
+                    let own = request
+                        .selection
+                        .cwd
+                        .as_deref()
+                        .filter(|_| is_search)
+                        .and_then(|cwd| target.workspace.linked_branch(cwd));
+                    let request_key = page_key(&request)?.map(|key| match &own {
+                        Some(own) => {
+                            let mut hasher = Sha256::new();
+                            hasher.update(key);
+                            hasher.update(format!("{own:?}"));
+                            hasher.finalize().into()
+                        }
+                        None => key,
+                    });
                     let (page, insert_key) = read_snapshot(
                         &conn,
                         &mut notes,
@@ -2389,6 +2767,13 @@ fn read_worker(
     }
 }
 
+/// Whether `directory` is the root of `workspace`, not merely inside it.
+fn is_root(workspace: &Workspace, directory: &Path) -> bool {
+    directory
+        .canonicalize()
+        .is_ok_and(|directory| directory == workspace.root)
+}
+
 /// Status page for a workspace whose index has no completed build yet.
 fn unbuilt_status(target: &Target, state: &WorkspaceState, cwd: Option<&Path>) -> Result<Page> {
     let service = state.report();
@@ -2402,6 +2787,9 @@ fn unbuilt_status(target: &Target, state: &WorkspaceState, cwd: Option<&Path>) -
     let mut data = serde_json::json!({"workspace": target.workspace.name, "service": service});
     if let Some(repo) = cwd.and_then(|cwd| target.workspace.repo_of(cwd)) {
         data["repo"] = repo.into();
+    }
+    if let Some(cwd) = cwd {
+        data["root_match"] = is_root(&target.workspace, cwd).into();
     }
     let notes = agent_memory_core::notes::open_readable(&agent_memory_core::notes::path_for(
         &target.workspace.db,
@@ -3277,7 +3665,7 @@ fn lexical_text(opt_in: bool) -> String {
     if opt_in {
         text.push_str(
             "To opt in to semantic search, run `agent-memory init --embeddings on`; builds then \
-             send redacted code, documentation and commit text to the configured embedding \
+             send redacted code, documentation, commit and note text to the configured embedding \
              provider.\n",
         );
     }
@@ -3295,7 +3683,7 @@ fn describe_registration(report: &config::Initialized, target: &Target) -> Strin
     {
         let _ = writeln!(
             text,
-            "Embeddings: on. Builds send redacted code, documentation and commit text to {} \
+            "Embeddings: on. Builds send redacted code, documentation, commit and note text to {} \
              (model {}). Run `agent-memory init --embeddings off` to keep the project local.",
             embedding.provider.base_url, embedding.provider.model
         );
@@ -3824,8 +4212,72 @@ fn note_method(
     )
 }
 
-/// Produce bounded evidence pages, validating any requested ranking scope against the workspace.
+/// What to say instead of `invalid_scope` or `invalid_reference` when the request names a
+/// repository the workspace does not have: the stable code and the hint.
+fn repository_hint(workspace: &Workspace, method: &Method) -> Option<(ResidentError, String)> {
+    let scope = match method {
+        Method::Search(args) => args.scope.as_ref(),
+        Method::Pack(args) => args.scope.as_ref(),
+        Method::Trace(args) => args.scope.as_ref(),
+        _ => None,
+    };
+    if let Some(hint) = scope
+        .and_then(|scope| scope.repo.as_deref())
+        .and_then(|repo| workspace.unknown_repo(repo))
+    {
+        return Some((ResidentError::Scope, hint));
+    }
+    let references = match method {
+        Method::Show(args) => vec![args.reference.clone()],
+        Method::Trace(args) => vec![args.reference.clone()],
+        Method::Pack(args) => args.refs.clone(),
+        _ => return None,
+    };
+    let references = crate::pack_reference_order(&references);
+    workspace
+        .unknown_ref_repo(references.iter().map(String::as_str))
+        .map(|hint| (ResidentError::Reference, hint))
+}
+
+/// Produce bounded evidence pages. A request refused because it names an unknown repository
+/// gets a page with the reason and `data.error`, which clients report as a failed call.
+/// The socket envelope cannot carry a reason: released clients refuse new fields in it.
 fn render<'a>(
+    target: &Target,
+    conn: &'a rusqlite::Connection,
+    redactor: &'a Redactor,
+    backend: ReadInputs<'a, '_>,
+    search: &mut Option<Search<'a>>,
+    request: Request,
+    state: (&str, Option<&vacuum::Snapshot>),
+) -> Result<Page> {
+    let hint = repository_hint(&target.workspace, &request.method);
+    let page = render_method(target, conn, redactor, backend, search, request, state);
+    let (Some((kind, reason)), Err(error)) = (hint, &page) else {
+        return page;
+    };
+    let matches = match error.downcast_ref::<ResidentError>() {
+        Some(ResidentError::Scope) => matches!(kind, ResidentError::Scope),
+        Some(ResidentError::Reference | ResidentError::References) => {
+            matches!(kind, ResidentError::Reference)
+        }
+        _ => false,
+    };
+    if !matches {
+        return page;
+    }
+    let reason = redactor.text(&reason);
+    Ok(Page {
+        text: format!("{}: {reason}\n", kind.code()),
+        cursor: None,
+        data: Some(serde_json::json!({
+            "error": { "code": kind.code(), "reason": reason }
+        })),
+    })
+}
+
+/// Produce bounded evidence pages, validating any requested ranking scope against the workspace.
+fn render_method<'a>(
     target: &Target,
     conn: &'a rusqlite::Connection,
     redactor: &'a Redactor,
@@ -3880,13 +4332,11 @@ fn render<'a>(
                     unknown.push(repo);
                 }
             }
-            for repo in unknown {
-                writeln!(
-                    text,
-                    "{} is not indexed in workspace {}",
-                    redactor.text(repo),
-                    workspace.name
-                )?;
+            for hint in unknown
+                .iter()
+                .filter_map(|repo| workspace.unknown_repo(repo))
+            {
+                writeln!(text, "{}", redactor.text(&hint))?;
             }
             // A query that is exactly a tracker id names the live notes holding it first.
             if let Some(notes) = backend.notes {
@@ -3939,6 +4389,12 @@ fn render<'a>(
                 None => agent_memory_core::notes::read::Fresh::default(),
             };
             search.set_fresh_notes(fresh);
+            let own = request
+                .selection
+                .cwd
+                .as_deref()
+                .and_then(|cwd| workspace.linked_branch(cwd));
+            search.prefer_branch(own.as_ref().map(|(repo, names)| (*repo, names.as_slice())));
             let mut result = crate::run_faceted_query(
                 search,
                 &args.query,
@@ -3974,17 +4430,17 @@ fn render<'a>(
                 })
                 .collect();
             let blobs = backend.blobs;
-            text.extend_from_slice(
-                crate::presentation::evidence_search(
-                    conn,
-                    &result,
-                    &views,
-                    &redactor.text(&args.query),
-                    search.labels(),
-                    &mut |refs| crate::load_sources(workspace, conn, redactor, refs, blobs),
-                )?
-                .as_bytes(),
-            );
+            let mut evidence = crate::presentation::evidence_search(
+                conn,
+                &result,
+                &views,
+                &redactor.text(&args.query),
+                search.labels(),
+                &mut |refs| crate::load_sources(workspace, conn, redactor, refs, blobs),
+            )?;
+            crate::outdated::Warnings::find(backend.notes, Some(conn), result.references())
+                .insert(&mut evidence);
+            text.extend_from_slice(evidence.as_bytes());
             let shown: Vec<String> = result
                 .hits
                 .iter()
@@ -4109,6 +4565,13 @@ fn render<'a>(
                 .collect();
             ensure!(!refs.is_empty(), ResidentError::References);
             let explicit = refs.len();
+            // Warnings share the reply bound, so the pack gets correspondingly less room.
+            let warnings = crate::outdated::Warnings::find(
+                backend.notes,
+                Some(conn),
+                refs.iter().map(String::as_str),
+            );
+            let budget = budget.min(PAGE_BYTES - warnings.bytes()).max(128);
             let query = redactor.text(&args.query);
             let refs = crate::pack_sources(conn, refs, &query, true)?;
             crate::check_pack_notes(backend.notes, &refs).context(ResidentError::References)?;
@@ -4134,8 +4597,10 @@ fn render<'a>(
                     error
                 }
             })?;
+            let mut text = page.text;
+            warnings.insert(&mut text);
             return Ok(Page {
-                text: page.text,
+                text,
                 cursor: page.next,
                 data: None,
             });
@@ -4149,6 +4614,10 @@ fn render<'a>(
                 && let Some(repo) = workspace.repo_of(cwd)
             {
                 data["repo"] = repo.into();
+            }
+            // Lets a CLI write confirm its target without the reply naming any path.
+            if let Some(cwd) = request.selection.cwd.as_deref() {
+                data["root_match"] = is_root(workspace, cwd).into();
             }
             match store::meta(conn, "last_build")? {
                 Some(report) => {
@@ -6860,6 +7329,19 @@ mod tests {
 
     /// The exact v1 Hub request the delegated Hub UID and the service UID send.
     const WORKSPACE_LIST: &str = r#"{"version":1,"method":"workspace_list","selection":{}}"#;
+
+    /// A caller the resident does not let list workspaces is told how to select one and
+    /// learns no name.
+    #[test]
+    fn refused_listing_names_no_workspace() {
+        let text = super::unserved_text(None, Err("this account may not list them".into()));
+        assert!(
+            text.contains("Add `--workspace NAME`")
+                && text.contains("this account may not list them")
+                && !text.contains("with one of"),
+            "{text}"
+        );
+    }
 
     /// Only the service UID and the delegated Hub UID may list workspaces; any other admitted
     /// reader, a delegate for another UID and a revoked delegate are refused.

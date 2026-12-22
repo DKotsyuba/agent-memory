@@ -889,6 +889,25 @@ fn bridge_pull_nudges_pre_tool_use_once_per_workspace_and_session() -> Result<()
         first.get("hookSpecificOutput").is_none(),
         "no native envelope: {first}"
     );
+    // The hook renders the same line for the same grep, usable with or without MCP tools.
+    let direct = search(
+        &project,
+        "claude",
+        &event(
+            root,
+            "s-direct",
+            "PreToolUse",
+            "Bash",
+            json!({"command": "rg -n 'fn evaluate' src"}),
+        ),
+        &project.base.join("direct-state"),
+    )?;
+    assert_eq!(hint(&direct, "PreToolUse")?, text);
+    assert!(
+        text.contains("`agent-memory search \"<words>\"`")
+            && text.contains("`agent-memory show <ref>`"),
+        "{text}"
+    );
     let diag = first["diag"].to_string();
     ensure!(
         !diag.contains("rg")

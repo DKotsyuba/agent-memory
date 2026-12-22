@@ -14,7 +14,28 @@ The Rust, TypeScript (TS/TSX/JS), Python, CSS/SCSS, HTML and Go language crates 
 
 The default-on HTTP, RPC/socket, MCP, SQL, and configuration plug-ins attach provider and consumer evidence to source. HTTP contracts preserve method, path template, operation, and section. Hub observer contracts preserve the resource, adapter, and native call evidence. Dynamic or ambiguous endpoints appear with their reason in graph-stats and source links.
 
-Search keeps seed order stable while adding related contracts and up to two typed chain lines. A contract match is one traversal hop. If a symbol has no direct contract, search can use an explicitly labeled same-file match.
+Ranked sources always come first on a search page, and relations never reorder them. The two pages differ only in how much navigation follows the sources:
+
+- The resident and MCP page (also `search --evidence`) may add one bridging path and up to two related refs. `graph: false` or `--no-graph` removes them.
+- The plain CLI page lists sources only. `--graph` adds the related refs and up to two typed chain lines after them.
+
+`memory_trace` and `agent-memory trace` follow the full chains. A contract match is one traversal hop. If a symbol has no direct contract, search can use an explicitly labeled same-file match.
+
+## Result pages
+
+A search returns the best few matches, not every occurrence. Use exact text search, such as `rg`, for a complete list.
+
+Every listed row carries readable text. A record without a file path, such as a Run report or an archived turn, shows its title and best matching line, and a row with neither is dropped. Archived turns take one slot only when their whole text matches once case, punctuation and id-like tokens (agent, turn and pool ids, UUIDs and long hexadecimal digests) are set aside; numbers still tell turns apart. A note row names its category, status and date, and a note body of at most 700 bytes is shown whole.
+
+A matching Markdown table row is shown whole up to 800 bytes. A full page gives up that width, lower ranks first, before any listed row gives up its text. Other long lines are cut between words around the first query term and marked with `…`. Search, show and pack then name the `memory_show` call with `full=true` that reads the cut lines.
+
+A code file with a generated-code header, the same marker that excludes it from the syntax graph, ranks behind hand-written code unless the question names the file.
+
+## Indexed code languages
+
+The default code patterns cover Rust, TypeScript and JavaScript, Python, Go, C and C++, C#, Java, Kotlin, Scala, Swift, Ruby, PHP, shell, SQL, PowerShell and web templates and styles. Languages without a grammar use line-window search. `init` stores the patterns in the workspace config. A stored list that still equals an earlier default follows the current one; an edited list is used as written. The first refresh after an upgrade indexes the added files and, with embeddings on, embeds them.
+
+## Trace and pack
 
 Example commands:
 
