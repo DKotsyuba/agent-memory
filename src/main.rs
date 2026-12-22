@@ -1146,7 +1146,11 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                     },
                 ),
             )?;
-            let shown = String::from_utf8(shown)?;
+            let mut shown = String::from_utf8(shown)?;
+            // A note page points at its sections; file text is printed exactly.
+            if reference.starts_with("note-") {
+                shown = presentation::cli_pointers(&shown);
+            }
             match index.as_ref() {
                 Some(conn) => write_marked(out, &workspace, conn, &shown, &[&reference])?,
                 None => out.write_all(shown.as_bytes())?,
@@ -1900,10 +1904,7 @@ fn write_show_source(
         writeln!(buffer, "      … lines {next}–{last} omitted")?;
     }
     if cut {
-        writeln!(
-            buffer,
-            "      … cut lines: show the same ref with their range and full=true"
-        )?;
+        writeln!(buffer, "      {}", presentation::CUT_SHOW_HINT)?;
     }
     out.write_all(buffer.as_bytes())?;
     Ok(())

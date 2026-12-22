@@ -688,7 +688,7 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
                 scope: None,
             }),
             None,
-            false,
+            true,
         ),
         Operation::Show {
             reference,
@@ -733,7 +733,7 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
                 scope: None,
             }),
             None,
-            false,
+            true,
         ),
         Operation::Pack {
             refs,
@@ -812,6 +812,7 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
         .build()?
         .block_on(async {
             let mut cursor = cursor;
+            let mut printed = String::new();
             for _ in 0..50 {
                 let request = Request {
                     version: VERSION,
@@ -872,11 +873,12 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
                         serde_json::to_writer_pretty(&mut *out, data)?;
                         writeln!(out)?;
                     }
-                    // Only search and pack pages point at a tool for cut lines.
-                    _ if matches!(method, Method::Search(_) | Method::Pack(_)) => {
-                        out.write_all(crate::presentation::cli_pointers(&page.text).as_bytes())?;
-                    }
-                    _ => out.write_all(page.text.as_bytes())?,
+                    _ => printed.push_str(&page.text),
+                }
+                // A pointer block can span two pages, so translate the joined text.
+                let last = refused || !(all_pages && page.cursor.is_some());
+                if last {
+                    out.write_all(shell_page(&method, &std::mem::take(&mut printed)).as_bytes())?;
                 }
                 if refused {
                     bail!("the request was refused");
@@ -890,8 +892,19 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
                     None => return Ok(()),
                 }
             }
+            out.write_all(shell_page(&method, &printed).as_bytes())?;
             Ok(())
         })
+}
+
+/// A resident page as the shell prints it: evidence and note pages name CLI commands.
+fn shell_page<'a>(method: &Method, text: &'a str) -> std::borrow::Cow<'a, str> {
+    match method {
+        Method::Search(_) | Method::Show(_) | Method::Pack(_) => {
+            crate::presentation::cli_pointers(text).into()
+        }
+        _ => text.into(),
+    }
 }
 
 /// Read the brief from the resident for a project whose notes are private to the service.
