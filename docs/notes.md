@@ -612,8 +612,9 @@ repository. The branch is read from the Git files of the caller's directory; `ma
 
 Every `must` rule that applies to the caller's repository is kept while the budget allows,
 whatever its age, and the other sections are trimmed to one entry before rules are dropped.
-`Conventions` and `Recent decisions` count what they leave out and name the way to list it;
-no other section carries a `(+K more)` marker, and there are no review counts. The brief ends
+Every shown section counts the entries it leaves out in a `(+K more)` line, and a section
+that lost every entry keeps its count when space is left; `Conventions` and
+`Recent decisions` also name the way to list them. There are no review counts. The brief ends
 with how to ask for the notes of one task. The default budget is 1,800 bytes. Titles are never cut to fit;
 entries are dropped instead, from the bottom section up. The `digest` is a hash of the
 included note ids and revisions, so a deliverer can skip a brief it already showed.

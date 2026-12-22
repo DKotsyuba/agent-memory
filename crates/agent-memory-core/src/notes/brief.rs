@@ -264,10 +264,11 @@ struct Section {
 /// How a section accounts for entries that did not fit.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Omitted {
-    /// A `(+K more)` line, as focused briefs do.
+    /// A `(+K more)` line, even without a shown entry.
     Counted,
-    /// Nothing: the general brief does not count what nobody has to read.
-    Silent,
+    /// A `(+K more)` line after shown entries. A section without any gives up its place, and
+    /// gets the bare count back only when space is left.
+    Trailing,
     /// The count and the exact way to list the category: rules and decisions must not
     /// disappear unnoticed.
     Listed(&'static str),
@@ -288,8 +289,8 @@ impl Section {
         }
     }
 
-    /// A section of the general brief: whole words, and only rules and decisions count what
-    /// is left out.
+    /// A section of the general brief: whole words, and the count of omitted rules and
+    /// decisions names the command that lists them.
     fn general(name: &'static str, mut items: Vec<Item>) -> Self {
         for item in &mut items {
             item.words = true;
@@ -298,7 +299,7 @@ impl Section {
             omitted: match name {
                 "Conventions" => Omitted::Listed("convention"),
                 "Recent decisions" => Omitted::Listed("decision"),
-                _ => Omitted::Silent,
+                _ => Omitted::Trailing,
             },
             ..Self::new(name, items)
         }
@@ -306,14 +307,16 @@ impl Section {
 
     /// Whether the section appears: it has notes (shown or counted in its marker).
     fn shown(&self) -> bool {
-        !self.hidden && !self.items.is_empty() && (self.omitted != Omitted::Silent || self.keep > 0)
+        !self.hidden
+            && !self.items.is_empty()
+            && (self.omitted != Omitted::Trailing || self.keep > 0)
     }
 
     /// The line after the shown items that counts the others.
     fn marker(&self) -> Option<String> {
         match (self.items.len() - self.keep, self.omitted) {
-            (0, _) | (_, Omitted::Silent) => None,
-            (more, Omitted::Counted) => Some(format!("(+{more} more)")),
+            (0, _) => None,
+            (more, Omitted::Counted | Omitted::Trailing) => Some(format!("(+{more} more)")),
             (more, Omitted::Listed(category)) => Some(format!(
                 "(+{more} more: memory_note_list(category={category}) or \
                  `agent-memory notes list --category {category}`)"
@@ -548,6 +551,16 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         match sections.iter_mut().rev().find(|s| s.shown()) {
             Some(section) => section.hidden = true,
             None => break,
+        }
+    }
+
+    // 4. Space left over names the sections that lost every entry.
+    for at in 0..sections.len() {
+        if sections[at].omitted == Omitted::Trailing && sections[at].keep == 0 {
+            sections[at].omitted = Omitted::Counted;
+            if size(&sections, limit) > options.budget {
+                sections[at].omitted = Omitted::Trailing;
+            }
         }
     }
 
