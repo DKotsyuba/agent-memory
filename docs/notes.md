@@ -23,7 +23,8 @@ Use `dry_run:true` to validate before committing an atomic batch. Updates need
 expected revisions. Retry an uncertain commit with the same key and payload.
 Normal write permissions and limits apply.
 
-Focus `memory_brief` with optional `task`, `repo` and `path` fields.
+Focus `memory_brief` with optional `task`, `repo` and `path` fields, or ask for
+the notes of one task with [`query` and `files`](#task-brief-by-phrase-or-files).
 Use `memory_checkpoint_save` with a task, expected revision and checkpoint,
 then `memory_checkpoint_get` to reconcile saved work against available evidence.
 The service owner controls assignment. Workers need a verified execution matching
@@ -466,6 +467,8 @@ hook can run it blindly. A private index is read through the resident, like `sea
 
 ```bash
 agent-memory brief [--cwd DIR] [--workspace NAME] [--budget BYTES] [--json]
+agent-memory brief "PHRASE" [--file PATH]...   # the notes of one task
+agent-memory brief [--task note-N] [--repo NAME] [--path PATH]
 agent-memory brief --counts          # one line for orchestrator sessions
 ```
 
@@ -515,6 +518,40 @@ one counts line per workspace that has notes, then `More: memory_brief(workspace
 The hook shows it at `SessionStart` and again at a prompt only for the lines whose
 digest changed. The resident supplies the list of served workspaces; without a running
 resident the command prints nothing.
+
+#### Task brief by phrase or files
+
+```bash
+agent-memory brief "resident socket compatibility" [--file PATH]... [--task note-N] [--repo NAME]
+```
+
+`memory_brief` takes the same as `query` and `files`. The answer is at most five live notes
+that are relevant to the task, each with its kind and status, date, key text (decision
+rationale, gotcha symptom and workaround, document summary, otherwise the body), stale
+reason and one linked file. It never adds general notes: when nothing qualifies it says so.
+
+```text
+Task brief — agent-mcp (agent-memory) · 1 of 420 notes · digest bde8b9cced2e7753
+- note-131 [gotcha, severity high] 2026-12-10: Never add a field to the resident socket Response envelope: released clients deny unknown fields
+  Symptom: older MCP fails to parse every resident reply after an upgrade Workaround: put new data in the result page (ResultPage) or a new protocol VERSION
+Full note: memory_show(note-N) or `agent-memory show note-N`.
+```
+
+Selection reads the notes store only, without embeddings, so it also works in lexical
+workspaces. A note qualifies when it covers enough of the phrase (rarer words count more,
+a word in the title or labels counts more, endings are ignored for English and other
+alphabets), is anchored to one of the files or scoped to it, or is named (`note-N`, the
+task and its prerequisites). A long body without a title match must hold the words in one
+passage, and at most two documents are chosen by text alone. Owner decisions and `must`
+conventions that clearly apply come first, three at most. Stale matches that did not fit
+are listed with their reason. Matching is lexical: a phrase in another language than the
+notes finds little, and a subject that was never recorded can still return loosely related
+notes. Done and cancelled tasks, done todos and superseded documents are left out.
+
+A file may be repository-relative, `repo:path`, absolute or relative to the working
+directory. The default budget is 4,000 bytes. A resident older than the client ignores
+`query` and `files`; the client then states that the focus was not applied above the
+general brief.
 
 ## Experiment conflicts and handoff
 

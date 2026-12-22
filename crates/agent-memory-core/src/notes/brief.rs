@@ -18,7 +18,10 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 mod focus;
+mod topic;
 pub use focus::Focus;
+use focus::valid_path;
+pub use topic::{FileFocus, TOPIC_BUDGET};
 
 /// Default byte budget of the brief.
 pub const DEFAULT_BUDGET: usize = 1800;
@@ -114,6 +117,9 @@ pub struct Brief {
     pub notes: usize,
     /// Included notes per section, in text order; sections without notes are absent.
     pub sections: Map<String, Value>,
+    /// The focus that was applied, absent for the general brief.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub focus: Option<Value>,
     /// The brief as plain text.
     pub text: String,
 }
@@ -269,8 +275,13 @@ impl Section {
     }
 }
 
-/// Build the brief, or `None` when general has no live notes.
+/// Build the brief, or `None` when general has no live notes. A focus with a phrase or files
+/// gives the task brief instead, which says so when no note is relevant.
 pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> {
+    let Focus { query, files, .. } = options.focus;
+    if query.is_some_and(|query| !query.trim().is_empty()) || !files.is_empty() {
+        return topic::build(conn, options).map(Some);
+    }
     let live: i64 = conn.query_row(
         "SELECT count(*) FROM notes WHERE space_slot=1 AND state IN ('active','unverified')",
         [],
@@ -485,6 +496,7 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         bytes: text.len(),
         notes: usize::try_from(live)?,
         sections: object,
+        focus: focused.then(|| json!({"task": options.focus.task, "repo": options.focus.repo, "path": options.focus.path})),
         text,
     }))
 }
@@ -534,6 +546,24 @@ fn cut(text: &str, limit: usize) -> String {
     }
     let kept: String = text.chars().take(limit.saturating_sub(1)).collect();
     format!("{}…", kept.trim_end())
+}
+
+/// At most `limit` characters, cut between words and ending in `…` when cut. A single word
+/// longer than half the limit is cut inside.
+fn cut_words(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_owned();
+    }
+    let kept: String = text.chars().take(limit.saturating_sub(1)).collect();
+    let next_is_space = text
+        .chars()
+        .nth(limit.saturating_sub(1))
+        .is_some_and(char::is_whitespace);
+    let end = match kept.rfind(char::is_whitespace) {
+        Some(space) if !next_is_space && space > kept.len() / 2 => space,
+        _ => kept.len(),
+    };
+    format!("{}…", kept[..end].trim_end())
 }
 
 /// Whether a note belongs to the caller's repository: its `repo`, or a label of that name.

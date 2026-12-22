@@ -13,11 +13,17 @@ pub struct Focus<'a> {
     pub repo: Option<&'a str>,
     /// Literal repository-relative path prefix.
     pub path: Option<&'a str>,
+    /// Free phrase that names the task.
+    pub query: Option<&'a str>,
+    /// Files of the task.
+    pub files: &'a [super::FileFocus<'a>],
 }
 
 /// Resolve focus and follow prerequisites only within general.
 pub(super) fn select(conn: &Connection, options: &Options<'_>) -> Result<Option<Vec<Section>>> {
-    let Focus { task, repo, path } = options.focus;
+    let Focus {
+        task, repo, path, ..
+    } = options.focus;
     if task.is_none() && repo.is_none() && path.is_none() {
         return Ok(None);
     }
@@ -238,7 +244,7 @@ fn source(conn: &Connection, id: i64) -> Result<Option<Source>> {
 }
 
 /// Accept only scoped, literal paths and match component boundaries in SQL.
-fn valid_path(path: &str) -> bool {
+pub(super) fn valid_path(path: &str) -> bool {
     path.len() <= 4096
         && !path.contains(['\\', '\0'])
         && path

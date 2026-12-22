@@ -757,6 +757,55 @@ pub struct BriefArgs {
     /// Literal repository-relative file or directory prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// Free phrase that names the task: the brief shows the notes relevant to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    /// Files of the task: repository-relative, `repo:path` or absolute.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+}
+
+impl BriefArgs {
+    /// Whether the brief is asked for a phrase or files.
+    pub fn by_topic(&self) -> bool {
+        self.query
+            .as_deref()
+            .is_some_and(|query| !query.trim().is_empty())
+            || !self.files.is_empty()
+    }
+}
+
+/// Say plainly in the answer of an explicit brief when the requested focus did not reach it.
+/// An older resident ignores argument fields it does not know and answers with the general
+/// brief, so the client checks what came back. Automatic delivery does not use this.
+pub fn state_focus(args: &BriefArgs, page: &mut Page) {
+    let scoped = args.task.is_some() || args.repo.is_some() || args.path.is_some();
+    if args.counts == Some(true) || !(args.by_topic() || scoped) {
+        return;
+    }
+    if page.text.is_empty() {
+        page.text = "No notes to brief here: none are recorded, or notes are disabled.\n".into();
+        return;
+    }
+    let data = page.data.as_ref();
+    if data.is_some_and(|data| data.get("focus").is_some_and(|focus| !focus.is_null())) {
+        return;
+    }
+    let notice = if data.is_some_and(|data| data.get("overview").is_some()) {
+        "Focus NOT applied: this directory spans several workspaces. Pass a workspace."
+    } else if args.by_topic() {
+        "Focus by phrase or files NOT applied: the memory service is older than this client \
+         (restart it after an upgrade). The text below ignores them."
+    } else if data.is_some_and(|data| {
+        ["Required context", "Task focus"]
+            .iter()
+            .any(|name| data["sections"].get(name).is_some())
+    }) {
+        return;
+    } else {
+        "No note matched the focus; this is the general brief."
+    };
+    page.text.insert_str(0, &format!("{notice}\n"));
 }
 
 /// Arguments of the socket method `duplicates` (the CLI's `agent-memory duplicates`). Not an
@@ -1807,6 +1856,9 @@ impl Memory {
             method,
         };
         let result = (self.backend)(request.clone()).await.and_then(|mut page| {
+            if let Method::Brief(args) = &request.method {
+                state_focus(args, &mut page);
+            }
             let data = page.data.take();
             let failed = data
                 .as_ref()
@@ -2123,7 +2175,9 @@ impl Memory {
                     "counts":{"type":"boolean","default":false},
                     "task":{"type":"string","description":"Active task or experiment note reference (note-N)"},
                     "repo":{"type":"string","description":"Member repository name"},
-                    "path":{"type":"string","description":"Literal path relative to the focused repository or the caller's repository"}
+                    "path":{"type":"string","description":"Literal path relative to the focused repository or the caller's repository"},
+                    "query":{"type":"string","description":"A phrase naming the task: returns the relevant notes with their text"},
+                    "files":{"type":"array","items":{"type":"string"},"description":"Files of the task (relative, repo:path or absolute)"}
                 }),
             ),
             definition(

@@ -367,7 +367,7 @@ fn brief_routes_through_the_resident_when_the_index_is_private() -> Result<()> {
     let listener = UnixListener::bind(&socket)?;
     let resident = std::thread::spawn(move || -> Result<Vec<Value>> {
         let mut seen = Vec::new();
-        for call in 0..4 {
+        for call in 0..6 {
             let (mut stream, _) = listener.accept()?;
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line)?;
@@ -381,6 +381,15 @@ fn brief_routes_through_the_resident_when_the_index_is_private() -> Result<()> {
                     json!({"version":1,"result":{"text":"Memory · atlas: tasks 0 open / 0 in progress / 0 blocked · digest 0123456789abcdef\n","cursor":null}})
                 }
                 2 => json!({"version":1,"result":{"text":"","cursor":null}}),
+                // An older resident ignores the phrase and files and answers as usual.
+                4 => {
+                    json!({"version":1,"result":{"text":"Project memory brief — atlas\n","cursor":null,
+                    "data":{"digest":"0123456789abcdef","sections":{}}}})
+                }
+                5 => {
+                    json!({"version":1,"result":{"text":"Memory · atlas: tasks\n","cursor":null,
+                    "data":{"overview":true,"workspaces":[]}}})
+                }
                 _ => json!({"version":1,"error":"invalid_workspace"}),
             };
             writeln!(stream, "{reply}")?;
@@ -405,9 +414,27 @@ fn brief_routes_through_the_resident_when_the_index_is_private() -> Result<()> {
         unserved.status.success() && unserved.stdout.is_empty(),
         "{unserved:?}"
     );
+    let ignored = run(project
+        .memory()
+        .args(["brief", "stale counter", "--file", "src/brief.rs"]))?;
+    assert!(
+        ignored.starts_with("Focus by phrase or files NOT applied: the memory service is older")
+            && ignored.ends_with("Project memory brief — atlas\n"),
+        "{ignored}"
+    );
+    let overview = run(project.memory().args(["brief", "stale counter"]))?;
+    assert!(
+        overview.starts_with("Focus NOT applied: this directory spans several workspaces."),
+        "{overview}"
+    );
     let seen = resident
         .join()
         .map_err(|_| anyhow::anyhow!("fake resident panicked"))??;
+    assert_eq!(seen[4]["arguments"]["query"], "stale counter");
+    assert_eq!(seen[4]["arguments"]["files"], json!(["src/brief.rs"]));
+    assert_eq!(seen[4]["arguments"].get("budget"), None);
+    // A bare brief keeps its wire form.
+    assert_eq!(seen[2]["arguments"], json!({"budget":1800,"counts":false}));
     assert_eq!(seen[0]["method"], "brief");
     assert_eq!(seen[0]["arguments"]["budget"], 900);
     assert_eq!(seen[0]["arguments"]["counts"], false);
@@ -499,8 +526,34 @@ fn the_resident_serves_the_brief_over_the_socket_and_mcp() -> Result<()> {
         "{focused}"
     );
     assert!(!focused.contains("Fix the stalled outbox"), "{focused}");
+    // An unmatched focus is stated, then the general brief follows.
     let (fallback, _) = mcp.call("memory_brief", json!({"task":"note-9999"}))?;
-    assert_eq!(fallback, local);
+    assert_eq!(
+        fallback,
+        format!("No note matched the focus; this is the general brief.\n{local}")
+    );
+    // A phrase and files reach the notes over the same resident, in MCP and the CLI.
+    let (topic, _) = mcp.call(
+        "memory_brief",
+        json!({"query":"stalled outbox","files":["README.md"]}),
+    )?;
+    assert!(
+        topic.starts_with("Task brief — ") && topic.contains("Fix the stalled outbox"),
+        "{topic}"
+    );
+    assert!(!topic.contains("Wire the brief"), "{topic}");
+    let cli = run(project
+        .memory()
+        .args(["brief", "stalled outbox", "--file", "README.md"]))?;
+    assert_eq!(cli, topic);
+    let (nothing, _) = mcp.call(
+        "memory_brief",
+        json!({"query":"kubernetes certificate rotation"}),
+    )?;
+    assert!(
+        nothing.contains("No recorded note is relevant") && !nothing.contains("[note-"),
+        "{nothing}"
+    );
     drop(server);
     Ok(())
 }
