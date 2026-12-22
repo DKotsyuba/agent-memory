@@ -1139,7 +1139,7 @@ fn an_irrelevant_phrase_says_that_nothing_is_recorded() -> Result<()> {
             brief::build(&l.fixture.notes, &about(Some(phrase), &[], 4000))?.context("brief")?;
         assert!(shown(&brief).is_empty(), "{}", brief.text);
         assert!(
-            brief.text.contains("No recorded note is relevant"),
+            brief.text.contains("No recorded note matched these words"),
             "{}",
             brief.text
         );
@@ -1570,8 +1570,7 @@ fn a_task_page_of_a_lone_or_closed_task_says_what_it_knows() -> Result<()> {
     let page = task_page(&l.fixture, &note(lone), 4000)?;
     assert!(page.text.contains("[task, open, owner]"), "{}", page.text);
     assert!(
-        page.text
-            .contains("No other recorded note is relevant to this task."),
+        page.text.contains("No other note matched this task"),
         "{}",
         page.text
     );
@@ -1611,5 +1610,128 @@ fn a_task_page_of_no_task_says_so_without_general_notes() -> Result<()> {
         "{}",
         page.text
     );
+    Ok(())
+}
+
+/// The decision itself, with its prohibitions and figures, comes before the reason for it.
+#[test]
+fn a_decision_card_keeps_the_decision_before_its_rationale() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let id = f.add(
+        "decision",
+        "Export size",
+        json!({"status": "accepted", "rationale": "Keeps the export small."}),
+        Some("app"),
+    )?;
+    let filler = "Background of the exporter. ".repeat(10);
+    f.sql(&format!(
+        "UPDATE notes SET body='Exports are limited to 4000 rows. Never export raw keys.
+{filler}' WHERE id={id}"
+    ))?;
+    for budget in [700, 4000] {
+        let brief =
+            brief::build(&f.notes, &about(Some("export size"), &[], budget))?.context("brief")?;
+        let text = &brief.text;
+        assert!(
+            text.contains("\n  Exports are limited to 4000 rows. Never export raw keys."),
+            "{budget}: {text}"
+        );
+    }
+    let brief = brief::build(&f.notes, &about(Some("export size background"), &[], 4000))?
+        .context("brief")?;
+    let text = &brief.text;
+    let (decided, why) = (
+        text.find("limited to 4000 rows").context("decision")?,
+        text.find("Why: Keeps the export small.")
+            .context("reason")?,
+    );
+    assert!(decided < why, "{text}");
+    Ok(())
+}
+
+/// A long phrase must still find the owner decision whose title names its subject.
+#[test]
+fn a_title_with_two_telling_words_is_found_by_a_long_phrase() -> Result<()> {
+    let mut l = large(200)?;
+    let stopped = l.fixture.add(
+        "decision",
+        "The test stand is stopped",
+        json!({"status": "accepted", "decided_by": "owner"}),
+        Some("app"),
+    )?;
+    let phrase = "Add browser checks for the new settings panel and run them against the test \
+                  stand before the release on the staging host";
+    let brief =
+        brief::build(&l.fixture.notes, &about(Some(phrase), &[], 4000))?.context("brief")?;
+    assert_eq!(
+        shown(&brief).first(),
+        Some(&note(stopped)),
+        "{}",
+        brief.text
+    );
+    Ok(())
+}
+
+/// At a budget too small for any card the header must not claim notes it does not show.
+#[test]
+fn the_header_counts_only_the_notes_on_the_page() -> Result<()> {
+    let mut f = Fixture::new()?;
+    for n in 0..6 {
+        f.add(
+            "fact",
+            &format!("Stale counter detail number {n} with a title long enough to need room"),
+            json!({}),
+            Some("app"),
+        )?;
+    }
+    for budget in (256..2000).step_by(97) {
+        let brief = brief::build(&f.notes, &about(Some("stale counter detail"), &[], budget))?
+            .context("brief")?;
+        let on_page = brief.text.matches("\n- note-").count();
+        assert!(
+            brief.text.contains(&format!("· {on_page} of 6 notes")) || budget < 300,
+            "{budget}: {}",
+            brief.text
+        );
+        assert_eq!(shown(&brief).len(), on_page, "{budget}: {}", brief.text);
+    }
+    Ok(())
+}
+
+/// A newer accepted decision that affects a note is stated on its card.
+#[test]
+fn a_task_brief_warns_of_a_newer_decision() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let old = f.add("howto", "Start the staging stand", json!({}), Some("app"))?;
+    let newer = f.add(
+        "decision",
+        "Staging stays off",
+        json!({"status": "accepted", "decided_by": "owner"}),
+        Some("app"),
+    )?;
+    f.sql(&format!(
+        "UPDATE notes SET updated_at={}, created_at={} WHERE id={old};
+         INSERT INTO note_links(note_id,kind,target_type,target)
+         VALUES({newer},'affects','note','note-{old}')",
+        NOW - 9 * DAY,
+        NOW - 9 * DAY
+    ))?;
+    let brief = brief::build(&f.notes, &about(Some("start the staging stand"), &[], 4000))?
+        .context("brief")?;
+    assert!(
+        brief.text.contains(&format!(
+            "! newer decision note-{newer} (2026-11-30) affects this; it may be outdated"
+        )),
+        "{}",
+        brief.text
+    );
+    let task = f.add(
+        "task",
+        "Start the staging stand again",
+        json!({}),
+        Some("app"),
+    )?;
+    let page = task_page(&f, &note(task), 4000)?;
+    assert!(page.text.contains("! newer decision"), "{}", page.text);
     Ok(())
 }

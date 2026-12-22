@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use super::super::stale::{Shown, outdated_by};
 use super::{Brief, Options, cut_words, flat, hex, valid_path};
 
 /// Default byte budget of a brief for a phrase or files. It is larger than the general one:
@@ -175,6 +176,8 @@ struct Candidate {
     score: f64,
     /// The note is named, anchored or clearly about the phrase, so a binding one leads.
     sure: bool,
+    /// Its title names the subject: the relative cutoff does not drop it.
+    titled: bool,
 }
 
 /// A note ready to lay out.
@@ -194,6 +197,13 @@ struct Card {
 }
 
 impl Card {
+    /// At most `allowance` characters of the note's text. What binds or warns is read from its
+    /// start; a longer record starts where the phrase is answered.
+    fn excerpt(&self, terms: &[Term], allowance: usize) -> String {
+        let from_start = matches!(self.category.as_str(), "decision" | "convention" | "gotcha");
+        passage(&self.text, if from_start { &[] } else { terms }, allowance)
+    }
+
     /// The note with at most `allowance` characters of its text.
     fn render(&self, terms: &[Term], allowance: usize) -> String {
         let mut out = format!(
@@ -203,7 +213,7 @@ impl Card {
             self.date,
             cut_words(&self.title, TITLE_CHARS)
         );
-        let text = passage(&self.text, terms, allowance);
+        let text = self.excerpt(terms, allowance);
         if !text.is_empty() {
             let _ = write!(out, "\n  {text}");
         }
@@ -227,10 +237,11 @@ impl Card {
             "status": self.label,
             "date": self.date,
             "title": cut_words(&self.title, TITLE_CHARS),
-            "text": passage(&self.text, terms, allowance),
+            "text": self.excerpt(terms, allowance),
             "file": self.file,
             "stale": self.stale,
             "matched": self.matched,
+            "warnings": self.warnings,
         })
     }
 }
@@ -307,8 +318,8 @@ pub(super) fn build(conn: &Connection, options: &Options<'_>) -> Result<Brief> {
         let why = if terms.is_empty() && files.is_empty() && matches.is_empty() {
             "The phrase has no searchable words. Pass specific words or the task's files."
         } else {
-            "No recorded note is relevant to this phrase or these files. Decisions and pitfalls \
-             may not be recorded; read the code."
+            "No recorded note matched these words or files. A note may use other words, or the \
+             subject may not be recorded: try `memory_search` or `agent-memory search`."
         };
         notice.push_str(why);
         notice.push('\n');
@@ -322,10 +333,10 @@ pub(super) fn build(conn: &Connection, options: &Options<'_>) -> Result<Brief> {
     let mut sections = Map::new();
     let mut hasher = Sha256::new();
     hasher.update(format!("{workspace}\0{scope}\0"));
-    found.lay(&terms, room, &mut body, &mut sections, &mut hasher);
+    let shown = found.lay(&terms, room, &mut body, &mut sections, &mut hasher);
     hasher.update(&body);
     let digest = hex(&hasher.finalize())[..16].to_owned();
-    let mut text = format!("{}{body}{tail}", head(&digest, cards.len()));
+    let mut text = format!("{}{body}{tail}", head(&digest, shown));
     if text.len() > options.budget {
         let end = text.floor_char_boundary(options.budget);
         text.truncate(end);
@@ -357,6 +368,7 @@ struct Found {
 
 impl Found {
     /// Append the notes that fit within `room` bytes to the text, its JSON form and digest.
+    /// Returns how many notes the page shows.
     fn lay(
         &self,
         terms: &[Term],
@@ -364,7 +376,7 @@ impl Found {
         body: &mut String,
         sections: &mut Map<String, Value>,
         hasher: &mut Sha256,
-    ) {
+    ) -> usize {
         let Self { cards, stale } = self;
         let layout = fit(cards, stale, terms, room);
         let shown = &cards[..layout.notes];
@@ -402,6 +414,7 @@ impl Found {
                 .collect();
             let _ = writeln!(body, "Also relevant, no room here: {}", ids.join(", "));
         }
+        layout.notes
     }
 }
 
@@ -666,7 +679,7 @@ pub(super) fn task(conn: &Connection, options: &Options<'_>) -> Result<Brief> {
     let mut body = format!("{heading}\n");
     hasher.update(format!(":task {}@{}", card.id, card.revision));
     if found.cards.is_empty() {
-        body.push_str("No other recorded note is relevant to this task.\n");
+        body.push_str("No other note matched this task's links, files or title.\n");
     } else {
         body.push_str("Related:\n");
         let room = room.saturating_sub(body.len());
@@ -1134,7 +1147,15 @@ fn rank(
             1 => HEAD_COVERAGE,
             _ => TITLE_COVERAGE,
         };
-        let textual_match = !found.terms.is_empty() && counted >= need && share >= floor;
+        // Two telling words in the title or labels name the subject, however long the phrase.
+        let titled = found
+            .head
+            .iter()
+            .filter(|&&index| weights[index].1 <= common)
+            .count()
+            >= 2;
+        let textual_match =
+            !found.terms.is_empty() && (titled || (counted >= need && share >= floor));
         if found.anchor == 0.0 && !textual_match {
             continue;
         }
@@ -1158,6 +1179,7 @@ fn rank(
             id,
             score,
             sure: found.anchor > 0.0 || !found.head.is_empty() || share >= LEADING_COVERAGE,
+            titled,
         };
         if found.anchor > 0.0 {
             anchored.push(candidate);
@@ -1166,7 +1188,7 @@ fn rank(
         }
     }
     let best = textual.iter().map(|c| c.score).fold(0.0, f64::max);
-    textual.retain(|candidate| candidate.score >= best * CUTOFF);
+    textual.retain(|candidate| candidate.titled || candidate.score >= best * CUTOFF);
     anchored.append(&mut textual);
     let order = |a: &Candidate, b: &Candidate| {
         b.score
@@ -1267,13 +1289,19 @@ fn card(
     let filled = |text: Option<String>| text.filter(|text| !text.trim().is_empty());
     let mut key = Vec::new();
     match meta.category.as_str() {
-        "decision" => key.push(filled(rationale).unwrap_or_else(|| body.clone())),
+        // The body is the decision itself: its prohibitions and figures come before the reason.
+        "decision" => {
+            key.push(body.clone());
+            key.extend(
+                filled(rationale)
+                    .filter(|text| text.trim() != body.trim())
+                    .map(|text| format!("Why: {text}")),
+            );
+        }
         "gotcha" => {
             key.extend(filled(symptom).map(|text| format!("Symptom: {text}")));
             key.extend(filled(workaround).map(|text| format!("Workaround: {text}")));
-            if key.is_empty() {
-                key.push(body.clone());
-            }
+            key.push(body.clone());
         }
         "howto" => {
             key.extend(filled(command).map(|text| format!("Command: {text}")));
@@ -1288,11 +1316,19 @@ fn card(
         .map(flat)
         .filter(|line| !line.is_empty())
         .collect();
-    let warnings = super::super::dependencies::warning_lines(conn, id)?
-        .iter()
-        .take(2)
-        .map(|warning| flat(warning))
+    // An unreadable link gives no warning rather than no brief.
+    let mut warnings: Vec<String> = outdated_by(conn, Shown::Note(id))
+        .ok()
+        .flatten()
+        .map(|newer| newer.to_string())
+        .into_iter()
         .collect();
+    warnings.extend(
+        super::super::dependencies::warning_lines(conn, id)?
+            .iter()
+            .take(2)
+            .map(|warning| flat(warning)),
+    );
     Ok(Some(Card {
         id,
         revision,

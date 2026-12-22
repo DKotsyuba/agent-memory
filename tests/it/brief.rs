@@ -579,7 +579,7 @@ fn the_resident_serves_the_brief_over_the_socket_and_mcp() -> Result<()> {
         json!({"query":"kubernetes certificate rotation"}),
     )?;
     assert!(
-        nothing.contains("No recorded note is relevant") && !nothing.contains("[note-"),
+        nothing.contains("No recorded note matched these words") && !nothing.contains("[note-"),
         "{nothing}"
     );
     drop(server);
