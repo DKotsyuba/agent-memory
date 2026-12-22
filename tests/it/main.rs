@@ -365,7 +365,7 @@ fn answer_page_attaches_definitions_and_facets() -> Result<()> {
 /// are one `memory_show <ref> full=true` away, and that call shows them.
 #[cfg(feature = "lang-rust")]
 #[test]
-fn a_truncated_search_excerpt_points_at_memory_show_full() -> Result<()> {
+fn a_truncated_search_excerpt_points_at_a_full_show() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("long");
     let service = temp.path().join("service.toml");
@@ -407,11 +407,11 @@ fn a_truncated_search_excerpt_points_at_memory_show_full() -> Result<()> {
     );
     let hint = page
         .lines()
-        .find(|line| line.starts_with("Nearby lines: memory_show "))
+        .find(|line| line.starts_with("Nearby lines: agent-memory show "))
         .ok_or_else(|| anyhow::anyhow!("missing nearby hint: {page}"))?;
     let reference = hint
-        .trim_start_matches("Nearby lines: memory_show ")
-        .strip_suffix(" full=true")
+        .trim_start_matches("Nearby lines: agent-memory show '")
+        .strip_suffix("' --full")
         .ok_or_else(|| anyhow::anyhow!("malformed hint: {hint}"))?;
     assert!(
         !page.contains("gears[79]"),
@@ -1772,7 +1772,7 @@ fn read_commands_route_through_the_resident_when_the_index_is_private() -> Resul
     let listener = UnixListener::bind(&socket)?;
     let resident = std::thread::spawn(move || -> Result<Vec<Value>> {
         let mut seen = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..6 {
             let (stream, _) = listener.accept()?;
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line)?;
@@ -1781,14 +1781,16 @@ fn read_commands_route_through_the_resident_when_the_index_is_private() -> Resul
                 (Some("show"), None) => ("shown page one\n", Some("p2")),
                 (Some("show"), Some(_)) => ("shown page two\n", None),
                 (Some("pack"), _) => ("packed evidence\n", Some("c2")),
-                (Some(method), _) => (
-                    if method == "search" {
-                        "found evidence\n"
-                    } else {
-                        "traced path\n"
-                    },
+                // A pointer block split between two pages.
+                (Some("search"), None) => (
+                    "found evidence\nNearby lines: memory_show app@main:a.rs:1-3 full=true\n\nNext `memory_pack`\n\n",
+                    Some("s2"),
+                ),
+                (Some("search"), Some(_)) => (
+                    "- `query`: ` ledger proof `\n- `refs`: ` app@main:b.rs:4-9 `\n",
                     None,
                 ),
+                (Some(_), _) => ("traced path\n", None),
                 _ => ("?", None),
             };
             seen.push(request);
@@ -1813,7 +1815,9 @@ fn read_commands_route_through_the_resident_when_the_index_is_private() -> Resul
             "--facet",
             "notice body"
         ])?,
-        "found evidence\n"
+        "found evidence\n\
+         Nearby lines: agent-memory show 'app@main:a.rs:1-3' --full\n\n\
+         Next: agent-memory pack 'app@main:b.rs:4-9' --query 'ledger proof'\n"
     );
     assert_eq!(
         run(&["show", "--full", "app@main:a.rs:1-3"])?,
@@ -1840,13 +1844,14 @@ fn read_commands_route_through_the_resident_when_the_index_is_private() -> Resul
     assert_eq!(seen[0]["arguments"]["k"], 3);
     assert_eq!(seen[0]["arguments"]["graph"], true);
     assert_eq!(seen[0]["arguments"]["facets"][0]["query"], "notice body");
-    assert_eq!(seen[1]["arguments"]["reference"], "app@main:a.rs:1-3");
-    assert_eq!(seen[1]["arguments"]["full"], true);
-    assert_eq!(seen[3]["arguments"]["depth"], 2);
-    assert_eq!(seen[2]["cursor"], "p2");
-    assert_eq!(seen[4]["arguments"]["budget"], 4096);
+    assert_eq!(seen[2]["arguments"]["reference"], "app@main:a.rs:1-3");
+    assert_eq!(seen[2]["arguments"]["full"], true);
+    assert_eq!(seen[4]["arguments"]["depth"], 2);
+    assert_eq!(seen[1]["cursor"], "s2");
+    assert_eq!(seen[3]["cursor"], "p2");
+    assert_eq!(seen[5]["arguments"]["budget"], 4096);
     assert_eq!(
-        seen[4]["selection"]["cwd"],
+        seen[5]["selection"]["cwd"],
         project.to_str().unwrap_or_default()
     );
     Ok(())

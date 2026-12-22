@@ -370,27 +370,157 @@ pub(crate) fn show_navigation(
     Ok(())
 }
 
-/// Name the shell command where a page printed by the CLI points at the MCP tool for cut
-/// lines. Source lines are numbered or indented, so none starts like the pointer.
+/// Name the shell command wherever a page printed by the CLI points at an MCP tool. This is
+/// the one place that translates: pages are built for agents and rewritten as they are
+/// printed. Source lines are numbered or indented, so none starts like a pointer.
 pub(crate) fn cli_pointers(page: &str) -> String {
-    page.split_inclusive('\n')
-        .map(|line| match line.strip_prefix(CUT_POINTER) {
-            Some(rest) => {
-                let reference = rest.trim_end().trim_end_matches(" full=true");
-                let reference = reference.trim_start_matches('⟨').trim_end_matches('⟩');
-                format!("Cut lines; read them whole: agent-memory show '{reference}' --full\n")
+    let mut lines = page.lines().peekable();
+    let mut out = String::new();
+    while let Some(line) = lines.next() {
+        if let Some(target) = line
+            .strip_prefix(CUT_POINTER)
+            .or_else(|| line.strip_prefix("Nearby lines: memory_show "))
+        {
+            let reference = target.trim_end().trim_end_matches(" full=true");
+            let reference = reference.trim_start_matches('⟨').trim_end_matches('⟩');
+            let label = line.split(':').next().unwrap_or_default();
+            let label = if line.starts_with(CUT_POINTER) {
+                "Cut lines; read them whole"
+            } else {
+                label
+            };
+            let _ = writeln!(
+                out,
+                "{label}: agent-memory show {} --full",
+                shell(reference)
+            );
+        } else if let Some(reference) = line
+            .strip_prefix("Next memory_show ")
+            .and_then(|args| serde_json::from_str::<serde_json::Value>(args).ok())
+            .and_then(|args| args["reference"].as_str().map(str::to_owned))
+        {
+            let _ = writeln!(out, "Next: agent-memory show {} --full", shell(&reference));
+        } else if line == "Next `memory_pack`" {
+            let (mut refs, mut query) = (Vec::new(), String::new());
+            lines.next_if(|line| line.is_empty());
+            while let Some(line) = lines.next_if(|line| line.starts_with("- `")) {
+                if let Some(value) = line.strip_prefix("- `query`: ") {
+                    query = code_values(value).concat();
+                } else if let Some(values) = line.strip_prefix("- `refs`: ") {
+                    refs = code_values(values);
+                }
+                // The command line has no `seen`; a repeated window costs only space.
             }
-            None => line.to_owned(),
-        })
-        .collect()
+            let refs: Vec<_> = refs.iter().map(|reference| shell(reference)).collect();
+            let _ = writeln!(
+                out,
+                "Next: agent-memory pack {} --query {}",
+                refs.join(" "),
+                shell(&query)
+            );
+        } else if let Some(lead) = line.strip_suffix("Next `memory_search`") {
+            let mut command = String::from("agent-memory search --evidence");
+            lines.next_if(|line| line.is_empty());
+            while let Some(line) = lines.next_if(|line| {
+                line.starts_with("- `query`: ")
+                    || *line == "- `facets`:"
+                    || line.starts_with("  - `query`: ")
+            }) {
+                if let Some(value) = line.strip_prefix("- `query`: ") {
+                    let _ = write!(command, " {}", shell(&code_values(value).concat()));
+                } else if let Some(facet) = line.strip_prefix("  - ") {
+                    let _ = write!(command, " --facet {}", shell(&facet_text(facet)));
+                }
+            }
+            let _ = writeln!(out, "{lead}Next: {command}");
+        } else if let Some((lead, id)) = line
+            .starts_with("External id ")
+            .then(|| line.strip_suffix(')')?.rsplit_once(" (memory_show "))
+            .flatten()
+        {
+            let _ = writeln!(out, "{lead} (agent-memory show {id})");
+        } else if let Some(rest) = line.strip_prefix("Outline (memory_show ") {
+            let _ = writeln!(out, "Outline (agent-memory show {rest}");
+        } else if line.trim_start() == CUT_SHOW_HINT {
+            let _ = writeln!(out, "{}", line.replace("full=true", "--full"));
+        } else {
+            let line = match line.strip_prefix("Weak evidence:") {
+                Some(_) => line.replace("with facets naming", "with --facet naming"),
+                None => line.to_owned(),
+            };
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    if !page.ends_with('\n') {
+        out.pop();
+    }
+    out
+}
+
+/// Quote one shell argument.
+fn shell(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// The arguments of a list of inline code spans as [`follow_up_value`] wrote them.
+fn code_values(mut list: &str) -> Vec<String> {
+    let mut values = Vec::new();
+    while let Some((value, rest)) = code_span(list) {
+        values.push(value);
+        list = rest.strip_prefix(", ").unwrap_or(rest);
+    }
+    values
+}
+
+/// The leading inline code span of `text` and what follows it.
+fn code_span(text: &str) -> Option<(String, &str)> {
+    let fence = &text[..text.len() - text.trim_start_matches('`').len()];
+    if fence.is_empty() {
+        return None;
+    }
+    let (value, rest) = text[fence.len()..]
+        .strip_prefix(' ')?
+        .split_once(&format!(" {fence}"))?;
+    // A value with control characters was written escaped.
+    let escaped = value.starts_with('"') && ["\\n", "\\r", "\\t"].iter().any(|e| value.contains(e));
+    let value = escaped
+        .then(|| serde_json::from_str::<String>(value).ok())
+        .flatten()
+        .unwrap_or_else(|| value.to_owned());
+    Some((value, rest))
+}
+
+/// One facet line as the single text `--facet` takes: its query, symbol and repository.
+fn facet_text(mut line: &str) -> String {
+    let (mut query, mut repo, mut symbol) = (String::new(), String::new(), String::new());
+    while let Some((name, rest)) = line
+        .strip_prefix('`')
+        .and_then(|line| line.split_once("`: "))
+    {
+        let Some((value, rest)) = code_span(rest) else {
+            break;
+        };
+        match name {
+            "query" => query = value,
+            "repo" => repo = format!(" in {value}"),
+            _ => symbol = format!(" {value}"),
+        }
+        line = rest.strip_prefix(", ").unwrap_or(rest);
+    }
+    format!("{query}{symbol}{repo}")
 }
 
 /// Bytes for the whole answer-ready search page.
 const ANSWER_BYTES: usize = 4400;
-/// Room kept for the shortest text of a listed row without a source window.
+/// Size of the shortest text of a listed row without a source window. Every row gets at
+/// least this, so a long result list can pass [`ANSWER_BYTES`] by about that much per row.
 const SNIPPET_BYTES: usize = 64;
 /// Start of the line that names how to read cut lines, as an MCP call.
 const CUT_POINTER: &str = "Cut lines; read them whole: memory_show ";
+/// The note compact `show` leaves under lines it cut.
+pub(crate) const CUT_SHOW_HINT: &str =
+    "… cut lines: show the same ref with their range and full=true";
 /// Leading seeds whose source windows compete for evidence slots.
 const EVIDENCE_CANDIDATES: usize = 8;
 /// Distinct refs given numbered source lines on one page, beyond reserved facet seeds that
@@ -479,9 +609,9 @@ pub(crate) fn evidence_search(
         .map(|seed| header(conn, seed))
         .collect();
     let related = related_lines(result, labels, &seeds, query);
-    // Every row without a window still needs room for its shortest line.
+    // Source windows are sized before the other rows' text, which only takes what is left:
+    // reserving for every row here would starve the windows on a long result list.
     let fixed = headers.iter().map(String::len).sum::<usize>()
-        + seeds.len().saturating_sub(order.len()) * SNIPPET_BYTES
         + related.iter().map(|row| row.0.len()).sum::<usize>()
         + 300
         + query.len().min(300)
@@ -1973,18 +2103,63 @@ mod tests {
         Ok(())
     }
 
-    /// The cut-line pointer of a CLI page names the shell command.
+    /// Every tool pointer a page can carry becomes a shell command, from the footer's own text.
     #[test]
-    fn cli_pages_name_the_shell_command() {
-        let page = format!(
-            "   5  text\n{CUT_POINTER}demo@abcdef123456:a.rs:5-6 full=true\n\
-             {CUT_POINTER}⟨demo@abcdef123456:b.md:1-2⟩ full=true\n"
+    fn cli_pages_name_shell_commands() -> Result<()> {
+        let reference = "demo@abcdef123456:src/a.rs:10-20";
+        let mut page = format!(
+            "   5  Next `memory_pack`\n{CUT_POINTER}{reference} full=true\n\
+             {CUT_POINTER}⟨demo@abcdef123456:b.md:1-2⟩ full=true\n\
+             Nearby lines: memory_show {reference} full=true\n\
+             Next memory_show {{\"full\":true,\"reference\":\"{reference}\"}}\n"
         );
-        assert_eq!(
-            cli_pointers(&page),
-            "   5  text\n\
-             Cut lines; read them whole: agent-memory show 'demo@abcdef123456:a.rs:5-6' --full\n\
-             Cut lines; read them whole: agent-memory show 'demo@abcdef123456:b.md:1-2' --full\n"
-        );
+        footer(
+            &mut page,
+            &FooterInputs {
+                seeds: &[],
+                shown: &[],
+                sources: &[],
+                queries: &[],
+                owners: &[],
+                excerpts: &[],
+                facets: &[
+                    FacetView {
+                        query: "read the queue",
+                        repo: Some("demo"),
+                        symbol: Some("read"),
+                    },
+                    FacetView {
+                        query: "retry `later`",
+                        repo: None,
+                        symbol: Some("retry"),
+                    },
+                ],
+                related: &[],
+                bridge_refs: &[reference.to_owned()],
+                displayed: &[],
+                definitions: 0,
+                labels: &Labels::default(),
+                query: "queue's recovery\nwith retries",
+                full: false,
+            },
+        )?;
+        let page = cli_pointers(&page);
+        for command in [
+            format!("Cut lines; read them whole: agent-memory show '{reference}' --full\n"),
+            "read them whole: agent-memory show 'demo@abcdef123456:b.md:1-2' --full\n".into(),
+            format!("Nearby lines: agent-memory show '{reference}' --full\n"),
+            format!("Next: agent-memory show '{reference}' --full\n"),
+            "Next: agent-memory search --evidence 'read the queue read in demo' \
+             --facet 'retry `later` retry'\n"
+                .into(),
+            format!(
+                "Next: agent-memory pack '{reference}' --query 'queue'\\''s recovery\nwith retries'\n"
+            ),
+        ] {
+            assert!(page.contains(&command), "{command}: {page}");
+        }
+        assert!(page.starts_with("   5  Next `memory_pack`\n"), "{page}");
+        assert_eq!(page.matches("memory_").count(), 1, "{page}");
+        Ok(())
     }
 }
