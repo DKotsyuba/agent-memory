@@ -50,6 +50,40 @@ pub(super) fn matching_member<'a>(
         })
 }
 
+/// The member of the linked worktree containing a canonical caller path, and the names an
+/// overlay of it can be recorded under: its branch and directory, or its detached head.
+/// Only Git's administration records are read; no Git runs in the caller's checkout.
+pub(super) fn linked_branch<'a>(
+    workspace: &'a Workspace,
+    cwd: &Path,
+) -> Option<(&'a str, Vec<String>)> {
+    let checkout = cwd.ancestors().find(|dir| dir.join(".git").exists())?;
+    let forward = path_record(&checkout.join(".git"), b"gitdir: ")?;
+    let admin = checkout.join(forward).canonicalize().ok()?;
+    let registrations = admin.parent()?;
+    if registrations.file_name()? != "worktrees" {
+        return None;
+    }
+    let members = primary_members(workspace);
+    let (name, common) = members
+        .iter()
+        .rfind(|(_, common)| registrations.parent() == Some(common.as_path()))?;
+    if !valid_registration(common, &admin, checkout) {
+        return None;
+    }
+    let head = read_record(&admin.join("HEAD"))?;
+    let head = record_content(&head);
+    let mut names = Vec::new();
+    match head.strip_prefix(b"ref: refs/heads/") {
+        Some(branch) => {
+            names.push(std::str::from_utf8(branch).ok()?.to_owned());
+            names.extend(checkout.file_name()?.to_str().map(str::to_owned));
+        }
+        None => names.push(std::str::from_utf8(head).ok()?.to_owned()),
+    }
+    Some((name, names))
+}
+
 /// Resolve configured primary administration directories once for a lookup with candidates.
 fn primary_members(workspace: &Workspace) -> Vec<(&str, PathBuf)> {
     let project = &workspace.root;

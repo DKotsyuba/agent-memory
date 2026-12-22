@@ -90,7 +90,24 @@ workdirs = ["../worktrees/agent-run"]
 
 Member paths and optional `docs_roots` are relative to the project root. `build` reads tracked Git objects at each member's local base. It adds an overlay for every active work branch: the files the branch changed since it forked from the base, and its reachable commits, at the branch's committed HEAD. A member's `base` is `HEAD` or a remote-tracking branch such as `origin/master`. Without the key it is `origin/main`. Docs follow the same committed snapshots. A nonempty `docs_roots` limits documentation to those directories. `embeddings = false` makes the workspace lexical-only.
 
-Active work branches are found without configuration. These are the linked worktrees of a member (`git worktree list`) under one of `[branches].roots`, relative to the project root. The member's own checkout is never one. Worktrees listed in `worktrees = [...]` are always indexed. A discovered worktree is left out when its HEAD commit is older than `idle_days`, is merged into the base, or is an ancestor of another active branch (it was merged into an integration branch). It is also left out when its directory is gone. Worktrees at one commit share one overlay. Only committed work is indexed: uncommitted and staged edits are neither indexed nor a reason to refresh. A refresh indexes at most `max_overlays` overlays and `max_files` overlay files, most recently committed first. Configured worktrees come first. What does not fit is a build warning. `status` lists the indexed branches under `Branches`. `enabled = false` turns discovery off.
+Active work branches are found without configuration. These are the linked worktrees of a member (`git worktree list`) under one of `[branches].roots`, relative to the project root. The member's own checkout is never one. Worktrees listed in `worktrees = [...]` are always indexed. A discovered worktree is left out when its HEAD commit is older than `idle_days`, is merged into the base, is an ancestor of another active branch (it was merged into an integration branch), or changes no indexed file compared with the base (it was squash-merged or reverted). Such branches take no place under `max_overlays`. It is also left out when its directory is gone. Worktrees at one commit share one overlay. Only committed work is indexed: uncommitted and staged edits are neither indexed nor a reason to refresh. A refresh indexes at most `max_overlays` overlays and `max_files` overlay files, most recently committed first. Configured worktrees come first. What does not fit is a build warning. `status` lists the indexed branches under `Branches`. `enabled = false` turns discovery off.
+
+### What an answer may not reflect
+
+Search, show and pack compare the files they show with the caller's checkout and say when they differ:
+
+```text
+Differs in your checkout, read the local file: atlas@origin/main:src/lib.rs (missing), atlas@origin/main:README.md
+HEAD 3c67f4409371 of your checkout is not indexed (over the limit of 8 overlays); results show the base and other branches.
+```
+
+The checkout is the one that contains the working directory, linked worktrees included. When the working directory is a project directory, the member checkouts directly under it are compared instead, and no HEAD line is given. A file differs when its local content is not the indexed content of the shown revision: uncommitted or staged edits, deletion, rename, or a checkout on another commit. Only the marker is added; local content is never indexed or sent.
+
+The CLI or MCP process does the comparison, as the caller. It reads Git objects and hashes files with filters, hooks, fsmonitor and lazy fetching disabled, and gives up after 1.5 seconds. A check that fails or times out says `Local changes were not checked`. The absence of a line is not proof that a file is unchanged: at most 40 shown files are compared, and a path with spaces is found only when the answer gives its line range. With a resident, the index facts come from one extra status request.
+
+The reason for an unindexed HEAD is taken from the build warnings (over a limit, unreadable), else from the checkout: already contained in the base, the main checkout (never indexed as a branch), covered by another indexed branch, an older commit of the branch indexed until the next refresh, or idle. A main checkout that is only behind its base gets no line.
+
+When the working directory is in a linked worktree with an indexed branch, search ranks that branch like the base and shows its copy of evidence that both hold.
 
 The `[files]` glob lists independently select `docs`, `code`, `config`, `migrations`, `schemas`, and `skip`. They match case-insensitive repository-relative paths. A skip match wins, followed by schemas, migrations, docs, config, and code. Defaults include JavaScript and Go, SQL migrations, and TOML, JSON, and YAML. They skip generated trees, fixtures, vendor directories, and lockfiles. Credential paths and held-out material are filtered before classification.
 

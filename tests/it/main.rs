@@ -15,6 +15,7 @@ mod branches;
 mod bridge;
 mod brief;
 mod duplicates;
+mod freshness;
 mod notes;
 mod nudge;
 mod overview;

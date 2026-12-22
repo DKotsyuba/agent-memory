@@ -667,6 +667,7 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
         cwd: Some(cli.cwd()?),
     };
     let root = cli.cwd()?;
+    let marked = crate::local_changes::requested(&method);
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
@@ -690,6 +691,30 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
                         other => explain(other, &root, &socket),
                     },
                 )?;
+                if let Some(requested) = &marked
+                    && let Ok(caller) = env::current_dir()
+                {
+                    let requested: Vec<&str> = requested.iter().map(String::as_str).collect();
+                    if let Some(scan) =
+                        crate::local_changes::Scan::new(&page.text, &requested, &caller)
+                    {
+                        let facts = Request {
+                            selection: Selection {
+                                workspace: selection.workspace.clone(),
+                                cwd: Some(caller),
+                            },
+                            cursor: None,
+                            method: Method::Status,
+                            ..request.clone()
+                        };
+                        let facts = call(&settings, &socket, &facts)
+                            .await
+                            .ok()
+                            .and_then(|page| page.data);
+                        let marker = scan.finish(facts.as_ref());
+                        out.write_all(marker.lines(usize::MAX).as_bytes())?;
+                    }
+                }
                 out.write_all(page.text.as_bytes())?;
                 match page.cursor {
                     Some(next) if all_pages => cursor = Some(next),
@@ -1239,7 +1264,9 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
     // The resident's package version from its latest reply: `None` until known, `Some(None)`
     // for a resident older than the version handshake.
     let service: Arc<Mutex<Option<Option<String>>>> = Arc::default();
+    let caller = cwd.clone();
     let backend: agent_memory_mcp::Backend = Arc::new(move |mut request| {
+        let caller = caller.clone();
         let socket = socket.clone();
         let cli = Arc::clone(&cli);
         let settings = settings.clone();
@@ -1250,6 +1277,12 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
                 request.selection.workspace.clone_from(&cli.workspace);
             }
             let status = matches!(request.method, Method::Status);
+            // Reads that show files are compared with the caller's checkout afterwards.
+            let marked = crate::local_changes::requested(&request.method).map(|requested| {
+                let mut selection = request.selection.clone();
+                selection.cwd.get_or_insert_with(|| caller.clone());
+                (requested, selection)
+            });
             let remember = |version: Option<Option<String>>| {
                 if let Ok(mut known) = service.lock() {
                     *known = version;
@@ -1333,11 +1366,38 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
                 }
             }
             .await?;
-            let page = if status {
+            let mut page = if status {
                 crate::human::status_reply(page)
             } else {
                 page
             };
+            if let Some((requested, selection)) = marked {
+                let checkout = selection.cwd.clone().unwrap_or_default();
+                let facts = Request {
+                    version: VERSION,
+                    selection,
+                    cursor: None,
+                    client: Some(PACKAGE_VERSION.into()),
+                    method: Method::Status,
+                };
+                let facts = async {
+                    let answered = match resident_uid(&settings, &socket) {
+                        Ok(owner) => agent_memory_mcp::exchange(&socket, owner, &facts).await,
+                        Err(_) => Err(ExchangeError::Absent),
+                    };
+                    match answered {
+                        Ok(page) => page.data,
+                        Err(ExchangeError::Absent) => {
+                            fallback(&cli, &settings, configured, &capacity, facts.clone())
+                                .await
+                                .ok()
+                                .and_then(|page| page.data)
+                        }
+                        Err(ExchangeError::Failed(_)) => None,
+                    }
+                };
+                crate::local_changes::mark_page(&mut page, requested, checkout, facts).await;
+            }
             Ok(match notice {
                 Some(notice) => page.with_notice(&notice),
                 None => page,
@@ -2261,7 +2321,23 @@ fn read_worker(
                 let scheduler = refresh.vacuum_snapshot();
                 let page = (|| {
                     let is_search = matches!(request.method, Method::Search(_));
-                    let request_key = page_key(&request)?;
+                    // A search ranks the caller's own branch first, so its page is
+                    // cached for that branch only.
+                    let own = request
+                        .selection
+                        .cwd
+                        .as_deref()
+                        .filter(|_| is_search)
+                        .and_then(|cwd| target.workspace.linked_branch(cwd));
+                    let request_key = page_key(&request)?.map(|key| match &own {
+                        Some(own) => {
+                            let mut hasher = Sha256::new();
+                            hasher.update(key);
+                            hasher.update(format!("{own:?}"));
+                            hasher.finalize().into()
+                        }
+                        None => key,
+                    });
                     let (page, insert_key) = read_snapshot(
                         &conn,
                         &mut notes,
@@ -3939,6 +4015,12 @@ fn render<'a>(
                 None => agent_memory_core::notes::read::Fresh::default(),
             };
             search.set_fresh_notes(fresh);
+            let own = request
+                .selection
+                .cwd
+                .as_deref()
+                .and_then(|cwd| workspace.linked_branch(cwd));
+            search.prefer_branch(own.as_ref().map(|(repo, names)| (*repo, names.as_slice())));
             let mut result = crate::run_faceted_query(
                 search,
                 &args.query,

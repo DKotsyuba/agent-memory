@@ -15,6 +15,7 @@ mod human;
 mod legacy_coverage;
 mod limit_settings;
 mod limit_usage;
+mod local_changes;
 mod notes;
 mod nudge;
 mod outdated;
@@ -903,6 +904,10 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             let mut conn = store::readable(&workspace.db)?;
             let db_snapshot = conn.transaction()?;
             let mut search = search::Search::new(&db_snapshot, client.as_deref(), &redactor)?;
+            let own = std::env::current_dir()
+                .ok()
+                .and_then(|cwd| workspace.linked_branch(&cwd));
+            search.prefer_branch(own.as_ref().map(|(repo, names)| (*repo, names.as_slice())));
             let note_store = agent_memory_core::notes::open_readable(
                 &agent_memory_core::notes::path_for(&workspace.db),
             )?;
@@ -973,12 +978,12 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                     )?;
                     outdated::Warnings::find(note_store.as_ref(), result.references())
                         .insert(&mut page);
-                    out.write_all(page.as_bytes())?;
+                    write_marked(out, &workspace, &db_snapshot, &page, &[])?;
                 } else {
                     let mut page = presentation::search(&result, false)?;
                     outdated::Warnings::find(note_store.as_ref(), result.references())
                         .insert(&mut page);
-                    out.write_all(page.as_bytes())?;
+                    write_marked(out, &workspace, &db_snapshot, &page, &[])?;
                     if !page.is_empty() && !page.ends_with('\n') {
                         writeln!(out)?;
                     }
@@ -1041,7 +1046,8 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 budget as usize,
                 cursor.as_deref(),
             )?;
-            out.write_all(page.text.as_bytes())?;
+            let requested: Vec<&str> = refs.iter().map(String::as_str).collect();
+            write_marked(out, &workspace, &conn, &page.text, &requested)?;
             if let Some(next) = page.next {
                 writeln!(out, "Next cursor {next}")?;
             }
@@ -1054,8 +1060,9 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
         } => {
             let range = range.as_deref().map(str::parse::<Lines>).transpose()?;
             let index = store::readable(&workspace.db).ok();
+            let mut shown = Vec::new();
             render_show(
-                out,
+                &mut shown,
                 index.as_ref(),
                 |r| SourceCache::default().load(&workspace, index.as_ref(), &redactor, r),
                 &reference,
@@ -1067,6 +1074,11 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                     links: LinkMode::Verbose,
                 },
             )?;
+            let shown = String::from_utf8(shown)?;
+            match index.as_ref() {
+                Some(conn) => write_marked(out, &workspace, conn, &shown, &[&reference])?,
+                None => out.write_all(shown.as_bytes())?,
+            }
         }
         Operation::Conversations { .. }
         | Operation::ConsolidationReplay { .. }
@@ -1086,6 +1098,32 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             unreachable!()
         }
     }
+    Ok(())
+}
+
+/// Write an in-process read, first marking what the caller's checkout no longer matches.
+fn write_marked(
+    out: &mut impl Write,
+    workspace: &config::Workspace,
+    conn: &rusqlite::Connection,
+    page: &str,
+    requested: &[&str],
+) -> Result<()> {
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(scan) = local_changes::Scan::new(page, requested, &cwd)
+    {
+        let facts = store::meta(conn, "last_build")?
+            .and_then(|report| serde_json::from_str::<serde_json::Value>(&report).ok())
+            .map(|mut report| {
+                if let Some(repo) = workspace.repo_of(&cwd) {
+                    report["repo"] = repo.into();
+                }
+                report
+            });
+        let marker = scan.finish(facts.as_ref());
+        out.write_all(marker.lines(usize::MAX).as_bytes())?;
+    }
+    out.write_all(page.as_bytes())?;
     Ok(())
 }
 
