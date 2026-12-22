@@ -2228,7 +2228,7 @@ impl Memory {
                 &[],
                 json!({
                     "category": category_schema(&self.categories),
-                    "state":{"type":"string","enum":["active","unverified","stale","needs_recheck","superseded","forgotten","all"]},
+                    "state":{"type":"string","enum":["active","unverified","stale","possibly_done","needs_recheck","superseded","forgotten","all"],"description":"possibly_done lists open tasks and todos whose work looks merged; verify before closing"},
                     "status":{"type":"string"}, "assignee":{"type":"string"}, "parent":{"type":"string"},
                     "label":{"type":"string"}, "author":{"type":"string"}, "repo":{"type":"string"},
                     "ref":{"type":"string"}, "query":{"type":"string"}, "since":{"type":"string","description":"YYYY-MM-DD"},

@@ -241,6 +241,26 @@ against the new snapshot:
 | a `todo` whose touched code changed | stale, `code-changed-maybe-done` |
 | a `howto` verified longer ago than `howto_reverify_days` | `unverified-age` (lists only) |
 
+An open, in progress or blocked `task` is also flagged when its work looks merged. The
+strongest evidence wins and is part of the reason:
+
+| Evidence | Reason |
+| --- | --- |
+| a `done_by` commit is in the member's base | `possibly-done: done_by repo@sha is in the base` |
+| a base commit made after the task was recorded names `note-N` or its tracker id | `possibly-done: merged commit repo@sha (date) mentions AB-12, a hint only` |
+| touched code changed | `code-changed-maybe-done: target` |
+
+A mention must be a whole word, and a tracker id counts only with at least four characters,
+letters and digits. Nothing changes a task's status: check the work, then set it. Backlog and
+closed tasks are not judged. `state: "possibly_done"` lists the flagged tasks and todos.
+The check runs when a refresh rebuilds the index, so a task recorded after the last source
+change is judged at the next one.
+
+A displayed document or note that a newer accepted decision `affects` carries a warning
+naming that decision and its date. Link every document or note a decision makes outdated
+with `affects`. The warning goes away once the target is edited after the decision: a note
+is updated, or the linked text of a file changes.
+
 A stale note keeps its state. Search ranks it lower and labels it `STALE <reason>`;
 `memory_note_list` marks it and `state: "stale"` lists only stale notes;
 `memory_show note-N` names the reason and the status of each link. Flag changes and
