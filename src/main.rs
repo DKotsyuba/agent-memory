@@ -325,7 +325,8 @@ enum Operation {
         /// Bypass the embedding service and use BM25.
         #[arg(long)]
         bm25: bool,
-        /// Include related graph results (the default).
+        /// Add relation chains and related refs after the sources. The evidence page (the
+        /// resident and `--evidence`) adds its short navigation without this flag.
         #[arg(long, conflicts_with = "no_graph")]
         graph: bool,
         /// Return flat seeds without a related block.
@@ -879,7 +880,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             stdin,
             limit,
             bm25,
-            graph: _,
+            graph,
             no_graph,
             facets,
             evidence,
@@ -931,12 +932,13 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                         ..search::Facet::default()
                     })
                     .collect();
+                // The plain page lists sources only; relations are computed when asked for.
                 let mut result = run_faceted_query(
                     &mut search,
                     query,
                     &facets,
                     limit as usize,
-                    !no_graph,
+                    !no_graph && (graph || evidence),
                     None,
                     &allow_note,
                 )?;
@@ -967,7 +969,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                     )?;
                     out.write_all(page.as_bytes())?;
                 } else {
-                    let page = presentation::search(&result, false)?;
+                    let page = presentation::search(&db_snapshot, &result, query, false)?;
                     out.write_all(page.as_bytes())?;
                     if !page.is_empty() && !page.ends_with('\n') {
                         writeln!(out)?;
@@ -1754,25 +1756,28 @@ fn write_show_source(
     };
     let mut buffer = String::new();
     let mut next = first;
+    let mut cut = false;
     use std::fmt::Write as _;
     for (number, source) in selected {
-        let snippet = agent_memory_core::chunk::prefix(&source, 180);
+        let snippet = graph::clip_line(&source, query.unwrap_or_default(), 180);
         if buffer.len() + snippet.len() + 80 > 2050 {
             break;
         }
         if number > next {
             writeln!(buffer, "      … lines {next}–{} omitted", number - 1)?;
         }
-        let truncated = if snippet.len() < source.len() {
-            " …"
-        } else {
-            ""
-        };
-        writeln!(buffer, "{number:>5}  {snippet}{truncated}")?;
+        cut |= snippet != source;
+        writeln!(buffer, "{number:>5}  {snippet}")?;
         next = number + 1;
     }
     if next <= last {
         writeln!(buffer, "      … lines {next}–{last} omitted")?;
+    }
+    if cut {
+        writeln!(
+            buffer,
+            "      … cut lines: show the same ref with their range and full=true"
+        )?;
     }
     out.write_all(buffer.as_bytes())?;
     Ok(())

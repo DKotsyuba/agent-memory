@@ -2067,7 +2067,7 @@ impl Memory {
         let tools = vec![
             definition(
                 "memory_search",
-                "Find unknown locations, history and prior decisions. Skip when current evidence is sufficient. Searches workspace code, docs, commits, Run/Pool reports and notes. Pass the whole question and up to 3 facets with optional repo/symbol hints. Retry only missing facets. An exact external_id finds its note first. Read repo@commit:path:A-B snapshot refs (inclusive lines) with memory_show or memory_pack. Local files may differ.",
+                "Find unknown locations, history and prior decisions. Skip when current evidence is sufficient. Searches workspace code, docs, commits, Run/Pool reports and notes. Pass the whole question and up to 3 facets with optional repo/symbol hints. Retry only missing facets. An exact external_id finds its note first. Returns the best few matches, not every occurrence; use exact text search for a full list. graph adds up to two related refs and one path after them; memory_trace lists chains. Read repo@commit:path:A-B snapshot refs (inclusive lines) with memory_show or memory_pack. Local files may differ.",
                 &["query"],
                 json!({
                     "query":{"type":"string"}, "k":{"type":"integer","minimum":1,"maximum":20,"default":5}, "graph":{"type":"boolean","default":true}, "scope":scope_schema(),
