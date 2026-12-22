@@ -126,6 +126,16 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# The redactor compiles many patterns in every hook process. Unoptimized, that takes a third
+# of the passive hook's deadline and makes its tests fail on a busy machine.
+[profile.dev.package.regex-automata]
+debug = false
+opt-level = 2
+
+[profile.dev.package.regex-syntax]
+debug = false
+opt-level = 2
+
 [profile.debugging]
 inherits = "dev"
 debug = true
