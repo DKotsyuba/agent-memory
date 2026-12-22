@@ -322,13 +322,9 @@ fn cli_writes_notes_through_the_resident() -> Result<()> {
         listed.contains("Journal") && listed.contains("Timing again"),
         "{listed}"
     );
-    // The body is stored verbatim, as an MCP write would store it.
-    let stored: String = rusqlite::Connection::open_with_flags(
-        project.store(),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?
-    .query_row("SELECT body FROM notes WHERE id=1", [], |row| row.get(0))?;
-    assert!(stored.contains(body), "{stored}");
+    // The stored note is what an MCP write would store: attributed, with the body verbatim.
+    let shown = run(cli(&project, &project.root).args(["show", "note-1"]))?;
+    assert!(shown.contains(body), "{shown}");
 
     // A private workspace the resident does not serve keeps its config message apart.
     let private = project.sibling("private")?;
@@ -361,6 +357,22 @@ fn cli_writes_notes_through_the_resident() -> Result<()> {
         message.contains("--workspace NAME` with one of: atlas"),
         "{message}"
     );
+    Ok(())
+}
+
+/// A note saved before the first index build is readable by its id.
+#[test]
+fn a_note_is_shown_before_the_first_index() -> Result<()> {
+    let project = Project::new()?;
+    project.add(&[("fact", "Early", json!({}))])?;
+    ensure!(
+        !project.store().with_file_name("index.sqlite").exists(),
+        "the index was built"
+    );
+    let shown = run(cli(&project, &project.root).args(["show", "note-1"]))?;
+    assert!(shown.contains("Early"), "{shown}");
+    let message = refused(cli(&project, &project.root).args(["show", "note-9"]))?;
+    assert!(message.contains("note-9"), "{message}");
     Ok(())
 }
 

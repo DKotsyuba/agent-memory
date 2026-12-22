@@ -1131,6 +1131,14 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             let index = store::readable(&workspace.db).ok();
             let hint = workspace.unknown_ref_repo([reference.as_str()]);
             let mut shown = Vec::new();
+            let copied = agent_memory_core::reference::normalize_copy(&reference);
+            if index.is_none() && is_note_ref(&copied) {
+                // Notes can be written before the first index build.
+                let notes = agent_memory_core::notes::open_readable(
+                    &agent_memory_core::notes::path_for(&workspace.db),
+                )?;
+                return render_note(out, notes, &copied, &Labels::default());
+            }
             hinted(
                 hint,
                 render_show(
@@ -1231,6 +1239,35 @@ fn index_notes(index: &rusqlite::Connection) -> Result<Option<rusqlite::Connecti
     agent_memory_core::notes::open_readable(&agent_memory_core::notes::path_for(Path::new(path)))
 }
 
+/// Whether a reference names a note or one of its sections.
+fn is_note_ref(reference: &str) -> bool {
+    agent_memory_core::notes::parse_ref(reference).is_some()
+        || agent_memory_core::notes::document::parse_section_ref(reference).is_some()
+}
+
+/// Write one note, or the section its reference names.
+fn render_note(
+    out: &mut impl Write,
+    notes: Option<rusqlite::Connection>,
+    reference: &str,
+    labels: &Labels,
+) -> Result<()> {
+    let section = agent_memory_core::notes::document::parse_section_ref(reference);
+    let id = agent_memory_core::notes::parse_ref(reference)
+        .or(section.as_ref().map(|(id, _)| *id))
+        .context("not a note reference")?;
+    let notes = notes.with_context(|| format!("unknown note {reference}"))?;
+    let text = match &section {
+        Some((_, slug)) => agent_memory_core::notes::document::show_section(&notes, id, slug)?,
+        None => agent_memory_core::notes::read::show(&notes, id, Some(labels))?,
+    };
+    out.write_all(text.as_bytes())?;
+    if !text.ends_with('\n') {
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
 fn render_show(
     out: &mut impl Write,
     index: Option<&rusqlite::Connection>,
@@ -1262,21 +1299,9 @@ fn render_show(
         .transpose()?
         .unwrap_or_default();
     // Notes live in the private store next to the index, not in the archive.
-    let section = agent_memory_core::notes::document::parse_section_ref(reference);
-    if let Some(id) =
-        agent_memory_core::notes::parse_ref(reference).or(section.as_ref().map(|(id, _)| *id))
-    {
-        let conn = index.context("index unavailable")?;
-        let notes = index_notes(conn)?.with_context(|| format!("unknown note {reference}"))?;
-        let text = match &section {
-            Some((_, slug)) => agent_memory_core::notes::document::show_section(&notes, id, slug)?,
-            None => agent_memory_core::notes::read::show(&notes, id, Some(&labels))?,
-        };
-        out.write_all(text.as_bytes())?;
-        if !text.ends_with('\n') {
-            writeln!(out)?;
-        }
-        return Ok(());
+    if is_note_ref(reference) {
+        let notes = index_notes(index.context("index unavailable")?)?;
+        return render_note(out, notes, reference, &labels);
     }
     let reference = labels.pin(reference);
     let mut location = None;
