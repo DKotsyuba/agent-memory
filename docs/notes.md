@@ -89,7 +89,77 @@ Unverified notes rank below code and documentation. `memory_show note-N` shows t
 full note, and `memory_status` reports note counts. `memory_note_update` edits a
 note as a new revision: `body` replaces the text, while `append` adds a paragraph
 after a blank line without rewriting the existing body (use one or the other).
-The joined body keeps the 4000-byte limit, notes being atomic.
+The joined body keeps the size limit of its category.
+
+### Size limits
+
+A note is atomic: its body holds at most `body_max_bytes` (4000 by default). A
+task also serves as the journal of its work, grown with `append`, so it holds
+four times as much (16000 bytes), capped by `document_body_max_bytes`. A
+document holds `document_body_max_bytes`. A refused write states the size the
+body would have and the limit. A reply warns with the bytes left once less than
+a fifth of the limit remains. Moving a note to a category with a smaller limit
+is refused while its body does not fit. The Memory v1 capability report keeps
+`body_max_bytes`, the limit of the other categories; a client that checks it
+for tasks too stays on the safe side. A resident older than this change still
+reads a larger task and applies 4000 bytes to its next body change.
+
+Embeddings use only the title and the start of the body (1800 bytes together),
+so search by meaning does not reach the end of a long journal; word search does.
+
+### Writing from the CLI
+
+`agent-memory notes add`, `update` and `supersede` send the request of the
+matching MCP tool to the running resident, with the same validation, redaction,
+quotas, attribution and reply. They never open a store themselves. The body
+comes from a file or from stdin, so it needs no shell quoting:
+
+```sh
+agent-memory notes add --category gotcha --title "Fixture needs HOME" \
+  --field severity=high --link about=app@HEAD:tests/run.rs --body-file - <<'END'
+The test reads `$HOME`; set it to a temporary directory.
+END
+agent-memory notes update note-12 --append-file progress.md --field status=in_progress
+```
+
+`--link kind=target` and `--field name=value` repeat; a field value starting with
+`{` or `[` is JSON and `name=null` clears the field. The workspace is the one
+around the working directory, or the one named with `--workspace`. If the
+resident does not confirm a write, the command says it may have been saved and
+does not send it again: check `agent-memory notes list --state all` first.
+
+### Where note text goes
+
+Notes are stored only on the memory host. With embeddings **on** for a
+workspace, the resident also sends the redacted title and the start of the body
+(1800 bytes together, per document section for documents) of every note to the
+configured embedding provider, as it does for code, documentation and search
+queries. With embeddings **off** nothing is sent for indexing or search, and
+`off` is the default of a new workspace. Redaction removes recognized
+credentials only, not other private text.
+
+To tell for the current workspace, run `agent-memory status`: the `Embeddings`
+row reads `off (lexical search only)` or names the model of the last build. The
+setting is `embeddings` in `.agent-memory/config.toml`; `[service] bm25 = true`
+forces every workspace off. Agent jobs that are opted in under `[agents]`, such
+as the vacuum, give note text to their own model provider whatever this setting
+says.
+
+### Measurements
+
+Record a measurement once, as an `experiment` note with its inputs, parameters,
+metrics and verdict. A document that needs the numbers links to that note with
+`[result](mem:note-N)` instead of repeating them.
+
+### Reading from another directory
+
+`search`, `show`, `pack`, `trace`, `brief`, `status` and `notes list` take
+`--workspace NAME` from any directory and read that workspace through the
+resident, under the same access rules. Without it, a directory outside every
+workspace gets an error that names the served workspaces to callers allowed to
+list them (the service owner and its delegate). A ref, scope or link naming a
+repository the workspace does not have is answered with the closest member name
+and the list of members.
 
 ```toml
 # Service or workspace config; workspace keys override service keys.
@@ -99,7 +169,7 @@ The joined body keeps the 4000-byte limit, notes being atomic.
 # mutations_per_hour = 60
 # max_live = 5000           # active, unverified and withdrawn notes per workspace
 # max_unverified = 300
-# body_max_bytes = 4000
+# body_max_bytes = 4000      # a task holds four times this
 # document_body_max_bytes = 65536
 # max_note_seeds = 2        # note seeds per search page
 # howto_reverify_days = 90  # older howto verifications are flagged
