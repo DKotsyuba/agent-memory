@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.61
 
 - `hook bridge-pull` shadow requests now decide the grep nudge through the resident like delivered ones, instead of answering `resident_only`. They use the new write-free `locate` socket method; until the resident is upgraded they answer `probe_failed`.
 
