@@ -88,18 +88,21 @@ fn marker(page: &str, cwd: &Path, facts: &Value) -> Result<Marker> {
         .finish(Some(facts)))
 }
 
+/// Every reading that could be the shown file is offered, the requested ref exactly; text
+/// that is no ref is not.
 #[test]
 fn refs_are_read_from_pages_and_requests() {
     let text = "⟨r@abcdef123456:src/a b.rs:3-9⟩\nsee r@origin/main:docs/x.md.\n\
                 commit r@abcdef123456 and mail@example.com: nothing";
-    assert_eq!(
-        shown(text, &["r@HEAD:c.rs"]),
-        [
-            ("r".into(), "abcdef123456".into(), "src/a b.rs".into()),
-            ("r".into(), "origin/main".into(), "docs/x.md".into()),
-            ("r".into(), "HEAD".into(), "c.rs".into()),
-        ]
-    );
+    let refs = shown(text, &["r@HEAD:c.rs"]);
+    assert_eq!(refs[0], ("r".into(), "HEAD".into(), "c.rs".into()));
+    for (rev, path) in [("abcdef123456", "src/a b.rs"), ("origin/main", "docs/x.md")] {
+        assert!(
+            refs.contains(&("r".into(), rev.into(), path.into())),
+            "{refs:?}"
+        );
+    }
+    assert!(refs.iter().all(|(repo, ..)| repo == "r"), "{refs:?}");
 }
 
 /// Modified, staged, deleted and renamed files are marked; an unrelated untracked file is
@@ -189,7 +192,10 @@ fn a_project_directory_compares_its_members() -> Result<()> {
     let project = fixture.repo.parent().context("no parent")?;
     let found = marker(PAGE, project, &facts)?;
     assert_eq!(found.changed, ["member@origin/main:a.rs"]);
-    assert!(Scan::new("no refs", &[], project).is_none());
+    let nothing = Scan::new("no refs", &[], project)
+        .map(|scan| scan.finish(Some(&facts)))
+        .unwrap_or_default();
+    assert_eq!(nothing.lines(1000), "");
     Ok(())
 }
 
@@ -277,6 +283,120 @@ fn hostile_git_configuration_runs_nothing() -> Result<()> {
     let found = marker(PAGE, &fixture.repo, &fixture.facts(&[]))?;
     assert_eq!(found.changed, ["member@origin/main:a.rs"]);
     assert!(!ran.exists());
+
+    // Signature display runs the verification program when a signed commit is logged,
+    // which happens for the unindexed HEAD of a linked worktree.
+    for (key, value) in [("log.showSignature", "true"), ("gpg.program", script)] {
+        git(&fixture.repo, &["config", key, value])?;
+    }
+    let (dir, head) = fixture.worktree("signed", None)?;
+    let tree = git(&dir, &["rev-parse", "HEAD^{tree}"])?;
+    let commit = fixture.temp.path().join("commit");
+    fs::write(
+        &commit,
+        format!(
+            "tree {tree}\nparent {head}\nauthor t <t@example.test> 1000000000 +0000\n\
+             committer t <t@example.test> 1000000000 +0000\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n \n abc\n -----END PGP SIGNATURE-----\n\n\
+             signed\n"
+        ),
+    )?;
+    let commit = commit.to_str().context("non-UTF-8 test path")?;
+    let signed = git(&dir, &["hash-object", "-t", "commit", "-w", commit])?;
+    git(&dir, &["update-ref", "refs/heads/signed", &signed])?;
+    let _ = fs::remove_file(&ran);
+    let reason = marker(PAGE, &dir, &fixture.facts(&[]))?.unindexed;
+    assert!(
+        reason.is_some_and(|reason| reason.contains("idle branches are left out")),
+        "the commit time was read"
+    );
+    assert!(!ran.exists(), "the configured gpg program ran");
+    Ok(())
+}
+
+/// A checkout that exists but cannot be read, as after an ownership refusal or a timeout,
+/// is reported; only a directory without any checkout says nothing.
+#[test]
+fn unreadable_checkouts_are_reported() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let script = |name: &str, body: &str| -> Result<OsString> {
+        let path = fixture.temp.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\n{body}\n"))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
+        Ok(path.into())
+    };
+    let project = fixture.repo.parent().context("no parent")?;
+    for (program, reason) in [
+        (
+            script("refusing", "exit 128")?,
+            "Git cannot read the checkout",
+        ),
+        (script("slow", "exec sleep 30")?, "Git timed out"),
+    ] {
+        // The checkout itself and the project directory above it.
+        for cwd in [&fixture.repo, &project.to_path_buf()] {
+            let scan = Scan::with_git(PAGE, &[], cwd, program.clone(), Duration::from_millis(200))
+                .context("a checkout that exists is not ignored")?;
+            let found = scan.finish(None);
+            assert_eq!(found.unchecked.as_deref(), Some(reason));
+            assert_eq!(
+                found.lines(1000),
+                format!("Local changes were not checked: {reason}.\n")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Paths with brackets, quotes, commas and spaces are compared, with or without a range.
+#[test]
+fn punctuated_paths_are_recognized() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let paths = [
+        "app/(auth)/page.tsx",
+        "routes/[id]",
+        "notes, v2's.md",
+        "a`b.rs",
+    ];
+    for path in paths {
+        let file = fixture.repo.join(path);
+        fs::create_dir_all(file.parent().context("no parent")?)?;
+        fs::write(file, "one\n")?;
+    }
+    git(&fixture.repo, &["add", "."])?;
+    git(&fixture.repo, &["commit", "-q", "-m", "punctuated"])?;
+    let base = git(&fixture.repo, &["rev-parse", "HEAD"])?;
+    for path in paths {
+        fs::write(fixture.repo.join(path), "two\n")?;
+    }
+    let page = "1. [production] member@origin/main:app/(auth)/page.tsx:1-1 (current)\n\
+                ⟨member@origin/main:routes/[id]⟩\n\
+                2. [doc] member@origin/main:notes, v2's.md:1-1\n\
+                see (member@origin/main:a`b.rs).\n";
+    let facts = json!({"repo": "member", "revisions": {"member": [base]}});
+    let found = marker(page, &fixture.repo, &facts)?;
+    assert_eq!(
+        found.changed,
+        paths.map(|path| format!("member@origin/main:{path}"))
+    );
+    Ok(())
+}
+
+/// Many long names that Git echoes back exceed a pipe buffer in both directions.
+#[test]
+fn large_listings_do_not_block_past_the_deadline() -> Result<()> {
+    let fixture = Fixture::new()?;
+    fs::write(fixture.repo.join("a.rs"), "fn a() { changed() }\n")?;
+    let long = "x".repeat(900);
+    let mut page = "member@origin/main:a.rs:1-1\n".to_owned();
+    for n in 0..MAX_REFS {
+        page.push_str(&format!("member@origin/main:{long}{n}.rs:1-1\n"));
+    }
+    let started = Instant::now();
+    let found = marker(&page, &fixture.repo, &fixture.facts(&[]))?;
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(found.unchecked, None);
+    assert_eq!(found.changed, ["member@origin/main:a.rs"]);
     Ok(())
 }
 

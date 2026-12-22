@@ -1,4 +1,5 @@
-//! Base commits whose message names an identifier, such as a tracker id or `note-N`.
+//! What base history says about open tasks: commits whose message names an identifier, such
+//! as a tracker id or `note-N`, and the last change of a path.
 
 use std::path::Path;
 
@@ -60,4 +61,29 @@ pub fn commits_naming(repo: &Path, tip: &str, names: &[String]) -> Result<Vec<Na
         });
     }
     Ok(commits)
+}
+
+/// Committer time in Unix seconds of the newest commit reachable from `tip` that changes
+/// `path`; `None` when none does.
+pub fn last_change(repo: &Path, tip: &str, path: &str) -> Result<Option<i64>> {
+    ensure!(valid_oid(tip, 40), "invalid commit ID");
+    let data = capture(
+        git(repo)
+            .args([
+                "log",
+                "-1",
+                "--no-show-signature",
+                "--no-patch",
+                "--format=%ct",
+                tip,
+                "--",
+            ])
+            .arg(format!(":(literal){path}")),
+        64,
+        "read the last change of a path",
+    )?;
+    let time = std::str::from_utf8(&data)?.trim();
+    (!time.is_empty())
+        .then(|| time.parse().context("invalid Git log time"))
+        .transpose()
 }

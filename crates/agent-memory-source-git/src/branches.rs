@@ -406,7 +406,8 @@ fn take(selection: &mut Selection<'_>, head: &str) -> Option<Overlay> {
 }
 
 /// Drop, silently, discovered overlays without changed files: squash-merged or reverted
-/// branches add nothing to the index.
+/// branches add nothing to the index. A branch whose merge into the base changes nothing has
+/// had its files cleared, see [`crate::contained::Scratch`].
 pub(crate) fn drop_unchanged(selections: &mut [Selection<'_>]) {
     for selection in selections {
         selection
