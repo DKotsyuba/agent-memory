@@ -1409,6 +1409,33 @@ fn a_long_body_qualifies_by_a_passage_not_by_scattered_words() -> Result<()> {
     Ok(())
 }
 
+/// The rules of a repository apply when the task's files are in it, wherever the caller
+/// stands; a rule of an unrelated repository does not.
+#[test]
+fn rules_of_a_named_files_repository_apply() -> Result<()> {
+    let mut f = Fixture::new()?;
+    let rule = f.add(
+        "convention",
+        "Migrations are append only",
+        json!({"strength": "must"}),
+        Some("lib"),
+    )?;
+    f.sql(&format!(
+        "INSERT INTO note_links(note_id,kind,target_type,target,repo,path)
+         VALUES({rule},'applies_to','path_glob','lib:db/**','lib','db/**')"
+    ))?;
+    let files = [brief::FileFocus {
+        repo: Some("lib"),
+        path: "db/002.sql",
+    }];
+    let brief = brief::build(&f.notes, &about(None, &files, 4000))?.context("brief")?;
+    assert_eq!(shown(&brief), [note(rule)], "{}", brief.text);
+    let elsewhere = brief::build(&f.notes, &about(Some("append only migrations"), &[], 4000))?
+        .context("brief")?;
+    assert!(shown(&elsewhere).is_empty(), "{}", elsewhere.text);
+    Ok(())
+}
+
 /// A task or path focus names its stale notes with their reason and drops the workspace
 /// counts, so unrelated writes leave its text alone apart from the note count.
 #[test]

@@ -289,7 +289,12 @@ pub(super) fn build(conn: &Connection, options: &Options<'_>) -> Result<Brief> {
     search_symbols(conn, &phrase, &metas, &mut matches)?;
     search_files(conn, &files, &metas, &mut matches)?;
 
-    let ranked = rank(conn, &terms, &weights, &matches, &metas, repo)?;
+    // The caller works in its own repository and in those of the files it names.
+    let repos: BTreeSet<&str> = repo
+        .into_iter()
+        .chain(files.iter().filter_map(|(repo, _)| repo.as_deref()))
+        .collect();
+    let ranked = rank(conn, &terms, &weights, &matches, &metas, &repos)?;
     let mut cards = Vec::new();
     let mut listed = Vec::new();
     let mut documents = 0;
@@ -810,7 +815,7 @@ fn rank(
     weights: &[(f64, usize)],
     matches: &HashMap<i64, Match>,
     metas: &BTreeMap<i64, Meta>,
-    repo: Option<&str>,
+    repos: &BTreeSet<&str>,
 ) -> Result<Vec<Candidate>> {
     let total: f64 = weights.iter().map(|(weight, _)| weight).sum();
     // A word in more than three of ten notes does not tell notes apart.
@@ -827,9 +832,10 @@ fn rank(
         if !found.explicit && meta.closed() {
             continue;
         }
-        let other_repo = repo.is_some() && meta.repo.is_some() && meta.repo.as_deref() != repo;
-        // A rule of another repository does not apply here.
-        if other_repo && meta.category == "convention" && !found.explicit {
+        let other_repo =
+            !repos.is_empty() && meta.repo.as_deref().is_some_and(|own| !repos.contains(own));
+        // A rule of another repository does not apply, unless it is anchored to a named file.
+        if other_repo && meta.category == "convention" && found.anchor == 0.0 {
             continue;
         }
         let penalty = if meta.body_chars > 3000 {
