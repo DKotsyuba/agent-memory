@@ -13,6 +13,8 @@ use serde::Serialize;
 use crate::QueryResult;
 
 const DEFAULT_BYTES: usize = 3 * 1024;
+/// Width of one preview line on the plain page.
+const PREVIEW_BYTES: usize = 96;
 /// Largest note body shown whole on a result page instead of a preview.
 const NOTE_BYTES: usize = 700;
 /// Said wherever the page cannot be read as a complete list of matches.
@@ -36,7 +38,11 @@ pub(crate) fn search(
             let (role, title) = if row.role == "note" {
                 let (category, claim) = note_title(&row.hit.title);
                 let detail = note_detail(conn, &row.hit.reference);
-                (format!("note:{category}"), format!("{claim}{detail}"))
+                let marker = note_marker(row);
+                (
+                    format!("note:{category}"),
+                    format!("{claim}{detail}{marker}"),
+                )
             } else if file {
                 (row.role.clone(), String::new())
             } else {
@@ -110,6 +116,16 @@ pub(crate) fn search(
             related.pop();
             output = render(&hits, &related, chain.as_deref())?;
         }
+        // Long table rows give up their width before any ref gives up its text. The top
+        // hit keeps its full row while the rest can make the page fit.
+        for keep in [1, 0] {
+            if output.len() > DEFAULT_BYTES {
+                for hit in hits.iter_mut().skip(keep) {
+                    hit.preview = graph::cut_line(&hit.preview, query, PREVIEW_BYTES);
+                }
+                output = render(&hits, &related, chain.as_deref())?;
+            }
+        }
         if output.len() > DEFAULT_BYTES {
             // A ref without a path says nothing by itself, so it keeps its line.
             for hit in &mut hits {
@@ -163,7 +179,7 @@ fn preview(row: &agent_memory_core::search::RankedHit, query: &str) -> String {
     } else {
         decisive_lines(body, query)
             .into_iter()
-            .map(|(_, line)| graph::clip_line(line.trim(), query, 96))
+            .map(|(_, line)| graph::clip_line(line.trim(), query, PREVIEW_BYTES))
             .filter(|line| !line.is_empty())
             .collect()
     };
@@ -183,6 +199,15 @@ fn best_line<'a>(preview: &'a str, terms: &[String]) -> &'a str {
                 .filter(|term| lower.contains(term.as_str()))
                 .count()
         })
+        .unwrap_or_default()
+}
+
+/// The ` UNVERIFIED …` or ` STALE …` warning of a note hit, empty for a trusted one.
+fn note_marker(row: &agent_memory_core::search::RankedHit) -> String {
+    row.tag
+        .as_deref()
+        .filter(|tag| tag.starts_with("UNVERIFIED") || tag.starts_with("STALE"))
+        .map(|tag| format!(" {tag}"))
         .unwrap_or_default()
 }
 
@@ -345,8 +370,27 @@ pub(crate) fn show_navigation(
     Ok(())
 }
 
+/// Name the shell command where a page printed by the CLI points at the MCP tool for cut
+/// lines. Source lines are numbered or indented, so none starts like the pointer.
+pub(crate) fn cli_pointers(page: &str) -> String {
+    page.split_inclusive('\n')
+        .map(|line| match line.strip_prefix(CUT_POINTER) {
+            Some(rest) => {
+                let reference = rest.trim_end().trim_end_matches(" full=true");
+                let reference = reference.trim_start_matches('⟨').trim_end_matches('⟩');
+                format!("Cut lines; read them whole: agent-memory show '{reference}' --full\n")
+            }
+            None => line.to_owned(),
+        })
+        .collect()
+}
+
 /// Bytes for the whole answer-ready search page.
 const ANSWER_BYTES: usize = 4400;
+/// Room kept for the shortest text of a listed row without a source window.
+const SNIPPET_BYTES: usize = 64;
+/// Start of the line that names how to read cut lines, as an MCP call.
+const CUT_POINTER: &str = "Cut lines; read them whole: memory_show ";
 /// Leading seeds whose source windows compete for evidence slots.
 const EVIDENCE_CANDIDATES: usize = 8;
 /// Distinct refs given numbered source lines on one page, beyond reserved facet seeds that
@@ -435,7 +479,9 @@ pub(crate) fn evidence_search(
         .map(|seed| header(conn, seed))
         .collect();
     let related = related_lines(result, labels, &seeds, query);
+    // Every row without a window still needs room for its shortest line.
     let fixed = headers.iter().map(String::len).sum::<usize>()
+        + seeds.len().saturating_sub(order.len()) * SNIPPET_BYTES
         + related.iter().map(|row| row.0.len()).sum::<usize>()
         + 300
         + query.len().min(300)
@@ -511,35 +557,10 @@ pub(crate) fn evidence_search(
         .filter(|(_, reference, _)| !visible(&displayed, reference))
         .collect();
 
-    let mut out = String::new();
-    for (at, seed) in seeds.iter().enumerate() {
-        out.push_str(&headers[at]);
-        if let Some(item) = shown.iter().find(|item| item.seed == at) {
-            out.push_str(&item.text);
-        } else if seed.row.role == "note" && seed.row.hit.body.len() <= NOTE_BYTES {
-            for line in seed.row.hit.body.lines().map(str::trim_end) {
-                if !line.is_empty() {
-                    writeln!(out, "     {line}")?;
-                }
-            }
-        } else {
-            // Every listed ref carries text. A leading one without a window gets two lines.
-            let lines = if (at < 3 && !owners.contains(&at)) || seed.row.role == "note" {
-                2
-            } else {
-                1
-            };
-            fallback_lines(&mut out, seed, query, lines)?;
-        }
-    }
-    out.push_str(&path);
-    for (line, _, _) in &related {
-        if out.len() + line.len() <= ANSWER_BYTES {
-            out.push_str(line);
-        }
-    }
+    // The footer and source windows are fixed first; the other rows' text shares the rest.
+    let mut tail = String::new();
     footer(
-        &mut out,
+        &mut tail,
         &FooterInputs {
             seeds: &seeds,
             shown: &shown,
@@ -554,8 +575,47 @@ pub(crate) fn evidence_search(
             definitions,
             labels,
             query,
+            full: result.hits.len() >= result.limit,
         },
     )?;
+    let texts: Vec<Vec<String>> = seeds
+        .iter()
+        .enumerate()
+        .map(
+            |(at, seed)| match shown.iter().find(|item| item.seed == at) {
+                Some(item) => Ok(vec![item.text.clone()]),
+                None => fallback_texts(seed, query, at < 3 && !owners.contains(&at)),
+            },
+        )
+        .collect::<Result<_>>()?;
+    // Ranks take their longest text that leaves every later row its shortest one.
+    let mut reserved: usize = texts
+        .iter()
+        .map(|forms| forms.last().map_or(0, String::len))
+        .sum();
+    let mut room = ANSWER_BYTES
+        .saturating_sub(headers.iter().map(String::len).sum::<usize>() + path.len() + tail.len());
+    let mut out = String::new();
+    for (header, forms) in headers.iter().zip(&texts) {
+        out.push_str(header);
+        reserved -= forms.last().map_or(0, String::len);
+        let spare = room.saturating_sub(reserved);
+        if let Some(text) = forms
+            .iter()
+            .find(|text| text.len() <= spare)
+            .or_else(|| forms.last())
+        {
+            room = room.saturating_sub(text.len());
+            out.push_str(text);
+        }
+    }
+    out.push_str(&path);
+    for (line, _, _) in &related {
+        if out.len() + line.len() + tail.len() <= ANSWER_BYTES {
+            out.push_str(line);
+        }
+    }
+    out.push_str(&tail);
     Ok(with_dependency_warnings(result, out))
 }
 
@@ -652,13 +712,7 @@ fn header(conn: &rusqlite::Connection, (at, seed): (usize, &Seed<'_>)) -> String
     if seed.row.role == "note" {
         let (category, claim) = note_title(&seed.row.hit.title);
         let detail = note_detail(conn, &seed.reference);
-        let marker = seed
-            .row
-            .tag
-            .as_deref()
-            .filter(|tag| tag.starts_with("UNVERIFIED") || tag.starts_with("STALE"))
-            .map(|tag| format!(" {tag}"))
-            .unwrap_or_default();
+        let marker = note_marker(seed.row);
         return format!(
             "{}. [note:{category}] {} {claim}{detail}{marker}\n",
             at + 1,
@@ -704,8 +758,43 @@ fn header(conn: &rusqlite::Connection, (at, seed): (usize, &Seed<'_>)) -> String
     )
 }
 
-/// Show the best `count` indexed lines of a seed without a source window.
-fn fallback_lines(out: &mut String, seed: &Seed<'_>, query: &str, count: usize) -> Result<()> {
+/// The text of a seed without a source window, longest first: a short note whole, then the
+/// best indexed lines in ever narrower cuts. A leading seed may take two lines.
+fn fallback_texts(seed: &Seed<'_>, query: &str, leading: bool) -> Result<Vec<String>> {
+    let note = seed.row.role == "note";
+    let mut forms = Vec::new();
+    if note && seed.row.hit.body.len() <= NOTE_BYTES {
+        let mut whole = String::new();
+        for line in seed.row.hit.body.lines().map(str::trim_end) {
+            if !line.is_empty() {
+                writeln!(whole, "     {line}")?;
+            }
+        }
+        forms.push(whole);
+    }
+    if leading || note {
+        forms.push(fallback_lines(seed, query, 2, |line| {
+            graph::clip_line(line, query, 144)
+        })?);
+    }
+    forms.push(fallback_lines(seed, query, 1, |line| {
+        graph::clip_line(line, query, 144)
+    })?);
+    for width in [96, SNIPPET_BYTES - 16] {
+        forms.push(fallback_lines(seed, query, 1, |line| {
+            graph::cut_line(line, query, width)
+        })?);
+    }
+    Ok(forms)
+}
+
+/// The best `count` indexed lines of a seed, numbered when its ref names lines.
+fn fallback_lines(
+    seed: &Seed<'_>,
+    query: &str,
+    count: usize,
+    clip: impl Fn(&str) -> String,
+) -> Result<String> {
     let first = FileRef::parse(&seed.reference)
         .ok()
         .and_then(|file| file.lines)
@@ -723,15 +812,16 @@ fn fallback_lines(out: &mut String, seed: &Seed<'_>, query: &str, count: usize) 
             )
         });
     }
+    let mut out = String::new();
     for (relative, line) in lines.into_iter().take(count) {
-        let line = graph::clip_line(line, query, 144);
+        let line = clip(line);
         if let Some(first) = first {
             writeln!(out, "   {:>5}  {line}", first + relative)?;
         } else {
             writeln!(out, "     {line}")?;
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Up to two related refs outside the seeds, follow-up candidates first. A candidate is a
@@ -1208,6 +1298,8 @@ struct FooterInputs<'a> {
     definitions: usize,
     labels: &'a Labels,
     query: &'a str,
+    /// The search returned as many matches as were asked for, so more may exist.
+    full: bool,
 }
 
 /// Display a tool argument as inline code, with control characters escaped.
@@ -1318,10 +1410,7 @@ fn footer(out: &mut String, page: &FooterInputs<'_>) -> Result<()> {
             part: None,
             ..file
         };
-        writeln!(
-            out,
-            "Cut lines; read them whole: memory_show {range} full=true"
-        )?;
+        writeln!(out, "{CUT_POINTER}{range} full=true")?;
     }
     // A facet is answered when any substantive block on the page covers it, not only the
     // block of the seed reserved for it.
@@ -1382,11 +1471,16 @@ fn footer(out: &mut String, page: &FooterInputs<'_>) -> Result<()> {
                 writeln!(out)?;
             }
         }
-    } else if page.facets.is_empty() && !page.shown.iter().any(|item| item.substantive) {
-        writeln!(
-            out,
-            "Weak evidence: no shown line is a code match. Search again with facets naming the distinct parts or exact symbols."
-        )?;
+    }
+    if !page.shown.iter().any(|item| item.substantive) {
+        out.push_str("Weak evidence: no shown line is a code match.");
+        if page.facets.is_empty() {
+            out.push_str(" Search again with facets naming the distinct parts or exact symbols.");
+        }
+        out.push('\n');
+    }
+    if page.full {
+        writeln!(out, "{TOP_ONLY}")?;
     }
     // Outstanding refs: topical related refs, unshown path endpoints and substantive seeds
     // that did not fit. Generic hits without evidence are not worth a follow-up read.
@@ -1643,6 +1737,7 @@ mod tests {
                 definitions: 0,
                 labels: &Labels::default(),
                 query: "queue recovery\nwith retries",
+                full: false,
             },
         )?;
         assert!(out.contains(
@@ -1735,6 +1830,7 @@ mod tests {
                 unresolved: Some("none".into()),
             }],
             facets: Vec::new(),
+            limit: 5,
         };
         let page = search(&conn, &result, "retention", false)?;
         assert!(page.starts_with("1. [doc] "), "{page}");
@@ -1775,5 +1871,120 @@ mod tests {
         );
         assert!(!page.contains(&turn(3)), "{page}");
         Ok(())
+    }
+
+    /// A result of `count` table-row hits, each about `width` bytes, asked for as `count`.
+    fn table_rows(count: usize, width: usize) -> QueryResult {
+        let hits = (1..=count)
+            .map(|n| {
+                let row = format!(
+                    "| retention {n} | {} | {n}000 bytes |",
+                    "why ".repeat(width / 4)
+                );
+                hit(
+                    &format!("demo@abcdef123456:docs/table{n}.md:1-3"),
+                    "doc",
+                    "table",
+                    &row,
+                )
+            })
+            .collect();
+        QueryResult {
+            elapsed_ms: 0.0,
+            embedding_ms: None,
+            hits,
+            dependency_warnings: BTreeMap::new(),
+            related: Vec::new(),
+            chains: Vec::new(),
+            facets: Vec::new(),
+            limit: count,
+        }
+    }
+
+    /// Long table rows are re-cut on a crowded plain page, never dropped to bare refs.
+    #[test]
+    fn crowded_plain_page_keeps_every_text() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let conn = agent_memory_core::store::writable(&dir.path().join("page.sqlite"))?;
+        let result = table_rows(5, 640);
+        let page = search(&conn, &result, "retention", false)?;
+        assert!(page.len() <= DEFAULT_BYTES, "{}", page.len());
+        assert!(page.contains(&result.hits[0].hit.body), "{page}");
+        for n in 1..=5 {
+            assert!(page.contains(&format!("| retention {n} |")), "{page}");
+        }
+        Ok(())
+    }
+
+    /// A trust warning follows a note on both pages.
+    #[test]
+    fn untrusted_notes_are_tagged_on_both_pages() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let conn = agent_memory_core::store::writable(&dir.path().join("page.sqlite"))?;
+        let mut result = table_rows(1, 40);
+        result.hits = vec![hit(
+            "note-7",
+            "note",
+            "[decision] Retention",
+            "Keep it short.",
+        )];
+        result.hits[0].tag = Some("STALE: code changed".into());
+        let plain = search(&conn, &result, "retention", false)?;
+        assert!(plain.contains("Retention STALE: code changed"), "{plain}");
+        let evidence = evidence_search(
+            &conn,
+            &result,
+            &[],
+            "retention",
+            &Labels::default(),
+            &mut |refs| Ok(refs.iter().map(|_| None).collect()),
+        )?;
+        assert!(
+            evidence.contains("Retention STALE: code changed"),
+            "{evidence}"
+        );
+        Ok(())
+    }
+
+    /// Twenty long rows share the answer budget, each keeps its own text, and a full page
+    /// says it is weak and partial also when facets were asked for.
+    #[test]
+    fn full_answer_page_stays_in_budget() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let conn = agent_memory_core::store::writable(&dir.path().join("page.sqlite"))?;
+        let mut result = table_rows(20, 640);
+        let facets = [FacetView {
+            query: "retention",
+            repo: None,
+            symbol: None,
+        }];
+        let mut load = |refs: &[String]| Ok(refs.iter().map(|_| None).collect());
+        let labels = Labels::default();
+        let page = evidence_search(&conn, &result, &facets, "retention", &labels, &mut load)?;
+        assert!(page.len() <= ANSWER_BYTES, "{}: {page}", page.len());
+        for n in 1..=20 {
+            assert!(page.contains(&format!("| retention {n} |")), "{page}");
+        }
+        assert!(page.contains("Weak evidence: no shown line"), "{page}");
+        assert!(page.contains(TOP_ONLY), "{page}");
+        result.limit = 21;
+        let page = evidence_search(&conn, &result, &facets, "retention", &labels, &mut load)?;
+        assert!(!page.contains(TOP_ONLY), "{page}");
+        Ok(())
+    }
+
+    /// The cut-line pointer of a CLI page names the shell command.
+    #[test]
+    fn cli_pages_name_the_shell_command() {
+        let page = format!(
+            "   5  text\n{CUT_POINTER}demo@abcdef123456:a.rs:5-6 full=true\n\
+             {CUT_POINTER}⟨demo@abcdef123456:b.md:1-2⟩ full=true\n"
+        );
+        assert_eq!(
+            cli_pointers(&page),
+            "   5  text\n\
+             Cut lines; read them whole: agent-memory show 'demo@abcdef123456:a.rs:5-6' --full\n\
+             Cut lines; read them whole: agent-memory show 'demo@abcdef123456:b.md:1-2' --full\n"
+        );
     }
 }

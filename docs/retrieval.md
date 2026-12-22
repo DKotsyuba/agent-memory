@@ -25,9 +25,9 @@ Ranked sources always come first on a search page, and relations never reorder t
 
 A search returns the best few matches, not every occurrence. Use exact text search, such as `rg`, for a complete list.
 
-Every listed row carries readable text. A record without a file path, such as a Run report or an archived turn, shows its title and best matching line, and a row with neither is dropped. Archived turns that differ only in numbers, ids and punctuation take one slot. A note row names its category, status and date, and a note body of at most 700 bytes is shown whole.
+Every listed row carries readable text. A record without a file path, such as a Run report or an archived turn, shows its title and best matching line, and a row with neither is dropped. Archived turns take one slot only when their whole text matches once case, punctuation and id-like tokens (agent, turn and pool ids, UUIDs and long hexadecimal digests) are set aside; numbers still tell turns apart. A note row names its category, status and date, and a note body of at most 700 bytes is shown whole.
 
-A matching Markdown table row is shown whole up to 800 bytes. Other long lines are cut between words around the first query term and marked with `…`. Search, show and pack then name the `memory_show` call with `full=true` that reads the cut lines.
+A matching Markdown table row is shown whole up to 800 bytes. A full page gives up that width, lower ranks first, before any listed row gives up its text. Other long lines are cut between words around the first query term and marked with `…`. Search, show and pack then name the `memory_show` call with `full=true` that reads the cut lines.
 
 A code file with a generated-code header, the same marker that excludes it from the syntax graph, ranks behind hand-written code unless the question names the file.
 

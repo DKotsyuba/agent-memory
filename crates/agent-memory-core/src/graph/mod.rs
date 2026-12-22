@@ -19,9 +19,9 @@ pub use index::{
     index_with_protocols, index_with_ready_chunks, project_history,
 };
 pub use pack::{
-    EvidencePage, EvidenceSource, Excerpt, PackCursorError, PackOptions, clip_line, evidence_pack,
-    evidence_pack_prioritized, evidence_pack_scoped, evidence_pack_with, evidence_scope,
-    excerpt_candidates, pack_refs, render_excerpt,
+    EvidencePage, EvidenceSource, Excerpt, PackCursorError, PackOptions, clip_line, cut_line,
+    evidence_pack, evidence_pack_prioritized, evidence_pack_scoped, evidence_pack_with,
+    evidence_scope, excerpt_candidates, pack_refs, render_excerpt,
 };
 pub(crate) use pack::{code_path, comment_line};
 pub use publication::GraphDelta;

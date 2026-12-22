@@ -958,6 +958,10 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
                         serde_json::to_writer_pretty(&mut *out, data)?;
                         writeln!(out)?;
                     }
+                    // Only search and pack pages point at a tool for cut lines.
+                    _ if matches!(method, Method::Search(_) | Method::Pack(_)) => {
+                        out.write_all(crate::presentation::cli_pointers(&page.text).as_bytes())?;
+                    }
                     _ => out.write_all(page.text.as_bytes())?,
                 }
                 if refused {
