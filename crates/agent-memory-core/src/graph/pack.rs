@@ -62,6 +62,19 @@ pub(crate) fn code_path(path: &str) -> bool {
             | "sh"
             | "c"
             | "h"
+            | "cc"
+            | "cpp"
+            | "hpp"
+            | "cs"
+            | "java"
+            | "kt"
+            | "swift"
+            | "rb"
+            | "php"
+            | "scala"
+            | "mts"
+            | "cts"
+            | "pyi"
     )
 }
 
@@ -286,7 +299,7 @@ pub fn evidence_pack_scoped(
         scope.update_digest(&mut signature);
         signature.update([0]);
     }
-    signature.update(b"agent-memory/pack/v6\0");
+    signature.update(b"agent-memory/pack/v7\0");
     signature.update(budget.to_le_bytes());
     signature.update(explicit.to_le_bytes());
     signature.update(query.as_bytes());
@@ -796,7 +809,8 @@ pub fn excerpt_candidates(
 
 /// Render an excerpt as numbered lines within `limit` bytes. An oversized window narrows to
 /// the most context around its best line that fits, preferring the code that follows it,
-/// before a single overlong line is clipped. Returns the lines actually shown.
+/// before a single overlong line is clipped. A matching table row stays whole even when it
+/// alone exceeds `limit`. Returns the lines actually shown.
 pub fn render_excerpt(
     source: &EvidenceSource,
     excerpt: &Excerpt,
@@ -811,7 +825,7 @@ pub fn render_excerpt(
     let rows: Vec<&str> = source.body.lines().collect();
     let cost = |line: usize| {
         rows.get(line.wrapping_sub(1)).map_or(0, |text| {
-            clip_line(text.trim_start(), &terms, 150).len() + 11
+            clip_terms(text.trim_start(), &terms, 150).len() + 11
         })
     };
     let center = excerpt.center;
@@ -885,33 +899,61 @@ fn numbered_lines(body: &str, lines: Lines, terms: &BTreeSet<String>, width: usi
     let mut out = String::new();
     for (i, line) in rows {
         let line = line.get(indent..).unwrap_or(line);
-        let _ = writeln!(out, "   {:>5}  {}", i + 1, clip_line(line, terms, width));
+        let _ = writeln!(out, "   {:>5}  {}", i + 1, clip_terms(line, terms, width));
     }
     out
 }
 
-/// Keep a long line readable by showing the part around its first query term.
-fn clip_line(line: &str, terms: &BTreeSet<String>, width: usize) -> String {
+/// Most bytes of a matching Markdown table row shown whole.
+const TABLE_ROW_BYTES: usize = 800;
+
+/// Shorten a long line to about `width` bytes around its first query term, cutting at word
+/// boundaries and marking the cut ends with `…`. A matching Markdown table row is kept whole
+/// up to [`TABLE_ROW_BYTES`], because a cut row loses the columns that carry the answer.
+pub fn clip_line(line: &str, query: &str, width: usize) -> String {
+    clip_terms(line, &words(query), width)
+}
+
+fn clip_terms(line: &str, terms: &BTreeSet<String>, width: usize) -> String {
     if line.len() <= width + 8 {
         return line.to_owned();
     }
     let lower = line.to_ascii_lowercase();
-    let at = terms
+    let found = terms
         .iter()
-        .filter_map(|term| lower.find(term.as_str()))
-        .min()
-        .unwrap_or(0);
-    let mut start = at.saturating_sub(36);
-    while !line.is_char_boundary(start) {
-        start += 1;
+        .filter_map(|term| lower.find(term.as_str()).map(|at| (at, at + term.len())))
+        .min();
+    let row = line.trim_start().starts_with('|') && line.matches('|').count() >= 3;
+    let width = match (row, found) {
+        (true, Some(_)) => width.max(TABLE_ROW_BYTES),
+        _ => width,
+    };
+    if line.len() <= width + 8 {
+        return line.to_owned();
     }
-    let relevant = crate::chunk::prefix(&line[start..], width);
+    let (at, matched) = found.unwrap_or_default();
+    // Keep a little context before the match, and use the whole width near the line's end.
+    let mut start = line.floor_char_boundary(at.saturating_sub(36).min(line.len() - width));
+    if start > 0
+        && !line[..start].ends_with(char::is_whitespace)
+        && let Some(space) = line[start..at.max(start)].find(char::is_whitespace)
+    {
+        start = line.ceil_char_boundary(start + space + 1);
+    }
+    let mut end = line.floor_char_boundary((start + width).min(line.len()));
+    if end < line.len()
+        && !line[end..].starts_with(char::is_whitespace)
+        && let Some(space) = line[start..end].rfind(char::is_whitespace)
+        && start + space >= matched.max(start + width / 2)
+    {
+        end = start + space;
+    }
     let mut out = String::new();
     if start > 0 {
         out.push_str("… ");
     }
-    out.push_str(relevant);
-    if start + relevant.len() < line.len() {
+    out.push_str(line[start..end].trim_end());
+    if end < line.len() {
         out.push_str(" …");
     }
     out
@@ -1069,6 +1111,7 @@ fn render_window(
     } else {
         0
     };
+    let mut clipped = false;
     for (i, line) in rows {
         let line = line.get(common_indent..).unwrap_or(line);
         if excerpts.is_some() {
@@ -1077,11 +1120,20 @@ fn render_window(
             let _ = write!(block, "{:>5}  ", i + 1);
         }
         if let Some(terms) = excerpts {
-            block.push_str(&clip_line(line, terms, 236));
+            let shown = clip_terms(line, terms, 236);
+            clipped |= shown != line;
+            block.push_str(&shown);
         } else {
             block.push_str(line);
         }
         block.push('\n');
+    }
+    if clipped && FileRef::parse(key).is_ok() {
+        let _ = writeln!(
+            block,
+            "Cut lines; read them whole: memory_show ⟨{key}:{}-{}⟩ full=true",
+            window.lines.first, window.lines.last
+        );
     }
     block.push('\n');
     block
@@ -1428,6 +1480,61 @@ mod tests {
         let page = evidence_pack(&conn, &[source], "false", 1024, None)?;
         assert!(page.text.contains("if allowed"));
         assert!(page.text.contains("return false;"));
+        Ok(())
+    }
+
+    /// A matching table row stays whole and other long lines are cut between words.
+    #[test]
+    fn long_lines_keep_the_matching_value() {
+        let row = format!("| quota | {} | 4000 bytes |", "explanation ".repeat(30));
+        assert_eq!(clip_line(&row, "quota", 150), row);
+        let prose = format!(
+            "{}the retention limit is 4000 bytes {}",
+            "alpha ".repeat(60),
+            "omega ".repeat(60)
+        );
+        let cut = clip_line(&prose, "retention", 100);
+        assert!(cut.len() <= 108, "{cut}");
+        assert!(cut.starts_with("… ") && cut.ends_with(" …"), "{cut}");
+        assert!(cut.contains("retention limit is 4000 bytes"), "{cut}");
+        for word in cut.split_whitespace() {
+            assert!(
+                [
+                    "…",
+                    "alpha",
+                    "omega",
+                    "the",
+                    "retention",
+                    "limit",
+                    "is",
+                    "4000",
+                    "bytes"
+                ]
+                .contains(&word),
+                "cut inside a word: {cut}"
+            );
+        }
+        let huge = format!("| quota | {} |", "cell ".repeat(400));
+        assert!(clip_line(&huge, "quota", 150).len() <= TABLE_ROW_BYTES + 8);
+    }
+
+    /// A pack names the exact range to read when it had to cut a line.
+    #[test]
+    fn pack_points_at_cut_lines() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let conn = crate::store::writable(&dir.path().join("evidence.sqlite"))?;
+        let source = EvidenceSource {
+            reference: "demo@abcdef123456:src/long.rs".into(),
+            body: format!("const QUOTA: &str = \"{}\";\n", "word ".repeat(100)).into(),
+            range: None,
+        };
+        let page = evidence_pack_prioritized(&conn, &[source], "quota", 2048, 1, None)?;
+        assert!(
+            page.text
+                .contains("memory_show ⟨demo@abcdef123456:src/long.rs:1-1⟩ full=true"),
+            "{}",
+            page.text
+        );
         Ok(())
     }
 }
