@@ -2168,7 +2168,7 @@ impl Memory {
             ),
             definition(
                 "memory_brief",
-                "Before changing code, call once with query (a phrase naming the task) or files: up to 5 relevant notes with their text, date and file, or a statement that none are recorded. After a context reset, call without arguments for the general brief of conventions, gotchas, tasks and decisions. counts returns only task and review counts. An unmatched task, repo or path focus says so and returns the general brief.",
+                "Before changing code, call once with query (a phrase naming the task) or files: up to 5 relevant notes with their text, date and file, or a statement that none are recorded. After a context reset, call without arguments for the general brief of conventions, gotchas, tasks and decisions. counts returns only task counts. An unmatched task, repo or path focus says so and returns the general brief.",
                 &[],
                 json!({
                     "budget":{"type":"integer","minimum":256,"maximum":16384,"default":1800},

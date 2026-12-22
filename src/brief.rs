@@ -69,8 +69,8 @@ impl Host {
 pub(crate) enum HookCommand {
     /// Print memory context for a host hook, reading its JSON from stdin. `SessionStart`
     /// (startup, resume, compact or clear) emits the full brief; `UserPromptSubmit` emits the
-    /// one-line counts only when they differ from the last line shown in the session. Never
-    /// fails: any error prints nothing and exits 0, within two seconds.
+    /// one-line task counts once after that, however they change later. Never fails: any
+    /// error prints nothing and exits 0, within two seconds.
     Context {
         /// Host harness; both consume the same `additionalContext` envelope.
         #[arg(long, value_enum, default_value = "claude")]

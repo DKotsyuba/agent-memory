@@ -425,8 +425,8 @@ enum Operation {
         /// Maximum text size in bytes (default 1800, or 4000 with a phrase or files).
         #[arg(long, value_parser = clap::value_parser!(u32).range(256..=16384))]
         budget: Option<u32>,
-        /// Print only the one-line task and review counts; its digest covers the counts
-        /// alone, so a hook can show it when it changes.
+        /// Print only the one-line task counts. Its digest names the workspace, so a hook
+        /// that skips a digest it already showed prints the line once per session context.
         #[arg(long)]
         counts: bool,
     },

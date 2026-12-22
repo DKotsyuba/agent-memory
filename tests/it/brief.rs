@@ -244,13 +244,13 @@ fn brief_prints_the_sample_json_counts_and_budget() -> Result<()> {
         .output()?;
     assert!(!rejected.status.success());
 
-    // --counts is one line whose digest covers the counts only.
+    // --counts is one line of task totals whose digest names the workspace.
     let counts = run(project.memory().args(["brief", "--counts"]))?;
     let digest = counts.rsplit(' ').next().unwrap_or_default().trim();
     assert_eq!(
         counts,
         format!(
-            "Memory · atlas: tasks 1 open / 1 in progress / 1 blocked · todo 1 open · unverified 1 · digest {digest}\n"
+            "Memory · atlas: tasks 1 open / 1 in progress / 1 blocked · todo 1 open · digest {digest}\n"
         )
     );
     let counts_json: Value = serde_json::from_str(&run(project
@@ -777,9 +777,9 @@ pub(super) fn denied(reply: &PullReplyV1, status: PullStatus, code: &str) -> Res
 }
 
 /// Both hosts get the same envelope: SessionStart (every source) carries the brief, and
-/// UserPromptSubmit the counts line only when it changed since the last one shown.
+/// UserPromptSubmit the counts line once per session context, however the totals change.
 #[test]
-fn hooks_deliver_the_brief_at_session_start_and_changed_counts_at_prompts() -> Result<()> {
+fn hooks_deliver_the_brief_at_session_start_and_counts_once_per_context() -> Result<()> {
     for host in ["claude", "codex"] {
         let project = Project::new()?;
         project.populate()?;
@@ -850,24 +850,12 @@ fn hooks_deliver_the_brief_at_session_start_and_changed_counts_at_prompts() -> R
             &state,
         )?;
         assert_eq!(envelope(&other, "UserPromptSubmit")?, counts.trim_end());
-        // A change brings the line back, with the new digest.
+        // Another agent's write changes the totals, not what this reader already saw.
         project.add(&[(
             "task",
             &format!("New work for {host}"),
             json!({"status":"open"}),
         )])?;
-        let changed = hook(
-            &project,
-            host,
-            &input("UserPromptSubmit", None, "s-1"),
-            &state,
-        )?;
-        let line = envelope(&changed, "UserPromptSubmit")?;
-        assert!(
-            line.contains("tasks 2 open / 1 in progress / 1 blocked"),
-            "{line}"
-        );
-        assert_ne!(line, counts.trim_end());
         assert_eq!(
             hook(
                 &project,
@@ -877,6 +865,13 @@ fn hooks_deliver_the_brief_at_session_start_and_changed_counts_at_prompts() -> R
             )?,
             ""
         );
+        let line = run(project.memory().args(["brief", "--counts"]))?;
+        let line = line.trim_end().to_owned();
+        assert!(
+            line.contains("tasks 2 open / 1 in progress / 1 blocked"),
+            "{line}"
+        );
+        assert_ne!(line, counts.trim_end());
         // A new SessionStart (compaction) shows the counts again at the next prompt.
         hook(
             &project,
@@ -962,7 +957,7 @@ fn hooks_never_fail() -> Result<()> {
     Ok(())
 }
 
-/// Bridge pull pairs with `hook context`: brief, changed-only counts and re-emission after reset.
+/// Bridge pull pairs with `hook context`: brief, counts once and re-emission after reset.
 #[test]
 fn bridge_pull_pairs_with_hook_context_and_reemits_after_reset() -> Result<()> {
     for h in ["claude", "codex"] {
@@ -989,7 +984,7 @@ fn bridge_pull_pairs_with_hook_context_and_reemits_after_reset() -> Result<()> {
         let reply = ask("SessionStart", Some("startup"), None, true, 1)?;
         ok_item(&reply, Some("memory.brief"), Some(&mb))?;
         let cookie = Some(replaced(&reply)?);
-        // First prompt shows changed counts; replaying the opaque cookie stays quiet.
+        // First prompt shows the counts; replaying the opaque cookie stays quiet.
         let mc = envelope(&legacy("UserPromptSubmit", None)?, "UserPromptSubmit")?;
         assert_eq!(mc, counts.trim_end(), "{h}");
         let reply = ask("UserPromptSubmit", None, cookie.as_deref(), true, 1)?;
@@ -997,21 +992,17 @@ fn bridge_pull_pairs_with_hook_context_and_reemits_after_reset() -> Result<()> {
         let cookie = Some(replaced(&reply)?);
         assert_eq!(legacy("UserPromptSubmit", None)?, "", "{h}");
         quiet(&ask("UserPromptSubmit", None, cookie.as_deref(), true, 1)?)?;
-        // A change re-emits counts; a reset re-emits them with the same opaque state.
+        // Changed totals stay quiet on both routes; a reset emits the current line.
         p.add(&[(
             "task",
             &format!("New work for {h}"),
             json!({"status":"open"}),
         )])?;
-        let changed = envelope(&legacy("UserPromptSubmit", None)?, "UserPromptSubmit")?;
+        assert_eq!(legacy("UserPromptSubmit", None)?, "", "{h}");
+        quiet(&ask("UserPromptSubmit", None, cookie.as_deref(), true, 1)?)?;
+        let changed = run(p.memory().args(["brief", "--counts"]))?;
+        let changed = changed.trim_end().to_owned();
         assert_ne!(changed, mc);
-        assert_eq!(
-            changed,
-            run(p.memory().args(["brief", "--counts"]))?.trim_end()
-        );
-        let reply = ask("UserPromptSubmit", None, cookie.as_deref(), true, 1)?;
-        ok_item(&reply, None, Some(&changed))?;
-        let cookie = Some(replaced(&reply)?);
         let reset = ask("UserPromptSubmit", None, cookie.as_deref(), false, 2)?;
         ok_item(&reset, None, Some(&changed))?;
         let cookie = carry(&reset, cookie.as_deref());
@@ -1098,8 +1089,8 @@ fn bridge_pull_shadow_matches_deliver_without_mutating_the_legacy_ledger() -> Re
             "shadow {event} returned no cookie: {shadow:?}"
         );
     }
-    // The context hook next to it still considers the counts shown, and still reports the
-    // next change itself.
+    // The context hook next to it still considers the counts shown; a shadow reset does not
+    // change that either.
     let prompt = hook_input(&cwd, "UserPromptSubmit", None, "s-1");
     assert_eq!(hook(&p, "claude", &prompt, &st)?, "");
     p.add(&[("task", "Work after the shadow", json!({"status":"open"}))])?;
@@ -1110,11 +1101,7 @@ fn bridge_pull_shadow_matches_deliver_without_mutating_the_legacy_ledger() -> Re
         Some("memory.counts"),
         None,
     )?;
-    let next = envelope(&hook(&p, "claude", &prompt, &st)?, "UserPromptSubmit")?;
-    assert_eq!(
-        next,
-        run(p.memory().args(["brief", "--counts"]))?.trim_end()
-    );
+    assert_eq!(hook(&p, "claude", &prompt, &st)?, "");
     Ok(())
 }
 
@@ -1214,19 +1201,13 @@ fn bridge_pull_does_not_advance_the_cookie_when_an_item_exceeds_budget() -> Resu
         Some("memory.brief"),
         None,
     )?;
-    // The first prompt stores a cookie; a changed counts line over budget must not replace it.
-    let reply = pull(&p, "claude", &st, &prompt)?;
-    let old = ok_item(&reply, None, None)?.to_owned();
-    let cookie = replaced(&reply)?;
-    p.add(&[("task", "New work over budget", json!({"status":"open"}))])?;
-    let changed = run(p.memory().args(["brief", "--counts"]))?;
-    assert_ne!(changed.trim_end(), old);
-    let mut tiny = replay(prompt.clone(), Some(&cookie), true, 1);
+    // A counts line over budget stores nothing; with room it is sent and then stays quiet.
+    let mut tiny = prompt.clone();
     tiny["max_bytes"] = 64.into();
     over_budget(&pull(&p, "claude", &st, &tiny)?)?;
-    // Replaying the unchanged cookie with room recovers the item; its cookie then stays quiet.
-    let reply = pull(&p, "claude", &st, &replay(prompt, Some(&cookie), true, 1))?;
-    ok_item(&reply, None, Some(changed.trim_end()))?;
+    let counts = run(p.memory().args(["brief", "--counts"]))?;
+    let reply = pull(&p, "claude", &st, &prompt)?;
+    ok_item(&reply, None, Some(counts.trim_end()))?;
     let cookie = replaced(&reply)?;
     let repeat = replay(
         request("claude", "UserPromptSubmit", None, "s-1", &cwd),

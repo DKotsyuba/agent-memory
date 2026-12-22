@@ -510,16 +510,20 @@ next to `text`.
 
 The same text is the socket method `brief` and the MCP tool `memory_brief` (`cwd`,
 `workspace`, `budget`, `counts`). `--counts` prints
-`Memory · <workspace>: tasks <open> open / <in progress> in progress / <blocked> blocked / <n> backlog · todo <n> open · unverified <n> · stale <n> · digest <16 hex>`
-with zero segments omitted except tasks (the `/ <n> backlog` segment appears only when there is a backlog); its digest covers the counts only, so a hook can
-print the line when it changes.
+`Memory · <workspace>: tasks <open> open / <in progress> in progress / <blocked> blocked / <n> backlog · todo <n> open · digest <16 hex>`
+with zero segments omitted except tasks (the `/ <n> backlog` segment appears only when there
+is a backlog). The digest names the workspace and does not follow the totals, so a hook that
+skips a digest it already showed prints the line once per session context. Every agent's
+writes move the totals and a total says nothing about who is reading, so a change is no
+reason to repeat the line; review totals are left out for the same reason, and `--json`
+still reports them.
 
 An orchestrator whose working directory lies above the served workspaces (for example
 `~/projects` over `~/projects/agent-mcp` and `~/projects/sampledb`) gets an overview
 instead of nothing: `brief` (and `--counts`, and `memory_brief` without a workspace) prints
 one counts line per workspace that has notes, then `More: memory_brief(workspace=<name>)`.
-The hook shows it at `SessionStart` and again at a prompt only for the lines whose
-digest changed. The resident supplies the list of served workspaces; without a running
+The hook shows it at `SessionStart` and at a prompt only for workspaces whose line was
+not shown yet. The resident supplies the list of served workspaces; without a running
 resident the command prints nothing.
 
 A brief focused by `task`, `repo` or `path` keeps its two sections and prints no

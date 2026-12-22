@@ -787,13 +787,17 @@ pub struct Counts {
     pub unverified: i64,
     /// Live notes whose anchored code changed.
     pub stale: i64,
-    /// Sixteen hex digits of the counts alone.
+    /// Sixteen hex digits naming the workspace's line. It does not follow the counts, so a
+    /// deliverer that skips a digest it already showed prints the line once per context.
     pub digest: String,
     /// The one line.
     pub text: String,
 }
 
-/// Count tasks, todos and the review queue, or `None` when general has no live notes.
+/// Count tasks, todos and the review queue, or `None` when general has no live notes. The line
+/// shows tasks and todos only: review totals name nothing, and a focused brief lists the stale
+/// notes that concern its reader. The digest identifies the workspace, not the totals, which
+/// change with every agent's writes and say nothing about the one reading.
 pub fn counts(conn: &Connection, workspace: &str) -> Result<Option<Counts>> {
     let (live, unverified, stale): (i64, i64, i64) = conn.query_row(
         "SELECT count(*),coalesce(sum(state='unverified'),0),
@@ -822,10 +826,7 @@ pub fn counts(conn: &Connection, workspace: &str) -> Result<Option<Counts>> {
         count("note_task", "backlog")?,
     );
     let todo = count("note_todo", "open")?;
-    let digest = hex(&Sha256::digest(format!(
-        "{workspace}\0{open}\0{in_progress}\0{blocked}\0{backlog}\0{todo}\0{unverified}\0{stale}"
-    )))[..16]
-        .to_owned();
+    let digest = hex(&Sha256::digest(format!("counts\0{workspace}")))[..16].to_owned();
     let mut text = format!(
         "Memory · {workspace}: tasks {open} open / {in_progress} in progress / {blocked} blocked"
     );
@@ -834,12 +835,6 @@ pub fn counts(conn: &Connection, workspace: &str) -> Result<Option<Counts>> {
     }
     if todo > 0 {
         let _ = write!(text, " · todo {todo} open");
-    }
-    if unverified > 0 {
-        let _ = write!(text, " · unverified {unverified}");
-    }
-    if stale > 0 {
-        let _ = write!(text, " · stale {stale}");
     }
     let _ = write!(text, " · digest {digest}");
     text.push('\n');

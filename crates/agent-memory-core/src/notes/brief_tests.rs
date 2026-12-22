@@ -286,12 +286,8 @@ fn old_decisions_and_non_active_notes_are_left_out_without_review_counts() -> Re
         brief.text
     );
     let counts = brief::counts(&f.notes, "ws")?.context("counts")?;
-    assert!(counts.text.contains(" · stale 1 · "));
-    assert!(
-        !counts.text.contains("Stale:"),
-        "the one-line counts carry no hint: {}",
-        counts.text
-    );
+    assert!(!counts.text.contains("stale"), "{}", counts.text);
+    assert_eq!((counts.stale, counts.unverified), (1, 1));
     Ok(())
 }
 
@@ -624,7 +620,7 @@ fn counts_line_omits_zero_segments_except_tasks() -> Result<()> {
     assert_eq!(
         busy.text,
         format!(
-            "Memory · ws: tasks 2 open / 1 in progress / 1 blocked · todo 1 open · unverified 1 · stale 1 · digest {}\n",
+            "Memory · ws: tasks 2 open / 1 in progress / 1 blocked · todo 1 open · digest {}\n",
             busy.digest
         )
     );
@@ -632,16 +628,13 @@ fn counts_line_omits_zero_segments_except_tasks() -> Result<()> {
         (busy.open, busy.in_progress, busy.blocked, busy.todo),
         (2, 1, 1, 1)
     );
-    assert_ne!(quiet.digest, busy.digest);
-    // The digest covers only the counts: a new convention does not move it.
-    f.add("convention", "A rule", json!({}), None)?;
-    assert_eq!(
-        brief::counts(&f.notes, "ws")?.context("counts")?.digest,
-        busy.digest
-    );
+    // Nobody's writes change the digest, so the line is shown once per context.
+    assert_eq!(quiet.digest, busy.digest);
     f.add("task", "Five", json!({"status": "open"}), None)?;
+    let more = brief::counts(&f.notes, "ws")?.context("counts")?;
+    assert_eq!((more.open, more.digest.as_str()), (3, busy.digest.as_str()));
     assert_ne!(
-        brief::counts(&f.notes, "ws")?.context("counts")?.digest,
+        brief::counts(&f.notes, "other")?.context("counts")?.digest,
         busy.digest
     );
     Ok(())
@@ -675,7 +668,7 @@ fn counts_line_shows_backlog_separately() -> Result<()> {
     f.sql("UPDATE note_task SET status='open' WHERE note_id=(SELECT id FROM notes WHERE title='Wish A')")?;
     let after = brief::counts(&f.notes, "ws")?.context("counts")?;
     assert_eq!((after.open, after.backlog), (2, 1));
-    assert_ne!(before.digest, after.digest);
+    assert_eq!(before.digest, after.digest);
     Ok(())
 }
 
