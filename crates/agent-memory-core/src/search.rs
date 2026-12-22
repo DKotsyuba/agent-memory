@@ -1515,7 +1515,7 @@ fn collapse_duplicates(
 }
 
 /// Keep the best-ranked copy of archived conversation turns that say the same thing. Briefs
-/// and status turns repeat across agents, differing only in ids, numbers and punctuation.
+/// and status turns repeat across agents, differing only in ids and punctuation.
 fn collapse_turns(ranked: &mut Vec<(usize, i64, RankedHit)>) {
     let mut seen = BTreeSet::new();
     ranked.retain(|(_, _, row)| {
@@ -1523,16 +1523,36 @@ fn collapse_turns(ranked: &mut Vec<(usize, i64, RankedHit)>) {
         if !(reference.starts_with("ag-turn-") || reference.starts_with("pool-turn-")) {
             return true;
         }
-        let words: Vec<_> = row
-            .hit
-            .body
-            .split(|ch: char| !ch.is_alphanumeric())
-            .filter(|word| !word.is_empty() && !word.contains(|ch: char| ch.is_ascii_digit()))
-            .map(str::to_lowercase)
-            .take(80)
-            .collect();
-        words.is_empty() || seen.insert(words.join(" "))
+        let key = turn_key(&row.hit.body);
+        key.is_empty() || seen.insert(key)
     });
+}
+
+/// The whole text of a turn as lowercase words, without the tokens that only name a run, a
+/// record or a commit. Numbers stay, because they tell outcomes apart.
+fn turn_key(body: &str) -> String {
+    body.split(|ch: char| !(ch.is_alphanumeric() || ch == '-' || ch == '_'))
+        .filter(|token| !id_like(token))
+        .flat_map(|token| token.split(['-', '_']))
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// An agent, turn or pool id, a UUID, or a long hexadecimal digest.
+fn id_like(token: &str) -> bool {
+    let digit = token.contains(|ch: char| ch.is_ascii_digit());
+    let hex = |text: &str| text.chars().all(|ch| ch.is_ascii_hexdigit());
+    let prefixed = (token.starts_with("ag-") || token.starts_with("pool-")) && digit;
+    let uuid = token.len() == 36
+        && token.split('-').map(str::len).eq([8, 4, 4, 4, 12])
+        && token.split('-').all(hex);
+    let digest = token.len() >= 8
+        && digit
+        && hex(token)
+        && token.contains(|ch: char| ch.is_ascii_alphabetic());
+    prefixed || uuid || digest
 }
 
 /// Whether the question names this file, which asks for it even when it is generated.
@@ -3026,21 +3046,24 @@ mod tests {
         Ok(())
     }
 
-    /// Archived turns that differ only in ids and numbers take one slot, and a generated
+    /// Archived turns that differ only in ids take one slot, and a generated
     /// file ranks behind the hand-written one unless the question names it.
     #[test]
     fn repeated_turns_collapse_and_generated_files_rank_lower() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut conn = store::writable(&dir.path().join("generated.sqlite"))?;
         let tx = conn.transaction()?;
-        for (id, run) in [("ag-turn-aa", "run 11"), ("ag-turn-bb", "run 12")] {
+        for (id, run) in [
+            ("ag-turn-aa", "ag-20261211-000000-0000000001"),
+            ("ag-turn-bb", "ag-20261211-000000-0000000002"),
+        ] {
             store::insert(
                 &tx,
                 &chunks(
                     Origin::Report { id },
                     None,
                     "worker",
-                    &format!("Zephyr outbox drained in {run}."),
+                    &format!("Zephyr outbox drained by {run}."),
                 ),
                 None,
             )?;
@@ -3093,5 +3116,28 @@ mod tests {
         assert!(at(&plain, "hand.rs") < at(&plain, "api.rs"), "{plain:?}");
         assert!(at(&plain, "api.rs").is_some(), "{plain:?}");
         Ok(())
+    }
+
+    /// Turns collapse only when everything but their ids reads the same.
+    #[test]
+    fn turn_key_keeps_outcomes_apart() {
+        let preamble = "shared preamble ".repeat(60);
+        assert_ne!(
+            turn_key(&format!("{preamble} result: merged")),
+            turn_key(&format!("{preamble} result: rejected"))
+        );
+        assert_ne!(
+            turn_key("12 passed, 0 failed"),
+            turn_key("0 passed, 12 failed")
+        );
+        assert_ne!(turn_key("limit 10000000"), turn_key("limit 20000000"));
+        assert_eq!(
+            turn_key("Run ag-20261211-230133-9475f43645 at 5fc6754d14cc: done."),
+            turn_key("run ag-turn-48b5fa9d84f31cb4 at b357646f97ac done")
+        );
+        assert_eq!(
+            turn_key("job 123e4567-e89b-12d3-a456-426614174000 ready"),
+            turn_key("job ready")
+        );
     }
 }
