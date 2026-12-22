@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.8.59
+
+### Search and reading
+
+- Search pages list ranked sources first. The plain CLI page adds Related and relation chains only with `--graph`.
+- Every listed result carries text. Matching table rows stay whole, long lines are cut between words with the exact command to read them, and short notes are shown whole with status and date. Long table rows are shortened before any result loses its text.
+- Archived turns collapse only when their whole text matches apart from ids and punctuation. Generated code ranks below hand-written code.
+- Stale and unverified notes are tagged on the plain page too. The answer page reports weak evidence with facets and says when a full result list may have left matches out.
+- On the command line, search and pack pages name `agent-memory` commands instead of memory tools. `search` and `trace` through the memory service print every page instead of offering a cursor they cannot resume.
+- Swift, Java, Kotlin, C#, Ruby, PHP, Scala and more C++, TypeScript and Python extensions are indexed by default, including in workspaces that hold the earlier default list. The first refresh indexes these files and, with embeddings on, embeds them.
+- `show note-N` works before the first index build.
+
+### Freshness
+
+- Search, show and pack say when shown files differ from the caller's checkout, why its HEAD is not indexed, and when the checkout could not be checked.
+- Search prefers the caller's own indexed branch over a matching base copy. Squash-merged and reverted branches no longer take overlay slots or get indexed, even after the base edits their files.
+- Open, in-progress and blocked tasks whose work looks merged get a "possibly done" hint that is not staleness and that updating the task dismisses. `memory_note_list` accepts `state: possibly_done`.
+- A newer accepted decision that `affects` a shown note or document is named next to it, also in batch reads. `affects` accepts notes. A changed document behind `affects`, or changed code behind a task's `touches`, marks only the link.
+- Repository configuration can no longer start a signature program during history reads.
+
+### Briefs
+
+- `memory_brief` and `agent-memory brief` accept a phrase and files. The CLI also accepts a task, repository and path. An explicit task focus returns the task, its latest journal paragraph and related notes.
+- Focused briefs list relevant stale notes, flag newer decisions and say when the focus matched nothing or was not applied. Decision cards show the decision before its rationale.
+- The general brief shows whole titles and the caller's branch and repository tasks first. It keeps `must` conventions while the budget allows and counts omitted conventions and recent decisions.
+- The counts line appears once per context, without unverified and stale totals. The grep hint names the shell command. The skill, server instructions and tool descriptions give one rule on when to consult memory.
+
+### Workspaces and notes
+
+- Read commands and `notes list` accept `--workspace NAME` from any directory. Errors outside a workspace name the workspaces the caller may list. Unknown repository names are reported with the closest member and the member list.
+- New `agent-memory notes add|update|supersede` write through the running resident, with bodies from a file or stdin. They write only to the workspace of the current directory or the one named with `--workspace`, refuse `--index-dir`, and name the workspace written. Writes from inside a project need a resident of this version or `--workspace`.
+- Task note bodies may hold four times `body_max_bytes`. Size errors state the size and limit, and replies warn near the limit.
+- The notes guide describes what note text is sent to the embedding provider and where measurements are recorded.
+
 ## 0.8.58
 
 - Add the opt-in `agent-memory hook bridge-pull --host claude|codex` producer for Agent Bridge Pull v1 on `SessionStart`, `UserPromptSubmit` and `PreToolUse` of root and child actors. It returns the brief, checkpoints, restore evidence, changed counts and grep nudges as items, and keeps shown state in a bounded opaque Bridge cookie. Shadow requests write nothing (SQLite may create an empty `-wal` and a `-shm` next to a closed notes store). Delivered requests may upgrade notes and capture a root `SessionStart` transcript. `--archive-restore-read` lets shadow requests read committed restore evidence.
