@@ -519,6 +519,10 @@ The hook shows it at `SessionStart` and again at a prompt only for the lines who
 digest changed. The resident supplies the list of served workspaces; without a running
 resident the command prints nothing.
 
+A brief focused by `task`, `repo` or `path` keeps its two sections and prints no
+workspace-wide counts. It names up to five stale notes that the focus itself matched, each
+with its reason, under `Stale notes for this focus`.
+
 #### Task brief by phrase or files
 
 ```bash

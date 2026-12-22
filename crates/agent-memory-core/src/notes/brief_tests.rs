@@ -1408,3 +1408,51 @@ fn a_long_body_qualifies_by_a_passage_not_by_scattered_words() -> Result<()> {
     );
     Ok(())
 }
+
+/// A task or path focus names its stale notes with their reason and drops the workspace
+/// counts, so unrelated writes leave its text alone apart from the note count.
+#[test]
+fn a_focused_brief_lists_its_stale_notes_instead_of_counts() -> Result<()> {
+    let mut l = large(50)?;
+    l.fixture.sql(&format!(
+        "UPDATE notes SET stale_since={NOW}, stale_reason='anchor-gone' WHERE id={};
+         UPDATE notes SET stale_since={NOW}, stale_reason='anchor-changed'
+           WHERE text_digest LIKE 'noise-%';
+         UPDATE note_links SET status='gone' WHERE note_id={};",
+        l.task, l.gotcha
+    ))?;
+    let task = note(l.task);
+    let build = |f: &Fixture| -> Result<brief::Brief> {
+        let mut options = options(None, 1800);
+        options.focus.task = Some(&task);
+        brief::build(&f.notes, &options)?.context("brief")
+    };
+    let brief = build(&l.fixture)?;
+    let text = &brief.text;
+    assert!(
+        text.contains("Stale notes for this focus (check before relying):"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Rework the stale counter of the brief — anchor-gone, since 2026-"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Review:") && !text.contains("Stale: live"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("anchor-changed"),
+        "unrelated stale notes: {text}"
+    );
+    assert_eq!(brief.sections["Stale"][0]["id"], task.as_str());
+    // Another unverified note changes no line of the focus but the header.
+    let doubt = l.fixture.add("fact", "Unrelated doubt", json!({}), None)?;
+    l.fixture.sql(&format!(
+        "UPDATE notes SET state='unverified' WHERE id={doubt}"
+    ))?;
+    let after = build(&l.fixture)?;
+    let body = |text: &str| text.lines().skip(1).collect::<Vec<_>>().join("\n");
+    assert_eq!(body(&after.text), body(text));
+    Ok(())
+}

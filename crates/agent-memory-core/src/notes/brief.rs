@@ -40,6 +40,10 @@ const MORE: &str = "More: memory_note_list(category=…) / memory_search.";
 /// Shown once in the full brief, under the `Review:` line, only when stale notes are counted.
 pub const STALE_HINT: &str = "Stale: live notes whose anchored code changed since they were written. Triage with memory_note_list(state=stale), then re-anchor with memory_note_update add_links, or supersede or forget them.";
 
+/// Heading of the stale notes a focused brief names, and how many it names at most.
+const STALE_HEADING: &str = "Stale notes for this focus (check before relying):";
+const STALE_SHOWN: usize = 5;
+
 /// Most items each section shows by default.
 const CAPS: [(&str, usize); 7] = [
     ("Conventions", 6),
@@ -294,8 +298,14 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
     let since = options.now - DECISION_DAYS * 86_400_000;
     let selection = focus::select(conn, options)?;
     let focused = selection.is_some();
-    let mut sections = if let Some(sections) = selection {
-        sections
+    // A focused brief names its own stale notes; workspace-wide counts would repeat for
+    // changes that do not concern it.
+    let mut stale_lines = Vec::new();
+    let mut sections = if let Some(selection) = selection {
+        for &id in selection.stale.iter().take(STALE_SHOWN) {
+            stale_lines.push((id, topic::stale_line(conn, id)?));
+        }
+        selection.sections
     } else {
         vec![
             Section::new("Conventions", conventions(conn, repo)?),
@@ -340,9 +350,13 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         [],
         |r| r.get(0),
     )?;
-    let review = review_line(unverified, stale, backlog);
+    let review = if focused {
+        None
+    } else {
+        review_line(unverified, stale, backlog)
+    };
     // The stale hint belongs to the review line: both go together when the budget is tight.
-    let hint = (stale > 0).then_some(STALE_HINT);
+    let hint = (!focused && stale > 0).then_some(STALE_HINT);
     let repo = if focused {
         options.focus.repo.or(repo)
     } else {
@@ -366,11 +380,35 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         review.as_ref().map_or(0, |line| line.len() + 1) + hint.map_or(0, |hint| hint.len() + 1);
     let mut keep_review = review.is_some();
     let mut limit = TITLE_CHARS;
+    let stale_size = |count: usize| {
+        if count == 0 {
+            0
+        } else {
+            STALE_HEADING.len()
+                + 1
+                + stale_lines[..count]
+                    .iter()
+                    .map(|(_, line)| line.len() + 1)
+                    .sum::<usize>()
+        }
+    };
+    let mut stale_kept = stale_lines.len();
     let size = |sections: &[Section], keep_review: bool, limit: usize| {
         fixed
             + sections.iter().map(|s| s.size(limit)).sum::<usize>()
             + omitted_warning_line(sections).map_or(0, |line| line.len() + 1)
             + if keep_review { review_bytes } else { 0 }
+    };
+    // The stale list gives up lines before any note loses its place.
+    while stale_kept > 0
+        && size(&sections, keep_review, SHORT_TITLE_CHARS) + stale_size(stale_kept) > options.budget
+    {
+        stale_kept = if stale_kept > 3 { 3 } else { 0 };
+        stale_kept = stale_kept.min(stale_lines.len());
+    }
+    let stale_bytes = stale_size(stale_kept);
+    let size = |sections: &[Section], keep_review: bool, limit: usize| {
+        size(sections, keep_review, limit) + stale_bytes
     };
 
     // 1. Shorter titles, before any item goes.
@@ -469,6 +507,21 @@ pub fn build(conn: &Connection, options: &Options<'_>) -> Result<Option<Brief>> 
         object.insert(
             "Review".to_owned(),
             json!([{"unverified": unverified, "stale": stale, "backlog": backlog}]),
+        );
+    }
+    if stale_kept > 0 {
+        let _ = writeln!(body, "{STALE_HEADING}");
+        let lines = &stale_lines[..stale_kept];
+        for (_, line) in lines {
+            let _ = writeln!(body, "{line}");
+            hasher.update(line);
+        }
+        object.insert(
+            "Stale".to_owned(),
+            lines
+                .iter()
+                .map(|(id, line)| json!({"id": format!("note-{id}"), "line": line}))
+                .collect(),
         );
     }
     let omitted = omitted_warning_line(&sections);

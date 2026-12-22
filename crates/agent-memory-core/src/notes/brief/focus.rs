@@ -19,8 +19,16 @@ pub struct Focus<'a> {
     pub files: &'a [super::FileFocus<'a>],
 }
 
+/// The sections of a matched focus and the ids of the stale notes it relates to.
+pub(super) struct Selection {
+    pub(super) sections: Vec<Section>,
+    /// Stale notes matched by the focus itself, best first; mandatory notes that are only
+    /// shown because they always are do not count.
+    pub(super) stale: Vec<i64>,
+}
+
 /// Resolve focus and follow prerequisites only within general.
-pub(super) fn select(conn: &Connection, options: &Options<'_>) -> Result<Option<Vec<Section>>> {
+pub(super) fn select(conn: &Connection, options: &Options<'_>) -> Result<Option<Selection>> {
     let Focus {
         task, repo, path, ..
     } = options.focus;
@@ -127,6 +135,7 @@ pub(super) fn select(conn: &Connection, options: &Options<'_>) -> Result<Option<
     let mut required = Vec::new();
     let mut relevant = Vec::new();
     let mut matched = false;
+    let mut stale_ids = Vec::new();
     while let Some(row) = rows.next()? {
         let category: String = row.get(3)?;
         let kind = match category.as_str() {
@@ -184,6 +193,9 @@ pub(super) fn select(conn: &Connection, options: &Options<'_>) -> Result<Option<
         let mut provenance = format!("r{} · {evidence}", item.revision);
         if stale.is_some() {
             provenance.push_str(" · stale");
+            if relevance < 7 {
+                stale_ids.push(item.id);
+            }
         }
         if let Some(source) = source {
             let freshness = match (source.status.as_str(), source.checked) {
@@ -204,11 +216,12 @@ pub(super) fn select(conn: &Connection, options: &Options<'_>) -> Result<Option<
             relevant.push(item);
         }
     }
-    Ok(matched.then(|| {
-        vec![
+    Ok(matched.then(|| Selection {
+        sections: vec![
             Section::new("Required context", required),
             Section::new("Task focus", relevant),
-        ]
+        ],
+        stale: stale_ids,
     }))
 }
 
