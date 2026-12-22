@@ -124,10 +124,18 @@ agent-memory notes update note-12 --append-file progress.md --field status=in_pr
 ```
 
 `--link kind=target` and `--field name=value` repeat; a field value starting with
-`{` or `[` is JSON and `name=null` clears the field. The workspace is the one
-around the working directory, or the one named with `--workspace`. If the
-resident does not confirm a write, the command says it may have been saved and
-does not send it again: check `agent-memory notes list --state all` first.
+`{` or `[` is JSON and `name=null` clears the field.
+
+The note goes to the workspace named with `--workspace`, else to the one the
+resident serves for the working directory, and the reply names it. A directory
+with its own `.agent-memory` is accepted only when the resident serves that very
+root: a private workspace inside a served project, or a namesake of one
+elsewhere, gets `nothing was written`. A resident older than this check cannot
+confirm the root, so pass `--workspace` there. `--index-dir` is refused.
+
+If the resident does not confirm a write, or answers that it could not complete
+it, the command says it may have been saved and does not send it again: check
+`agent-memory notes list --state all` first.
 
 ### Where note text goes
 
@@ -160,7 +168,8 @@ resident, under the same access rules. Without it, a directory outside every
 workspace gets an error that names the served workspaces to callers allowed to
 list them (the service owner and its delegate). A ref, scope or link naming a
 repository the workspace does not have is answered with the closest member name
-and the list of members.
+and the list of members. A 0.8.58 CLI reading through a newer resident prints
+that message but exits 0.
 
 ```toml
 # Service or workspace config; workspace keys override service keys.
