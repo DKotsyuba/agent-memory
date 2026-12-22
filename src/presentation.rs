@@ -513,7 +513,8 @@ fn facet_text(mut line: &str) -> String {
 
 /// Bytes for the whole answer-ready search page.
 const ANSWER_BYTES: usize = 4400;
-/// Room kept for the shortest text of a listed row without a source window.
+/// Size of the shortest text of a listed row without a source window. Every row gets at
+/// least this, so a long result list can pass [`ANSWER_BYTES`] by about that much per row.
 const SNIPPET_BYTES: usize = 64;
 /// Start of the line that names how to read cut lines, as an MCP call.
 const CUT_POINTER: &str = "Cut lines; read them whole: memory_show ";
@@ -608,9 +609,9 @@ pub(crate) fn evidence_search(
         .map(|seed| header(conn, seed))
         .collect();
     let related = related_lines(result, labels, &seeds, query);
-    // Every row without a window still needs room for its shortest line.
+    // Source windows are sized before the other rows' text, which only takes what is left:
+    // reserving for every row here would starve the windows on a long result list.
     let fixed = headers.iter().map(String::len).sum::<usize>()
-        + seeds.len().saturating_sub(order.len()) * SNIPPET_BYTES
         + related.iter().map(|row| row.0.len()).sum::<usize>()
         + 300
         + query.len().min(300)
