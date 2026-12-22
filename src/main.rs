@@ -1035,14 +1035,22 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                             load_sources(&workspace, &db_snapshot, &redactor, refs, &mut blobs)
                         },
                     )?;
-                    outdated::Warnings::find(note_store.as_ref(), result.references())
-                        .insert(&mut page);
+                    outdated::Warnings::find(
+                        note_store.as_ref(),
+                        Some(&db_snapshot),
+                        result.references(),
+                    )
+                    .insert(&mut page);
                     let page = presentation::cli_pointers(&page);
                     write_marked(out, &workspace, &db_snapshot, &page, &[])?;
                 } else {
                     let mut page = presentation::search(&db_snapshot, &result, query, false)?;
-                    outdated::Warnings::find(note_store.as_ref(), result.references())
-                        .insert(&mut page);
+                    outdated::Warnings::find(
+                        note_store.as_ref(),
+                        Some(&db_snapshot),
+                        result.references(),
+                    )
+                    .insert(&mut page);
                     write_marked(out, &workspace, &db_snapshot, &page, &[])?;
                     if !page.is_empty() && !page.ends_with('\n') {
                         writeln!(out)?;
@@ -1291,7 +1299,7 @@ fn render_show(
     if !(full && mode == LinkMode::Verbose) {
         let mut warned = String::new();
         let notes = index.and_then(|conn| index_notes(conn).ok().flatten());
-        outdated::Warnings::find(notes.as_ref(), [reference]).insert(&mut warned);
+        outdated::Warnings::find(notes.as_ref(), index, [reference]).insert(&mut warned);
         out.write_all(warned.as_bytes())?;
     }
     let labels = index

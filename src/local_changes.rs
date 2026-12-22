@@ -14,18 +14,21 @@ use std::{
     io::{Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::mpsc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use agent_memory_core::reference::{file_refs, valid_base, valid_oid};
+use agent_memory_core::reference::{FileRef, normalize_copy, valid_base, valid_oid};
 use agent_memory_mcp::{MAX_TEXT, Method, NEXT_CURSOR, Page};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
 /// Time all Git calls of one phase may take together.
 const DEADLINE: Duration = Duration::from_millis(1500);
-/// Most shown files compared per answer.
-const MAX_REFS: usize = 40;
+/// Most path candidates compared per answer.
+const MAX_REFS: usize = 200;
+/// A longer candidate is not a path worth checking.
+const MAX_PATH: usize = 1024;
 /// Most files named in the marker.
 const NAMED: usize = 5;
 /// A local file larger than this differs from any indexed file, which is at most 1 MB.
@@ -63,6 +66,8 @@ type Shown = (String, String, String);
 pub(crate) struct Scan {
     refs: Vec<Shown>,
     checkouts: Vec<Checkout>,
+    /// Why a checkout that exists could not be read.
+    failed: Option<String>,
     program: OsString,
 }
 
@@ -77,27 +82,82 @@ pub(crate) struct Marker {
     unchecked: Option<String>,
 }
 
-/// The refs of an answer: every `repo@rev:path` in its text, then the requested ones.
+/// The refs an answer may show: every `repo@rev:path` in its text, then the requested ones.
+///
+/// A rendered page does not delimit a path that holds spaces or punctuation, so each place
+/// yields several readings. Only a reading that is a file at its revision is compared.
 fn shown(text: &str, requested: &[&str]) -> Vec<Shown> {
     let mut refs = Vec::new();
     let mut seen = BTreeSet::new();
-    for found in std::iter::once(text)
-        .chain(requested.iter().copied())
-        .flat_map(file_refs)
-    {
-        let item = (
-            found.repo.to_owned(),
-            found.rev.to_owned(),
-            found.path.to_owned(),
-        );
-        if seen.insert(item.clone()) {
+    let mut add = |repo: &str, rev: &str, path: &str| {
+        let item = (repo.to_owned(), rev.to_owned(), path.to_owned());
+        if refs.len() < MAX_REFS
+            && path.len() <= MAX_PATH
+            && FileRef::parse(&format!("{repo}@{rev}:{path}")).is_ok()
+            && seen.insert(item.clone())
+        {
             refs.push(item);
         }
-        if refs.len() == MAX_REFS {
-            break;
+    };
+    // A requested ref is exact.
+    for reference in requested {
+        let reference = normalize_copy(reference);
+        if let Ok(file) = FileRef::parse(&reference) {
+            add(file.repo, file.rev, file.path);
+        }
+    }
+    let name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.');
+    for line in text.lines() {
+        for (at, _) in line.match_indices('@') {
+            let head = &line[..at];
+            let repo = &head[head.trim_end_matches(name).len()..];
+            let tail = &line[at + 1..];
+            let after = tail.trim_start_matches(|c: char| name(c) || c == '/');
+            let rev = &tail[..tail.len() - after.len()];
+            let Some(rest) = after.strip_prefix(':') else {
+                continue;
+            };
+            if repo.is_empty() || !(valid_base(rev) || valid_oid(rev, 7)) {
+                continue;
+            }
+            for path in readings(rest) {
+                add(repo, rev, path);
+            }
         }
     }
     refs
+}
+
+/// The ways to read a path at the start of `rest`: up to a line range, up to a closing
+/// bracket or the end of the line, and up to a space, with trailing punctuation removed
+/// one character at a time.
+fn readings(rest: &str) -> Vec<&str> {
+    let mut paths = Vec::new();
+    let range = rest.match_indices(':').find(|(at, _)| {
+        let tail = &rest[at + 1..];
+        let after = tail.trim_start_matches(|c: char| c.is_ascii_digit());
+        after.len() < tail.len()
+            && after
+                .strip_prefix('-')
+                .is_some_and(|last| last.starts_with(|c: char| c.is_ascii_digit()))
+    });
+    if let Some((at, _)) = range {
+        paths.push(&rest[..at]);
+    }
+    let end = rest.find([':', '⟨', '⟩', '"']).unwrap_or(rest.len());
+    paths.push(rest[..end].trim_end());
+    let mut word = rest[..end]
+        .split(char::is_whitespace)
+        .next()
+        .unwrap_or_default();
+    loop {
+        paths.push(word);
+        match word.strip_suffix(['.', ',', ';', ')', '\'', '`', ']', '}']) {
+            Some(shorter) => word = shorter,
+            None => break,
+        }
+    }
+    paths
 }
 
 /// Bounded Git runs in a checkout of the caller.
@@ -107,15 +167,15 @@ struct Git<'a> {
 }
 
 impl Git<'_> {
-    /// Run one read-only command; returns its exit code and output. The input and the
-    /// output of every command used here stay far below a pipe buffer.
+    /// Run one read-only command; returns its exit code and output. Input and output move
+    /// on their own threads, so neither can block the deadline.
     fn run(&self, root: &Path, args: &[&str], input: &str) -> Result<(i32, String)> {
         ensure!(Instant::now() < self.deadline, "Git timed out");
         let mut child = Command::new(self.program)
             .args(["--no-pager", "--no-optional-locks", "--no-replace-objects"])
             .args(["-c", "core.fsmonitor=false"])
             .args(["-c", "core.hooksPath=/dev/null"])
-            .args(["-c", "protocol.allow=never"])
+            .args(["-c", "log.showSignature=false"])
             .arg("-C")
             .arg(root)
             .args(args)
@@ -126,18 +186,31 @@ impl Git<'_> {
             .env_remove("GIT_OBJECT_DIRECTORY")
             .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .env("GIT_NO_LAZY_FETCH", "1")
+            // Overrides every `protocol.*.allow` a repository could set.
+            .env("GIT_ALLOW_PROTOCOL", "")
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .context("Git is unavailable")?;
-        if let Some(mut stdin) = child.stdin.take() {
-            // A command that exits without reading its input is judged by its status.
-            let _ = stdin.write_all(input.as_bytes());
-        }
+        let mut stdin = child.stdin.take().context("Git input is unavailable")?;
+        let stdout = child.stdout.take().context("Git output is unavailable")?;
+        let input = input.to_owned();
+        // A command that exits without reading its input is judged by its status.
+        std::thread::spawn(move || stdin.write_all(input.as_bytes()));
+        let (send, receive) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut output = String::new();
+            let read = stdout.take(1 << 20).read_to_string(&mut output);
+            // The receiver is gone once the deadline passed.
+            let _ = send.send(read.map(|_| output));
+        });
+        let output = receive.recv_timeout(self.deadline.saturating_duration_since(Instant::now()));
         let status = loop {
-            if let Some(status) = child.try_wait()? {
+            if output.is_ok()
+                && let Some(status) = child.try_wait()?
+            {
                 break status;
             }
             if Instant::now() >= self.deadline {
@@ -147,36 +220,33 @@ impl Git<'_> {
             }
             std::thread::sleep(Duration::from_millis(2));
         };
-        let mut output = String::new();
-        if let Some(stdout) = child.stdout.take() {
-            stdout.take(1 << 20).read_to_string(&mut output)?;
-        }
-        Ok((status.code().unwrap_or(-1), output))
+        Ok((status.code().unwrap_or(-1), output??))
     }
 
-    /// The checkout that contains `dir`, linked worktrees included.
-    fn checkout(&self, dir: &Path) -> Option<Checkout> {
-        let (code, output) = self
-            .run(
-                dir,
-                &[
-                    "rev-parse",
-                    "--path-format=absolute",
-                    "--show-toplevel",
-                    "--git-dir",
-                    "--git-common-dir",
-                    "HEAD",
-                    "--symbolic-full-name",
-                    "HEAD",
-                ],
-                "",
-            )
-            .ok()?;
+    /// The checkout that contains `dir`, linked worktrees included. Git's refusal, such as
+    /// a repository owned by another user, is reported and never worked around.
+    fn checkout(&self, dir: &Path) -> Result<Checkout> {
+        let (code, output) = self.run(
+            dir,
+            &[
+                "rev-parse",
+                "--path-format=absolute",
+                "--show-toplevel",
+                "--git-dir",
+                "--git-common-dir",
+                "HEAD",
+                "--symbolic-full-name",
+                "HEAD",
+            ],
+            "",
+        )?;
+        ensure!(code == 0, "Git cannot read the checkout");
         let lines: Vec<_> = output.lines().collect();
         let [root, git_dir, common, head, name] = lines[..] else {
-            return None;
+            bail!("Git cannot read the checkout");
         };
-        (code == 0 && valid_oid(head, 40)).then(|| Checkout {
+        ensure!(valid_oid(head, 40), "Git cannot read the checkout");
+        Ok(Checkout {
             root: PathBuf::from(root),
             head: head.to_owned(),
             branch: name.strip_prefix("refs/heads/").map(str::to_owned),
@@ -185,7 +255,8 @@ impl Git<'_> {
         })
     }
 
-    /// Object IDs of `rev:path` or `rev^{commit}` names, `None` for a missing one.
+    /// Object IDs of `rev:path` or `rev^{commit}` names; `None` for a missing one and for a
+    /// name that is not of the expected kind, such as a directory or submodule path.
     fn objects(&self, root: &Path, names: &[String]) -> Result<Vec<Option<String>>> {
         let input: String = names.iter().map(|name| format!("{name}\n")).collect();
         let (code, output) = self.run(root, &["cat-file", "--batch-check"], &input)?;
@@ -195,7 +266,19 @@ impl Git<'_> {
             .map(|line| {
                 let mut fields = line.split(' ');
                 let oid = fields.next().filter(|oid| valid_oid(oid, 40))?;
-                matches!(fields.next(), Some("blob" | "commit")).then(|| oid.to_owned())
+                let kind = fields.next()?;
+                Some((oid, kind))
+            })
+            .zip(names)
+            .map(|(found, name)| {
+                let wanted = if name.ends_with("^{commit}") {
+                    "commit"
+                } else {
+                    "blob"
+                };
+                found
+                    .filter(|(_, kind)| *kind == wanted)
+                    .map(|(oid, _)| oid.to_owned())
             })
             .collect();
         ensure!(ids.len() == names.len(), "unexpected Git object listing");
@@ -206,6 +289,13 @@ impl Git<'_> {
         let (code, _) = self.run(root, &["merge-base", "--is-ancestor", rev, of], "")?;
         Ok(code == 0)
     }
+}
+
+/// Whether `dir` is marked as a checkout: a `.git` file, or a `.git` directory with a
+/// head. An empty or unrelated `.git` directory is not one, as for Git itself.
+fn repository(dir: &Path) -> bool {
+    let marker = dir.join(".git");
+    marker.is_file() || marker.join("HEAD").exists()
 }
 
 impl Scan {
@@ -230,25 +320,37 @@ impl Scan {
         };
         // A project directory holds member checkouts, whatever repository encloses it.
         let members: BTreeSet<&str> = refs.iter().map(|(repo, ..)| repo.as_str()).collect();
-        let mut checkouts: Vec<Checkout> = members
+        let mut found: Vec<(Option<&str>, Result<Checkout>)> = members
             .into_iter()
-            .filter(|member| cwd.join(member).join(".git").exists())
-            .filter_map(|member| {
-                Some(Checkout {
-                    member: Some(member.to_owned()),
-                    ..git.checkout(&cwd.join(member))?
-                })
-            })
+            .filter(|member| repository(&cwd.join(member)))
+            .map(|member| (Some(member), git.checkout(&cwd.join(member))))
             .collect();
         // Outside a repository there is no `.git` above, and Git need not run.
-        if checkouts.is_empty() && cwd.ancestors().any(|dir| dir.join(".git").exists()) {
-            checkouts.extend(git.checkout(cwd));
+        if found.is_empty() && cwd.ancestors().any(repository) {
+            found.push((None, git.checkout(cwd)));
         }
-        (!checkouts.is_empty()).then_some(Self {
+        let mut checkouts = Vec::new();
+        let mut failed = None;
+        for (member, checkout) in found {
+            match checkout {
+                Ok(checkout) => checkouts.push(Checkout {
+                    member: member.map(str::to_owned),
+                    ..checkout
+                }),
+                Err(error) => failed = Some(error.to_string()),
+            }
+        }
+        (!checkouts.is_empty() || failed.is_some()).then_some(Self {
             refs,
             checkouts,
+            failed,
             program,
         })
+    }
+
+    /// Whether any checkout can be compared, so the index facts are worth asking for.
+    pub(crate) fn needs_facts(&self) -> bool {
+        !self.checkouts.is_empty()
     }
 
     /// Compare with the snapshot facts. Without facts, or when Git fails, the marker says
@@ -266,10 +368,16 @@ impl Scan {
             unchecked: (!self.refs.is_empty()).then(|| reason.to_owned()),
             ..Marker::default()
         };
+        let mut marker = match &self.failed {
+            Some(reason) => unchecked(reason),
+            None => Marker::default(),
+        };
+        if self.checkouts.is_empty() {
+            return marker;
+        }
         let Some(facts) = facts.and_then(|facts| Facts::deserialize(facts).ok()) else {
             return unchecked("the index state is unavailable");
         };
-        let mut marker = Marker::default();
         for checkout in &self.checkouts {
             if let Err(error) = self.compare(&git, checkout, &facts, &mut marker) {
                 return unchecked(&error.to_string());
@@ -440,7 +548,18 @@ fn unindexed(
     }) {
         return line("only an older commit of this branch is, until the next refresh".into());
     }
-    let (_, time) = git.run(&checkout.root, &["log", "-1", "--format=%ct", head], "")?;
+    let (_, time) = git.run(
+        &checkout.root,
+        &[
+            "log",
+            "-1",
+            "--no-show-signature",
+            "--no-patch",
+            "--format=%ct",
+            head,
+        ],
+        "",
+    )?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let days = time
         .trim()
@@ -475,8 +594,13 @@ pub(crate) async fn mark_page(
     let Ok(Some(scan)) = scan else {
         return;
     };
-    let facts = tokio::time::timeout(FACTS_DEADLINE, facts).await;
-    let facts = facts.ok().flatten();
+    let facts = match scan.needs_facts() {
+        true => tokio::time::timeout(FACTS_DEADLINE, facts)
+            .await
+            .ok()
+            .flatten(),
+        false => None,
+    };
     if let Ok(marker) = tokio::task::spawn_blocking(move || scan.finish(facts.as_ref())).await {
         marker.mark(page, reserved);
     }

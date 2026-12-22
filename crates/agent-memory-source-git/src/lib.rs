@@ -3,6 +3,7 @@
 mod branches;
 #[cfg(test)]
 mod branches_tests;
+mod contained;
 mod detect;
 mod fetch;
 #[cfg(unix)]
@@ -15,7 +16,7 @@ pub use branches::Discovery;
 use branches::Selection;
 pub use detect::{Checkout, checkout_kind, detect_base};
 pub use fetch::{fetch_base, remote_base};
-pub use mentions::{NamingCommit, commits_naming};
+pub use mentions::{NamingCommit, commits_naming, last_change};
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -258,9 +259,31 @@ impl GitSource<'_> {
         let repo = selection.repo;
         let base = selection.base.as_str();
         let mut warnings = Vec::new();
+        // Built on first use: most refreshes have no discovered branch to test.
+        let mut scratch = None;
         selection.overlays.retain_mut(|overlay| {
             match self.overlay_files(repo, base, primary, &overlay.head, redactor) {
-                Ok(files) => {
+                Ok(mut files) => {
+                    if !overlay.configured && !files.is_empty() {
+                        let merged = scratch
+                            .get_or_insert_with(|| {
+                                contained::Scratch::new(&repo.path).map_err(|error| {
+                                    eprintln!(
+                                        "{}: squash-merged branches stay indexed: {error:#}",
+                                        repo.name
+                                    );
+                                })
+                            })
+                            .as_ref()
+                            .is_ok_and(|scratch| {
+                                scratch
+                                    .contains(&repo.path, base, &overlay.head)
+                                    .unwrap_or(false)
+                            });
+                        if merged {
+                            files.clear();
+                        }
+                    }
                     overlay.files = files;
                     true
                 }
@@ -533,12 +556,16 @@ impl GitSource<'_> {
 }
 
 /// Run local Git object reads without lazy fetches, replacements, or global trust changes.
+/// The overrides keep a repository's configuration from starting a program: signature
+/// verification of `log`, `show` and `reflog`, and the filesystem monitor.
 pub(crate) fn git(path: &Path) -> Command {
     let mut safe_dir = std::ffi::OsString::from("safe.directory=");
     safe_dir.push(path.canonicalize().as_deref().unwrap_or(path));
     let mut command = Command::new("git");
     command
-        .args(["--no-replace-objects", "--no-pager", "-c"])
+        .args(["--no-replace-objects", "--no-pager"])
+        .args(["-c", "log.showSignature=false"])
+        .args(["-c", "core.fsmonitor=false", "-c"])
         .arg(safe_dir)
         .arg("-C")
         .arg(path)

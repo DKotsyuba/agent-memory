@@ -32,8 +32,8 @@ pub const REPO_REMOVED: &str = "repo-removed";
 pub const BRANCH_GONE: &str = "branch-gone";
 /// A linked commit is no longer reachable from any indexed revision.
 pub const COMMIT_UNREACHABLE: &str = "commit-unreachable";
-/// An open task with merged commit evidence: its `done_by` commit is in the base, or a base
-/// commit names it. The reason continues with the evidence.
+/// An open task whose work may already be merged; the reason continues with the evidence.
+/// It is a hint, not staleness: the note gets no stale date, label, count or rank penalty.
 pub const POSSIBLY_DONE: &str = "possibly-done";
 /// A path glob matches no file of the member.
 pub const SCOPE_EMPTY: &str = "scope-empty";
@@ -44,9 +44,37 @@ pub const UNVERIFIED_AGE: &str = "unverified-age";
 
 const DAY: i64 = 86_400_000;
 
-/// The stale reason that search shows; the soft howto age flag stays in lists.
+/// The stale reason that search shows; the soft howto age flag stays in lists and a
+/// possibly-done hint is no staleness.
 pub fn visible(reason: Option<&str>) -> Option<String> {
-    reason.filter(|r| *r != UNVERIFIED_AGE).map(str::to_owned)
+    reason
+        .filter(|r| *r != UNVERIFIED_AGE && !hint(r))
+        .map(str::to_owned)
+}
+
+/// Whether a stored reason is the possibly-done hint rather than staleness.
+pub fn hint(reason: &str) -> bool {
+    reason.starts_with(POSSIBLY_DONE)
+}
+
+/// Whether a path holds prose, as opposed to code or configuration.
+pub fn prose(path: &str) -> bool {
+    path.rsplit_once('.').is_some_and(|(_, extension)| {
+        ["md", "mdx", "markdown", "txt", "rst", "adoc"]
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    })
+}
+
+/// Whether a changed anchor marks only its link, not the whole note, because the change is
+/// what the note asks for: a document a decision `affects` is expected to be updated, and
+/// the code a task `touches` is expected to change while the task is worked on or done.
+fn expected_change(category: &str, status: Option<&str>, link: &LinkRow) -> bool {
+    match (category, link.kind.as_str()) {
+        ("decision", "affects") => link.path.as_deref().is_some_and(prose),
+        ("task", "touches") => !matches!(status, Some("backlog" | "cancelled")),
+        _ => false,
+    }
 }
 
 /// Revisions of the snapshot being published and worktree names of the previous one.
@@ -112,6 +140,9 @@ pub trait Sources {
     fn merged(&self, repo: &str, target: &str) -> bool;
     /// Base commits that contain the name of an open task.
     fn base_commits(&self) -> &[BaseCommit];
+    /// Whether the member's base has a commit after `since` (milliseconds) that changes
+    /// `path`; `false` when unknown.
+    fn changed_since(&self, repo: &str, path: &str, since: i64) -> bool;
 }
 
 /// [`Sources`] over the main index inside a refresh transaction: the new `source_files`
@@ -125,6 +156,8 @@ pub struct IndexSources<'a> {
     pub merged: &'a dyn Fn(&str, &str) -> Option<bool>,
     /// Base commits that contain the name of an open task, see [`task_names`].
     pub base_commits: &'a [BaseCommit],
+    /// Committer time in milliseconds of the last base commit that changes `(repo, path)`.
+    pub last_change: &'a dyn Fn(&str, &str) -> Option<i64>,
 }
 
 impl Sources for IndexSources<'_> {
@@ -196,6 +229,10 @@ impl Sources for IndexSources<'_> {
     fn base_commits(&self) -> &[BaseCommit] {
         self.base_commits
     }
+
+    fn changed_since(&self, repo: &str, path: &str, since: i64) -> bool {
+        (self.last_change)(repo, path).is_some_and(|time| time > since)
+    }
 }
 
 /// The result of checking one note.
@@ -203,6 +240,8 @@ impl Sources for IndexSources<'_> {
 pub struct Checked {
     /// Note id.
     pub id: i64,
+    /// Time of the note's last author change as read for the check.
+    pub updated_at: i64,
     /// Links as read for the check.
     pub before: Vec<LinkRow>,
     /// Links with new revisions, positions and statuses.
@@ -574,8 +613,9 @@ fn mentions(message: &str, name: &str) -> bool {
 }
 
 /// The strongest evidence that an open task's work may already be merged: a `done_by`
-/// commit in the base, else a base commit made after the task was recorded that names it,
-/// else changed touched code. `None` without any of these. Only a hint; the status stays.
+/// commit in the base, else a base commit that names it, else a base change of touched code.
+/// Only commits newer than the task's last update count for the two weaker hints, so
+/// updating the task dismisses them. `None` without evidence. The status stays.
 fn possibly_done(note: &Projection, links: &[LinkRow], sources: &dyn Sources) -> Option<String> {
     if let Some(link) = links.iter().find(|link| {
         link.kind == "done_by"
@@ -593,7 +633,7 @@ fn possibly_done(note: &Projection, links: &[LinkRow], sources: &dyn Sources) ->
     if let Some((commit, name)) = sources
         .base_commits()
         .iter()
-        .filter(|commit| commit.time >= note.created_at)
+        .filter(|commit| commit.time > note.updated_at)
         .filter_map(|commit| {
             let name = names.iter().find(|name| mentions(&commit.message, name))?;
             Some((commit, name))
@@ -609,8 +649,22 @@ fn possibly_done(note: &Projection, links: &[LinkRow], sources: &dyn Sources) ->
     }
     links
         .iter()
-        .find(|link| link.kind == "touches" && link.status == "stale")
-        .map(|link| format!("{MAYBE_DONE}: {}", link.target))
+        .find(|link| {
+            link.kind == "touches"
+                && link.status == "stale"
+                && link
+                    .repo
+                    .as_deref()
+                    .zip(link.path.as_deref())
+                    .is_some_and(|(repo, path)| sources.changed_since(repo, path, note.updated_at))
+        })
+        .map(|link| {
+            format!(
+                "{POSSIBLY_DONE}: touched code changed since the task's last update: {}, \
+                 a hint only",
+                link.target
+            )
+        })
 }
 
 /// Something an answer shows that a newer decision may make outdated.
@@ -643,7 +697,7 @@ impl std::fmt::Display for Outdating {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "newer decision note-{} ({}) affects this; it may be outdated",
+            "newer decision note-{} ({}) concerns this, check it",
             self.decision, self.date
         )
     }
@@ -761,6 +815,11 @@ pub fn check_note(
         if note.meta.category == "todo" && row.kind == "touches" && row.status == "stale" {
             reason = Some(MAYBE_DONE);
         }
+        if matches!(reason, Some(LINES_CHANGED | SYMBOL_CHANGED | PATH_REMOVED))
+            && expected_change(&note.meta.category, note.meta.status.as_deref(), &row)
+        {
+            reason = None;
+        }
         if stale.is_none() {
             stale = reason.map(str::to_owned);
         }
@@ -779,6 +838,7 @@ pub fn check_note(
     }
     Ok(Checked {
         id: note.id,
+        updated_at: note.updated_at,
         before: note.links.clone(),
         after,
         stale,
@@ -805,34 +865,33 @@ pub fn apply_to(note: &mut Projection, checked: &Checked) {
     note.meta.stale = visible(checked.stale.as_deref());
 }
 
-/// Recompute the note flag after an author edit: re-anchored links clear it.
+/// Recompute the note flag after an author edit: re-anchored links clear it, and an edit
+/// dismisses the possibly-done hints that depend on the task's last update.
 pub(crate) fn after_edit(before: &Snapshot, after: &mut Snapshot, limits: &Limits, now: i64) {
-    let broken = after
-        .links
-        .iter()
-        .any(|link| link.status == "stale" || link.status == "gone");
-    // Merged commit evidence survives an edit of a still open task; only a refresh can
-    // recompute it. A closed task drops the hint at once.
-    let open = open_task(
-        &after.category,
-        after
-            .fields
-            .get("status")
-            .and_then(serde_json::Value::as_str),
-    );
-    let previous = before.stale_reason.clone().filter(|reason| {
-        let hint = reason.starts_with(POSSIBLY_DONE)
-            || (after.category == "task" && reason.starts_with(MAYBE_DONE));
-        reason != UNVERIFIED_AGE && (open || !hint)
+    let status = after
+        .fields
+        .get("status")
+        .and_then(serde_json::Value::as_str);
+    let broken = after.links.iter().any(|link| {
+        matches!(link.status.as_str(), "stale" | "gone")
+            && !expected_change(&after.category, status, link)
     });
-    let reason = if open
-        && previous
-            .as_deref()
-            .is_some_and(|reason| reason.starts_with(POSSIBLY_DONE))
-    {
-        previous
+    // A `done_by` commit in the base stays evidence while the task is open and links it.
+    let done = before.stale_reason.clone().filter(|reason| {
+        open_task(&after.category, status)
+            && after.links.iter().any(|link| {
+                link.kind == "done_by"
+                    && *reason == format!("{POSSIBLY_DONE}: done_by {} is in the base", link.target)
+            })
+    });
+    let reason = if done.is_some() {
+        done
     } else if broken {
-        previous.or_else(|| Some(LINES_CHANGED.to_owned()))
+        before
+            .stale_reason
+            .clone()
+            .filter(|reason| reason != UNVERIFIED_AGE && !hint(reason))
+            .or_else(|| Some(LINES_CHANGED.to_owned()))
     } else if after.category == "howto"
         && howto_aged(
             after
@@ -847,7 +906,10 @@ pub(crate) fn after_edit(before: &Snapshot, after: &mut Snapshot, limits: &Limit
     } else {
         None
     };
-    after.stale_since = reason.as_ref().map(|_| before.stale_since.unwrap_or(now));
+    after.stale_since = reason
+        .as_deref()
+        .filter(|reason| !hint(reason))
+        .map(|_| before.stale_since.unwrap_or(now));
     after.stale_reason = reason;
 }
 
@@ -894,6 +956,8 @@ pub struct Summary {
     pub flagged: usize,
     /// Notes whose flag was cleared.
     pub cleared: usize,
+    /// Tasks newly hinted as possibly done.
+    pub hinted: usize,
     /// Notes with re-pointed or promoted anchors and no flag change.
     pub reanchored: usize,
     /// Notes whose anchors only advanced to the new revision (not journaled).
@@ -905,7 +969,7 @@ pub struct Summary {
 impl Summary {
     /// Whether anything was journaled.
     pub fn journaled(&self) -> usize {
-        self.flagged + self.cleared + self.reanchored
+        self.flagged + self.cleared + self.hinted + self.reanchored
     }
 }
 
@@ -926,7 +990,11 @@ pub fn write_back(
         let Some(current) = write::snapshot(&tx, result.id)? else {
             continue;
         };
-        if !current.state().live() || current.links != result.before {
+        // An edit since the check also voids a hint judged against the older note.
+        if !current.state().live()
+            || current.updated_at != result.updated_at
+            || current.links != result.before
+        {
             summary.skipped += 1;
             continue;
         }
@@ -934,7 +1002,8 @@ pub fn write_back(
         next.links.clone_from(&result.after);
         next.stale_since = result
             .stale
-            .as_ref()
+            .as_deref()
+            .filter(|reason| !hint(reason))
             .map(|_| current.stale_since.unwrap_or(now));
         next.stale_reason.clone_from(&result.stale);
         if next == current {
@@ -958,6 +1027,10 @@ pub fn write_back(
         )?;
         write::store(&tx, &next)?;
         let (op, reason) = match (&current.stale_reason, &next.stale_reason) {
+            (old, Some(reason)) if old.as_ref() != Some(reason) && hint(reason) => {
+                summary.hinted += 1;
+                ("hint", reason.clone())
+            }
             (old, Some(reason)) if old.as_ref() != Some(reason) => {
                 summary.flagged += 1;
                 let link = next
@@ -1010,8 +1083,8 @@ pub fn write_back(
             "UPDATE note_batches SET summary=? WHERE id=?",
             params![
                 format!(
-                    "refresh: {} stale, {} cleared, {} re-anchored",
-                    summary.flagged, summary.cleared, summary.reanchored
+                    "refresh: {} stale, {} cleared, {} possibly done, {} re-anchored",
+                    summary.flagged, summary.cleared, summary.hinted, summary.reanchored
                 ),
                 id
             ],

@@ -90,8 +90,8 @@ pub struct Projection {
     pub verified_at: Option<String>,
     /// Tracker id, for matching commit messages of an open task.
     pub external_id: Option<String>,
-    /// Creation time in milliseconds.
-    pub created_at: i64,
+    /// Time of the last author change in milliseconds; refreshes do not move it.
+    pub updated_at: i64,
     /// Section chunks of a document; empty for other categories.
     pub parts: Vec<super::document::Part>,
 }
@@ -241,7 +241,7 @@ pub fn render(snap: &Snapshot, seq: i64) -> Projection {
         repo: snap.repo.clone(),
         verified_at: field("verified_at"),
         external_id: snap.external_id.clone(),
-        created_at: snap.created_at,
+        updated_at: snap.updated_at,
         parts,
     }
 }

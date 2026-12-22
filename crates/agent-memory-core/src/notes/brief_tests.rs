@@ -1739,7 +1739,7 @@ fn a_task_brief_warns_of_a_newer_decision() -> Result<()> {
         .context("brief")?;
     assert!(
         brief.text.contains(&format!(
-            "! newer decision note-{newer} (2026-11-30) affects this; it may be outdated"
+            "! newer decision note-{newer} (2026-11-30) concerns this, check it"
         )),
         "{}",
         brief.text
