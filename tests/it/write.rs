@@ -519,6 +519,8 @@ fn launcher_commands_do_not_act_on_an_enclosing_workspace() -> Result<()> {
     }
     let message = refused(
         cli(&project, &project.root)
+            .arg("--root")
+            .arg(&project.root)
             .arg("--index-dir")
             .arg(&project.base)
             .args(["notes", "vacuum", "plan"]),
