@@ -69,8 +69,8 @@ impl Host {
 pub(crate) enum HookCommand {
     /// Print memory context for a host hook, reading its JSON from stdin. `SessionStart`
     /// (startup, resume, compact or clear) emits the full brief; `UserPromptSubmit` emits the
-    /// one-line counts only when they differ from the last line shown in the session. Never
-    /// fails: any error prints nothing and exits 0, within two seconds.
+    /// one-line task counts once after that, however they change later. Never fails: any
+    /// error prints nothing and exits 0, within two seconds.
     Context {
         /// Host harness; both consume the same `additionalContext` envelope.
         #[arg(long, value_enum, default_value = "claude")]
@@ -274,26 +274,26 @@ fn local_brief_read(
     })
 }
 
-/// `agent-memory brief`: print the brief, or its JSON with `--json`; nothing when empty.
+/// `agent-memory brief`: print the brief, or its JSON with `--json`; nothing when empty. A
+/// requested focus that was not applied is stated instead.
 pub(crate) fn cli(
     cli: &Cli,
     out: &mut impl Write,
     cwd: Option<&Path>,
-    budget: u32,
-    counts: bool,
+    mut args: BriefArgs,
 ) -> Result<()> {
     let cwd = match cwd {
         Some(cwd) => cwd.to_path_buf(),
         None => cli.root.clone().map_or_else(std::env::current_dir, Ok)?,
     };
-    let args = BriefArgs {
-        budget: Some(u64::from(budget)),
-        counts: Some(counts),
-        ..BriefArgs::default()
-    };
-    let Some(page) = fetch(&Select::of(cli), &cwd, &args)? else {
+    // A phrase or files get the larger default of the task brief.
+    if !args.by_topic() {
+        args.budget.get_or_insert(u64::from(DEFAULT));
+    }
+    let Some(mut page) = fetch(&Select::of(cli), &cwd, &args)? else {
         return Ok(());
     };
+    agent_memory_mcp::state_focus(&args, &mut page);
     if page.text.is_empty() {
         return Ok(());
     }

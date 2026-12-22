@@ -23,7 +23,8 @@ Use `dry_run:true` to validate before committing an atomic batch. Updates need
 expected revisions. Retry an uncertain commit with the same key and payload.
 Normal write permissions and limits apply.
 
-Focus `memory_brief` with optional `task`, `repo` and `path` fields.
+Focus `memory_brief` with optional `task`, `repo` and `path` fields, or ask for
+the notes of one task with [`query` and `files`](#task-brief-by-phrase-or-files).
 Use `memory_checkpoint_save` with a task, expected revision and checkpoint,
 then `memory_checkpoint_get` to reconcile saved work against available evidence.
 The service owner controls assignment. Workers need a verified execution matching
@@ -556,6 +557,8 @@ hook can run it blindly. A private index is read through the resident, like `sea
 
 ```bash
 agent-memory brief [--cwd DIR] [--workspace NAME] [--budget BYTES] [--json]
+agent-memory brief "PHRASE" [--file PATH]...   # the notes of one task
+agent-memory brief [--task note-N] [--repo NAME] [--path PATH]
 agent-memory brief --counts          # one line for orchestrator sessions
 ```
 
@@ -574,37 +577,82 @@ Recent decisions:
 - Brief text is capped by bytes, not tokens [note-8]
 Facts:
 - The resident answers brief without embeddings [note-9]
-Review: 1 unverified
-More: memory_note_list(category=…) / memory_search.
+For your task: memory_brief(query="…", files=[…]) or `agent-memory brief "…" --file <path>`.
 ```
 
-Sections appear in this order and are omitted when empty, and each has a cap so a long
-list cannot starve the others. Conventions (up to 6): `must` first, then the working
-directory's repository (or a label of its name), then newest; rules scoped to another
-repository come last. Gotchas (3): that repository's and workspace-wide ones, high severity
-first, with their workaround. Tasks in progress (4) and open `p0`/`p1` tasks (3), most urgent
-first. Decisions accepted in the last seven days (3). Facts (3): owner-confirmed ones or ones
-anchored in the working directory's repository. `Review:` counts unverified and stale notes.
-`(+K more)` follows the shown items and counts every note a section does not show. The
-default budget is 1,800 bytes. Over budget, titles are first cut from about 100 to 80
-characters, then the review line goes, then the bottom sections shrink toward their top two
-items (and only below that, further). The `digest` is a hash of the included note ids and
-revisions, so a deliverer can skip a brief it already showed. `--json` adds `workspace`,
-`repo`, `digest`, `bytes` and the included notes per section next to `text`.
+Sections appear in this order and are omitted when empty, and each has a small cap.
+Conventions (up to 4): `must` first, then the working directory's repository (or a label of
+its name), then newest; rules scoped to another repository come last. Gotchas (2): that
+repository's and workspace-wide ones, high severity first, with their workaround. Tasks in
+progress (4): those whose title or body names the caller's branch, then those of the
+caller's repository, then by priority; when any task is so linked, this section comes
+first. Open `p0`/`p1` tasks (2), ordered the same way. Decisions accepted in the last seven
+days (2). Facts (2): owner-confirmed ones or ones anchored in the working directory's
+repository. The branch is read from the Git files of the caller's directory; `main`,
+`master` and a detached head do not count.
+
+The brief carries no `(+K more)` markers and no review counts: it ends with how to ask for
+the notes of one task. The default budget is 1,800 bytes. Titles are never cut to fit;
+entries are dropped instead, from the bottom section up. The `digest` is a hash of the
+included note ids and revisions, so a deliverer can skip a brief it already showed.
+`--json` adds `workspace`, `repo`, `digest`, `bytes` and the included notes per section
+next to `text`.
 
 The same text is the socket method `brief` and the MCP tool `memory_brief` (`cwd`,
 `workspace`, `budget`, `counts`). `--counts` prints
-`Memory · <workspace>: tasks <open> open / <in progress> in progress / <blocked> blocked / <n> backlog · todo <n> open · unverified <n> · stale <n> · digest <16 hex>`
-with zero segments omitted except tasks (the `/ <n> backlog` segment appears only when there is a backlog); its digest covers the counts only, so a hook can
-print the line when it changes.
+`Memory · <workspace>: tasks <open> open / <in progress> in progress / <blocked> blocked / <n> backlog · todo <n> open · digest <16 hex>`
+with zero segments omitted except tasks (the `/ <n> backlog` segment appears only when there
+is a backlog). The digest names the workspace and does not follow the totals, so a hook that
+skips a digest it already showed prints the line once per session context. Every agent's
+writes move the totals and a total says nothing about who is reading, so a change is no
+reason to repeat the line; review totals are left out for the same reason, and `--json`
+still reports them.
 
 An orchestrator whose working directory lies above the served workspaces (for example
 `~/projects` over `~/projects/agent-mcp` and `~/projects/sampledb`) gets an overview
 instead of nothing: `brief` (and `--counts`, and `memory_brief` without a workspace) prints
 one counts line per workspace that has notes, then `More: memory_brief(workspace=<name>)`.
-The hook shows it at `SessionStart` and again at a prompt only for the lines whose
-digest changed. The resident supplies the list of served workspaces; without a running
+The hook shows it at `SessionStart` and at a prompt only for workspaces whose line was
+not shown yet. The resident supplies the list of served workspaces; without a running
 resident the command prints nothing.
+
+A brief focused by `task`, `repo` or `path` keeps its two sections and prints no
+workspace-wide counts. It names up to five stale notes that the focus itself matched, each
+with its reason, under `Stale notes for this focus`.
+
+#### Task brief by phrase or files
+
+```bash
+agent-memory brief "resident socket compatibility" [--file PATH]... [--task note-N] [--repo NAME]
+```
+
+`memory_brief` takes the same as `query` and `files`. The answer is at most five live notes
+that are relevant to the task, each with its kind and status, date, key text (decision
+rationale, gotcha symptom and workaround, document summary, otherwise the body), stale
+reason and one linked file. It never adds general notes: when nothing qualifies it says so.
+
+```text
+Task brief — agent-mcp (agent-memory) · 1 of 420 notes · digest bde8b9cced2e7753
+- note-131 [gotcha, severity high] 2026-12-10: Never add a field to the resident socket Response envelope: released clients deny unknown fields
+  Symptom: older MCP fails to parse every resident reply after an upgrade Workaround: put new data in the result page (ResultPage) or a new protocol VERSION
+Full note: memory_show(note-N) or `agent-memory show note-N`.
+```
+
+Selection reads the notes store only, without embeddings, so it also works in lexical
+workspaces. A note qualifies when it covers enough of the phrase (rarer words count more,
+a word in the title or labels counts more, endings are ignored for English and other
+alphabets), is anchored to one of the files or scoped to it, or is named (`note-N`, the
+task and its prerequisites). A long body without a title match must hold the words in one
+passage, and at most two documents are chosen by text alone. Owner decisions and `must`
+conventions that clearly apply come first, three at most. Stale matches that did not fit
+are listed with their reason. Matching is lexical: a phrase in another language than the
+notes finds little, and a subject that was never recorded can still return loosely related
+notes. Done and cancelled tasks, done todos and superseded documents are left out.
+
+A file may be repository-relative, `repo:path`, absolute or relative to the working
+directory. The default budget is 4,000 bytes. A resident older than the client ignores
+`query` and `files`; the client then states that the focus was not applied above the
+general brief.
 
 ## Experiment conflicts and handoff
 

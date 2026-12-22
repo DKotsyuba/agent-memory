@@ -418,15 +418,30 @@ enum Operation {
     /// embedding calls), through the resident when the index is private. `--json` adds the
     /// digest and the included notes per section.
     Brief {
+        /// A phrase naming the task: print the few relevant notes with their text.
+        #[arg(conflicts_with = "counts")]
+        query: Option<String>,
+        /// A file of the task (repeatable): relative, `repo:path` or absolute.
+        #[arg(long = "file", value_name = "PATH", conflicts_with = "counts")]
+        files: Vec<String>,
+        /// Task or experiment note reference (note-N) to focus on.
+        #[arg(long, conflicts_with = "counts")]
+        task: Option<String>,
+        /// Member repository to focus.
+        #[arg(long, conflicts_with = "counts")]
+        repo: Option<String>,
+        /// Repository-relative file or directory prefix to focus.
+        #[arg(long, conflicts_with = "counts")]
+        path: Option<String>,
         /// Directory whose repository scopes gotchas and facts (default: the working
         /// directory, or `--root`).
         #[arg(long)]
         cwd: Option<PathBuf>,
-        /// Maximum text size in bytes.
-        #[arg(long, default_value_t = brief::DEFAULT, value_parser = clap::value_parser!(u32).range(256..=16384))]
-        budget: u32,
-        /// Print only the one-line task and review counts; its digest covers the counts
-        /// alone, so a hook can show it when it changes.
+        /// Maximum text size in bytes (default 1800, or 4000 with a phrase or files).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(256..=16384))]
+        budget: Option<u32>,
+        /// Print only the one-line task counts. Its digest names the workspace, so a hook
+        /// that skips a digest it already showed prints the line once per session context.
         #[arg(long)]
         counts: bool,
     },
@@ -719,12 +734,26 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
     let index = cli.index_dir.as_deref();
     let name = cli.workspace.as_deref();
     if let Operation::Brief {
+        query,
+        files,
+        task,
+        repo,
+        path,
         cwd,
         budget,
         counts,
     } = &cli.command
     {
-        return brief::cli(&cli, out, cwd.as_deref(), *budget, *counts);
+        let args = agent_memory_mcp::BriefArgs {
+            budget: budget.map(u64::from),
+            counts: Some(*counts),
+            task: task.clone(),
+            repo: repo.clone(),
+            path: path.clone(),
+            query: query.clone(),
+            files: files.clone(),
+        };
+        return brief::cli(&cli, out, cwd.as_deref(), args);
     }
     if matches!(cli.command, Operation::Status { .. }) {
         let local = (|| -> Result<_> {

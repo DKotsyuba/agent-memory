@@ -494,27 +494,30 @@ fn bridge_pull_cookie_cycle_repeats_unconfirmed_and_reset_context() -> Result<()
     let quiet = ask("UserPromptSubmit", Some(&shown), true, 1)?;
     denied(&quiet, PullStatus::Empty, "unchanged")?;
 
+    // Another agent's write changes the totals only: the lines were already shown.
     beta.add(&[("task", "Beta more", json!({"status":"open"}))])?;
-    let changed = ask("UserPromptSubmit", Some(&shown), true, 1)?;
-    let line = ok_item(&changed, Some("memory.counts"), None)?;
-    ensure!(
-        line.starts_with("Memory · beta: tasks 2 open") && !line.contains("atlas"),
-        "{line}"
-    );
+    denied(
+        &ask("UserPromptSubmit", Some(&shown), true, 1)?,
+        PullStatus::Empty,
+        "unchanged",
+    )?;
+    let again = ask("UserPromptSubmit", Some(&shown), false, 2)?;
+    let line = ok_item(&again, Some("memory.counts"), None)?;
+    ensure!(line.contains("Memory · beta: tasks 2 open"), "{line}");
     // Bridge never confirmed that reply, so it sends the old cookie: nothing is lost.
-    let repeated = ask("UserPromptSubmit", Some(&shown), true, 1)?;
-    assert_eq!(repeated.items, changed.items);
+    let repeated = ask("UserPromptSubmit", Some(&shown), false, 2)?;
+    assert_eq!(repeated.items, again.items);
     let cookie = replaced(&repeated)?;
     denied(
-        &ask("UserPromptSubmit", Some(&cookie), true, 1)?,
+        &ask("UserPromptSubmit", Some(&cookie), true, 2)?,
         PullStatus::Empty,
         "unchanged",
     )?;
 
-    let nudged = ask("PreToolUse", Some(&cookie), true, 1)?;
+    let nudged = ask("PreToolUse", Some(&cookie), true, 2)?;
     ok_item(&nudged, Some("memory.nudge"), None)?;
     let cookie = replaced(&nudged)?;
-    let reset = ask("UserPromptSubmit", Some(&cookie), false, 2)?;
+    let reset = ask("UserPromptSubmit", Some(&cookie), false, 3)?;
     let counts = ok_item(&reset, Some("memory.counts"), None)?;
     ensure!(
         counts.contains("Memory · atlas:") && counts.contains("Memory · beta:"),
@@ -522,7 +525,7 @@ fn bridge_pull_cookie_cycle_repeats_unconfirmed_and_reset_context() -> Result<()
     );
     let cookie = carry(&reset, Some(&cookie));
     denied(
-        &ask("PreToolUse", cookie.as_deref(), false, 2)?,
+        &ask("PreToolUse", cookie.as_deref(), false, 3)?,
         PullStatus::Empty,
         "unchanged",
     )?;

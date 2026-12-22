@@ -6,6 +6,8 @@
 pub(crate) mod launch;
 pub(crate) mod write_cli;
 
+use std::io::Read as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use agent_memory_core::{
@@ -1153,7 +1155,12 @@ fn brief_page(
     let Some(conn) = open(&notes::path_for(&workspace.db))? else {
         return Ok(empty());
     };
-    let budget = args.budget.map_or(brief::DEFAULT_BUDGET, brief_budget);
+    let default_budget = if args.by_topic() {
+        brief::TOPIC_BUDGET
+    } else {
+        brief::DEFAULT_BUDGET
+    };
+    let budget = args.budget.map_or(default_budget, brief_budget);
     if args.counts == Some(true) {
         return Ok(match brief::counts(&conn, &workspace.name)? {
             Some(mut counts) => {
@@ -1172,25 +1179,43 @@ fn brief_page(
         });
     }
     let caller_repo = cwd.and_then(|cwd| workspace.repo_of(cwd));
-    let focus = if args
+    let known = args
         .repo
         .as_deref()
-        .is_none_or(|name| workspace.repos.iter().any(|repo| repo.name == name))
-    {
+        .is_none_or(|name| workspace.repos.iter().any(|repo| repo.name == name));
+    let repo = args.repo.as_deref().filter(|_| known);
+    let files: Vec<(Option<String>, String)> = args
+        .files
+        .iter()
+        .map(|file| focus_file(workspace, cwd, repo.or(caller_repo), file))
+        .collect();
+    let files: Vec<brief::FileFocus<'_>> = files
+        .iter()
+        .map(|(repo, path)| brief::FileFocus {
+            repo: repo.as_deref(),
+            path,
+        })
+        .collect();
+    // An unknown repository voids a task or path focus; a phrase and files still apply.
+    let focus = if known || args.by_topic() {
         brief::Focus {
             task: args.task.as_deref(),
-            repo: args.repo.as_deref(),
+            repo,
             path: args.path.as_deref(),
+            query: args.query.as_deref(),
+            files: &files,
         }
     } else {
         brief::Focus::default()
     };
+    let branch = cwd.and_then(topic_branch);
     let options = brief::Options {
         workspace: &workspace.name,
         repo: caller_repo,
         budget,
         now: notes::now_ms(),
         focus,
+        branch: branch.as_deref(),
     };
     Ok(match brief::build(&conn, &options)? {
         Some(brief) => Page {
@@ -1200,6 +1225,90 @@ fn brief_page(
         },
         None => empty(),
     })
+}
+
+/// The branch checked out at `cwd`, unless it is a main branch or detached, read from the Git
+/// files without running Git. Only small regular files are read, never waiting on one.
+fn topic_branch(cwd: &Path) -> Option<String> {
+    let small = |path: &Path| {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(path)
+            .ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut text = String::new();
+        file.take(4096).read_to_string(&mut text).ok()?;
+        Some(text)
+    };
+    let dir = cwd.ancestors().find(|dir| dir.join(".git").exists())?;
+    let dot = dir.join(".git");
+    let git = if dot.is_dir() {
+        dot
+    } else {
+        dir.join(small(&dot)?.strip_prefix("gitdir:")?.trim())
+    };
+    let head = small(&git.join("HEAD"))?;
+    let branch = head.trim().strip_prefix("ref: refs/heads/")?;
+    (!matches!(branch, "main" | "master")).then(|| branch.to_owned())
+}
+
+/// Read one file argument of a brief as its member repository and relative path. It may be
+/// absolute, `repo:path` or `repo@rev:path` with an optional line range, start with a member
+/// name, or be relative to the caller's directory or repository. What cannot be placed is
+/// returned as written, for the brief to match or refuse.
+fn focus_file(
+    workspace: &Workspace,
+    cwd: Option<&Path>,
+    repo: Option<&str>,
+    file: &str,
+) -> (Option<String>, String) {
+    let member = |name: &str| workspace.repos.iter().any(|repo| repo.name == name);
+    let mut file = file.trim();
+    // A trailing `:12` or `:12-20` is a line range.
+    while let Some((rest, lines)) = file.rsplit_once(':')
+        && !lines.is_empty()
+        && lines.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+    {
+        file = rest;
+    }
+    if let Some((prefix, path)) = file.split_once(':') {
+        let name = prefix.split('@').next().unwrap_or(prefix);
+        if member(name) {
+            return (Some(name.to_owned()), path.to_owned());
+        }
+    }
+    let path = Path::new(file);
+    if path.is_absolute() {
+        return locate(workspace, path).unwrap_or_else(|| (None, file.to_owned()));
+    }
+    let file = file.trim_start_matches("./").trim_end_matches('/');
+    if let Some(found) = cwd
+        .map(|cwd| cwd.join(file))
+        .filter(|path| path.exists())
+        .and_then(|path| locate(workspace, &path))
+    {
+        return found;
+    }
+    match file.split_once('/') {
+        Some((first, rest)) if member(first) => (Some(first.to_owned()), rest.to_owned()),
+        _ => (repo.map(str::to_owned), file.to_owned()),
+    }
+}
+
+/// The member repository holding an absolute path and the path inside it.
+fn locate(workspace: &Workspace, path: &Path) -> Option<(Option<String>, String)> {
+    let (held, repo) = path
+        .ancestors()
+        .find_map(|dir| Some((dir, workspace.repo_of(dir)?)))?;
+    let root = held
+        .ancestors()
+        .take_while(|dir| workspace.repo_of(dir) == Some(repo))
+        .last()?;
+    let inside = path.strip_prefix(root).ok()?.to_str()?;
+    (!inside.is_empty()).then(|| (Some(repo.to_owned()), inside.to_owned()))
 }
 
 /// Cap the requested text budget at the service limit without raising a caller's limit.
@@ -1751,6 +1860,7 @@ mod tests {
             budget: brief::DEFAULT_BUDGET,
             now: ctx.now,
             focus: brief::Focus::default(),
+            branch: None,
         };
         assert_eq!(write::live_note_count(&db)?, 2);
         assert!(brief::counts(&db, ctx.workspace)?.is_none());
