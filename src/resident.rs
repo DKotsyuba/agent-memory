@@ -858,10 +858,13 @@ pub(super) fn read(cli: &Cli, out: &mut impl Write) -> Result<()> {
                             method: Method::Status,
                             ..request.clone()
                         };
-                        let facts = call(&settings, &socket, &facts)
-                            .await
-                            .ok()
-                            .and_then(|page| page.data);
+                        let facts = match scan.needs_facts() {
+                            true => call(&settings, &socket, &facts)
+                                .await
+                                .ok()
+                                .and_then(|page| page.data),
+                            false => None,
+                        };
                         let marker = scan.finish(facts.as_ref());
                         eprint!("{}", marker.lines(usize::MAX));
                     }

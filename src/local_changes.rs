@@ -348,6 +348,11 @@ impl Scan {
         })
     }
 
+    /// Whether any checkout can be compared, so the index facts are worth asking for.
+    pub(crate) fn needs_facts(&self) -> bool {
+        !self.checkouts.is_empty()
+    }
+
     /// Compare with the snapshot facts. Without facts, or when Git fails, the marker says
     /// that local changes were not checked.
     pub(crate) fn finish(&self, facts: Option<&serde_json::Value>) -> Marker {
@@ -589,8 +594,13 @@ pub(crate) async fn mark_page(
     let Ok(Some(scan)) = scan else {
         return;
     };
-    let facts = tokio::time::timeout(FACTS_DEADLINE, facts).await;
-    let facts = facts.ok().flatten();
+    let facts = match scan.needs_facts() {
+        true => tokio::time::timeout(FACTS_DEADLINE, facts)
+            .await
+            .ok()
+            .flatten(),
+        false => None,
+    };
     if let Ok(marker) = tokio::task::spawn_blocking(move || scan.finish(facts.as_ref())).await {
         marker.mark(page, reserved);
     }
