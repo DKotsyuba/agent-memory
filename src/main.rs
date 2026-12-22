@@ -1115,8 +1115,7 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 cursor.as_deref(),
             )?;
             let requested: Vec<&str> = refs.iter().map(String::as_str).collect();
-            let text = presentation::cli_pointers(&page.text);
-            write_marked(out, &workspace, &conn, &text, &requested)?;
+            write_marked(out, &workspace, &conn, &page.text, &requested)?;
             if let Some(next) = page.next {
                 writeln!(out, "Next cursor {next}")?;
             }
