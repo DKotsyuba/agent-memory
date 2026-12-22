@@ -360,13 +360,8 @@ fn cli_writes_notes_through_the_resident() -> Result<()> {
     Ok(())
 }
 
-/// A member's linked worktree inside another workspace is served as its own workspace, so an
-/// unnamed write from there is refused instead of landing in the enclosing one.
-#[test]
-fn a_member_worktree_inside_another_workspace_takes_no_unnamed_write() -> Result<()> {
-    let project = Project::new()?;
-    let other = project.sibling("other")?;
-    member(&project)?;
+/// Add a linked worktree of `project` inside `other` and let `project` follow it there.
+fn member_worktree(project: &Project, other: &Project) -> Result<PathBuf> {
     let config = project.root.join(".agent-memory/config.toml");
     let text = fs::read_to_string(&config)?;
     ensure!(!text.contains("[branches]"), "{text}");
@@ -385,6 +380,17 @@ roots = [\"../other\"]
         &project.root,
         &["worktree", "add", "-q", "--detach", target],
     )?;
+    Ok(worktree)
+}
+
+/// A member's linked worktree inside another workspace is served as its own workspace, so an
+/// unnamed write from there is refused instead of landing in the enclosing one.
+#[test]
+fn a_member_worktree_inside_another_workspace_takes_no_unnamed_write() -> Result<()> {
+    let project = Project::new()?;
+    let other = project.sibling("other")?;
+    member(&project)?;
+    let worktree = member_worktree(&project, &other)?;
     let (_server, _) = serve(&project, &[&project, &other])?;
     let add = [
         "notes",
@@ -410,6 +416,121 @@ roots = [\"../other\"]
     )?;
     let (stdout, stderr) = streams(&named);
     assert!(stdout.contains("Added note-1"), "{stdout}{stderr}");
+    Ok(())
+}
+
+/// A project with its own workspace inside `project`, which the resident does not serve.
+fn nested(project: &Project) -> Result<PathBuf> {
+    let root = project.root.join("inner");
+    fs::create_dir(&root)?;
+    git(&root, &["init", "-q", "-b", "main"])?;
+    run(cli(project, &root)
+        .arg("--root")
+        .arg(&root)
+        .args(["init", "--local"]))?;
+    ensure!(
+        root.join(".agent-memory/config.toml").exists(),
+        "the nested directory has no workspace of its own"
+    );
+    Ok(root)
+}
+
+/// A workspace the resident does not serve, inside a served one: MCP writes from there are
+/// refused unless they name a workspace, instead of landing in the enclosing one.
+#[test]
+fn an_unserved_nested_workspace_takes_no_unnamed_mcp_write() -> Result<()> {
+    let project = Project::new()?;
+    let inner = nested(&project)?;
+    let deep = inner.join("src");
+    fs::create_dir(&deep)?;
+    let (_server, socket) = serve(&project, &[&project])?;
+    let add = |extra: serde_json::Value| {
+        let mut arguments = json!({"category":"fact","title":"T","body":"b"});
+        if let (Some(all), Some(extra)) = (arguments.as_object_mut(), extra.as_object()) {
+            all.extend(extra.clone());
+        }
+        arguments
+    };
+    let mut mcp = Client::start(cli(&project, &deep).args(["mcp", "--socket"]).arg(&socket))?;
+    let response = mcp.raw("memory_note_add", add(json!({})))?;
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert_eq!(response["result"]["isError"], true, "{text}");
+    assert!(
+        text.contains("`atlas`") && text.contains("Nothing was written"),
+        "{text}"
+    );
+    let listed = run(cli(&project, &project.root).args(["notes", "list"]))?;
+    assert!(!listed.contains("note-1"), "{listed}");
+
+    // A named workspace, or a directory of the served one, is a deliberate target.
+    let (named, _) = mcp.call("memory_note_add", add(json!({"workspace":"atlas"})))?;
+    assert!(named.contains("note-1"), "{named}");
+    let served = add(json!({"cwd":project.root,"title":"Served"}));
+    let (served, _) = mcp.call("memory_note_add", served)?;
+    assert!(served.contains("note-2"), "{served}");
+    // Reads keep following the enclosing workspace.
+    let (read, _) = mcp.call("memory_note_list", json!({}))?;
+    assert!(read.contains("Served"), "{read}");
+    Ok(())
+}
+
+/// An MCP write from a member's linked worktree goes to the member's workspace, as every
+/// other tool does, even when another served workspace encloses the worktree.
+#[test]
+fn an_mcp_write_follows_the_member_worktree() -> Result<()> {
+    let project = Project::new()?;
+    let other = project.sibling("other")?;
+    member(&project)?;
+    let worktree = member_worktree(&project, &other)?;
+    let (_server, socket) = serve(&project, &[&project, &other])?;
+    let mut mcp = Client::start(
+        cli(&project, &worktree)
+            .args(["mcp", "--socket"])
+            .arg(&socket),
+    )?;
+    let note = json!({"category":"fact","title":"From the worktree","body":"b"});
+    mcp.call("memory_note_add", note)?;
+    let listed = run(cli(&project, &project.root).args(["notes", "list"]))?;
+    assert!(listed.contains("From the worktree"), "{listed}");
+    Ok(())
+}
+
+/// The launcher commands use the target check of note writes.
+#[test]
+fn launcher_commands_do_not_act_on_an_enclosing_workspace() -> Result<()> {
+    let project = Project::new()?;
+    let inner = nested(&project)?;
+    let (_server, _) = serve(&project, &[&project])?;
+    let commands = [
+        &["notes", "vacuum", "plan"][..],
+        &["notes", "vacuum", "apply", "--force"],
+        &["notes", "vacuum", "close", "b-1"],
+        &["notes", "review-digest"],
+        &["notes", "review-digest", "--ack", "sha256:0"],
+    ];
+    for command in commands {
+        let message = refused(cli(&project, &inner).args(command))?;
+        assert!(
+            message.contains("the resident does not serve the workspace of this directory"),
+            "{command:?}: {message}"
+        );
+    }
+    let message = refused(
+        cli(&project, &project.root)
+            .arg("--index-dir")
+            .arg(&project.base)
+            .args(["notes", "vacuum", "plan"]),
+    )?;
+    assert!(message.contains("--index-dir does not apply"), "{message}");
+    for plan in [
+        cli(&project, &project.root).args(["notes", "vacuum", "plan"]),
+        cli(&project, &inner).args(["--workspace", "atlas", "notes", "vacuum", "plan"]),
+        cli(&project, &project.root).args(["notes", "review-digest"]),
+    ] {
+        run(plan)?;
+    }
     Ok(())
 }
 

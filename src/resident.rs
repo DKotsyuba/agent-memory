@@ -150,15 +150,11 @@ pub(super) fn run(mut cli: Cli) -> Result<()> {
                 }
                 Operation::Mcp { .. } => mcp(cli, settings, socket).await,
                 Operation::Notes { command } => {
-                    if let Some(method) = command.write_method()? {
-                        ensure!(
-                            cli.index_dir.is_none(),
-                            "--index-dir does not apply to note writes, which go to the workspace \
-                             the resident serves; nothing was written"
-                        );
-                        let target = write_target(&cli, &settings, &socket).await?;
-                        return notes_call(&cli, &settings, &socket, method, Some(target)).await;
-                    }
+                    ensure!(
+                        cli.index_dir.is_none(),
+                        "--index-dir does not apply to note writes and launcher commands, which \
+                         go to the workspace the resident serves; nothing was written"
+                    );
                     let method = match command {
                         NotesCommand::Vacuum { action, .. } => {
                             Method::NoteVacuum(match action {
@@ -188,19 +184,22 @@ pub(super) fn run(mut cli: Cli) -> Result<()> {
                         NotesCommand::ReviewDigest { ack, .. } => {
                             Method::ReviewDigest(ReviewDigestArgs { ack: ack.clone(), notes_only: None })
                         }
-                        _ => unreachable!(),
+                        _ => command
+                            .write_method()?
+                            .context("not a command of the resident")?,
                     };
-                    notes_call(&cli, &settings, &socket, method, None).await
+                    let target = write_target(&cli, &settings, &socket).await?;
+                    notes_call(&cli, &settings, &socket, method, target).await
                 }
                 _ => unreachable!(),
             }
         })
 }
 
-/// The workspace a CLI note write goes to: the one `--workspace` names, else the one the
-/// resident says serves this directory. A directory with its own config is accepted only
-/// when that workspace has the very same root, so a note never lands in an enclosing
-/// project or a namesake elsewhere.
+/// The workspace a CLI note write or launcher command goes to: the one `--workspace` names,
+/// else the one the resident says serves this directory. A directory with its own config is
+/// accepted only when that workspace has the very same root, so a note never lands in an
+/// enclosing project or a namesake elsewhere.
 async fn write_target(
     cli: &Cli,
     settings: &config::ResidentSettings,
@@ -299,15 +298,69 @@ async fn write_target(
     Ok(name.to_owned())
 }
 
+/// Refuse an MCP note write that names no workspace when the nearest workspace around its
+/// directory is not the served one: the resident would write to the enclosing project. It
+/// cannot see this itself, because it knows only the workspaces it serves. A directory of a
+/// member's linked worktree inside another served workspace passes, as for every other tool.
+async fn check_mcp_write(
+    settings: &config::ResidentSettings,
+    socket: &Path,
+    selection: &Selection,
+) -> Result<()> {
+    let Some(root) = selection
+        .cwd
+        .as_deref()
+        .filter(|_| selection.workspace.is_none())
+        .and_then(config::nearest_root)
+    else {
+        return Ok(());
+    };
+    let request = Request {
+        version: VERSION,
+        selection: Selection {
+            workspace: None,
+            cwd: Some(root),
+        },
+        client: Some(PACKAGE_VERSION.into()),
+        cursor: None,
+        method: Method::Status,
+    };
+    let data = match call(settings, socket, &request).await {
+        Ok(page) => page.data.unwrap_or_default(),
+        // The write itself reports an absent resident or a directory nobody serves.
+        Err(ExchangeError::Absent) => return Ok(()),
+        Err(ExchangeError::Failed(error)) => {
+            return match error.downcast_ref() {
+                Some(ResidentError::Workspace | ResidentError::Cwd | ResidentError::Selection) => {
+                    Ok(())
+                }
+                _ => Err(error),
+            };
+        }
+    };
+    // A resident without `root_match` predates the check.
+    if data["root_match"].as_bool() == Some(false) {
+        let name = data["workspace"].as_str().unwrap_or_default();
+        return Err(
+            anyhow::Error::from(ResidentError::Selection).context(Notice(format!(
+                "This directory has its own workspace, which the memory service does not serve; \
+                 the service would write to the enclosing workspace `{name}`. Nothing was \
+                 written. Set workspace to `{name}` to write there on purpose."
+            ))),
+        );
+    }
+    Ok(())
+}
+
 /// Send a notes method to the resident and print its page: the JSON result with `--json`,
-/// else the text. A note write names its `target` workspace and the reply repeats it. A
+/// else the text. The request names its `target` workspace and the reply repeats it. A
 /// refused call (`data.error`) exits nonzero.
 async fn notes_call(
     cli: &Cli,
     settings: &config::ResidentSettings,
     socket: &Path,
     method: Method,
-    target: Option<String>,
+    target: String,
 ) -> Result<()> {
     let writes = method.writes_notes();
     let page = call(
@@ -316,7 +369,7 @@ async fn notes_call(
         &Request {
             version: VERSION,
             selection: Selection {
-                workspace: target.clone().or_else(|| cli.workspace.clone()),
+                workspace: Some(target.clone()),
                 cwd: Some(cli.cwd()?),
             },
             client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
@@ -331,9 +384,7 @@ async fn notes_call(
             bail!("agent-memory resident is not running; nothing was written")
         }
         Err(ExchangeError::Failed(error)) => match error.downcast_ref::<ResidentError>() {
-            Some(ResidentError::Workspace | ResidentError::Cwd | ResidentError::Selection)
-                if target.is_some() =>
-            {
+            Some(ResidentError::Workspace | ResidentError::Cwd | ResidentError::Selection) => {
                 return Err(unserved_at(cli, settings, socket).await);
             }
             // `request_unavailable` is also what a failure after the commit reports.
@@ -351,7 +402,7 @@ async fn notes_call(
         .as_ref()
         .and_then(|data| data.get("error"))
         .map(ToString::to_string);
-    let written = target.filter(|_| error.is_none());
+    let written = error.is_none().then_some(target);
     let mut out = io::stdout().lock();
     if cli.json {
         let mut data = page.data.unwrap_or_default();
@@ -1575,6 +1626,9 @@ async fn mcp(cli: Cli, settings: config::ResidentSettings, socket: PathBuf) -> R
         Box::pin(async move {
             if request.selection.workspace.is_none() {
                 request.selection.workspace.clone_from(&cli.workspace);
+            }
+            if request.method.writes_notes() {
+                check_mcp_write(&settings, &socket, &request.selection).await?;
             }
             let status = matches!(request.method, Method::Status);
             // Reads that show files are compared with the caller's checkout afterwards.
