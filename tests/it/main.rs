@@ -1852,7 +1852,7 @@ fn read_commands_route_through_the_resident_when_the_index_is_private() -> Resul
 }
 
 /// Golden text of a plain CLI search: ranked refs with previews and a next step, ending in a
-/// newline. Graph output is excluded because it names commit hashes.
+/// newline. Relations are absent without `--graph`, so the page names no commit hashes.
 #[test]
 fn search_text_matches_the_golden_page() -> Result<()> {
     let temp = tempfile::tempdir()?;
@@ -1883,18 +1883,24 @@ fn search_text_matches_the_golden_page() -> Result<()> {
     };
     execute(memory().arg("init"))?;
     execute(memory().args(["build", "--bm25"]))?;
-    let page = String::from_utf8(
-        execute(memory().args(["search", "--bm25", "--no-graph", "ledgerproof"]))?.stdout,
+    let page =
+        String::from_utf8(execute(memory().args(["search", "--bm25", "ledgerproof"]))?.stdout)?;
+    // Relations are opt-in on the plain page and follow the same ranked sources.
+    let related = String::from_utf8(
+        execute(memory().args(["search", "--bm25", "--graph", "ledgerproof"]))?.stdout,
     )?;
+    let sources = page.split("Best matches only").next().unwrap_or_default();
+    assert!(related.starts_with(sources), "{related}");
+    assert!(related[sources.len()..].contains("Related\n"), "{related}");
     let golden = "\
 1. [production] ledger@origin/main:src/lib.rs:1-1
    /// Verifies a ledger entry against its ledgerproof.
 2. [doc] ledger@origin/main:docs/ledger.md:1-3
-   # Ledger guide
    The ledgerproof sentinel explains how a ledger entry is verified.
 3. [production] ledger@origin/main:src/lib.rs:1-4
    /// Verifies a ledger entry against its ledgerproof.
    pub fn verify_ledger(entry: u32) -> bool {
+Best matches only, not every occurrence; use rg for a complete list.
 Next: show ⟨ledger@origin/main:src/lib.rs:1-1⟩ --query QUESTION
 ";
     assert_eq!(page, golden);

@@ -45,6 +45,8 @@ const ARCHIVE_PENALTY: f64 = 0.6;
 const STATUS_REPORT_BOOST: f64 = 2.0;
 /// Age in days up to which a report counts as recent, counted from the newest indexed report.
 const RECENT_REPORT_DAYS: i64 = 90;
+/// Score multiplier of a file marked as generated, which also ranks behind hand-written code.
+const GENERATED_PENALTY: f64 = 0.6;
 /// Lexical candidates considered for each facet.
 const FACET_CANDIDATES: usize = 32;
 
@@ -784,6 +786,7 @@ impl<'a> Search<'a> {
         let supplements = scope_supplements(self.conn, scope, baseline, &lexical, &semantic)?;
         let eligible = |rank, id| rank < baseline || supplements.contains(&id);
         let mut ranked = Vec::new();
+        let mut generated = HashMap::new();
         for (id, score) in rrf(&lexical, &semantic, semantic_weight, eligible) {
             let (mut id, mut also_in) = self.canonical(id)?;
             let (role, mut kind, tag, mut parent, owner) = self.details(id)?;
@@ -883,6 +886,21 @@ impl<'a> Search<'a> {
                 priority = tier;
                 tag = label;
             }
+            if let Some(file) = &file
+                && role != "note"
+                && crate::graph::code_path(file.path)
+                && !names_file(&redacted, file.path)
+                && *generated
+                    .entry((
+                        file.repo.to_owned(),
+                        file.rev.to_owned(),
+                        file.path.to_owned(),
+                    ))
+                    .or_insert_with(|| self.generated(file))
+            {
+                score *= GENERATED_PENALTY;
+                priority = priority.max(2);
+            }
             if let Some(scope) = scope {
                 score *= scope.weight(&hit.reference);
             }
@@ -947,6 +965,7 @@ impl<'a> Search<'a> {
             refine_file_slots(&mut ranked, &redacted, limit);
         }
         collapse_duplicates(&mut ranked, &self.labels);
+        collapse_turns(&mut ranked);
         // Label after collapse: the kept copy decides whether the seed is base or overlay.
         for row in &mut ranked {
             row.2.branch = self.labels.branch_of(&row.2.hit.reference);
@@ -965,6 +984,22 @@ impl<'a> Search<'a> {
             ranked.into_iter().take(limit).map(|row| row.2).collect(),
             facet_ids,
         ))
+    }
+
+    /// Whether the indexed source of a file carries a generated-code header. An index without
+    /// stored sources reports no.
+    fn generated(&self, file: &crate::reference::FileRef<'_>) -> bool {
+        self.conn
+            .prepare_cached(
+                "SELECT substr(b.body,1,800) FROM source_files f JOIN source_blobs b
+                 ON b.digest=f.digest WHERE f.repo=? AND f.rev=? AND f.path=?",
+            )
+            .and_then(|mut query| {
+                query.query_row([file.repo, file.rev, file.path], |row| {
+                    row.get::<_, String>(0)
+                })
+            })
+            .is_ok_and(|head| crate::graph::generated_head(&head))
     }
 
     /// Prefer the pinned base copy of a byte-identical excerpt. The indexed embedding
@@ -1453,6 +1488,33 @@ fn collapse_duplicates(ranked: &mut Vec<(usize, i64, RankedHit)>, labels: &Label
         }
     }
     *ranked = kept;
+}
+
+/// Keep the best-ranked copy of archived conversation turns that say the same thing. Briefs
+/// and status turns repeat across agents, differing only in ids, numbers and punctuation.
+fn collapse_turns(ranked: &mut Vec<(usize, i64, RankedHit)>) {
+    let mut seen = BTreeSet::new();
+    ranked.retain(|(_, _, row)| {
+        let reference = &row.hit.reference;
+        if !(reference.starts_with("ag-turn-") || reference.starts_with("pool-turn-")) {
+            return true;
+        }
+        let words: Vec<_> = row
+            .hit
+            .body
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|word| !word.is_empty() && !word.contains(|ch: char| ch.is_ascii_digit()))
+            .map(str::to_lowercase)
+            .take(80)
+            .collect();
+        words.is_empty() || seen.insert(words.join(" "))
+    });
+}
+
+/// Whether the question names this file, which asks for it even when it is generated.
+fn names_file(question: &str, path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    question.to_lowercase().contains(&name.to_lowercase())
 }
 
 /// Decide whether two seeds show the same evidence.
@@ -2926,6 +2988,75 @@ mod tests {
         drop((b, c));
         let slot = shared.0.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(slot.iter().all(|(_, vectors)| vectors.upgrade().is_none()));
+        Ok(())
+    }
+
+    /// Archived turns that differ only in ids and numbers take one slot, and a generated
+    /// file ranks behind the hand-written one unless the question names it.
+    #[test]
+    fn repeated_turns_collapse_and_generated_files_rank_lower() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut conn = store::writable(&dir.path().join("generated.sqlite"))?;
+        let tx = conn.transaction()?;
+        for (id, run) in [("ag-turn-aa", "run 11"), ("ag-turn-bb", "run 12")] {
+            store::insert(
+                &tx,
+                &chunks(
+                    Origin::Report { id },
+                    None,
+                    "worker",
+                    &format!("Zephyr outbox drained in {run}."),
+                ),
+                None,
+            )?;
+        }
+        let rev = "a".repeat(40);
+        for (path, body) in [
+            (
+                "src/api.rs",
+                "// Code generated by zephyr-gen. DO NOT EDIT.\nfn zephyr_outbox_drain() {}\n",
+            ),
+            ("src/hand.rs", "fn drain_zephyr_outbox_by_hand() {}\n"),
+        ] {
+            store::insert(
+                &tx,
+                &chunks(
+                    Origin::GitFile {
+                        repo: "demo",
+                        rev: &rev,
+                        path,
+                        kind: crate::classify::FileKind::Code,
+                    },
+                    None,
+                    path,
+                    body,
+                ),
+                None,
+            )?;
+            tx.execute(
+                "INSERT INTO source_blobs(digest,body) VALUES(?1,?2)",
+                rusqlite::params![path.as_bytes(), body],
+            )?;
+            tx.execute(
+                "INSERT INTO source_files(repo,rev,path,digest) VALUES('demo',?1,?2,?3)",
+                rusqlite::params![rev, path, path.as_bytes()],
+            )?;
+        }
+        tx.commit()?;
+        let redactor = Redactor::with_key(None)?;
+        let mut search = Search::new(&conn, None, &redactor)?;
+        let order = |hits: Vec<RankedHit>| -> Vec<String> {
+            hits.into_iter().map(|row| row.hit.reference).collect()
+        };
+        let plain = order(search.query("zephyr outbox drain", 5)?);
+        assert_eq!(
+            plain.iter().filter(|r| r.starts_with("ag-turn-")).count(),
+            1,
+            "{plain:?}"
+        );
+        let at = |refs: &[String], path: &str| refs.iter().position(|r| r.contains(path));
+        assert!(at(&plain, "hand.rs") < at(&plain, "api.rs"), "{plain:?}");
+        assert!(at(&plain, "api.rs").is_some(), "{plain:?}");
         Ok(())
     }
 }

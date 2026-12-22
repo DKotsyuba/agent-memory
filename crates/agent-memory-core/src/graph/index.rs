@@ -850,6 +850,11 @@ pub(super) type Analysis<'a> = (
     Vec<(&'a dyn LanguagePlugin, Facts)>,
 );
 
+/// Whether the head of a file marks it as generated, not written by hand.
+pub(crate) fn generated_head(body: &str) -> bool {
+    GENERATED.is_match(prefix(body, 800))
+}
+
 static GENERATED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?im)^\s*(?://|/\*|\*|#).*?(?:@generated|automatically generated|do not edit)")
         .unwrap_or_else(|error| panic!("checked generated marker: {error}"))
@@ -872,7 +877,7 @@ fn analyze<'a>(
         })
         .collect();
     if let Some((plugin, grammar)) = primary
-        && !GENERATED.is_match(prefix(&file.body, 800))
+        && !generated_head(&file.body)
     {
         let mut facts = plugin
             .analyze(path, &file.body)
