@@ -1145,7 +1145,11 @@ fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 let notes = agent_memory_core::notes::open_readable(
                     &agent_memory_core::notes::path_for(&workspace.db),
                 )?;
-                return render_note(out, notes, &copied, &Labels::default());
+                let mut page = Vec::new();
+                render_note(&mut page, notes, &copied, &Labels::default())?;
+                let page = String::from_utf8(page)?;
+                out.write_all(presentation::cli_note_pointers(&page).as_bytes())?;
+                return Ok(());
             }
             hinted(
                 hint,

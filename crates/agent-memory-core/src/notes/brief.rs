@@ -636,7 +636,7 @@ fn omitted_warning_line(sections: &[Section]) -> Option<String> {
 }
 
 /// Whitespace collapsed to single spaces: one line.
-fn flat(text: &str) -> String {
+pub(super) fn flat(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

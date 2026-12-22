@@ -272,13 +272,20 @@ async fn write_target(
         }
         // A member's linked worktree can lie inside another workspace. Every other tool
         // follows the member there, so the nearest config alone does not settle the target.
-        let page = call(settings, socket, &status(None, cwd))
-            .await
-            .map_err(|error| match error {
-                ExchangeError::Absent => anyhow::anyhow!("agent-memory resident is not running"),
-                ExchangeError::Failed(error) => error,
-            })
-            .context("nothing was written")?;
+        let page = match call(settings, socket, &status(None, cwd)).await {
+            Ok(page) => page,
+            // A directory the service account cannot open resolves to no member for any
+            // tool; the root confirmed above stands.
+            Err(ExchangeError::Failed(error))
+                if matches!(error.downcast_ref(), Some(ResidentError::Cwd)) =>
+            {
+                return Ok(name.to_owned());
+            }
+            Err(ExchangeError::Absent) => {
+                bail!("agent-memory resident is not running; nothing was written")
+            }
+            Err(ExchangeError::Failed(error)) => return Err(error.context("nothing was written")),
+        };
         let data = page.data.unwrap_or_default();
         let served = data["workspace"]
             .as_str()
