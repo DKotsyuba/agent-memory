@@ -1,13 +1,12 @@
-//! `agent-memory hook search`: a grep of indexed code is answered by `memory_search`.
+//! Grep nudge toward `memory_search` and the miss log.
 //!
 //! On a `PreToolUse` or `PostToolUse` event that shows a grep over files inside an indexed
-//! repository, the hook prints one short line suggesting `memory_search`. The line appears at
-//! most once per session and workspace; it never blocks the tool, and paths memory cannot see
+//! repository, the nudge suggests `memory_search` once per session and workspace. `hook
+//! lifecycle` records the nudge state and miss log silently; `hook bridge-pull` returns the
+//! same suggestion line as a `memory.nudge` item for `PreToolUse`. Paths memory cannot see
 //! stay quiet. A memory search followed by a grep is a miss: the hook appends it, and every
 //! nudge, to a bounded local log in the hook's own private state directory. The workspace's
 //! `.agent-memory` belongs to the memory service, so nothing is written there. No network.
-//! Bridge pull reuses the same detection and suggestion line for `PreToolUse` without the
-//! native envelope, with workspaces remembered in its own cookie.
 
 use std::{
     collections::BTreeSet,
@@ -25,15 +24,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
-    Cli,
-    brief::{
-        Host, Input, Select, input_cwd, private_dir, private_file, read_input, session_name,
-        state_dir,
-    },
+    brief::{Host, Input, Select, input_cwd, private_dir, private_file, session_name, state_dir},
     config,
 };
 
-/// The same bound as the context hook, so a slow file system cannot stall the tool.
+/// The same bound as the lifecycle hook, so a slow file system cannot stall the tool.
 const DEADLINE: Duration = Duration::from_millis(1800);
 /// Largest allowed size of the miss log; the oldest half is dropped beyond it.
 const LOG_BYTES: u64 = 256 * 1024;
@@ -55,7 +50,7 @@ const MEMORY_TOOLS: [(&str, [&str; 2]); 3] = [
 pub(crate) struct Nudge {
     /// Workspace that indexes the target.
     pub(crate) workspace: String,
-    /// The one-line suggestion `hook search` prints.
+    /// The one-line suggestion for the tool event.
     pub(crate) hint: String,
 }
 
@@ -92,74 +87,30 @@ struct Last {
     ms: u64,
 }
 
-/// The line for the host, and the misses to record once it is printed or skipped.
-struct Outcome {
-    event: &'static str,
-    hint: Option<String>,
-    misses: Vec<serde_json::Value>,
-}
-
-/// What an observed hint is for: the direct hook prints it, the collector suppresses it.
-#[derive(Clone, Copy)]
-enum Delivery {
-    /// Return the context envelope for `hook search` to print.
-    Hook,
-    /// Return no text and write nothing; the caller delivers the hint itself.
-    Collect,
-}
-
-/// `agent-memory hook search`: always exits successfully, printing at most one envelope.
-pub(crate) fn hook(cli: &Cli, host: Host) {
-    let select = Select::of(cli);
-    let Some(envelope) = observe_and_record(&select, host, read_input, state_dir, Delivery::Hook)
-    else {
-        return;
-    };
-    let mut stdout = io::stdout().lock();
-    let _ = writeln!(stdout, "{envelope}").and_then(|()| stdout.flush());
-}
-
 /// Record the nudge state and miss log for one already parsed tool event without printing
-/// anything. Runs the same observation as [`hook`], for the passive lifecycle hook while
-/// Bridge delivers the nudge text; it returns no text and never writes to stdout.
+/// anything. Runs in the passive lifecycle hook while Bridge delivers the nudge text; it
+/// returns no text and never writes to stdout.
 pub(crate) fn collect(select: &Select, host: Host, input: Input) {
-    let _ = observe_and_record(select, host, move || input, state_dir, Delivery::Collect);
-}
-
-/// Observe one event on a worker within [`DEADLINE`] and record its misses. Only the
-/// direct hook path formats and returns the context envelope; the collector path returns
-/// nothing and writes no text.
-fn observe_and_record(
-    select: &Select,
-    host: Host,
-    input: impl FnOnce() -> Input + Send + 'static,
-    dir: impl FnOnce() -> Option<PathBuf> + Send + 'static,
-    delivery: Delivery,
-) -> Option<serde_json::Value> {
     let select = select.clone();
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let input = input();
-        let Some(dir) = dir() else {
+        let Some(dir) = state_dir() else {
             return;
         };
-        let _ = sender.send(observe(&select, host, &input, &dir).map(|outcome| (dir, outcome)));
+        let _ = sender.send(observe(&select, host, &input, &dir).map(|misses| (dir, misses)));
     });
-    let Ok(Some((dir, outcome))) = receiver.recv_timeout(DEADLINE) else {
-        return None;
-    };
-    record_misses(&dir, &outcome.misses);
-    if !matches!(delivery, Delivery::Hook) {
-        return None;
+    if let Ok(Some((dir, misses))) = receiver.recv_timeout(DEADLINE) {
+        record_misses(&dir, &misses);
     }
-    let hint = outcome.hint?;
-    Some(json!({
-        "hookSpecificOutput": { "hookEventName": outcome.event, "additionalContext": hint }
-    }))
 }
 
-/// Decide what the tool event needs, on the worker thread.
-fn observe(select: &Select, host: Host, input: &Input, dir: &Path) -> Option<Outcome> {
+/// Decide what the tool event needs, on the worker thread. Returns the misses to record.
+fn observe(
+    select: &Select,
+    host: Host,
+    input: &Input,
+    dir: &Path,
+) -> Option<Vec<serde_json::Value>> {
     let event = match input.hook_event_name.as_deref()? {
         "PreToolUse" => "PreToolUse",
         "PostToolUse" => "PostToolUse",
@@ -185,7 +136,6 @@ fn observe(select: &Select, host: Host, input: &Input, dir: &Path) -> Option<Out
         return None;
     }
     let grep = grep(tool, args)?;
-    let mut hint = None;
     let mut misses = Vec::new();
     let indexed = grep
         .paths
@@ -194,7 +144,6 @@ fn observe(select: &Select, host: Host, input: &Input, dir: &Path) -> Option<Out
     match &indexed {
         Some(found) if !seen.nudged.contains(&found.workspace) => {
             seen.nudged.insert(found.workspace.clone());
-            hint = Some(nudge_hint(found));
             misses.push(miss(&grep, &cwd, found, "nudge", &seen));
             save(&state_path, &seen);
         }
@@ -223,15 +172,11 @@ fn observe(select: &Select, host: Host, input: &Input, dir: &Path) -> Option<Out
         }
     }
     // A host with both events registered reports one grep twice: it is recorded once, at
-    // `PreToolUse`. `PostToolUse` may still carry the hint, in case only it is registered.
+    // `PreToolUse`.
     if event == "PostToolUse" {
         misses.clear();
     }
-    Some(Outcome {
-        event,
-        hint,
-        misses,
-    })
+    Some(misses)
 }
 
 /// The suggestion line for a grep inside an indexed workspace. A hook event does not say
@@ -506,9 +451,9 @@ fn local_hit(select: &Select, cwd: &Path, path: &Path) -> Option<Hit> {
 }
 
 /// The decision for a caller who cannot read `.agent-memory`, which belongs to the memory
-/// service on a shared host: the resident answers as it does for `hook context`, selecting
+/// service on a shared host: the resident answers as it does for brief reads, selecting
 /// the directory among the workspaces it serves. Serving nothing there is `None`; no answer
-/// is `Err("probe_failed")`, which `hook search` keeps silent. No private file is read.
+/// is `Err("probe_failed")`, which Bridge pull reports as `probe_failed`. No private file is read.
 fn resident_hit(
     select: &Select,
     path: &Path,
@@ -872,28 +817,15 @@ mod tests {
         serde_json::from_value(event.clone()).map_err(io::Error::other)
     }
 
-    /// Replay one event sequence for the collector or the direct hook into `dir`.
-    fn replay(
-        select: &Select,
-        host: Host,
-        events: &[Value],
-        dir: &Path,
-        delivery: Delivery,
-    ) -> io::Result<Vec<Option<Value>>> {
-        events
-            .iter()
-            .map(|event| {
-                let input = parse_event(event)?;
-                let dir = dir.to_path_buf();
-                Ok(observe_and_record(
-                    select,
-                    host,
-                    move || input,
-                    move || Some(dir),
-                    delivery,
-                ))
-            })
-            .collect()
+    /// Replay one event sequence for the collector into `dir`.
+    fn replay(select: &Select, host: Host, events: &[Value], dir: &Path) -> io::Result<()> {
+        for event in events {
+            let input = parse_event(event)?;
+            if let Some(misses) = observe(select, host, &input, dir) {
+                record_misses(dir, &misses);
+            }
+        }
+        Ok(())
     }
 
     /// Per-session state with wall-clock fields normalized across the two runs.
@@ -936,12 +868,9 @@ mod tests {
             .collect()
     }
 
-    /// `collect` and `hook search` leave the same state and misses for identical events in
-    /// separate directories; the collector returns no text for any event.
+    /// `collect` leaves the expected state and misses for a sequence of tool events.
     #[test]
-    fn collect_matches_hook_state_and_misses_without_text() -> io::Result<()> {
-        // Unit tests run hermetic; the direct hook still records statistics without a
-        // resident, and the collector behaves the same way.
+    fn collect_records_state_and_misses() -> io::Result<()> {
         assert!(config::hermetic());
         let (base, root, outside) = indexed()?;
         let select = Select {
@@ -1031,39 +960,9 @@ mod tests {
             ),
         ];
         let collect_dir = base.path().join("collect-state");
-        let direct_dir = base.path().join("direct-state");
-        let collected = replay(&select, host, &events, &collect_dir, Delivery::Collect)?;
-        let directed = replay(&select, host, &events, &direct_dir, Delivery::Hook)?;
-
-        assert_eq!(collected.len(), events.len());
-        assert!(
-            collected.iter().all(Option::is_none),
-            "collect yields no text: {collected:?}"
-        );
-        let hints: Vec<bool> = directed.iter().map(Option::is_some).collect();
-        assert_eq!(
-            hints,
-            [
-                true, false, false, false, false, true, false, true, false, false, false, false,
-                true, false, true, true, false,
-            ]
-        );
-        assert!(
-            directed[0]
-                .as_ref()
-                .and_then(|envelope| {
-                    envelope["hookSpecificOutput"]["additionalContext"].as_str()
-                })
-                .is_some_and(|hint| {
-                    hint.contains("Memory \u{b7} atlas:") && hint.contains("memory_search")
-                }),
-            "{:?}",
-            directed[0]
-        );
+        replay(&select, host, &events, &collect_dir)?;
 
         let collect_state = state_snapshot(&collect_dir)?;
-        let direct_state = state_snapshot(&direct_dir)?;
-        assert_eq!(collect_state, direct_state);
         assert_eq!(
             collect_state.keys().map(String::as_str).collect::<Vec<_>>(),
             [
@@ -1076,8 +975,6 @@ mod tests {
             ]
         );
         let collect_records = miss_records(&collect_dir)?;
-        let direct_records = miss_records(&direct_dir)?;
-        assert_eq!(collect_records, direct_records);
         let kinds: Vec<&str> = collect_records
             .iter()
             .map(|record| record["kind"].as_str().unwrap_or_default())

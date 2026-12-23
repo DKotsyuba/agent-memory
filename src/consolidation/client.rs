@@ -16,7 +16,7 @@ const MAX_BATCHES_PER_CAPTURE: usize = 4;
 const BOUNDARY_BYTES: usize = 4096;
 const GENERATION_DOMAIN: &str = "agent-memory:consolidation:native-generation:v1\0";
 
-/// Capture up to four batches of complete observations and return optional restore context.
+/// Capture up to four batches of complete observations and return optional restore evidence.
 ///
 /// Equivalent to [`capture_with`] with restore requested.
 pub(crate) fn capture<F>(
@@ -25,7 +25,7 @@ pub(crate) fn capture<F>(
     host: &str,
     payload: &Value,
     send: F,
-) -> Result<Option<Value>>
+) -> Result<Option<String>>
 where
     F: FnMut(Value) -> Result<Value>,
 {
@@ -52,7 +52,7 @@ pub(crate) fn capture_with<F>(
     payload: &Value,
     restore: bool,
     mut send: F,
-) -> Result<Option<Value>>
+) -> Result<Option<String>>
 where
     F: FnMut(Value) -> Result<Value>,
 {
@@ -207,7 +207,7 @@ pub(crate) fn restore_read<F>(
     host: &str,
     payload: &Value,
     send: F,
-) -> Result<Option<Value>>
+) -> Result<Option<String>>
 where
     F: FnOnce(Value) -> Result<Value>,
 {
@@ -237,7 +237,7 @@ fn restore_context(
     payload: &Value,
     redactor: &Redactor,
     reply: &Value,
-) -> Result<Option<Value>> {
+) -> Result<Option<String>> {
     let text = reply.as_str().context("invalid restore response")?;
     hooks::context(host, payload, &redactor.text(text))
 }
@@ -625,11 +625,7 @@ mod tests {
         })?
         .context("missing restore context")?;
         assert_eq!(calls, ["checkpoint", "checkpoint", "ingest", "read"]);
-        assert!(
-            context["hookSpecificOutput"]["additionalContext"]
-                .as_str()
-                .is_some_and(|text| text.contains("\n> Committed evidence"))
-        );
+        assert!(context.contains("\n> Committed evidence"));
         Ok(())
     }
 
@@ -657,7 +653,7 @@ mod tests {
         );
         assert!(
             restore_context("codex", &payload, &redactor, &reply)?
-                .is_some_and(|value| !value.to_string().contains("synthetic-token"))
+                .is_some_and(|value| !value.contains("synthetic-token"))
         );
         assert!(restore_read(&root, &root, "codex", &payload, |_| Ok(json!(1))).is_err());
         assert!(
@@ -700,14 +696,8 @@ mod tests {
     }
 
     /// The quoted evidence of a restore context.
-    fn evidence(context: Option<Value>) -> Result<String> {
-        context
-            .and_then(|value| {
-                value["hookSpecificOutput"]["additionalContext"]
-                    .as_str()
-                    .map(str::to_owned)
-            })
-            .context("missing restore context")
+    fn evidence(context: Option<String>) -> Result<String> {
+        context.context("missing restore context")
     }
 
     /// A capture that loses the ingest race still reads the committed evidence.

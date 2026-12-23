@@ -22,28 +22,8 @@ const LIFECYCLE_DEADLINE: Duration = Duration::from_millis(1500);
 const MAX_INPUT_BYTES: u64 = 4 * 1024 * 1024;
 const CLIENT_CAPABILITIES: &str = "/etc/agent-memory-conversations/clients";
 
-/// Capture on the existing context hook and return evidence for SessionStart only.
-pub(crate) fn on_context(host: &str, payload: &Value) -> Option<String> {
-    let event = payload["hook_event_name"].as_str()?;
-    if hermetic() || !matches!(event, "SessionStart" | "UserPromptSubmit") {
-        return None;
-    }
-    let restore = event == "SessionStart";
-    let host = host.to_owned();
-    let payload = payload.clone();
-    let (send, receive) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let _ = send.send(capture(&host, payload, restore));
-    });
-    let result = receive.recv_timeout(CONTEXT_DEADLINE).ok()??;
-    if !restore {
-        return None;
-    }
-    session_start_evidence(&result)
-}
-
-/// Return the evidence a primary `SessionStart` would receive from [`on_context`], read
-/// without capture through the archive's read-only restore operation.
+/// Return the evidence a primary `SessionStart` receives, read without capture through the
+/// archive's read-only restore operation.
 ///
 /// Call it only when the archive daemon is independently confirmed to support that
 /// operation. The evidence covers only captures committed before this call, never the
@@ -51,9 +31,8 @@ pub(crate) fn on_context(host: &str, payload: &Value) -> Option<String> {
 /// capability that is present but cannot be used, and any refusal, including a pending
 /// archive recovery, is an error and never falls back to the capturing read.
 ///
-/// The read waits at most `wait`, and never longer than [`on_context`] waits for its
-/// capture. No time left, or a read still running at the bound, is an error; a late result
-/// is dropped unread.
+/// The read waits at most `wait`, and never longer than 650 ms. No time left, or a read
+/// still running at the bound, is an error; a late result is dropped unread.
 pub(crate) fn restore_evidence(
     host: &str,
     payload: &Value,
@@ -71,10 +50,9 @@ pub(crate) fn restore_evidence(
         let Some((root, transcripts)) = roots(&c, &host) else {
             return Ok(None);
         };
-        let result = client::restore_read(root, transcripts, &host, &payload, |request| {
+        client::restore_read(root, transcripts, &host, &payload, |request| {
             c.send(request)
-        })?;
-        Ok(result.as_ref().and_then(session_start_evidence))
+        })
     })
 }
 
@@ -103,10 +81,9 @@ pub(crate) fn capture_and_restore(
         let Some((root, transcripts)) = roots(&c, &host) else {
             return Ok(None);
         };
-        let result = client::capture(root, transcripts, &host, &payload, |request| {
+        client::capture(root, transcripts, &host, &payload, |request| {
             c.send(request)
-        })?;
-        Ok(result.as_ref().and_then(session_start_evidence))
+        })
     })
 }
 
@@ -124,16 +101,6 @@ fn bounded<T: Send + 'static>(
     receive
         .recv_timeout(wait)
         .map_err(|_| anyhow::anyhow!("the read did not finish within {} ms", wait.as_millis()))?
-}
-
-/// Extract `SessionStart` context from a formatted hook result.
-fn session_start_evidence(result: &Value) -> Option<String> {
-    if result["hookSpecificOutput"]["hookEventName"] != "SessionStart" {
-        return None;
-    }
-    result["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .map(str::to_owned)
 }
 
 /// Record the state of one native hook event within the lifecycle command's deadline. Never
@@ -199,7 +166,7 @@ fn read_payload(input: impl Read) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn capture(host: &str, payload: Value, restore: bool) -> Option<Value> {
+fn capture(host: &str, payload: Value, restore: bool) -> Option<String> {
     let (c, payload) = enrolled(Path::new(CLIENT_CAPABILITIES), host, payload).ok()??;
     let (root, transcripts) = roots(&c, host)?;
     client::capture_with(root, transcripts, host, &payload, restore, |request| {
@@ -383,16 +350,6 @@ mod tests {
                 None
             );
         }
-        assert_eq!(
-            session_start_evidence(&json!({"hookSpecificOutput": {
-                "hookEventName": "SessionStart", "additionalContext": "evidence"}})),
-            Some("evidence".into())
-        );
-        assert_eq!(
-            session_start_evidence(&json!({"hookSpecificOutput": {
-                "hookEventName": "UserPromptSubmit", "additionalContext": "evidence"}})),
-            None
-        );
         Ok(())
     }
 
@@ -476,17 +433,12 @@ mod tests {
         ) else {
             return Ok(());
         };
-        let parsed = if command == "search" {
-            "search"
-        } else {
-            "lifecycle"
-        };
         let cli = crate::Cli::try_parse_from([
             "agent-memory".into(),
             "--service-config".into(),
             config,
             "hook".into(),
-            std::ffi::OsString::from(parsed),
+            "lifecycle".into(),
             "--host".into(),
             "claude".into(),
         ])?;
@@ -494,7 +446,6 @@ mod tests {
         stdout.write_all(BEGIN.as_bytes())?;
         stdout.flush()?;
         match command.to_str() {
-            Some("search") => crate::nudge::hook(&cli, Host::Claude),
             // The routing of `hook lifecycle` without its deadline, for state comparisons
             // that must not depend on how loaded the machine is.
             Some("dispatch") => {
@@ -588,11 +539,10 @@ mod tests {
         Ok(files)
     }
 
-    /// The lifecycle routing of tool events leaves the state and misses `hook search` leaves,
-    /// and `hook lifecycle` writes nothing to stdout for any handled event, while `hook search`
-    /// does print its hint.
+    /// The lifecycle routing of tool events records state and misses, and `hook lifecycle`
+    /// writes nothing to stdout for any handled event.
     #[test]
-    fn lifecycle_entry_point_is_silent_and_matches_search() -> anyhow::Result<()> {
+    fn lifecycle_entry_point_is_silent_and_records_state() -> anyhow::Result<()> {
         let (temp, root) = indexed()?;
         let base = temp.path().canonicalize()?;
         let event = |name: &str, tool: &str, input: Value| {
@@ -611,14 +561,10 @@ mod tests {
             event("PreToolUse", "Bash", grep.clone()),
             event("PostToolUse", "Bash", grep),
         ];
-        let mut printed = String::new();
         for tool in &tools {
             assert_eq!(run_hook("dispatch", &base, "lifecycle", tool)?, "");
-            printed.push_str(&run_hook("search", &base, "search", tool)?);
         }
-        assert!(printed.contains("additionalContext"), "{printed}");
         let state = recorded(&base.join("lifecycle"))?;
-        assert_eq!(state, recorded(&base.join("search"))?);
         assert_eq!(state.get(crate::nudge::MISSES).map(Vec::len), Some(2));
 
         for name in [

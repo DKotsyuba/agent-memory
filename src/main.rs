@@ -623,36 +623,9 @@ fn main() -> ExitCode {
     // Hooks run blindly: every outcome exits successfully.
     match &cli.command {
         Operation::Hook {
-            command:
-                brief::HookCommand::Context {
-                    host,
-                    task,
-                    repo,
-                    path,
-                },
-        } => {
-            brief::hook(
-                &cli,
-                *host,
-                agent_memory_mcp::BriefArgs {
-                    task: task.clone(),
-                    repo: repo.clone(),
-                    path: path.clone(),
-                    ..Default::default()
-                },
-            );
-            return ExitCode::SUCCESS;
-        }
-        Operation::Hook {
             command: brief::HookCommand::Lifecycle { host },
         } => {
             consolidation::hook_dispatch::lifecycle(*host, brief::Select::of(&cli));
-            return ExitCode::SUCCESS;
-        }
-        Operation::Hook {
-            command: brief::HookCommand::Search { host },
-        } => {
-            nudge::hook(&cli, *host);
             return ExitCode::SUCCESS;
         }
         // A Bridge producer: its exit status tells Bridge whether a reply was written.

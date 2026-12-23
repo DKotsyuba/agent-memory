@@ -1,17 +1,17 @@
 //! Agent Bridge Pull v1 producer for `SessionStart`, `UserPromptSubmit` and `PreToolUse`
 //! events of primary and child actors.
 //!
-//! The producer answers with the sections of `hook context` as separate items and keeps the
-//! shown counts in the Bridge cookie instead of a session state file. `PreToolUse` answers a
-//! grep over an indexed workspace with the suggestion line of `hook search` as a
-//! `memory.nudge` item. It never prints hook output itself; Bridge alone delivers. Pull
-//! computes text and records nothing: the passive `hook lifecycle` owns all recording.
+//! The producer answers with the brief sections as separate items and keeps the shown counts
+//! in the Bridge cookie instead of a session state file. `PreToolUse` answers a grep over an
+//! indexed workspace with the suggestion line as a `memory.nudge` item. It never prints hook
+//! output itself; Bridge alone delivers. Pull computes text and records nothing: the passive
+//! `hook lifecycle` owns all recording.
 //!
 //! A `shadow` request writes nothing: it reads notes from a pinned write-free snapshot (or
 //! the resident's `brief_read`), checkpoints through the write-free restore, archive
 //! evidence only with `--archive-restore-read`.
-//! A `deliver` request reads the brief like `hook context` (which may upgrade a notes store
-//! or ask the resident), and on a primary
+//! A `deliver` request reads the brief (which may upgrade a notes store or ask the
+//! resident), and on a primary
 //! `SessionStart` captures the transcript idempotently to read its restore evidence, which
 //! is the only thing Pull records. Child actors never reach the archive. In both modes the
 //! nudge asks the resident only through its write-free `locate`, which needs no reader, so
@@ -99,7 +99,7 @@ trait Sources {
     fn host(&self) -> Host;
     /// Focus arguments configured for the full brief.
     fn focus(&self) -> &BriefArgs;
-    /// The event directory, as `hook context` resolves it.
+    /// The event directory, resolved like the other hooks.
     fn cwd(&self, input: &Input) -> Option<PathBuf>;
     /// A brief or counts page, or the static code of a failed read. `shadow` refuses every
     /// route that might write.
@@ -278,7 +278,7 @@ fn admit(request: &PullRequestV1, host: Host, until: Instant) -> Result<Pulled, 
     if field("hook_event_name") != Some(&request.event.name) {
         return Err(PullAnswer::unavailable("event_mismatch"));
     }
-    // Unlike `hook context`, never fall back to the producer's own directory.
+    // Never fall back to the producer's own directory.
     if !field("cwd").is_some_and(|cwd| Path::new(cwd).is_absolute()) {
         return Err(PullAnswer::unavailable("missing_cwd"));
     }
