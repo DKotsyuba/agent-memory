@@ -2,7 +2,7 @@
 set -euo pipefail
 
 URL="https://github.com/DKotsyuba/agent-memory/releases/download/v0.8.61/agent-memory-0.8.61-linux-x86_64.tar.gz"
-SHA256="bcd1b675bbdd77bfdb0fe78260408bbcc21886becd3956818feba07d81c3f8ab"
+SHA256="f3f7938d933db661f3de44210916bc2c7db459fbc4826323416722081567a03a"
 MEMBER="agent-memory-0.8.61-linux-x86_64/release/agent-memory-x86_64-unknown-linux-gnu"
 stage=""
 

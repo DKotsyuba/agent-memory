@@ -20,7 +20,7 @@ You can also download `install.sh` first, inspect it, and run `bash install.sh`.
 The script:
 
 - downloads [`agent-memory-0.8.61-linux-x86_64.tar.gz`](https://github.com/DKotsyuba/agent-memory/releases/download/v0.8.61/agent-memory-0.8.61-linux-x86_64.tar.gz) over HTTPS (`TLSv1.2+`) into a private temporary directory (`0700`) under `~/.local/bin`;
-- verifies the pinned SHA-256 (`bcd1b675bbdd77bfdb0fe78260408bbcc21886becd3956818feba07d81c3f8ab`) before extracting only `agent-memory-0.8.61-linux-x86_64/release/agent-memory-x86_64-unknown-linux-gnu`;
+- verifies the pinned SHA-256 (`f3f7938d933db661f3de44210916bc2c7db459fbc4826323416722081567a03a`) before extracting only `agent-memory-0.8.61-linux-x86_64/release/agent-memory-x86_64-unknown-linux-gnu`;
 - installs only the CLI binary at `~/.local/bin/agent-memory` without `sudo`, without modifying shell profile files, credentials, or running services;
 - refuses to overwrite symlinks or a different existing file at `~/.local/bin/agent-memory`, while allowing an identical executable retry to succeed;
 - removes its temporary staging directory on exit.
@@ -39,7 +39,7 @@ To download, verify, and install the same release manually without running
   archive=agent-memory-0.8.61-linux-x86_64.tar.gz
   member=agent-memory-0.8.61-linux-x86_64/release/agent-memory-x86_64-unknown-linux-gnu
   curl --disable -fsSL --proto '=https' --tlsv1.2 "https://github.com/DKotsyuba/agent-memory/releases/download/v0.8.61/$archive" -o "$archive"
-  printf '%s  %s\n' bcd1b675bbdd77bfdb0fe78260408bbcc21886becd3956818feba07d81c3f8ab "$archive" | sha256sum -c -
+  printf '%s  %s\n' f3f7938d933db661f3de44210916bc2c7db459fbc4826323416722081567a03a "$archive" | sha256sum -c -
   tar -xzf "$archive" --no-same-owner -- "$member"
   install -D -m 0755 "$member" "$HOME/.local/bin/agent-memory"
 )
