@@ -112,7 +112,7 @@ pub(crate) fn lifecycle(host: Host, select: Select) {
     let _ = bounded(LIFECYCLE_DEADLINE, move || {
         if let Some(payload) = read_payload(io::stdin().lock()) {
             dispatch(host, &select, payload, |payload| {
-                let _ = capture(host.name(), payload, false);
+                capture(host.name(), payload);
             });
         }
         Ok(())
@@ -166,14 +166,19 @@ fn read_payload(input: impl Read) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn capture(host: &str, payload: Value, restore: bool) -> Option<String> {
-    let (c, payload) = enrolled(Path::new(CLIENT_CAPABILITIES), host, payload).ok()??;
-    let (root, transcripts) = roots(&c, host)?;
-    client::capture_with(root, transcripts, host, &payload, restore, |request| {
+fn capture(host: &str, payload: Value) {
+    let Some((c, payload)) = enrolled(Path::new(CLIENT_CAPABILITIES), host, payload)
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+    let Some((root, transcripts)) = roots(&c, host) else {
+        return;
+    };
+    let _ = client::capture_with(root, transcripts, host, &payload, false, |request| {
         c.send(request)
-    })
-    .ok()
-    .flatten()
+    });
 }
 
 /// Load the capability enrolled for the target session from `directory` and apply its

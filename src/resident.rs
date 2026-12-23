@@ -1213,12 +1213,11 @@ pub(super) fn checkpoint_hook(
 /// does for every read, so the answer tells whether memory indexes it. `None` means no
 /// resident answers, it does not serve the directory, or the reply is unusable.
 ///
-/// With `write_free`, asks through `locate`, never the possibly writing `status`. A resident
-/// that predates `locate` closes the connection without a reply, which is an error.
+/// Asks through `locate`, never the possibly writing `status`. A resident that predates
+/// `locate` closes the connection without a reply, which is an error.
 pub(super) fn serves(
     select: &crate::brief::Select,
     path: &Path,
-    write_free: bool,
 ) -> Result<Option<(String, Option<String>)>> {
     let settings = config::resident_settings(select.service_config.as_deref())?;
     let socket = settings.socket.clone().unwrap_or_else(default_socket);
@@ -1234,11 +1233,7 @@ pub(super) fn serves(
         },
         client: Some(agent_memory_mcp::PACKAGE_VERSION.into()),
         cursor: None,
-        method: if write_free {
-            Method::Locate
-        } else {
-            Method::Status
-        },
+        method: Method::Locate,
     };
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

@@ -206,7 +206,7 @@ pub(crate) fn detect(
     let mut found = None;
     let mut unknown = None;
     for path in &grep.paths {
-        match hit_for(select, cwd, Path::new(path), true) {
+        match hit_for(select, cwd, Path::new(path)) {
             Ok(Some(hit)) => {
                 found = Some(hit);
                 break;
@@ -398,22 +398,16 @@ fn cwd_workspace(workspace: &config::Workspace) -> Hit {
 
 /// The indexed repository of a workspace that contains `path`, when the index exists.
 fn hit(select: &Select, cwd: &Path, path: &Path) -> Option<Hit> {
-    hit_for(select, cwd, path, false).ok().flatten()
+    hit_for(select, cwd, path).ok().flatten()
 }
 
-/// [`hit`], reporting a resident probe that fails as `Err("probe_failed")`. With
-/// `write_free`, the probe writes nothing in the resident.
-fn hit_for(
-    select: &Select,
-    cwd: &Path,
-    path: &Path,
-    write_free: bool,
-) -> Result<Option<Hit>, &'static str> {
+/// [`hit`], reporting a resident probe that fails as `Err("probe_failed")`.
+fn hit_for(select: &Select, cwd: &Path, path: &Path) -> Result<Option<Hit>, &'static str> {
     let path = resolve(cwd, path);
     if let Some(hit) = local_hit(select, cwd, &path) {
         return Ok(Some(hit));
     }
-    resident_hit(select, &path, write_free)
+    resident_hit(select, &path)
 }
 
 /// The decision of a caller who can read the workspace: its configuration and the index file.
@@ -454,11 +448,7 @@ fn local_hit(select: &Select, cwd: &Path, path: &Path) -> Option<Hit> {
 /// service on a shared host: the resident answers as it does for brief reads, selecting
 /// the directory among the workspaces it serves. Serving nothing there is `None`; no answer
 /// is `Err("probe_failed")`, which Bridge pull reports as `probe_failed`. No private file is read.
-fn resident_hit(
-    select: &Select,
-    path: &Path,
-    write_free: bool,
-) -> Result<Option<Hit>, &'static str> {
+fn resident_hit(select: &Select, path: &Path) -> Result<Option<Hit>, &'static str> {
     if select.index_dir.is_some() {
         return Ok(None);
     }
@@ -470,7 +460,7 @@ fn resident_hit(
     }) else {
         return Ok(None);
     };
-    probed(crate::resident::serves(select, dir, write_free))
+    probed(crate::resident::serves(select, dir))
 }
 
 /// A resident's definite refusal to select a workspace is a miss, not a failed probe.

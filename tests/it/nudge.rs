@@ -641,7 +641,7 @@ fn bridge_pull_deliver_decides_a_private_nudge_by_the_resident() -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("fake resident panicked"))??;
     for request in &seen {
-        ensure!(request["method"] == "status", "{request}");
+        ensure!(request["method"] == "locate", "{request}");
     }
     assert_eq!(seen[0]["selection"]["cwd"], json!(inside));
     assert_eq!(seen[2]["selection"]["cwd"], json!(outside));
