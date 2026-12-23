@@ -235,7 +235,10 @@ pub(crate) fn tick(
                 }
                 Some(agent) => match run.active(&agent) {
                     Ok(true) => {}
-                    Ok(false) => finish(rec, batches, &agent, log, now_ms)?,
+                    Ok(false) => match run.consolidation_answer(&agent) {
+                        Ok(ConsolidationAnswer::Active) => {}
+                        answer => finish(rec, batches, &agent, answer, log, now_ms)?,
+                    },
                     Err(error) => watch_error = Some(format!("{error:#}")),
                 },
                 None => {
@@ -406,11 +409,13 @@ fn run_value(
     })
 }
 
-/// Close the batch of a finished notes-only agent and record the notes summary.
+/// Close the batch of an ended notes-only agent and record the notes summary. An agent
+/// without a successful sealed answer is a failed job, not a finished one.
 fn finish(
     rec: &mut JobRecord,
     batches: &dyn Batches,
     agent: &str,
+    answer: Result<ConsolidationAnswer>,
     log: &JobLog,
     now_ms: i64,
 ) -> Result<()> {
@@ -424,8 +429,21 @@ fn finish(
         },
         None => "agent finished".into(),
     };
-    rec.state = JobState::Finished;
-    rec.result = Some(summary);
+    (rec.state, rec.result) = match answer {
+        Ok(ConsolidationAnswer::Verified(_)) => (JobState::Finished, Some(summary)),
+        // The changes are already journaled; an unreadable answer only hides the outcome.
+        Err(_) => (
+            JobState::Finished,
+            Some(format!("{summary}; agent outcome unknown")),
+        ),
+        Ok(_) => {
+            rec.stage = Some("agent".into());
+            (
+                JobState::Failed,
+                Some(format!("{summary}; the agent did not succeed")),
+            )
+        }
+    };
     rec.updated_at = now_ms;
     log.save(rec)
 }
@@ -1223,6 +1241,7 @@ mod tests {
     fn settled_day_is_kept_when_the_next_day_takes_over() -> Result<()> {
         let fx = Fixture::enabled()?;
         let run = FakeRun::default();
+        *run.answer.borrow_mut() = Some(ConsolidationAnswer::Verified("done".into()));
         let batches = due();
         fx.tick(&run, &batches, "2026-12-11 03:00")?;
         assert!(fx.log.history(JOB, "2026-12-11")?.is_none(), "not settled");
@@ -1820,10 +1839,20 @@ mod tests {
             })
         );
         run.active.borrow_mut().clear();
+        *run.answer.borrow_mut() = Some(ConsolidationAnswer::Verified("done".into()));
         let done = fx.step(&run, &batches, "2026-12-11 03:30")?.snapshot;
         let last = done.last_run.context("last run")?;
         assert_eq!(last.state, "finished");
         assert_eq!(last.finished_at_ms, Some(utc_ms("2026-12-11 03:30")?));
+        // An agent that ended without a successful answer is a failed launch.
+        let fx = Fixture::enabled()?;
+        let blocked = FakeRun::default();
+        fx.tick(&blocked, &batches, "2026-12-11 03:00")?;
+        blocked.active.borrow_mut().clear();
+        fx.tick(&blocked, &batches, "2026-12-11 03:30")?;
+        let (failed, _) = kept_bytes(&fx, "2026-12-11")?;
+        assert_eq!(failed.state, JobState::Failed);
+        assert_eq!(failed.stage.as_deref(), Some("agent"));
         // A skipped day keeps no model and no batch.
         let fx = Fixture::enabled()?;
         let skipped = fx.step(&run, &FakeBatches::default(), "2026-12-11 03:00")?;

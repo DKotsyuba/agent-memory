@@ -491,7 +491,8 @@ record itself.
 - **Safe labels only**: `stage` is the fixed code of the scheduler step that settled the
   day: `reconciliation`, `preparation`, `budget`, `archive_request`, `briefing`,
   `model_chain`, `vacuum_apply`, `evidence_recheck`, `interrupted`, `admission`,
-  `completion`, `close`. The kept file holds no free text: `result` is always left out,
+  `completion`, `close`, `agent` (the notes-only agent ended without a successful answer).
+  The kept file holds no free text: `result` is always left out,
   because a result can carry note evidence, experiment conflict lines or an older closing
   error even for a finished vacuum, and Run's refusal messages are dropped. For what a
   day did, read the launch record while it is still the latest day, or join through the
@@ -519,8 +520,8 @@ the scheduler's first check or after a failed one):
 
 `models`, `window` and `next_at_ms` are empty or `null` while the job is off. `last_run` is
 the launch record's latest attempt; its `state` is the record's (`starting`, `running`,
-`refused`, `failed`, `skipped`, `finished`), and `finished` means Run no longer lists the
-agent, not that it succeeded. `last_completed` is the latest closed, not undone vacuum batch
+`refused`, `failed`, `skipped`, `finished`), and `finished` means the agent ended
+with a successful answer, or Run could not say how it ended. `last_completed` is the latest closed, not undone vacuum batch
 an agent worked in (bound to a Run execution or holding journal entries); its `state` is
 `finished`, `deadline` or `closed`. `actions` counts the tool calls the resident admitted in
 the batch and `by_action` its journal entries per recorded operation name; both count

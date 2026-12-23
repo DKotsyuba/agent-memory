@@ -514,6 +514,9 @@ fn unrelated_revocation_keeps_the_nightly_cycle_working() -> Result<()> {
         );
         send(&mut db, &current, request)?;
     }
+    // A completed cycle that consumed the lost row also refuses a new day.
+    let next_day = json!({"op": "prepare", "day": "2026-12-25"});
+    assert!(send(&mut db, &revoked, next_day).is_err());
     Ok(())
 }
 
