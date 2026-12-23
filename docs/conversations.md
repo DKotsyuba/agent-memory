@@ -218,8 +218,16 @@ instead be addressed by its own `agent_id`. `native.cwd` must be an absolute
 path. `PreToolUse` also needs `native.tool_name` and an object
 `native.tool_input`. Request fields grant no authority.
 
+Bridge leaves `tool_input` out when a `Bash` command or a `Grep` pattern or path
+is blank or longer than 4096 bytes. Such a call is `empty` with
+`input_not_projected`: nothing can be judged, and it gets no nudge even when it
+is a search.
+
 The nudge covers the `Grep` tool and `grep`, `egrep`, `fgrep` or `rg` shell
-commands that search files. It is sent at most once per workspace and session.
+commands that search files. Delivered, it is sent at most once per workspace and
+session for each actor: a child gets its own, and a new context does not repeat
+it. Bridge sends no stored cookie with a `shadow` request, so shadow offers the
+nudge again at every such grep.
 
 Control characters other than tab, LF and CR in item text are sent as spaces.
 
@@ -239,10 +247,9 @@ A `shadow` request computes an answer and writes nothing:
 - Checkpoints come from the resident's read-only restore.
 - Restore evidence is read only with `--archive-restore-read`.
 - The nudge is decided as in `deliver`: from local files, else by asking the
-  resident. `shadow` asks only the resident's `locate`, which answers from the
-  served workspace list and opens no store. `deliver` asks `status`, which may
-  upgrade a notes store. A resident without `locate` gives `probe_failed`, so
-  upgrade the resident before comparing nudges.
+  resident's `locate`, which answers from the served workspace list, opens no
+  store and waits for no workspace reader. A resident without `locate` gives
+  `probe_failed` in both modes, so upgrade the resident first.
 
 The guarantee: no hook state, miss log, transcript capture, checkpoint write
 or notes change. One exception: next to a closed WAL notes store, SQLite may
@@ -253,7 +260,6 @@ A `deliver` request may do ordinary writes:
 
 - It reads the brief like `hook context`. That can upgrade the notes store or
   ask the resident.
-- It may ask the resident to decide a nudge.
 - On a root `SessionStart` it captures the transcript (idempotent) to read
   same-event restore evidence. This is the only thing Pull records.
 
@@ -315,6 +321,7 @@ come at a later prompt.
 | `empty` | `empty` | new on `SessionStart`, else kept | Nothing to show. |
 | `unchanged` | `empty` | kept | Counts or nudge already shown. |
 | `no_workspace`, `unqualified_event`, `not_grep`, `not_indexed` | `empty` | kept | Not applicable. `not_indexed` includes a resident that serves nothing there. |
+| `input_not_projected` | `empty` | kept | A tool event without `tool_input`. |
 | `notes_upgrade`, `notes_mismatch`, `notes_read`, `resident_only` | `unavailable`; on `SessionStart` `ok` if other sections exist | kept; new if `ok` | Notes could not be read without risk. |
 | `probe_failed` | `unavailable` | kept | A nudge's resident probe failed. |
 | `restore_failed`, `checkpoints_skipped` | `unavailable` | kept | Nothing else to show and a read failed. |

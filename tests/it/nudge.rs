@@ -1073,19 +1073,23 @@ fn bridge_pull_never_records_a_nudge_miss() -> Result<()> {
         "{reply}"
     );
 
-    // Missing projection fails closed before any source or log.
+    // An input Bridge did not project (a command over its size limit) is nothing to judge,
+    // not a failure, in either mode.
     let mut missing = tool_request("deliver", "s-missing")?;
     missing["native"]
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("native object"))?
         .remove("tool_input");
-    let reply = bridge(&project, "claude", &missing, &state)?;
-    ensure!(
-        reply["status"] == "unavailable"
-            && reply["diag"]["code"] == "missing_projection"
-            && reply.get("cookie").is_none(),
-        "{reply}"
-    );
+    for mode in ["shadow", "deliver"] {
+        missing["mode"] = json!(mode);
+        let reply = bridge(&project, "claude", &missing, &state)?;
+        ensure!(
+            reply["status"] == "empty"
+                && reply["diag"]["code"] == "input_not_projected"
+                && reply.get("cookie").is_none(),
+            "{reply}"
+        );
+    }
 
     // A child gets its own nudge.
     let mut child = tool_request("deliver", "s-child")?;
@@ -1099,9 +1103,160 @@ fn bridge_pull_never_records_a_nudge_miss() -> Result<()> {
     Ok(())
 }
 
-/// Against a resident-owned index, shadow answers the same nudge as deliver through
-/// `locate`. A failed probe, including a resident without `locate`, is `unavailable`, and
-/// shadow never falls back to `status`.
+/// Every readable path below `dir` with its size and modification time.
+fn snapshot(dir: &Path) -> Result<Vec<(PathBuf, u64, std::time::SystemTime)>> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries {
+            let entry = entry?;
+            let data = entry.metadata()?;
+            if data.is_dir() {
+                pending.push(entry.path());
+            }
+            found.push((entry.path(), data.len(), data.modified()?));
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+/// Two hundred mixed `Bash` and `Grep` calls of a root session and one child over two
+/// workspaces, with the cookie kept as Bridge keeps it. Delivered, each actor gets the hint
+/// once per workspace, also after its context changed, and nothing is `unavailable`. Shadow
+/// gets no stored cookie from Bridge, so it offers the hint at every indexed grep, and it
+/// writes nothing.
+#[test]
+fn bridge_pull_delivers_one_nudge_per_workspace_over_many_calls() -> Result<()> {
+    let (project, outside) = indexed()?;
+    let other = project.sibling("borealis")?;
+    execute(other.memory().args(["build", "--bm25"]))?;
+    let state = project.base.join("state");
+    let socket_dir = project.base.join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    fs::write(
+        &project.service,
+        format!(
+            "[service]\nsocket = {:?}\n",
+            socket.to_str().unwrap_or_default()
+        ),
+    )?;
+    let _server = super::brief::Server(
+        project
+            .memory()
+            .args(["serve", "--refresh-seconds", "3600", "--socket"])
+            .arg(&socket)
+            .stderr(Stdio::null())
+            .spawn()?,
+    );
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while std::os::unix::net::UnixStream::connect(&socket).is_err() {
+        ensure!(Instant::now() < deadline, "resident did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The first workspace is the service's alone, so the resident decides; the second is
+    // readable and decided from its files.
+    let private = project.root.join(".agent-memory");
+    let _unlock = Unlock(private.clone());
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o000))?;
+
+    let (atlas, borealis) = (project.root.as_path(), other.root.as_path());
+    let elsewhere = format!("grep -n LIMIT '{}'", outside.join("x.log").display());
+    // Each call with the workspace it searches, if any. `None` as input is one Bridge did
+    // not project.
+    let calls: [(&Path, &str, Option<Value>, Option<&str>); 8] = [
+        (atlas, "Bash", Some(json!({"command": "cargo test"})), None),
+        (
+            atlas,
+            "Bash",
+            Some(json!({"command": "rg -n 'LIMIT' src"})),
+            Some("atlas"),
+        ),
+        (atlas, "Bash", None, None),
+        (
+            atlas,
+            "Grep",
+            Some(json!({"pattern": "evaluate", "path": "src"})),
+            Some("atlas"),
+        ),
+        (atlas, "Bash", Some(json!({"command": elsewhere})), None),
+        (
+            borealis,
+            "Grep",
+            Some(json!({"pattern": "anything"})),
+            Some("borealis"),
+        ),
+        (
+            borealis,
+            "Bash",
+            Some(json!({"command": "grep -rn anything ."})),
+            Some("borealis"),
+        ),
+        (
+            borealis,
+            "Bash",
+            Some(json!({"command": "ls | grep -c x"})),
+            None,
+        ),
+    ];
+    let before = snapshot(&project.base)?;
+    for mode in ["shadow", "deliver"] {
+        // Cookie and offered hints of the root actor and of one child.
+        let mut cookies: [Option<Value>; 2] = [None, None];
+        let mut hints: [Vec<&str>; 2] = [Vec::new(), Vec::new()];
+        let mut searches = [0, 0];
+        for index in 0..200 {
+            let (cwd, tool, input, searched) = &calls[index % calls.len()];
+            let actor = usize::from(index % 5 == 4);
+            let mut request = bridge_request("claude", "PreToolUse", mode, cwd, "s-many")?;
+            request["native"]["tool_name"] = json!(tool);
+            if let Some(input) = input {
+                request["native"]["tool_input"] = input.clone();
+            }
+            if actor == 1 {
+                request["actor"]["role"] = json!("child");
+                request["native"]["agent_id"] = json!("child-1");
+            }
+            // Bridge sends no stored cookie in shadow. The context changes halfway.
+            if mode == "deliver"
+                && let Some(cookie) = &cookies[actor]
+            {
+                request["last_delivered"] = json!({"cookie": cookie, "same_context": index != 100});
+            }
+            let reply = bridge(&project, "claude", &request, &state)?;
+            ensure!(reply["status"] != "unavailable", "call {index}: {reply}");
+            searches[actor] += usize::from(searched.is_some());
+            if reply["status"] == "ok" {
+                let workspace = searched.ok_or_else(|| anyhow::anyhow!("{index}: {reply}"))?;
+                hints[actor].push(workspace);
+            }
+            if let Some(cookie) = reply.get("cookie") {
+                cookies[actor] = Some(cookie.clone());
+            }
+        }
+        for (actor, offered) in hints.iter_mut().enumerate() {
+            if mode == "shadow" {
+                assert_eq!(offered.len(), searches[actor], "{actor}");
+            } else {
+                offered.sort_unstable();
+                assert_eq!(*offered, ["atlas", "borealis"], "{actor}");
+            }
+        }
+        // Neither mode records anything: no hook state, miss log or other new file.
+        ensure!(!state.exists(), "{mode}: pull wrote hook state");
+        assert_eq!(snapshot(&project.base)?, before, "{mode}");
+    }
+    Ok(())
+}
+
+/// Against a resident-owned index, shadow and deliver answer the same nudge through
+/// `locate`, which waits for no workspace reader. A failed probe, including a resident without
+/// `locate`, is `unavailable`, and neither mode falls back to `status`.
 #[test]
 fn bridge_pull_shadow_decides_a_private_nudge_like_deliver() -> Result<()> {
     let (project, _outside) = indexed()?;
@@ -1179,18 +1334,14 @@ fn bridge_pull_shadow_decides_a_private_nudge_like_deliver() -> Result<()> {
         Ok(())
     };
     failed(bridge(&project, "claude", &shadow, &state)?)?;
-    assert_eq!(old.methods()?, ["locate"]);
+    failed(bridge(&project, "claude", &pre, &state)?)?;
     serve_at(&socket_dir.join("gone"))?;
     failed(bridge(&project, "claude", &shadow, &state)?)?;
+    failed(bridge(&project, "claude", &pre, &state)?)?;
     ensure!(!state.exists(), "pull wrote hook state");
 
-    // Deliver and the ordinary hook keep asking `status`, which the older resident answers.
+    // The ordinary hook keeps asking `status`, which the older resident answers.
     serve_at(&old_socket)?;
-    let reply = bridge(&project, "claude", &pre, &state)?;
-    ensure!(
-        reply["status"] == "ok" && reply["items"][0]["kind"] == "memory.nudge",
-        "{reply}"
-    );
     let out = search(
         &project,
         "claude",
@@ -1207,7 +1358,7 @@ fn bridge_pull_shadow_decides_a_private_nudge_like_deliver() -> Result<()> {
         hint(&out, "PreToolUse")?.contains("targets lib, which"),
         "{out}"
     );
-    assert_eq!(old.methods()?, ["locate", "status", "status"]);
+    assert_eq!(old.methods()?, ["locate", "locate", "status"]);
     Ok(())
 }
 
