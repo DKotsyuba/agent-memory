@@ -1,4 +1,4 @@
-//! `agent-memory hook search`: the grep nudge toward `memory_search` and the miss log.
+//! Grep nudges through `hook bridge-pull`, and the miss log recorded by `hook lifecycle`.
 
 use std::{
     fs,
@@ -52,14 +52,25 @@ fn event(cwd: &Path, session: &str, name: &str, tool: &str, input: Value) -> Str
     .to_string()
 }
 
-/// Run `hook search` the way a host does and return stdout; asserts a quiet success.
-fn search(project: &Project, host: &str, input: &str, state: &Path) -> Result<String> {
-    let mut child = memory_bin()
+/// Run `hook lifecycle` the way a host does and assert a silent success. Tool events are
+/// collected outside hermetic mode; other events stay silent in tests.
+fn lifecycle(project: &Project, host: &str, input: &str, state: &Path) -> Result<()> {
+    let event: Value = serde_json::from_str(input)?;
+    let tool_event = matches!(
+        event["hook_event_name"].as_str(),
+        Some("PreToolUse" | "PostToolUse")
+    );
+    let mut command = memory_bin();
+    command
         .current_dir(&project.base)
         .env("XDG_STATE_HOME", state)
         .arg("--service-config")
         .arg(&project.service)
-        .args(["hook", "search", "--host", host])
+        .args(["hook", "lifecycle", "--host", host]);
+    if tool_event {
+        command.env_remove("AGENT_MEMORY_HERMETIC");
+    }
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -71,13 +82,17 @@ fn search(project: &Project, host: &str, input: &str, state: &Path) -> Result<St
         .write_all(input.as_bytes())?;
     let started = Instant::now();
     let output = child.wait_with_output()?;
-    ensure!(output.status.success(), "hook failed: {output:?}");
-    ensure!(output.stderr.is_empty(), "hook is quiet: {output:?}");
+    ensure!(output.status.success(), "lifecycle failed: {output:?}");
+    ensure!(
+        output.stdout.is_empty(),
+        "lifecycle wrote stdout: {output:?}"
+    );
+    ensure!(output.stderr.is_empty(), "lifecycle is quiet: {output:?}");
     ensure!(
         started.elapsed() < Duration::from_secs(2),
-        "hook took too long"
+        "lifecycle took too long"
     );
-    Ok(String::from_utf8(output.stdout)?)
+    Ok(())
 }
 
 /// The miss log lives in the hook's own per-user state directory, never in the workspace's
@@ -93,27 +108,6 @@ fn misses(state: &Path) -> Result<Vec<Value>> {
         .collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
-/// The context line of a tool-event envelope, which carries nothing that could block.
-fn hint(output: &str, event: &str) -> Result<String> {
-    let value: Value = serde_json::from_str(output.trim_end())?;
-    ensure!(
-        output.ends_with('\n') && output.matches('\n').count() == 1,
-        "one line: {output}"
-    );
-    ensure!(
-        value["hookSpecificOutput"]["hookEventName"] == event
-            && value["hookSpecificOutput"]
-                .as_object()
-                .is_some_and(|fields| fields.len() == 2)
-            && value.as_object().is_some_and(|fields| fields.len() == 1),
-        "context only, never a decision: {value}"
-    );
-    Ok(value["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned())
-}
-
 #[test]
 fn a_grep_of_indexed_code_is_nudged_once_and_logged_as_a_miss() -> Result<()> {
     let (project, outside) = indexed()?;
@@ -123,26 +117,28 @@ fn a_grep_of_indexed_code_is_nudged_once_and_logged_as_a_miss() -> Result<()> {
 
     // Other events never print.
     for name in ["SessionStart", "UserPromptSubmit", "Stop"] {
-        assert_eq!(
-            search(
-                &project,
-                "claude",
-                &event(root, session, name, "Bash", call.clone()),
-                &state
-            )?,
-            ""
-        );
+        lifecycle(
+            &project,
+            "claude",
+            &event(root, session, name, "Bash", call.clone()),
+            &state,
+        )?;
     }
 
-    // A shell grep of the indexed repository: one line suggesting memory_search, and a miss
+    // A shell grep of the indexed repository: one hint item through Bridge pull and a miss
     // record in the hook's private state directory.
-    let first = search(
-        &project,
-        "claude",
-        &event(root, session, "PreToolUse", "Bash", call.clone()),
-        &state,
-    )?;
-    let line = hint(&first, "PreToolUse")?;
+    let mut pre = bridge_request("claude", "PreToolUse", "deliver", root, session)?;
+    pre["native"]["tool_name"] = json!("Bash");
+    pre["native"]["tool_input"] = call.clone();
+    let reply = bridge(&project, "claude", &pre, &state)?;
+    let items = reply["items"]
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("missing items: {reply}"))?;
+    ensure!(
+        reply["status"] == "ok" && items.len() == 1 && items[0]["kind"] == "memory.nudge",
+        "{reply}"
+    );
+    let line = items[0]["text"].as_str().unwrap_or_default();
     assert!(
         line.starts_with("Memory · atlas:")
             && line.contains("memory_search")
@@ -151,6 +147,17 @@ fn a_grep_of_indexed_code_is_nudged_once_and_logged_as_a_miss() -> Result<()> {
             && line.len() < 400,
         "{line}"
     );
+    let cookie = reply["cookie"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing nudge cookie: {reply}"))?;
+    ensure!(!state.exists(), "pull wrote hook state");
+
+    lifecycle(
+        &project,
+        "claude",
+        &event(root, session, "PreToolUse", "Bash", call.clone()),
+        &state,
+    )?;
     let log = misses(&state)?;
     ensure!(log.len() == 1, "{log:?}");
     assert_eq!(log[0]["kind"], "nudge");
@@ -181,111 +188,95 @@ fn a_grep_of_indexed_code_is_nudged_once_and_logged_as_a_miss() -> Result<()> {
 
     // The same session is not nudged again, for either event or tool, and without a memory
     // call before them these greps add no miss.
-    assert_eq!(
-        search(
-            &project,
-            "claude",
-            &event(root, session, "PreToolUse", "Bash", call.clone()),
-            &state
-        )?,
-        ""
+    let mut repeat = pre.clone();
+    repeat["last_delivered"] = json!({"cookie": cookie, "same_context": true});
+    let reply = bridge(&project, "claude", &repeat, &state)?;
+    ensure!(
+        reply["status"] == "empty" && reply["diag"]["code"] == "unchanged",
+        "{reply}"
     );
-    assert_eq!(
-        search(
-            &project,
-            "claude",
-            &event(root, session, "PostToolUse", "Bash", call),
-            &state
-        )?,
-        ""
-    );
+    lifecycle(
+        &project,
+        "claude",
+        &event(root, session, "PreToolUse", "Bash", call.clone()),
+        &state,
+    )?;
+    lifecycle(
+        &project,
+        "claude",
+        &event(root, session, "PostToolUse", "Bash", call),
+        &state,
+    )?;
     let grep_tool = json!({"pattern":"LIMIT","path":"src/lib.rs","output_mode":"content"});
-    assert_eq!(
-        search(
-            &project,
-            "claude",
-            &event(root, session, "PreToolUse", "Grep", grep_tool.clone()),
-            &state
-        )?,
-        ""
-    );
+    lifecycle(
+        &project,
+        "claude",
+        &event(root, session, "PreToolUse", "Grep", grep_tool.clone()),
+        &state,
+    )?;
     assert_eq!(misses(&state)?.len(), 1);
 
     // Paths outside every indexed repository stay quiet and leave no record.
-    assert_eq!(
-        search(
-            &project,
-            "claude",
-            &event(
-                root,
-                session,
-                "PreToolUse",
-                "Bash",
-                json!({"command":"grep -rn LIMIT /etc/hosts"})
-            ),
-            &state
-        )?,
-        ""
-    );
-    assert_eq!(
-        search(
-            &project,
-            "claude",
-            &event(
-                root,
-                session,
-                "PreToolUse",
-                "Grep",
-                json!({"pattern":"LIMIT","path":outside})
-            ),
-            &state
-        )?,
-        ""
-    );
+    lifecycle(
+        &project,
+        "claude",
+        &event(
+            root,
+            session,
+            "PreToolUse",
+            "Bash",
+            json!({"command":"grep -rn LIMIT /etc/hosts"}),
+        ),
+        &state,
+    )?;
+    lifecycle(
+        &project,
+        "claude",
+        &event(
+            root,
+            session,
+            "PreToolUse",
+            "Grep",
+            json!({"pattern":"LIMIT","path":outside}),
+        ),
+        &state,
+    )?;
     assert_eq!(misses(&state)?.len(), 1);
 
-    // Another session gets its own single nudge, on the PostToolUse event too, which
-    // carries the hint but records nothing.
-    let out = search(
+    // Another session gets its own nudge state; PostToolUse alone records nothing.
+    lifecycle(
         &project,
         "codex",
         &event(root, "s-2", "PostToolUse", "Grep", grep_tool),
         &state,
     )?;
-    assert!(hint(&out, "PostToolUse")?.contains("memory_search"));
     assert_eq!(misses(&state)?.len(), 1);
-    assert_eq!(
-        search(
-            &project,
-            "codex",
-            &event(
-                root,
-                "s-2",
-                "PreToolUse",
-                "Bash",
-                json!({"command":"rg LIMIT src"})
-            ),
-            &state
-        )?,
-        ""
-    );
+    lifecycle(
+        &project,
+        "codex",
+        &event(
+            root,
+            "s-2",
+            "PreToolUse",
+            "Bash",
+            json!({"command":"rg LIMIT src"}),
+        ),
+        &state,
+    )?;
     assert_eq!(misses(&state)?.len(), 1);
     // A third session, on PreToolUse, is the second record.
-    assert!(
-        search(
-            &project,
-            "codex",
-            &event(
-                root,
-                "s-3",
-                "PreToolUse",
-                "Grep",
-                json!({"pattern":"LIMIT","path":"src/lib.rs","output_mode":"content"})
-            ),
-            &state
-        )?
-        .contains("memory_search")
-    );
+    lifecycle(
+        &project,
+        "codex",
+        &event(
+            root,
+            "s-3",
+            "PreToolUse",
+            "Grep",
+            json!({"pattern":"LIMIT","path":"src/lib.rs","output_mode":"content"}),
+        ),
+        &state,
+    )?;
     let log = misses(&state)?;
     ensure!(log.len() == 2, "{log:?}");
     assert_eq!(log[1]["tool"], "Grep");
@@ -301,50 +292,43 @@ fn a_grep_after_a_memory_search_is_logged_as_a_fallback() -> Result<()> {
     let grep = json!({"command":"grep -rn 'limit' ."});
 
     // The memory call itself prints nothing.
-    assert_eq!(
-        search(
-            &project,
-            "claude",
-            &event(
-                root,
-                session,
-                "PreToolUse",
-                "mcp__agent-memory__memory_search",
-                memory
-            ),
-            &state
-        )?,
-        ""
-    );
+    lifecycle(
+        &project,
+        "claude",
+        &event(
+            root,
+            session,
+            "PreToolUse",
+            "mcp__agent-memory__memory_search",
+            memory,
+        ),
+        &state,
+    )?;
     assert!(misses(&state)?.is_empty());
     // The nudge and its record, which names the memory call it follows.
-    let out = search(
+    lifecycle(
         &project,
         "claude",
         &event(root, session, "PreToolUse", "Bash", grep),
         &state,
     )?;
-    assert!(hint(&out, "PreToolUse")?.contains("memory_search"));
     let log = misses(&state)?;
     ensure!(log.len() == 1, "{log:?}");
     assert_eq!(log[0]["kind"], "nudge");
     assert_eq!(log[0]["memory"]["query"], "default note limit");
     // The grep after it is a fallback of the memory call.
-    assert_eq!(
-        search(
-            &project,
-            "claude",
-            &event(
-                root,
-                session,
-                "PreToolUse",
-                "Bash",
-                json!({"command":"rg -n limit src"})
-            ),
-            &state
-        )?,
-        ""
-    );
+    lifecycle(
+        &project,
+        "claude",
+        &event(
+            root,
+            session,
+            "PreToolUse",
+            "Bash",
+            json!({"command":"rg -n limit src"}),
+        ),
+        &state,
+    )?;
     let log = misses(&state)?;
     ensure!(log.len() == 2, "{log:?}");
     assert_eq!(log[1]["kind"], "fallback");
@@ -356,40 +340,34 @@ fn a_grep_after_a_memory_search_is_logged_as_a_fallback() -> Result<()> {
 
     // From a directory without a workspace there is nowhere to record a grep memory cannot
     // see: nothing.
-    assert_eq!(
-        search(
-            &project,
-            "claude",
-            &event(
-                &outside,
-                session,
-                "PreToolUse",
-                "Bash",
-                json!({"command":"rg limit"})
-            ),
-            &state
-        )?,
-        ""
-    );
+    lifecycle(
+        &project,
+        "claude",
+        &event(
+            &outside,
+            session,
+            "PreToolUse",
+            "Bash",
+            json!({"command":"rg limit"}),
+        ),
+        &state,
+    )?;
     assert_eq!(misses(&state)?.len(), 2);
     // A grep naming a file outside the indexed repositories, run from inside the workspace,
     // is a fallback memory could not have answered: indexed false.
     let file = outside.join("x.log");
-    assert_eq!(
-        search(
-            &project,
-            "claude",
-            &event(
-                root,
-                session,
-                "PreToolUse",
-                "Bash",
-                json!({"command": format!("grep -n limit '{}'", file.display())})
-            ),
-            &state
-        )?,
-        ""
-    );
+    lifecycle(
+        &project,
+        "claude",
+        &event(
+            root,
+            session,
+            "PreToolUse",
+            "Bash",
+            json!({"command": format!("grep -n limit '{}'", file.display())}),
+        ),
+        &state,
+    )?;
     let log = misses(&state)?;
     ensure!(log.len() == 3, "{log:?}");
     assert_eq!(log[2]["kind"], "fallback");
@@ -400,7 +378,7 @@ fn a_grep_after_a_memory_search_is_logged_as_a_fallback() -> Result<()> {
 }
 
 /// A host with both tool events registered reports one grep twice. It is recorded once, at
-/// `PreToolUse`; `PostToolUse` may still carry the hint for a host that registers only it.
+/// `PreToolUse`.
 #[test]
 fn a_grep_reported_by_both_tool_events_is_logged_once() -> Result<()> {
     let (project, _outside) = indexed()?;
@@ -409,48 +387,41 @@ fn a_grep_reported_by_both_tool_events_is_logged_once() -> Result<()> {
     let grep = json!({"command":"rg -n 'LIMIT' src"});
     let memory = json!({"query":"note limits"});
 
-    // Only PostToolUse: the hint still goes out, and the nudge is not logged twice once
+    // Only PostToolUse: no miss is recorded, and the session is marked nudged once
     // PreToolUse follows.
     let post = event(root, "s-post", "PostToolUse", "Bash", grep.clone());
-    let out = search(&project, "claude", &post, &state)?;
-    assert!(hint(&out, "PostToolUse")?.contains("memory_search"));
+    lifecycle(&project, "claude", &post, &state)?;
     assert_eq!(misses(&state)?.len(), 0, "PostToolUse records nothing");
-    assert_eq!(
-        search(
-            &project,
-            "claude",
-            &event(root, "s-post", "PreToolUse", "Bash", grep.clone()),
-            &state
-        )?,
-        ""
-    );
+    lifecycle(
+        &project,
+        "claude",
+        &event(root, "s-post", "PreToolUse", "Bash", grep.clone()),
+        &state,
+    )?;
     assert_eq!(misses(&state)?.len(), 0, "this session was already nudged");
 
     // Both events, in the order a host sends them.
     let pre = event(root, "s-both", "PreToolUse", "Bash", grep.clone());
     let after = event(root, "s-both", "PostToolUse", "Bash", grep.clone());
-    assert!(search(&project, "claude", &pre, &state)?.contains("memory_search"));
-    assert_eq!(search(&project, "claude", &after, &state)?, "");
+    lifecycle(&project, "claude", &pre, &state)?;
+    lifecycle(&project, "claude", &after, &state)?;
     assert_eq!(misses(&state)?.len(), 1, "one nudge, one record");
 
     // A memory call, then the same grep again: one fallback record, not two.
-    assert_eq!(
-        search(
-            &project,
-            "claude",
-            &event(
-                root,
-                "s-both",
-                "PreToolUse",
-                "mcp__agent-memory__memory_search",
-                memory
-            ),
-            &state
-        )?,
-        ""
-    );
-    assert_eq!(search(&project, "claude", &pre, &state)?, "");
-    assert_eq!(search(&project, "claude", &after, &state)?, "");
+    lifecycle(
+        &project,
+        "claude",
+        &event(
+            root,
+            "s-both",
+            "PreToolUse",
+            "mcp__agent-memory__memory_search",
+            memory,
+        ),
+        &state,
+    )?;
+    lifecycle(&project, "claude", &pre, &state)?;
+    lifecycle(&project, "claude", &after, &state)?;
     let log = misses(&state)?;
     ensure!(log.len() == 2, "{log:?}");
     assert_eq!(log[1]["kind"], "fallback");
@@ -539,11 +510,11 @@ impl Drop for MockResident {
     }
 }
 
-/// On a shared host `.agent-memory` belongs to the memory service: the hook user can neither
-/// list it nor read the index, so a local look finds nothing. The resident decides instead,
-/// as it does for `hook context`; without one the hook stays silent.
+/// On a shared host `.agent-memory` belongs to the memory service: the caller can neither
+/// list it nor read the index, so a local look finds nothing. Bridge pull deliver decides
+/// the nudge through the resident; without one the probe fails.
 #[test]
-fn a_private_workspace_is_decided_by_the_resident() -> Result<()> {
+fn bridge_pull_deliver_decides_a_private_nudge_by_the_resident() -> Result<()> {
     let (project, outside) = indexed()?;
     let state = project.base.join("state");
     let root = project.root.as_path();
@@ -619,7 +590,7 @@ fn a_private_workspace_is_decided_by_the_resident() -> Result<()> {
     let inside_of_reply = inside.clone();
     let seen = std::thread::spawn(move || -> Result<Vec<Value>> {
         let mut seen = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..3 {
             let (mut stream, _) = listener.accept()?;
             let mut line = String::new();
             BufReader::new(&stream).read_line(&mut line)?;
@@ -635,59 +606,37 @@ fn a_private_workspace_is_decided_by_the_resident() -> Result<()> {
         }
         Ok(seen)
     });
-    let grep = json!({"command":"rg -n 'LIMIT' src"});
-    let out = search(
-        &project,
-        "claude",
-        &event(root, "s-1", "PreToolUse", "Bash", grep.clone()),
-        &state,
-    )?;
-    assert!(
-        hint(&out, "PreToolUse")?.contains("targets lib, which"),
-        "{out}"
+    let mut pre = bridge_request("claude", "PreToolUse", "deliver", root, "s-1")?;
+    pre["native"]["tool_name"] = json!("Bash");
+    pre["native"]["tool_input"] = json!({"command":"rg -n 'LIMIT' src"});
+    let first = bridge(&project, "claude", &pre, &state)?;
+    ensure!(
+        first["status"] == "ok" && first["items"][0]["kind"] == "memory.nudge",
+        "{first}"
     );
-    let log = misses(&state)?;
-    ensure!(log.len() == 1, "{log:?}");
-    assert_eq!(log[0]["workspace"], "atlas");
-    assert_eq!(log[0]["repo"], "lib");
-    assert_eq!(log[0]["indexed"], true);
-    // The session was nudged: later events print nothing.
-    assert_eq!(
-        search(
-            &project,
-            "claude",
-            &event(root, "s-1", "PreToolUse", "Bash", grep.clone()),
-            &state
-        )?,
-        ""
+    let text = first["items"][0]["text"].as_str().unwrap_or_default();
+    ensure!(text.contains("targets lib, which"), "{first}");
+    let cookie = first["cookie"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("missing nudge cookie: {first}"))?;
+    // The session was nudged: a repeat still probes, then stays quiet.
+    let mut repeat = pre.clone();
+    repeat["last_delivered"] = json!({"cookie": cookie, "same_context": true});
+    let reply = bridge(&project, "claude", &repeat, &state)?;
+    ensure!(
+        reply["status"] == "empty" && reply["diag"]["code"] == "unchanged",
+        "{reply}"
     );
-    assert_eq!(
-        search(
-            &project,
-            "claude",
-            &event(root, "s-1", "PostToolUse", "Bash", grep),
-            &state
-        )?,
-        ""
-    );
-    // A path the resident does not serve stays silent.
+    // A path the resident does not serve is not indexed.
     let file = outside.join("x.log");
-    assert_eq!(
-        search(
-            &project,
-            "claude",
-            &event(
-                root,
-                "s-1",
-                "PreToolUse",
-                "Bash",
-                json!({"command": format!("grep -n LIMIT '{}'", file.display())})
-            ),
-            &state
-        )?,
-        ""
+    let mut outside_req = pre.clone();
+    outside_req["native"]["tool_input"] =
+        json!({"command": format!("grep -n LIMIT '{}'", file.display())});
+    let reply = bridge(&project, "claude", &outside_req, &state)?;
+    ensure!(
+        reply["status"] == "empty" && reply["diag"]["code"] == "not_indexed",
+        "{reply}"
     );
-    assert_eq!(misses(&state)?.len(), 1);
     let seen = seen
         .join()
         .map_err(|_| anyhow::anyhow!("fake resident panicked"))??;
@@ -695,9 +644,9 @@ fn a_private_workspace_is_decided_by_the_resident() -> Result<()> {
         ensure!(request["method"] == "status", "{request}");
     }
     assert_eq!(seen[0]["selection"]["cwd"], json!(inside));
-    assert_eq!(seen[3]["selection"]["cwd"], json!(outside));
+    assert_eq!(seen[2]["selection"]["cwd"], json!(outside));
 
-    // No resident: silence, though the index exists.
+    // No resident: the probe fails, though the index exists.
     let gone = project.base.join("gone");
     fs::create_dir(&gone)?;
     fs::set_permissions(&gone, fs::Permissions::from_mode(0o700))?;
@@ -708,74 +657,58 @@ fn a_private_workspace_is_decided_by_the_resident() -> Result<()> {
             gone.join("s").to_str().unwrap_or_default()
         ),
     )?;
-    assert_eq!(
-        search(
-            &project,
-            "claude",
-            &event(
-                root,
-                "s-2",
-                "PreToolUse",
-                "Bash",
-                json!({"command":"rg -n LIMIT src"})
-            ),
-            &state
-        )?,
-        ""
+    let reply = bridge(&project, "claude", &pre, &state)?;
+    ensure!(
+        reply["status"] == "unavailable" && reply["diag"]["code"] == "probe_failed",
+        "{reply}"
     );
-    assert_eq!(misses(&state)?.len(), 1);
+    ensure!(!state.exists(), "pull wrote hook state");
     Ok(())
 }
 
-/// Without a session id nothing is tracked, so nothing is nudged; garbage and foreign input
-/// never fail the hook.
+/// Without an indexed workspace or a resident that can select one, Bridge pull reports a
+/// failed probe and writes no state; a missing session id is refused before any source.
 #[test]
-fn without_a_session_or_an_index_the_hook_stays_silent() -> Result<()> {
+fn bridge_pull_without_an_index_or_workspace_reports_probe_failure() -> Result<()> {
     let (project, _outside) = indexed()?;
     let state = project.base.join("state");
     let root = project.root.as_path();
-    let anonymous = json!({"cwd":root,"hook_event_name":"PreToolUse","tool_name":"Bash",
-        "tool_input":{"command":"rg -n pattern ."}});
-    assert_eq!(
-        search(&project, "claude", &anonymous.to_string(), &state)?,
-        ""
-    );
-    assert!(misses(&state)?.is_empty());
-    for garbage in ["", "not json", "[]", "null", "{\"tool_input\": 3}"] {
-        assert_eq!(search(&project, "codex", garbage, &state)?, "");
-    }
 
-    // A workspace whose index was never built has nothing memory can see.
+    // A workspace whose index was never built has nothing memory can see locally.
     let fresh = Project::new()?;
-    assert_eq!(
-        search(
-            &fresh,
-            "claude",
-            &event(
-                fresh.root.as_path(),
-                "s",
-                "PreToolUse",
-                "Grep",
-                json!({"pattern":"x"})
-            ),
-            &state
-        )?,
-        ""
+    let mut request = bridge_request("claude", "PreToolUse", "deliver", fresh.root.as_path(), "s")?;
+    request["native"]["tool_name"] = json!("Grep");
+    request["native"]["tool_input"] = json!({"pattern":"x"});
+    let reply = bridge(&fresh, "claude", &request, &state)?;
+    ensure!(
+        reply["status"] == "unavailable" && reply["diag"]["code"] == "probe_failed",
+        "{reply}"
     );
-    assert!(!state.join("agent-memory/hooks/misses.jsonl").exists());
 
     // Neither has a directory without a workspace.
     let bare = project.base.join("bare");
     fs::create_dir_all(&bare)?;
-    assert_eq!(
-        search(
-            &project,
-            "claude",
-            &event(&bare, "s", "PreToolUse", "Grep", json!({"pattern":"x"})),
-            &state
-        )?,
-        ""
+    let mut request = bridge_request("claude", "PreToolUse", "deliver", &bare, "s")?;
+    request["native"]["tool_name"] = json!("Grep");
+    request["native"]["tool_input"] = json!({"pattern":"x"});
+    let reply = bridge(&project, "claude", &request, &state)?;
+    ensure!(
+        reply["status"] == "unavailable" && reply["diag"]["code"] == "probe_failed",
+        "{reply}"
     );
+
+    // A missing session id is refused before any source is consulted.
+    let mut missing = bridge_request("claude", "PreToolUse", "deliver", root, "s")?;
+    missing["native"]
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("native object"))?
+        .remove("session_id");
+    let reply = bridge(&project, "claude", &missing, &state)?;
+    ensure!(
+        reply["status"] == "unavailable" && reply["diag"]["code"] == "session_mismatch",
+        "{reply}"
+    );
+    ensure!(!state.exists(), "pull wrote hook state");
     Ok(())
 }
 
@@ -894,20 +827,7 @@ fn bridge_pull_nudges_pre_tool_use_once_per_workspace_and_session() -> Result<()
         first.get("hookSpecificOutput").is_none(),
         "no native envelope: {first}"
     );
-    // The hook renders the same line for the same grep, usable with or without MCP tools.
-    let direct = search(
-        &project,
-        "claude",
-        &event(
-            root,
-            "s-direct",
-            "PreToolUse",
-            "Bash",
-            json!({"command": "rg -n 'fn evaluate' src"}),
-        ),
-        &project.base.join("direct-state"),
-    )?;
-    assert_eq!(hint(&direct, "PreToolUse")?, text);
+    // The line names both the MCP tools and the shell commands.
     assert!(
         text.contains("`agent-memory search \"<words>\"`")
             && text.contains("`agent-memory show <ref>`"),
@@ -1340,25 +1260,8 @@ fn bridge_pull_shadow_decides_a_private_nudge_like_deliver() -> Result<()> {
     failed(bridge(&project, "claude", &pre, &state)?)?;
     ensure!(!state.exists(), "pull wrote hook state");
 
-    // The ordinary hook keeps asking `status`, which the older resident answers.
-    serve_at(&old_socket)?;
-    let out = search(
-        &project,
-        "claude",
-        &event(
-            root,
-            "s-hook",
-            "PreToolUse",
-            "Bash",
-            json!({"command":"rg -n 'LIMIT' src"}),
-        ),
-        &state,
-    )?;
-    ensure!(
-        hint(&out, "PreToolUse")?.contains("targets lib, which"),
-        "{out}"
-    );
-    assert_eq!(old.methods()?, ["locate", "locate", "status"]);
+    // Neither mode falls back to `status`, which would wait for a workspace reader.
+    assert_eq!(old.methods()?, ["locate", "locate"]);
     Ok(())
 }
 

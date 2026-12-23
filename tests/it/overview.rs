@@ -3,6 +3,7 @@
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
+    path::Path,
     process::Stdio,
     time::{Duration, Instant},
 };
@@ -11,7 +12,9 @@ use anyhow::{Result, ensure};
 use serde_json::json;
 
 use super::{
-    brief::{Project, Server, envelope, hook, run},
+    brief::{
+        Project, Server, carry, ok_item, pull, quiet as quiet_reply, replaced, replay, request, run,
+    },
     memory_bin,
     notes::{Client, IDENTITY},
 };
@@ -107,46 +110,35 @@ fn a_directory_above_the_workspaces_gets_one_counts_line_per_workspace() -> Resu
         "{inside}"
     );
 
-    // Hooks: SessionStart shows the overview; prompts show only the workspace lines not yet
-    // shown, whether the cwd sits above the workspaces or inside one of them.
+    // Bridge pull: SessionStart shows the overview; prompts show only the workspace lines
+    // not yet shown, whether the cwd sits above the workspaces or inside one of them.
     let state = parent.join("state");
-    let cwd = parent.to_str().unwrap_or_default().to_owned();
-    let inside = alpha.root.to_str().unwrap_or_default().to_owned();
+    let cwd = parent.clone();
+    let inside = alpha.root.clone();
     for host in ["claude", "codex"] {
-        let input = |cwd: &str, event: &str, session: &str| {
-            json!({"cwd":cwd,"session_id":session,"hook_event_name":event,"source":"startup"})
-                .to_string()
-        };
         let session = format!("orchestrator-{host}");
         // The first host's changes are part of the second host's starting point.
         let overview = run(alpha.memory().args(["brief", "--cwd"]).arg(&parent))?;
-        let start = hook(&alpha, host, &input(&cwd, "SessionStart", &session), &state)?;
-        assert_eq!(
-            envelope(&start, "SessionStart")?,
-            overview.trim_end(),
-            "{host}"
-        );
+        let start = pull(
+            &alpha,
+            host,
+            &state,
+            &request(host, "SessionStart", Some("startup"), &session, &cwd),
+        )?;
+        ok_item(&start, Some("memory.brief"), Some(overview.trim_end()))?;
+        let cookie = Some(replaced(&start)?);
+        let ask = |dir: &Path, cookie: Option<&str>| {
+            let value = replay(
+                request(host, "UserPromptSubmit", None, &session, dir),
+                cookie,
+                true,
+                1,
+            );
+            pull(&alpha, host, &state, &value)
+        };
         // The overview is made of the counts lines, so the prompt after it repeats none.
-        assert_eq!(
-            hook(
-                &alpha,
-                host,
-                &input(&cwd, "UserPromptSubmit", &session),
-                &state
-            )?,
-            "",
-            "{host}: the overview was just shown"
-        );
-        assert_eq!(
-            hook(
-                &alpha,
-                host,
-                &input(&inside, "UserPromptSubmit", &session),
-                &state
-            )?,
-            "",
-            "{host}: nor inside a workspace it listed"
-        );
+        quiet_reply(&ask(&cwd, cookie.as_deref())?)?;
+        quiet_reply(&ask(&inside, cookie.as_deref())?)?;
         // Writes move the totals; nothing repeats, above the workspaces or inside one.
         beta.add(&[(
             "task",
@@ -159,41 +151,38 @@ fn a_directory_above_the_workspaces_gets_one_counts_line_per_workspace() -> Resu
             json!({"status":"open"}),
         )])?;
         for dir in [&cwd, &inside] {
-            assert_eq!(
-                hook(
-                    &alpha,
-                    host,
-                    &input(dir, "UserPromptSubmit", &session),
-                    &state
-                )?,
-                ""
-            );
+            quiet_reply(&ask(dir, cookie.as_deref())?)?;
         }
         // A session that first prompts inside a workspace sees its line, and above the
         // workspaces only the lines it has not seen.
         let member = format!("member-{host}");
-        let prompt = |dir: &str| {
-            hook(
-                &alpha,
-                host,
-                &input(dir, "UserPromptSubmit", &member),
-                &state,
-            )
+        let member_ask = |dir: &Path, cookie: Option<&str>| {
+            let value = replay(
+                request(host, "UserPromptSubmit", None, &member, dir),
+                cookie,
+                true,
+                1,
+            );
+            pull(&alpha, host, &state, &value)
         };
-        let own = envelope(&prompt(&inside)?, "UserPromptSubmit")?;
+        let own_reply = member_ask(&inside, None)?;
+        let own = ok_item(&own_reply, Some("memory.counts"), None)?;
         assert!(
             own.starts_with("Memory · atlas: tasks") && !own.contains("beta"),
             "{own}"
         );
-        assert_eq!(prompt(&inside)?, "");
-        let above = envelope(&prompt(&cwd)?, "UserPromptSubmit")?;
+        let own_cookie = Some(replaced(&own_reply)?);
+        quiet_reply(&member_ask(&inside, own_cookie.as_deref())?)?;
+        let above_reply = member_ask(&cwd, own_cookie.as_deref())?;
+        let above = ok_item(&above_reply, Some("memory.counts"), None)?;
         assert!(
             above.starts_with("Memory · beta: tasks")
                 && !above.contains("Memory · atlas:")
                 && above.ends_with("More: memory_brief(workspace=<name>) or `agent-memory brief --workspace <name>`"),
             "{above}"
         );
-        assert_eq!(prompt(&cwd)?, "");
+        let above_cookie = carry(&above_reply, own_cookie.as_deref());
+        quiet_reply(&member_ask(&cwd, above_cookie.as_deref())?)?;
     }
 
     // MCP: memory_brief without a workspace, from the same directory, is the overview.
@@ -264,7 +253,16 @@ fn an_overview_of_workspaces_without_notes_is_empty() -> Result<()> {
         .arg(&parent)
         .output()?;
     assert!(output.status.success() && output.stdout.is_empty() && output.stderr.is_empty());
-    let input = json!({"cwd":parent,"session_id":"s","hook_event_name":"SessionStart"}).to_string();
-    assert_eq!(hook(&alpha, "claude", &input, &parent.join("state"))?, "");
+    let reply = pull(
+        &alpha,
+        "claude",
+        &parent.join("state"),
+        &request("claude", "SessionStart", Some("startup"), "s", &parent),
+    )?;
+    ensure!(
+        !reply.items.iter().any(|item| item.kind == "memory.brief"),
+        "{reply:?}"
+    );
+    ensure!(!parent.join("state").exists(), "pull wrote hook state");
     Ok(())
 }
