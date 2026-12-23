@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.62
 
 - `hook bridge-pull` now decides the grep nudge through the resident's `locate` for delivered requests too. They asked `status`, which waits for a workspace reader, so under concurrent searches they answered `timeout` or `probe_failed` while shadow requests succeeded. A resident without `locate` now gives `probe_failed` in both modes.
 - A `PreToolUse` request without `tool_input`, as Bridge sends for a Bash command over 4096 bytes, is answered `empty` with `input_not_projected` instead of `unavailable` with `missing_projection`.
