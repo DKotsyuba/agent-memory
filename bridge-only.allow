@@ -1,0 +1,4 @@
+# Removed hook commands refuse with a short stderr line naming the Bridge replacement.
+src/main.rs|removed_hook("hook 
+# The removed conversations hook refuses with a message naming the Bridge replacement.
+src/consolidation/service.rs|removed_hook("conversations hook")
