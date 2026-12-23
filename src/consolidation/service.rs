@@ -60,6 +60,14 @@ pub(crate) enum Action {
         #[arg(long)]
         structured: bool,
     },
+    /// Removed hook command kept as a harmless stub for existing configurations.
+    #[command(hide = true)]
+    Hook {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        host: String,
+    },
     /// Apply the exact owner-approved note operation supplied as JSON on stdin.
     OwnerApply {
         #[arg(long)]
@@ -538,6 +546,10 @@ pub(crate) fn run(action: &Action) -> Result<()> {
                 .enable_all()
                 .build()?
                 .block_on(agent_memory_mcp::replay::serve(handler, *structured))
+        }
+        Action::Hook { config: _, host: _ } => {
+            crate::brief::removed_hook("conversations hook");
+            Ok(())
         }
         Action::OwnerApply { config, cycle } => {
             ensure!(

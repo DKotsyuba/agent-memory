@@ -85,6 +85,31 @@ pub(crate) enum HookCommand {
         #[arg(long)]
         archive_restore_read: bool,
     },
+    /// Removed command kept as a harmless stub for existing hook configurations.
+    #[command(hide = true)]
+    Context {
+        #[arg(long, value_enum, default_value = "claude")]
+        host: Host,
+        #[arg(long)]
+        task: Option<String>,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Removed command kept as a harmless stub for existing hook configurations.
+    #[command(hide = true)]
+    Search {
+        #[arg(long, value_enum, default_value = "claude")]
+        host: Host,
+    },
+}
+
+/// Report a removed hook command on stderr without failing an existing host configuration.
+pub(crate) fn removed_hook(command: &str) {
+    eprintln!(
+        "agent-memory {command} is removed; use `agent-memory hook bridge-pull` with Agent Bridge instead"
+    );
 }
 
 /// The caller's workspace selection, owned so a hook worker thread can hold it.

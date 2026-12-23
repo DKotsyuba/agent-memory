@@ -470,7 +470,8 @@ enum Operation {
         #[arg(long)]
         cursor: Option<String>,
     },
-    /// Host hook entry points for Claude Code and Codex. They never fail the hook.
+    /// Host hook entry points for Claude Code and Codex: passive lifecycle recording and the
+    /// Agent Bridge pull producer. They never fail the hook.
     Hook {
         #[command(subcommand)]
         command: brief::HookCommand,
@@ -623,9 +624,27 @@ fn main() -> ExitCode {
     // Hooks run blindly: every outcome exits successfully.
     match &cli.command {
         Operation::Hook {
+            command:
+                brief::HookCommand::Context {
+                    host: _,
+                    task: _,
+                    repo: _,
+                    path: _,
+                },
+        } => {
+            brief::removed_hook("hook context");
+            return ExitCode::SUCCESS;
+        }
+        Operation::Hook {
             command: brief::HookCommand::Lifecycle { host },
         } => {
             consolidation::hook_dispatch::lifecycle(*host, brief::Select::of(&cli));
+            return ExitCode::SUCCESS;
+        }
+        Operation::Hook {
+            command: brief::HookCommand::Search { host: _ },
+        } => {
+            brief::removed_hook("hook search");
             return ExitCode::SUCCESS;
         }
         // A Bridge producer: its exit status tells Bridge whether a reply was written.
