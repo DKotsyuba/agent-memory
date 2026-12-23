@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.63
 
 - Remove `agent-memory hook context`, `agent-memory hook search` and `agent-memory conversations hook`. Agent Bridge alone delivers automatic context, through `hook bridge-pull`, while `hook lifecycle` records state. Existing hook configurations that still call a removed command exit 0 with no stdout and one short stderr line naming `agent-memory hook bridge-pull`.
 
