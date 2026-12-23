@@ -439,6 +439,84 @@ fn streamed_browse_rechecks_v2_proofs_and_deleted_cursors() -> Result<()> {
     Ok(())
 }
 
+/// A row without a current pin never reaches a cycle. It blocks cycle work only once frozen.
+#[test]
+fn unrelated_revocation_keeps_the_nightly_cycle_working() -> Result<()> {
+    let (_directory, mut cfg, uid) = fixture()?;
+    cfg.grants.push(grant(
+        uid,
+        READER,
+        &["prepare", "complete", "promote", "review"],
+    ));
+    let mut db = open(&cfg)?;
+    let first = projection(0, 100, 17, "visible event");
+    let mut second = projection(100, 200, 18, "withdrawn event");
+    second["request"]["events"][0]["row"]["at"] = json!(1765000001.125);
+    let policy = |requests: &[&Value]| -> Result<Vec<u8>> {
+        let pins = requests
+            .iter()
+            .map(|request| {
+                let event = &request["request"]["events"][0];
+                let digest = policy::row_digest(&event["row"])?;
+                Ok(json!({"row_sha256": digest, "binding": event["binding"]}))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(serde_json::to_vec(&json!({
+            "version": 1, "workspace": WORKSPACE, "principal": PRINCIPAL, "archive_uid": 4100,
+            "worker_uids": [], "grants": [],
+            "streams": [{"kind": "projection", "source": "run", "id": STREAM,
+                "store": "run-store", "container": "pinned-execution", "events": pins}]
+        }))?)
+    };
+    for request in [&first, &second] {
+        assert_eq!(handle(&cfg, &mut db, uid, request)?["inserted"], 1);
+    }
+    let current = policy(&[&first])?;
+    let revoked = policy(&[&second])?;
+    let digest = format!("{:x}", Sha256::digest(READER.as_bytes()));
+    let send = |db: &mut Connection, policy: &[u8], input: Value| {
+        dispatch_peer(
+            &cfg,
+            db,
+            (uid, true),
+            (&input, &digest),
+            Some(policy),
+            None,
+            None,
+        )
+    };
+
+    let batch = send(
+        &mut db,
+        &current,
+        json!({"op": "prepare", "day": "2026-12-23"}),
+    )?;
+    let events = batch["events"].as_array().context("missing cycle events")?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["text"], "visible event");
+
+    let proposals = json!([{
+        "kind": "fact", "target": "Visible observation",
+        "evidence": [{"id": events[0]["id"], "quote": "visible event"}]
+    }]);
+    let requests = [
+        json!({"op": "prepare", "day": "2026-12-24"}),
+        json!({"op": "prepare", "day": "2026-12-23", "id": batch["id"]}),
+        json!({"op": "complete", "id": batch["id"], "proposals": proposals}),
+        json!({"op": "promote", "id": batch["id"], "proposals": proposals, "principal": PRINCIPAL}),
+        json!({"op": "review", "id": batch["id"], "action": "accept", "reason": "checked"}),
+    ];
+    for request in requests {
+        // Losing the frozen row itself still refuses every step of its cycle.
+        assert!(
+            send(&mut db, &revoked, request.clone()).is_err(),
+            "{request}"
+        );
+        send(&mut db, &current, request)?;
+    }
+    Ok(())
+}
+
 fn transcript() -> Value {
     envelope(
         READER,

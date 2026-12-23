@@ -896,13 +896,22 @@ fn dispatch_peer(
                 | "timeline"
         ) {
         let events = archive::read(db, scope)?;
-        let count = events.len();
+        let mut hidden: std::collections::HashSet<String> =
+            events.iter().map(|event| event.id.clone()).collect();
         let visible = visible(scope, db, events, policy_bytes, false)?;
-        ensure!(
-            visible.len() == count
-                || matches!(op, "browse" | "assert_owner" | "timeline" | "pending"),
-            "source revoked, invalidate derived state first"
-        );
+        for event in &visible {
+            hidden.remove(&event.id);
+        }
+        // Cycle operations use only visible rows. A hidden row blocks them once a
+        // cycle has frozen it, because that cycle's results derive from it.
+        let blocked = match op {
+            "browse" | "assert_owner" | "timeline" | "pending" => false,
+            "prepare" | "complete" | "promote" | "review" | "owner_apply" => {
+                cycle::has_member(db, scope, &hidden)?
+            }
+            _ => !hidden.is_empty(),
+        };
+        ensure!(!blocked, "source revoked, invalidate derived state first");
         visible
     } else {
         Vec::new()

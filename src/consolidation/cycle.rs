@@ -9,7 +9,7 @@
 //! The caller owns authorization, archive snapshot freshness, and deletion
 //! serialization. Purge the scope's ledger when removing its archive evidence.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use agent_memory_core::redact::{Redactor, safe_identifier};
 use anyhow::{Context, Result, ensure};
@@ -95,6 +95,23 @@ fn frozen<'a>(
     }
     ensure!(!batch.is_empty(), "unknown scoped consolidation cycle");
     Ok(batch)
+}
+
+/// Whether any cycle in this scope, active or completed, froze one of these events.
+pub(super) fn has_member(db: &Connection, scope: &Scope, ids: &HashSet<String>) -> Result<bool> {
+    if ids.is_empty() || !has_table(db, "consolidation_cycle_members")? {
+        return Ok(false);
+    }
+    let mut statement = db.prepare(
+        "SELECT event_id FROM consolidation_cycle_members WHERE workspace = ?1 AND principal = ?2",
+    )?;
+    let mut rows = statement.query(params![scope.workspace, scope.principal])?;
+    while let Some(row) = rows.next()? {
+        if ids.contains(&row.get::<_, String>(0)?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Read one scoped frozen request from the current visible archive snapshot.

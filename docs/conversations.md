@@ -724,6 +724,11 @@ invalid membership, or a citation outside that membership fails the whole
 request. With a selector, revocation in another cycle does not block the
 selected preview.
 
+`prepare`, `complete`, `promote`, `review` and `owner_apply` ignore rows that the
+current policy hides, so those rows never enter a cycle. If any cycle already
+froze a hidden row, the archive refuses these operations until that cycle is
+removed.
+
 `pending` and `review` are separate grants. Both need `owner_wide: true`, but
 a capability may hold either without the other: grant `review` only to the
 identity that records decisions, and `pending` to each reader that audits
