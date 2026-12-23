@@ -16,6 +16,7 @@ mod bridge;
 mod brief;
 mod duplicates;
 mod freshness;
+mod hooks_removed;
 mod notes;
 mod nudge;
 mod overview;

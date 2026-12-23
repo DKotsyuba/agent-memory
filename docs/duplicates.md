@@ -142,51 +142,35 @@ then `glm/glm-5.4:low`). A workspace that may only use some providers lists them
 
 ## Session and search hooks
 
-`agent-memory hook context --host claude|codex` wires this into a host without shell glue.
-It reads the hook JSON from stdin (`cwd`, `session_id`, `hook_event_name`) and prints the
-`hookSpecificOutput.additionalContext` envelope that `agent-quota hook context` uses:
-`SessionStart` (startup, resume, compact or clear) delivers the full brief, and
-`UserPromptSubmit` a workspace's counts line only when its digest differs from the last
-line this hook printed for that workspace in the session. The digest names the workspace,
-not its totals, so a line is printed once until the next `SessionStart`, however the totals
-change. Moving between an overview and one of its workspaces therefore does not repeat a
-line, and an overview prints only the lines not yet shown and the `More:` pointer. The record is a private JSON file (mode
-0600) at `$XDG_STATE_HOME` or `~/.local/state`, `/agent-memory/hooks/<session_id>`, pruned
-after seven days. The hook never fails: any error prints nothing and exits 0, within two
-seconds.
+`agent-memory hook bridge-pull --host claude|codex` answers Agent Bridge Pull v1 requests
+and returns the brief, task counts, restore evidence and indexed-grep nudges as items;
+Bridge delivers them. The counts digest names the workspace, not the totals, so a line is
+sent once per context for each workspace until the next `SessionStart`. A `PreToolUse`
+call whose `tool_input` Bridge did not project is `empty` with `input_not_projected` and
+gets no nudge. `agent-memory hook lifecycle --host claude|codex` is the passive hook: it
+records transcript capture, checkpoints and nudge state without printing.
 
-```json
-{"hooks":{
-  "SessionStart":[{"hooks":[{"type":"command","command":"agent-memory hook context --host claude"}]}],
-  "UserPromptSubmit":[{"hooks":[{"type":"command","command":"agent-memory hook context --host claude"}]}]
-}}
-```
+The grep nudge covers the `Grep` tool and a `grep`/`rg` shell command over files inside an
+indexed repository. It suggests `memory_search` (and `memory_show` for nearby lines). It is
+delivered at most once per workspace and session for each actor: a child gets its own, and
+a new context does not repeat it. Shadow carries no stored cookie, so it offers the nudge
+again at every such grep. Paths outside every indexed repository, a workspace without an
+index, a plain `grep` of standard input and a session without an id stay quiet. When
+`.agent-memory` belongs to the memory service and the hook's user cannot read it, the
+resident decides over its socket through `locate` in both `shadow` and `deliver`, as for
+brief reads; a resident without `locate` gives `probe_failed` in both modes.
 
-`agent-memory hook search --host claude|codex` handles tool events. When a
-`PreToolUse` or `PostToolUse` event shows a grep (the `Grep` tool, or a `grep`/`rg`
-command of a shell tool) over files inside an indexed repository, it prints one line
-suggesting `memory_search` (and `memory_show` for nearby lines): at most once per
-session and workspace, as context only, never blocking the tool. Paths outside every
-indexed repository, a workspace without an index, a plain `grep` of standard input and
-a session without an id stay silent. When `.agent-memory` belongs to the memory service
-and the hook's user cannot read it, the resident decides over its socket, as for `hook
-context`: without a reachable resident the hook stays silent. The same greps feed a local
-miss log,
-`agent-memory/hooks/misses.jsonl` under `$XDG_STATE_HOME` (default `~/.local/state`):
-the hook's own per-user state directory, writable where the workspace's `.agent-memory`
-belongs to the memory service user. One JSON record per nudge, and per grep that
-follows a `memory_search`, `memory_show` or `memory_pack` call of the same session
-(`kind` `nudge` or `fallback`, timestamp, workspace, repository, `indexed`, tool,
-pattern, paths and the preceding memory call; patterns and queries are redacted and
-cut to 200 characters). It is recorded on `PreToolUse` only, so a host that registers
-both events logs one grep once; `PostToolUse` may still carry the hint. The file is
-mode 0600, at most 256 KiB with the oldest half dropped, in a mode 0700 directory.
-Nothing leaves the machine. The per-session state is a private file next to the miss
-log, pruned after 7 days; the log itself is never pruned by age.
+The same greps feed a local miss log, `agent-memory/hooks/misses.jsonl` under
+`$XDG_STATE_HOME` (default `~/.local/state`): the hook's own per-user state directory,
+writable where the workspace's `.agent-memory` belongs to the memory service user. One
+JSON record per nudge, and per grep that follows a `memory_search`, `memory_show` or
+`memory_pack` call of the same session (`kind` `nudge` or `fallback`, timestamp,
+workspace, repository, `indexed`, tool, pattern, paths and the preceding memory call;
+patterns and queries are redacted and cut to 200 characters). `hook lifecycle` records on
+`PreToolUse` only, so a host that registers both events logs one grep once; `PostToolUse`
+records no miss. The file is mode 0600, at most 256 KiB with the oldest half dropped, in a
+mode 0700 directory. Nothing leaves the machine. The per-session state is a private file
+next to the miss log, pruned after 7 days; the log itself is never pruned by age.
 
-```json
-{"hooks":{
-  "PreToolUse":[{"hooks":[{"type":"command","command":"agent-memory hook search --host claude"}]}],
-  "PostToolUse":[{"hooks":[{"type":"command","command":"agent-memory hook search --host claude"}]}]
-}}
-```
+The removed `agent-memory hook context` and `agent-memory hook search` commands exit 0
+with no stdout and one stderr line naming `agent-memory hook bridge-pull`.

@@ -951,12 +951,12 @@ SessionStart hook, Agent Run through Bridge):
 - **Digest.** First 16 hex of SHA-256 over workspace, scope, live count, and for each shown
   section its included `note-N@revision`, trimmed counts and the review counts: equal digest, equal
   text. `--counts` hashes only the six counts and the workspace.
-- **Hook** `agent-memory hook context --host claude|codex`: `SessionStart` prints the brief and
-  resets the session's counts record; `UserPromptSubmit` prints the counts line when its digest
-  differs from the record, then stores it (`<state>/agent-memory/hooks/<session_id>`, 0700 dir,
-  0600 file, symlinks refused, files older than seven days pruned; ids that are not plain
-  identifiers are hashed into the file name). The envelope matches `agent-quota hook context`.
-  The whole call is bounded at 1.8 s and every failure is silent with exit 0.
+- **Bridge pull** `agent-memory hook bridge-pull --host claude|codex`: answers Agent Bridge
+  Pull v1 with the brief at `SessionStart`, the counts line at `UserPromptSubmit` when a
+  workspace digest changed, and grep nudges at `PreToolUse`. Shown counts and nudges travel in
+  Bridge's opaque cookie. `agent-memory hook lifecycle --host codex|claude` records state
+  silently. The removed `agent-memory hook context` and `agent-memory hook search` commands
+  exit 0 with no stdout and one stderr line naming `agent-memory hook bridge-pull`.
 
 ## 23. Reply text (0.8.4)
 

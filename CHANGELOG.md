@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.63
+
+- Remove `agent-memory hook context`, `agent-memory hook search` and `agent-memory conversations hook`. Agent Bridge alone delivers automatic context, through `hook bridge-pull`, while `hook lifecycle` records state. Existing hook configurations that still call a removed command exit 0 with no stdout and one short stderr line naming `agent-memory hook bridge-pull`.
+
 ## 0.8.62
 
 - `hook bridge-pull` now decides the grep nudge through the resident's `locate` for delivered requests too. They asked `status`, which waits for a workspace reader, so under concurrent searches they answered `timeout` or `probe_failed` while shadow requests succeeded. A resident without `locate` now gives `probe_failed` in both modes.

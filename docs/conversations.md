@@ -134,35 +134,36 @@ The Memory resident runs the nightly job through Agent Run. No separate inferenc
 4. Configure the client TOML with `workspace`, `socket`, `server_uid` (the
    archive UID) and `token`. Capture additionally requires `root` for the
    workspace directory and `codex` or `claude` for the approved transcript root.
-   Keep the capability in the private file. The existing context integration
-   looks for `/etc/agent-memory-conversations/clients/UID/SESSION.toml` and can
-   use its optional `transcript` fallback. It can append restore evidence to a
-   successful SessionStart brief. For explicit hooks, pass the host's JSON on
-   stdin to `agent-memory conversations hook --config CLIENT --host codex` (or
-   `--host claude`). Primary hints use `hook_event_name`, `cwd`, `session_id` and
-   `transcript_path`. Child hints use a distinct `agent_id` and
-   `agent_transcript_path` and need their own stream enrollment. Explicit
-   SessionStart and UserPromptSubmit hooks can return bounded evidence in
-   `hookSpecificOutput.additionalContext`. Stop, SessionEnd, Interrupt,
-   PreCompact, PostCompact and subagent hints can capture where the host emits
-   the required fields. Hook failures leave the host free to continue.
+   Keep the capability in the private file. The installed hooks look for
+   `/etc/agent-memory-conversations/clients/UID/SESSION.toml` and can use its
+   optional `transcript` fallback. `hook bridge-pull` appends restore evidence to
+   a successful SessionStart brief as a `memory.restore` item. Primary hints use
+   `hook_event_name`, `cwd`, `session_id` and `transcript_path`. Child hints use
+   a distinct `agent_id` and `agent_transcript_path` and need their own stream
+   enrollment. `hook lifecycle` captures Stop, SessionEnd, Interrupt, PreCompact,
+   PostCompact and subagent hints where the host emits the required fields. Hook
+   failures leave the host free to continue.
 
-The installed hook commands split the same work. Configure the context and lifecycle events separately.
+The installed hook commands split the work. `hook bridge-pull` delivers context
+through Agent Bridge; `hook lifecycle` records state silently.
 
-- `agent-memory hook context --host codex|claude` handles `SessionStart` and
-  `UserPromptSubmit`. It captures within 650 ms and the whole hook answers
-  within 1.8 s. Only a primary `SessionStart` receives restore evidence: at
-  most 2 KiB, quoted line by line after a warning that the text is untrusted
-  history. The evidence joins the normal brief on the `additionalContext`
-  envelope. A hook with child fields gets none.
+- `agent-memory hook bridge-pull --host claude|codex` answers one Agent Bridge
+  Pull v1 request (see [Bridge pull producer](#bridge-pull-producer)). It
+  captures within 650 ms and returns the brief, checkpoints, counts, restore
+  evidence and grep nudges as items. Only a primary `SessionStart` receives
+  restore evidence: at most 2 KiB, quoted line by line after a warning that the
+  text is untrusted history. A child actor gets none.
 - `agent-memory hook lifecycle --host codex|claude` is the passive hook. It
   handles `SessionStart`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`,
   `Stop`, `SubagentStart`, `SubagentStop`, `PreCompact` and `PostCompact`
   within 1.5 s. It records state: transcript capture, checkpoints of a primary
   session, and nudge misses for tool events. It never prints context and exits
-  successfully. It does nothing when stdin is a terminal. Context then comes
-  only from the [Bridge pull producer](#bridge-pull-producer).
-- Both commands stop without contacting the archive when
+  successfully. It does nothing when stdin is a terminal. Context comes only
+  from the [Bridge pull producer](#bridge-pull-producer).
+- `agent-memory hook context` and `agent-memory hook search` are removed.
+  Existing hook configurations that still call them exit 0 with no stdout and
+  one short stderr line naming `agent-memory hook bridge-pull`.
+- Both remaining commands stop without contacting the archive when
   `AGENT_MEMORY_HERMETIC` is set in the environment.
 - Both open `/etc/agent-memory-conversations/clients/<euid>/<session>.toml`
   without following symlinks. The file must be a single-link regular file of
@@ -191,12 +192,13 @@ writes one reply line to stdout and exits 0. It exits nonzero when the request
 or reply is invalid. It never prints a host hook envelope. Bridge alone
 delivers the returned items. `claude` matches the `claude-code` harness and
 `codex` matches `codex`. Optional `--task`, `--repo` and `--path` focus the
-brief as they do for `hook context`.
+brief.
 
-This producer is opt-in and not part of a release yet. `hook context` and
-`hook search` still print context and stay available until cutover. Do not let
-them and Bridge deliver to the same session, or the context appears twice. See
-[Switching the host hooks](#switching-the-host-hooks).
+`hook context` and `hook search` are removed; existing configurations that
+still call them exit 0 with no stdout and one stderr line naming this producer.
+Register [`hook lifecycle`](#enroll-a-native-stream) for passive state
+recording; it records state and prints nothing, so Bridge alone delivers
+context. See [Switching the host hooks](#switching-the-host-hooks).
 
 #### Events and actors
 
@@ -230,25 +232,20 @@ Control characters other than tab, LF and CR in item text are sent as spaces.
 
 #### Counts lines
 
-A counts line is sent once per context for each workspace, the same rule as
-`hook context`. A context starts at `SessionStart` (startup, resume, clear or
-compact). The `digest` at the end of the line names the workspace, not the
-totals. Totals that change within a context send nothing until the next one.
+A counts line is sent once per context for each workspace. A context starts at
+`SessionStart` (startup, resume, clear or compact). The `digest` at the end of
+the line names the workspace, not the totals. Totals that change within a
+context send nothing until the next one.
 
-Delivered output differs from `hook context` in these cases:
-
-- A child actor has its own cookie and gets the line once. `hook context` keys
-  its record by `session_id`, so a child that reports its parent's id shares the
-  parent's record.
+- A child actor has its own cookie and gets the line once, even when it reports
+  its parent's session id.
 - When Bridge restarts it withdraws `same_context`, and each line is sent once
   more.
 - An overview over `max_bytes` sends the remaining lines at later prompts.
 
 A `shadow` comparison is not a delivery. Bridge stores no cookie for it, so each
-prompt offers every current line again. After the totals change, `hook context`
-stays silent while the offered text differs from anything it printed. Compare
-counts lines by workspace, or by their `digest`, since the last `SessionStart`,
-not by exact text.
+prompt offers every current line again. Compare counts lines by workspace, or by
+their `digest`, since the last `SessionStart`, not by exact text.
 
 #### Before enabling deliver
 
@@ -292,9 +289,8 @@ one-way: stop older binaries first and follow the
 
 #### Switching the host hooks
 
-At cutover, in the host's hook configuration:
+Configure the host's hook entries:
 
-- Remove every `hook context` and `hook search` entry.
 - Register [`hook lifecycle`](#enroll-a-native-stream), which records state and
   prints nothing.
 - Add `agent-memory hook bridge-pull --host claude|codex` to Agent Bridge as a
@@ -317,15 +313,9 @@ The Memory entries for Claude Code (`--host codex` for Codex):
 }}
 ```
 
-`hook lifecycle` and `hook search` must not both handle a tool event. Both mark
-the grep nudge in one per-session state file, and hosts do not order the two:
-
-- `lifecycle` first: `search` finds the mark and prints no hint.
-- `search` first: the hint is printed, but after a memory call `lifecycle` logs
-  the same grep again as a `fallback` miss.
-
-The Bridge producer is not affected. It keeps its nudge mark in the cookie and
-never touches that file, so it may answer the same `PreToolUse` that `lifecycle`
+`hook lifecycle` records nudge state and misses for tool events and never sends
+the hint. The Bridge producer keeps its nudge mark in the cookie and never
+touches that file, so it may answer the same `PreToolUse` that `lifecycle`
 records. It sends the hint only at `PreToolUse`.
 
 #### Shadow and deliver
@@ -348,8 +338,8 @@ create an empty `notes.sqlite-wal` and a 32 KiB `notes.sqlite-shm`. The main
 
 A `deliver` request may do ordinary writes:
 
-- It reads the brief like `hook context`. That can upgrade the notes store or
-  ask the resident.
+- It reads the brief. That can upgrade the notes store or ask the resident.
+- It may ask the resident to decide a nudge through `locate`.
 - On a root `SessionStart` it captures the transcript (idempotent) to read
   same-event restore evidence. This is the only thing Pull records.
 
@@ -430,7 +420,7 @@ A reply carries at most these counters:
 
 - Without a resident a `SessionStart` is never complete. It is `partial` with
   `checkpoints_skipped`, or `unavailable` when there is nothing else to show.
-- Pull never records a nudge miss. `hook lifecycle` or `hook search` does.
+- Pull never records a nudge miss. `hook lifecycle` does.
 - One slow read can cost the whole answer. The reply is then `timeout`, that
   event gets nothing and the cookie is kept. The time limit is `deadline_ms`
   minus 150 ms.
@@ -658,9 +648,9 @@ takes exactly these two fields inside the usual three-field envelope.
   to the legacy `read`, because that path takes the writer guard and can run
   cleanup and recovery.
 - **Caller duties.** The service returns unframed page text. A caller that
-  compares it with hook output applies the hook's redaction, untrusted-evidence
-  warning, line quoting and 2 KiB bound. It requests only a primary
-  SessionStart session and never a child hint.
+  compares it with producer output applies the producer's redaction,
+  untrusted-evidence warning, line quoting and 2 KiB bound. It requests only a
+  primary SessionStart session and never a child hint.
 
 An older daemon also refuses `restore_read` as an unknown operation, but only
 after it has taken the writer guard and run staging cleanup. Enable shadow

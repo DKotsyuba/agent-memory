@@ -60,7 +60,8 @@ pub(crate) enum Action {
         #[arg(long)]
         structured: bool,
     },
-    /// Read a host event from stdin. Never block a host on capture failure.
+    /// Removed hook command kept as a harmless stub for existing configurations.
+    #[command(hide = true)]
     Hook {
         #[arg(long)]
         config: PathBuf,
@@ -546,34 +547,8 @@ pub(crate) fn run(action: &Action) -> Result<()> {
                 .build()?
                 .block_on(agent_memory_mcp::replay::serve(handler, *structured))
         }
-        Action::Hook { config, host } => {
-            let config = config.clone();
-            let host = host.clone();
-            let capture = move || -> Result<Option<Value>> {
-                let c: Client = settings(&config)?;
-                let root = c.root.as_deref().context("missing workspace root")?;
-                let transcripts = match host.as_str() {
-                    "codex" => &c.codex,
-                    "claude" => &c.claude,
-                    _ => bail!("unsupported host"),
-                };
-                client::capture(
-                    root,
-                    transcripts.as_deref().context("missing transcript root")?,
-                    &host,
-                    &stdin()?,
-                    |v| c.send(v),
-                )
-            };
-            let (send, recv) = std::sync::mpsc::sync_channel(1);
-            std::thread::spawn(move || {
-                let _ = send.send(capture());
-            });
-            match recv.recv_timeout(std::time::Duration::from_millis(1500)) {
-                Ok(Ok(Some(v))) => writeln!(io::stdout(), "{v}")?,
-                Err(_) | Ok(Err(_)) => eprintln!("Conversation capture unavailable."),
-                _ => {}
-            }
+        Action::Hook { config: _, host: _ } => {
+            crate::brief::removed_hook("conversations hook");
             Ok(())
         }
         Action::OwnerApply { config, cycle } => {

@@ -1,6 +1,5 @@
 //! `hook bridge-pull` across processes and stores: what a shadow or refused read leaves on
-//! disk, how Pull coexists with the passive `hook lifecycle`, Bridge's cookie cycle, and how
-//! its counts lines compare with the ones `hook context` prints for the same events.
+//! disk, how Pull coexists with the passive `hook lifecycle`, and Bridge's cookie cycle.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,10 +23,7 @@ use bridge_protocol::pull::{
 use serde_json::{Value, json};
 
 use super::{
-    brief::{
-        Project, Server, carry, denied, envelope, hook, hook_input, ok_item, pull, replaced,
-        replay, request,
-    },
+    brief::{Project, Server, carry, denied, ok_item, pull, replaced, replay, request, run},
     memory_bin,
     nudge::indexed,
 };
@@ -603,19 +599,6 @@ impl<'a> Native<'a> {
         self.agent = Some(agent);
         self
     }
-
-    /// The text `hook context` prints for this event, if any.
-    fn direct(&self, project: &Project, state: &Path) -> Result<Option<String>> {
-        let mut input: Value =
-            serde_json::from_str(&hook_input(self.cwd, self.event, self.source, self.session))?;
-        if let Some(agent) = self.agent {
-            input["agent_id"] = agent.into();
-        }
-        let out = hook(project, "claude", &input.to_string(), state)?;
-        (!out.is_empty())
-            .then(|| envelope(&out, self.event))
-            .transpose()
-    }
 }
 
 impl<'a> Bridge<'a> {
@@ -696,23 +679,23 @@ impl<'a> Bridge<'a> {
     }
 }
 
-/// Totals that move inside one context send nothing on either delivered path: the line's
-/// digest names the workspace. Shadow has no cookie, so it offers the current line at every
-/// prompt, which a comparison by exact text sees as equal, a repeat, or producer-only.
+/// Totals that move inside one context send nothing when delivered: the line's digest names
+/// the workspace. Shadow has no cookie, so it offers the current line at every prompt, which
+/// a comparison by exact text sees as equal, a repeat, or producer-only.
 #[test]
 fn counts_changes_in_one_context_are_quiet_when_delivered_and_offered_in_shadow() -> Result<()> {
     let project = Project::new()?;
     project.populate()?;
-    let ledger = project.base.join("direct");
+    let counts = run(project.memory().args(["brief", "--counts"]))?;
+    let brief = run(project.memory().arg("brief"))?;
     let mut deliver = Bridge::new(&project, "deliver", false);
     let mut shadow = Bridge::new(&project, "shadow", true);
     let start = Native::start("startup", "s-1", &project.root);
-    let brief = start.direct(&project, &ledger)?;
-    assert_eq!(deliver.text(start)?, brief);
-    assert_eq!(shadow.text(start)?, brief);
+    assert_eq!(deliver.text(start)?, Some(brief.trim_end().to_owned()));
+    assert_eq!(shadow.text(start)?, Some(brief.trim_end().to_owned()));
 
     let prompt = Native::prompt("s-1", &project.root);
-    let (mut direct, mut delivered, mut offered) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut delivered, mut offered) = (Vec::new(), Vec::new());
     for change in [false, false, true, false, true] {
         if change {
             project.add(&[(
@@ -721,13 +704,11 @@ fn counts_changes_in_one_context_are_quiet_when_delivered_and_offered_in_shadow(
                 json!({"status":"open"}),
             )])?;
         }
-        direct.push(prompt.direct(&project, &ledger)?);
         delivered.push(deliver.text(prompt)?);
         offered.push(shadow.text(prompt)?.unwrap_or_default());
     }
-    let a = direct[0].clone().unwrap_or_default();
-    assert_eq!(direct, [Some(a.clone()), None, None, None, None]);
-    assert_eq!(delivered, direct);
+    let a = counts.trim_end().to_owned();
+    assert_eq!(delivered, [Some(a.clone()), None, None, None, None]);
 
     // Shadow offers A, A, B, B, C: three texts under one digest.
     let [a1, a2, b1, b2, c] = offered.as_slice() else {
@@ -745,9 +726,9 @@ fn counts_changes_in_one_context_are_quiet_when_delivered_and_offered_in_shadow(
     let mut shown = BTreeSet::new();
     let classified: Vec<&str> = offered
         .iter()
-        .zip(&direct)
-        .map(|(offer, direct)| {
-            if direct.as_ref() == Some(offer) {
+        .zip(&delivered)
+        .map(|(offer, delivered)| {
+            if delivered.as_ref() == Some(offer) {
                 shown.insert(offer.clone());
                 "equal"
             } else if shown.contains(offer) {
@@ -771,15 +752,13 @@ fn counts_changes_in_one_context_are_quiet_when_delivered_and_offered_in_shadow(
 }
 
 /// One session through startup, two prompts, compact, a prompt, resume, clear and a prompt:
-/// each context gets one brief, and its first prompt one counts line, on both delivered
-/// paths, however the totals move. Claude gives `clear` a new session id; the same id is
-/// covered too.
+/// each context gets one brief, and its first prompt one counts line, however the totals
+/// move. Claude gives `clear` a new session id; the same id is covered too.
 #[test]
 fn bridge_pull_shows_one_brief_and_one_counts_line_per_context() -> Result<()> {
     for cleared in ["s-2", "s-1"] {
         let project = Project::new()?;
         project.populate()?;
-        let ledger = project.base.join("direct");
         let mut bridge = Bridge::new(&project, "deliver", false);
         let start = |source, session| Native::start(source, session, &project.root);
         let prompt = |session| Native::prompt(session, &project.root);
@@ -801,9 +780,7 @@ fn bridge_pull_shows_one_brief_and_one_counts_line_per_context() -> Result<()> {
                 json!({"status":"open"}),
             )])?;
             let label = format!("clear={cleared} step {number}");
-            let direct = native.direct(&project, &ledger)?;
             let delivered = bridge.text(native)?;
-            assert_eq!(delivered, direct, "{label}");
             assert_eq!(delivered.is_some(), expected.is_some(), "{label}");
             if let (Some(text), Some(expected)) = (&delivered, expected) {
                 assert!(text.starts_with(expected), "{label}: {text}");
@@ -813,16 +790,15 @@ fn bridge_pull_shows_one_brief_and_one_counts_line_per_context() -> Result<()> {
     Ok(())
 }
 
-/// Several workspaces, on both paths: an overview at `SessionStart`, moves between the
-/// directory above and one workspace, and a compaction inside it.
+/// Several workspaces: an overview at `SessionStart`, moves between the directory above and
+/// one workspace, and a compaction inside it.
 #[test]
-fn bridge_pull_and_hook_context_agree_across_workspaces() -> Result<()> {
+fn bridge_pull_shows_workspace_lines_across_overviews_and_compaction() -> Result<()> {
     let (alpha, _outside) = indexed()?;
     let beta = alpha.sibling("beta")?;
     alpha.add(&[("task", "Alpha open", json!({"status":"open"}))])?;
     beta.add(&[("task", "Beta open", json!({"status":"open"}))])?;
     let _server = serve(&alpha, &[&alpha.root, &beta.root])?;
-    let ledger = alpha.base.join("direct");
     let mut bridge = Bridge::new(&alpha, "deliver", false);
     let above = Native::prompt("s-1", &alpha.base);
     let inside = Native::prompt("s-1", &alpha.root);
@@ -845,13 +821,23 @@ fn bridge_pull_and_hook_context_agree_across_workspaces() -> Result<()> {
             &format!("Work before step {number}"),
             json!({"status":"open"}),
         )])?;
-        let direct = native.direct(&alpha, &ledger)?;
         let delivered = bridge.text(native)?;
-        assert_eq!(delivered, direct, "step {number}");
         // The brief of one workspace after the compaction is not a counts line.
         if number == 3 {
+            let brief = delivered
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("step {number}: missing brief"))?;
+            assert!(
+                brief.starts_with("Project memory brief"),
+                "step {number}: {brief}"
+            );
             continue;
         }
+        assert_eq!(
+            delivered.is_some(),
+            !lines.is_empty(),
+            "step {number}: {delivered:?}"
+        );
         let text = delivered.unwrap_or_default();
         for name in ["atlas", "beta"] {
             assert_eq!(
@@ -864,99 +850,85 @@ fn bridge_pull_and_hook_context_agree_across_workspaces() -> Result<()> {
     Ok(())
 }
 
-/// Where the delivered paths part. A child shares its parent's session id, so `hook context`
-/// keeps one ledger for both, while Bridge keeps a cookie per actor. A Bridge restart
-/// withdraws `same_context` although the context is intact. A `SessionStart` whose pull
-/// delivered nothing still starts a generation, so it costs no counts line.
+/// A child has its own cookie and gets the counts line once even when it shares its parent's
+/// session id. A Bridge restart withdraws `same_context` although the context is intact. A
+/// `SessionStart` whose pull delivered nothing still starts a generation, so it costs no
+/// counts line.
 #[test]
-fn bridge_pull_differs_from_hook_context_for_children_and_after_a_restart() -> Result<()> {
+fn bridge_pull_keeps_child_cookies_and_repeats_counts_after_a_restart() -> Result<()> {
     let project = Project::new()?;
     project.populate()?;
-    let ledger = project.base.join("direct");
+    let counts = run(project.memory().args(["brief", "--counts"]))?;
+    let line = counts.trim_end().to_owned();
     let mut bridge = Bridge::new(&project, "deliver", false);
     let root = Native::prompt("s-1", &project.root);
-    let line = root.direct(&project, &ledger)?;
-    assert!(line.is_some());
-    assert_eq!(bridge.text(root)?, line);
+    assert_eq!(bridge.text(root)?, Some(line.clone()));
 
-    // The child's own context never held the line: Pull sends it, the shared ledger does not.
+    // The child's own cookie sends the line once.
     let child = root.child("child-1");
-    assert_eq!(child.direct(&project, &ledger)?, None);
-    assert_eq!(bridge.text(child)?, line);
+    assert_eq!(bridge.text(child)?, Some(line.clone()));
     assert_eq!(bridge.text(child)?, None);
-    // A child's start clears the shared ledger, so the root sees the line again from the
-    // direct hook only.
+
+    // A child's start does not affect the root's cookie.
     let started = Native::start("startup", "s-1", &project.root).child("child-1");
-    started.direct(&project, &ledger)?;
     bridge.text(started)?;
-    assert_eq!(root.direct(&project, &ledger)?, line);
     assert_eq!(bridge.text(root)?, None);
 
     // After a restart Pull cannot know that nothing was lost, and sends the line again.
     bridge.restart();
-    assert_eq!(root.direct(&project, &ledger)?, None);
-    assert_eq!(bridge.text(root)?, line);
+    assert_eq!(bridge.text(root)?, Some(line.clone()));
 
     // A compaction whose brief did not fit keeps the old cookie, which no longer counts.
     let compact = Native::start("compact", "s-1", &project.root);
-    compact.direct(&project, &ledger)?;
     let failed = bridge.reply(compact, 64)?;
     ensure!(
         failed.items.is_empty() && failed.cookie == PullCookieUpdate::Keep,
         "{failed:?}"
     );
-    assert_eq!(root.direct(&project, &ledger)?, line);
-    assert_eq!(bridge.text(root)?, line);
+    assert_eq!(bridge.text(root)?, Some(line));
     Ok(())
 }
 
-/// Why `hook lifecycle` and `hook search` must not share a tool event: both mark the grep
-/// nudge in the session's state file, so the hint is printed only if `hook search` runs
-/// first. Pull keeps its own mark in the cookie.
+/// The passive lifecycle records the grep nudge and its miss silently. Bridge pull keeps its
+/// own nudge mark in the cookie and returns the hint even though lifecycle marked the session.
 #[test]
-fn hook_lifecycle_takes_the_nudge_from_hook_search_but_not_from_pull() -> Result<()> {
+fn bridge_pull_delivers_a_nudge_while_lifecycle_records_the_miss() -> Result<()> {
     let (project, _outside) = indexed()?;
     let mut pulled = request("claude", "PreToolUse", None, "s-1", &project.root);
     pulled["deadline_ms"] = 10_000.into();
     pulled["native"]["tool_name"] = "Bash".into();
     pulled["native"]["tool_input"] = json!({"command": "rg -n 'fn evaluate' src"});
     let native = pulled["native"].clone();
-    let search = |state: &Path| -> Result<String> {
-        let mut child = spawn_hook(&project, state, "search")?;
-        feed(&mut child, &native)?;
-        let output = child.wait_with_output()?;
-        ensure!(output.status.success(), "hook search: {output:?}");
-        Ok(String::from_utf8(output.stdout)?)
-    };
     let lifecycle = |state: &Path| -> Result<()> {
         let mut child = spawn_hook(&project, state, "lifecycle")?;
         feed(&mut child, &native)?;
         silent(child)
     };
 
-    let first = project.base.join("search-first");
-    let searched = json!({"hook_event_name": "PreToolUse", "session_id": "s-1",
-        "cwd": project.root, "tool_name": "mcp__agent-memory__memory_search",
-        "tool_input": {"query": "evaluate"}});
-    let mut child = spawn_hook(&project, &first, "lifecycle")?;
-    feed(&mut child, &searched)?;
-    silent(child)?;
-    assert!(search(&first)?.contains("memory_search"));
-    lifecycle(&first)?;
-    // One grep, logged by both hooks.
-    let misses = fs::read_to_string(first.join("agent-memory/hooks/misses.jsonl"))?;
-    let kinds = misses
+    let state = project.base.join("lifecycle-state");
+    lifecycle(&state)?;
+    let misses = state.join("agent-memory/hooks/misses.jsonl");
+    let kinds = fs::read_to_string(&misses)?
         .lines()
         .map(|line| Ok(serde_json::from_str::<Value>(line)?["kind"].clone()))
         .collect::<Result<Vec<_>>>()?;
-    assert_eq!(kinds, ["nudge", "fallback"]);
-    let second = project.base.join("lifecycle-first");
-    lifecycle(&second)?;
-    assert_eq!(search(&second)?, "");
+    assert_eq!(kinds, ["nudge"]);
 
-    let mut child = spawn_hook(&project, &second, "bridge-pull")?;
+    let tracked = state.join("agent-memory/hooks/n-s-1");
+    let before = fs::read(&tracked)?;
+    let stateful = project.base.join("pull-state");
+    let mut child = spawn_hook(&project, &stateful, "bridge-pull")?;
     feed(&mut child, &pulled)?;
     ok_item(&answered(child, &pulled)?, Some("memory.nudge"), None)?;
+    ensure!(!stateful.exists(), "pull wrote hook state");
+
+    let mut child = spawn_hook(&project, &state, "bridge-pull")?;
+    feed(&mut child, &pulled)?;
+    ok_item(&answered(child, &pulled)?, Some("memory.nudge"), None)?;
+    assert_eq!(fs::read(&tracked)?, before);
+
+    lifecycle(&state)?;
+    assert_eq!(fs::read_to_string(&misses)?.lines().count(), 1);
     Ok(())
 }
 
