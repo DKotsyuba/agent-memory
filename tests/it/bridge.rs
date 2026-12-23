@@ -1,10 +1,15 @@
 //! `hook bridge-pull` across processes and stores: what a shadow or refused read leaves on
-//! disk, how Pull coexists with the passive `hook lifecycle`, and Bridge's cookie cycle.
+//! disk, how Pull coexists with the passive `hook lifecycle`, Bridge's cookie cycle, and how
+//! its counts lines compare with the ones `hook context` prints for the same events.
 
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader, Write},
-    os::unix::{fs::PermissionsExt, net::UnixListener},
+    os::unix::{
+        fs::{OpenOptionsExt, PermissionsExt},
+        net::UnixListener,
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
@@ -19,7 +24,10 @@ use bridge_protocol::pull::{
 use serde_json::{Value, json};
 
 use super::{
-    brief::{Project, Server, carry, denied, ok_item, pull, replaced, replay, request},
+    brief::{
+        Project, Server, carry, denied, envelope, hook, hook_input, ok_item, pull, replaced,
+        replay, request,
+    },
     memory_bin,
     nudge::indexed,
 };
@@ -435,6 +443,36 @@ fn bridge_pull_and_the_passive_hook_share_an_event_in_any_order() -> Result<()> 
     Ok(())
 }
 
+/// Start a resident that serves `roots` on the socket of `project`'s service config.
+fn serve(project: &Project, roots: &[&Path]) -> Result<Server> {
+    let socket_dir = project.base.join("socket");
+    fs::create_dir(&socket_dir)?;
+    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
+    let socket = socket_dir.join("s");
+    fs::write(
+        &project.service,
+        format!("[service]\nsocket = {socket:?}\n"),
+    )?;
+    let mut serve = memory_bin();
+    serve
+        .current_dir(&project.base)
+        .arg("--service-config")
+        .arg(&project.service)
+        .args(["serve", "--refresh-seconds", "1", "--socket"])
+        .arg(&socket)
+        .stderr(Stdio::null());
+    for root in roots {
+        serve.arg("--workspace-root").arg(root);
+    }
+    let server = Server(serve.spawn()?);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !socket.exists() {
+        ensure!(Instant::now() < deadline, "resident did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(server)
+}
+
 /// Bridge's cookie cycle above two served workspaces: the overview, a quiet prompt, one
 /// changed line, the same line again while its cookie is unconfirmed, and after a context
 /// reset every line again but no second nudge.
@@ -444,28 +482,7 @@ fn bridge_pull_cookie_cycle_repeats_unconfirmed_and_reset_context() -> Result<()
     let beta = alpha.sibling("beta")?;
     alpha.add(&[("task", "Alpha open", json!({"status":"open"}))])?;
     beta.add(&[("task", "Beta open", json!({"status":"open"}))])?;
-    let socket_dir = alpha.base.join("socket");
-    fs::create_dir(&socket_dir)?;
-    fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700))?;
-    let socket = socket_dir.join("s");
-    fs::write(&alpha.service, format!("[service]\nsocket = {socket:?}\n"))?;
-    let mut serve = memory_bin();
-    serve
-        .current_dir(&alpha.base)
-        .arg("--service-config")
-        .arg(&alpha.service)
-        .args(["serve", "--refresh-seconds", "1", "--socket"])
-        .arg(&socket)
-        .stderr(Stdio::null());
-    for root in [&alpha.root, &beta.root] {
-        serve.arg("--workspace-root").arg(root);
-    }
-    let _server = Server(serve.spawn()?);
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while !socket.exists() {
-        ensure!(Instant::now() < deadline, "resident did not start");
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    let _server = serve(&alpha, &[&alpha.root, &beta.root])?;
 
     let state = alpha.base.join("state");
     let ask = |event: &str, cookie: Option<&str>, same: bool, generation: u64| {
@@ -528,6 +545,476 @@ fn bridge_pull_cookie_cycle_repeats_unconfirmed_and_reset_context() -> Result<()
         &ask("PreToolUse", cookie.as_deref(), false, 3)?,
         PullStatus::Empty,
         "unchanged",
+    )?;
+    Ok(())
+}
+
+/// What Bridge keeps for one actor.
+#[derive(Default)]
+struct Actor {
+    generation: u64,
+    /// The stored cookie and the generation it was stored in.
+    stored: Option<(String, u64)>,
+}
+
+/// Bridge's side of the cookie, as Bridge 0.12.1 handles it: every root `SessionStart` starts
+/// a context generation and nothing else does. A delivered reply's cookie is stored with its
+/// generation (each reply counts as confirmed); shadow stores and replays nothing.
+struct Bridge<'a> {
+    project: &'a Project,
+    state: PathBuf,
+    shadow: bool,
+    actors: BTreeMap<String, Actor>,
+}
+
+/// One native event of the Claude host, as both paths receive it.
+#[derive(Clone, Copy)]
+struct Native<'a> {
+    event: &'a str,
+    source: Option<&'a str>,
+    session: &'a str,
+    cwd: &'a Path,
+    /// The id of a child actor, which shares its parent's `session`.
+    agent: Option<&'a str>,
+}
+
+impl<'a> Native<'a> {
+    fn start(source: &'a str, session: &'a str, cwd: &'a Path) -> Self {
+        Self {
+            event: "SessionStart",
+            source: Some(source),
+            session,
+            cwd,
+            agent: None,
+        }
+    }
+
+    fn prompt(session: &'a str, cwd: &'a Path) -> Self {
+        Self {
+            event: "UserPromptSubmit",
+            source: None,
+            session,
+            cwd,
+            agent: None,
+        }
+    }
+
+    fn child(mut self, agent: &'a str) -> Self {
+        self.agent = Some(agent);
+        self
+    }
+
+    /// The text `hook context` prints for this event, if any.
+    fn direct(&self, project: &Project, state: &Path) -> Result<Option<String>> {
+        let mut input: Value =
+            serde_json::from_str(&hook_input(self.cwd, self.event, self.source, self.session))?;
+        if let Some(agent) = self.agent {
+            input["agent_id"] = agent.into();
+        }
+        let out = hook(project, "claude", &input.to_string(), state)?;
+        (!out.is_empty())
+            .then(|| envelope(&out, self.event))
+            .transpose()
+    }
+}
+
+impl<'a> Bridge<'a> {
+    fn new(project: &'a Project, state: &str, shadow: bool) -> Self {
+        Self {
+            project,
+            state: project.base.join(state),
+            shadow,
+            actors: BTreeMap::new(),
+        }
+    }
+
+    fn actor(&mut self, native: Native<'_>) -> &mut Actor {
+        let key = format!("{}/{}", native.session, native.agent.unwrap_or_default());
+        self.actors.entry(key).or_default()
+    }
+
+    /// Ask the producer about one event and keep what Bridge would keep.
+    fn reply(&mut self, native: Native<'_>, max_bytes: u64) -> Result<PullReplyV1> {
+        let mut value = request(
+            "claude",
+            native.event,
+            native.source,
+            native.session,
+            native.cwd,
+        );
+        value["deadline_ms"] = 10_000.into();
+        value["max_bytes"] = max_bytes.into();
+        if self.shadow {
+            value["mode"] = "shadow".into();
+        }
+        if let Some(agent) = native.agent {
+            value["native"]["agent_id"] = agent.into();
+            value["actor"]["role"] = "child".into();
+            value["actor"]["address"] = format!("local/claude-code/synthetic/{agent}").into();
+        }
+        let actor = self.actor(native);
+        if native.event == "SessionStart" && native.agent.is_none() {
+            actor.generation += 1;
+        }
+        let generation = actor.generation;
+        let (cookie, same) = match &actor.stored {
+            Some((cookie, stored)) => (Some(cookie.clone()), *stored == generation),
+            None => (None, false),
+        };
+        let value = replay(value, cookie.as_deref(), same, generation);
+        let reply = pull(self.project, "claude", &self.state, &value)?;
+        if !self.shadow {
+            let actor = self.actor(native);
+            match &reply.cookie {
+                PullCookieUpdate::Keep => {}
+                PullCookieUpdate::Replace(cookie) => {
+                    actor.stored = Some((cookie.as_str().to_owned(), generation));
+                }
+                PullCookieUpdate::Clear => actor.stored = None,
+            }
+        }
+        Ok(reply)
+    }
+
+    /// The one item text of an event, if any.
+    fn text(&mut self, native: Native<'_>) -> Result<Option<String>> {
+        let reply = self.reply(native, 16384)?;
+        ensure!(reply.items.len() <= 1, "{reply:?}");
+        Ok(reply
+            .items
+            .first()
+            .map(|item| item.text.as_str().to_owned()))
+    }
+
+    /// A Bridge daemon restart: the cookie stays, but no longer counts as the same context.
+    fn restart(&mut self) {
+        for actor in self.actors.values_mut() {
+            if let Some((_, stored)) = &mut actor.stored {
+                *stored = u64::MAX;
+            }
+        }
+    }
+}
+
+/// Totals that move inside one context send nothing on either delivered path: the line's
+/// digest names the workspace. Shadow has no cookie, so it offers the current line at every
+/// prompt, which a comparison by exact text sees as equal, a repeat, or producer-only.
+#[test]
+fn counts_changes_in_one_context_are_quiet_when_delivered_and_offered_in_shadow() -> Result<()> {
+    let project = Project::new()?;
+    project.populate()?;
+    let ledger = project.base.join("direct");
+    let mut deliver = Bridge::new(&project, "deliver", false);
+    let mut shadow = Bridge::new(&project, "shadow", true);
+    let start = Native::start("startup", "s-1", &project.root);
+    let brief = start.direct(&project, &ledger)?;
+    assert_eq!(deliver.text(start)?, brief);
+    assert_eq!(shadow.text(start)?, brief);
+
+    let prompt = Native::prompt("s-1", &project.root);
+    let (mut direct, mut delivered, mut offered) = (Vec::new(), Vec::new(), Vec::new());
+    for change in [false, false, true, false, true] {
+        if change {
+            project.add(&[(
+                "task",
+                &format!("Work before prompt {}", offered.len()),
+                json!({"status":"open"}),
+            )])?;
+        }
+        direct.push(prompt.direct(&project, &ledger)?);
+        delivered.push(deliver.text(prompt)?);
+        offered.push(shadow.text(prompt)?.unwrap_or_default());
+    }
+    let a = direct[0].clone().unwrap_or_default();
+    assert_eq!(direct, [Some(a.clone()), None, None, None, None]);
+    assert_eq!(delivered, direct);
+
+    // Shadow offers A, A, B, B, C: three texts under one digest.
+    let [a1, a2, b1, b2, c] = offered.as_slice() else {
+        anyhow::bail!("five offers: {offered:?}");
+    };
+    assert_eq!((a1, a2, b1), (&a, &a, b2));
+    assert!(a != *b1 && b1 != c && a != *c, "{offered:?}");
+    let digests: BTreeSet<_> = offered
+        .iter()
+        .filter_map(|line| line.split_once(" \u{b7} digest "))
+        .map(|(_, digest)| digest)
+        .collect();
+    assert_eq!(digests.len(), 1, "{offered:?}");
+
+    let mut shown = BTreeSet::new();
+    let classified: Vec<&str> = offered
+        .iter()
+        .zip(&direct)
+        .map(|(offer, direct)| {
+            if direct.as_ref() == Some(offer) {
+                shown.insert(offer.clone());
+                "equal"
+            } else if shown.contains(offer) {
+                "repeat"
+            } else {
+                "producer_only"
+            }
+        })
+        .collect();
+    assert_eq!(
+        classified,
+        [
+            "equal",
+            "repeat",
+            "producer_only",
+            "producer_only",
+            "producer_only"
+        ]
+    );
+    Ok(())
+}
+
+/// One session through startup, two prompts, compact, a prompt, resume, clear and a prompt:
+/// each context gets one brief, and its first prompt one counts line, on both delivered
+/// paths, however the totals move. Claude gives `clear` a new session id; the same id is
+/// covered too.
+#[test]
+fn bridge_pull_shows_one_brief_and_one_counts_line_per_context() -> Result<()> {
+    for cleared in ["s-2", "s-1"] {
+        let project = Project::new()?;
+        project.populate()?;
+        let ledger = project.base.join("direct");
+        let mut bridge = Bridge::new(&project, "deliver", false);
+        let start = |source, session| Native::start(source, session, &project.root);
+        let prompt = |session| Native::prompt(session, &project.root);
+        let steps = [
+            (start("startup", "s-1"), Some("Project memory brief")),
+            (prompt("s-1"), Some("Memory \u{b7} atlas: tasks")),
+            (prompt("s-1"), None),
+            (start("compact", "s-1"), Some("Project memory brief")),
+            (prompt("s-1"), Some("Memory \u{b7} atlas: tasks")),
+            (start("resume", "s-1"), Some("Project memory brief")),
+            (start("clear", cleared), Some("Project memory brief")),
+            (prompt(cleared), Some("Memory \u{b7} atlas: tasks")),
+            (prompt(cleared), None),
+        ];
+        for (number, (native, expected)) in steps.into_iter().enumerate() {
+            project.add(&[(
+                "task",
+                &format!("Work before step {number}"),
+                json!({"status":"open"}),
+            )])?;
+            let label = format!("clear={cleared} step {number}");
+            let direct = native.direct(&project, &ledger)?;
+            let delivered = bridge.text(native)?;
+            assert_eq!(delivered, direct, "{label}");
+            assert_eq!(delivered.is_some(), expected.is_some(), "{label}");
+            if let (Some(text), Some(expected)) = (&delivered, expected) {
+                assert!(text.starts_with(expected), "{label}: {text}");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Several workspaces, on both paths: an overview at `SessionStart`, moves between the
+/// directory above and one workspace, and a compaction inside it.
+#[test]
+fn bridge_pull_and_hook_context_agree_across_workspaces() -> Result<()> {
+    let (alpha, _outside) = indexed()?;
+    let beta = alpha.sibling("beta")?;
+    alpha.add(&[("task", "Alpha open", json!({"status":"open"}))])?;
+    beta.add(&[("task", "Beta open", json!({"status":"open"}))])?;
+    let _server = serve(&alpha, &[&alpha.root, &beta.root])?;
+    let ledger = alpha.base.join("direct");
+    let mut bridge = Bridge::new(&alpha, "deliver", false);
+    let above = Native::prompt("s-1", &alpha.base);
+    let inside = Native::prompt("s-1", &alpha.root);
+    let steps = [
+        (
+            Native::start("startup", "s-1", &alpha.base),
+            &["atlas", "beta"][..],
+        ),
+        (above, &[][..]),
+        (inside, &[][..]),
+        (Native::start("compact", "s-1", &alpha.root), &[][..]),
+        (inside, &["atlas"][..]),
+        (above, &["beta"][..]),
+        (above, &[][..]),
+        (inside, &[][..]),
+    ];
+    for (number, (native, lines)) in steps.into_iter().enumerate() {
+        beta.add(&[(
+            "task",
+            &format!("Work before step {number}"),
+            json!({"status":"open"}),
+        )])?;
+        let direct = native.direct(&alpha, &ledger)?;
+        let delivered = bridge.text(native)?;
+        assert_eq!(delivered, direct, "step {number}");
+        // The brief of one workspace after the compaction is not a counts line.
+        if number == 3 {
+            continue;
+        }
+        let text = delivered.unwrap_or_default();
+        for name in ["atlas", "beta"] {
+            assert_eq!(
+                text.contains(&format!("Memory \u{b7} {name}:")),
+                lines.contains(&name),
+                "step {number}: {text}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Where the delivered paths part. A child shares its parent's session id, so `hook context`
+/// keeps one ledger for both, while Bridge keeps a cookie per actor. A Bridge restart
+/// withdraws `same_context` although the context is intact. A `SessionStart` whose pull
+/// delivered nothing still starts a generation, so it costs no counts line.
+#[test]
+fn bridge_pull_differs_from_hook_context_for_children_and_after_a_restart() -> Result<()> {
+    let project = Project::new()?;
+    project.populate()?;
+    let ledger = project.base.join("direct");
+    let mut bridge = Bridge::new(&project, "deliver", false);
+    let root = Native::prompt("s-1", &project.root);
+    let line = root.direct(&project, &ledger)?;
+    assert!(line.is_some());
+    assert_eq!(bridge.text(root)?, line);
+
+    // The child's own context never held the line: Pull sends it, the shared ledger does not.
+    let child = root.child("child-1");
+    assert_eq!(child.direct(&project, &ledger)?, None);
+    assert_eq!(bridge.text(child)?, line);
+    assert_eq!(bridge.text(child)?, None);
+    // A child's start clears the shared ledger, so the root sees the line again from the
+    // direct hook only.
+    let started = Native::start("startup", "s-1", &project.root).child("child-1");
+    started.direct(&project, &ledger)?;
+    bridge.text(started)?;
+    assert_eq!(root.direct(&project, &ledger)?, line);
+    assert_eq!(bridge.text(root)?, None);
+
+    // After a restart Pull cannot know that nothing was lost, and sends the line again.
+    bridge.restart();
+    assert_eq!(root.direct(&project, &ledger)?, None);
+    assert_eq!(bridge.text(root)?, line);
+
+    // A compaction whose brief did not fit keeps the old cookie, which no longer counts.
+    let compact = Native::start("compact", "s-1", &project.root);
+    compact.direct(&project, &ledger)?;
+    let failed = bridge.reply(compact, 64)?;
+    ensure!(
+        failed.items.is_empty() && failed.cookie == PullCookieUpdate::Keep,
+        "{failed:?}"
+    );
+    assert_eq!(root.direct(&project, &ledger)?, line);
+    assert_eq!(bridge.text(root)?, line);
+    Ok(())
+}
+
+/// Why `hook lifecycle` and `hook search` must not share a tool event: both mark the grep
+/// nudge in the session's state file, so the hint is printed only if `hook search` runs
+/// first. Pull keeps its own mark in the cookie.
+#[test]
+fn hook_lifecycle_takes_the_nudge_from_hook_search_but_not_from_pull() -> Result<()> {
+    let (project, _outside) = indexed()?;
+    let mut pulled = request("claude", "PreToolUse", None, "s-1", &project.root);
+    pulled["deadline_ms"] = 10_000.into();
+    pulled["native"]["tool_name"] = "Bash".into();
+    pulled["native"]["tool_input"] = json!({"command": "rg -n 'fn evaluate' src"});
+    let native = pulled["native"].clone();
+    let search = |state: &Path| -> Result<String> {
+        let mut child = spawn_hook(&project, state, "search")?;
+        feed(&mut child, &native)?;
+        let output = child.wait_with_output()?;
+        ensure!(output.status.success(), "hook search: {output:?}");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let lifecycle = |state: &Path| -> Result<()> {
+        let mut child = spawn_hook(&project, state, "lifecycle")?;
+        feed(&mut child, &native)?;
+        silent(child)
+    };
+
+    let first = project.base.join("search-first");
+    let searched = json!({"hook_event_name": "PreToolUse", "session_id": "s-1",
+        "cwd": project.root, "tool_name": "mcp__agent-memory__memory_search",
+        "tool_input": {"query": "evaluate"}});
+    let mut child = spawn_hook(&project, &first, "lifecycle")?;
+    feed(&mut child, &searched)?;
+    silent(child)?;
+    assert!(search(&first)?.contains("memory_search"));
+    lifecycle(&first)?;
+    // One grep, logged by both hooks.
+    let misses = fs::read_to_string(first.join("agent-memory/hooks/misses.jsonl"))?;
+    let kinds = misses
+        .lines()
+        .map(|line| Ok(serde_json::from_str::<Value>(line)?["kind"].clone()))
+        .collect::<Result<Vec<_>>>()?;
+    assert_eq!(kinds, ["nudge", "fallback"]);
+    let second = project.base.join("lifecycle-first");
+    lifecycle(&second)?;
+    assert_eq!(search(&second)?, "");
+
+    let mut child = spawn_hook(&project, &second, "bridge-pull")?;
+    feed(&mut child, &pulled)?;
+    ok_item(&answered(child, &pulled)?, Some("memory.nudge"), None)?;
+    Ok(())
+}
+
+/// The documented upgrade of an old notes store: shadow names it without changing it,
+/// `agent-memory brief` upgrades it after a backup, and shadow then answers.
+#[test]
+fn an_old_notes_store_is_named_by_shadow_and_upgraded_by_brief() -> Result<()> {
+    let project = Project::new()?;
+    let store = project.store();
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&store)?;
+    let old = rusqlite::Connection::open(&store)?;
+    for schema in [
+        include_str!("../../crates/agent-memory-core/src/notes/schema.sql"),
+        include_str!("../../crates/agent-memory-core/src/notes/v2.sql"),
+        include_str!("../../crates/agent-memory-core/src/notes/v3.sql"),
+        include_str!("../../crates/agent-memory-core/src/notes/v4.sql"),
+    ] {
+        old.execute_batch(schema)?;
+    }
+    old.execute_batch(
+        "PRAGMA application_id=1095585364; PRAGMA user_version=4;
+         INSERT INTO notes(category,title,body,text_digest,created_at,updated_at,author_kind,
+             author_uid,workspace,seq)
+         VALUES('fact','Old fact','Synthetic.',x'00',1,1,'cli',0,'atlas',1);
+         INSERT INTO note_fact(note_id) VALUES(1);",
+    )?;
+    drop(old);
+    let version = || -> Result<i32> {
+        let conn = rusqlite::Connection::open_with_flags(
+            &store,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        Ok(conn.pragma_query_value(None, "user_version", |row| row.get(0))?)
+    };
+    let mut probe = request("claude", "UserPromptSubmit", None, "probe", &project.root);
+    probe["mode"] = "shadow".into();
+    let state = project.base.join("state");
+    let before = fs::read(&store)?;
+    denied(
+        &pull(&project, "claude", &state, &probe)?,
+        PullStatus::Unavailable,
+        "notes_upgrade",
+    )?;
+    assert_eq!(version()?, 4);
+    assert_eq!(fs::read(&store)?, before);
+
+    let output = project.memory().args(["brief", "--counts"]).output()?;
+    ensure!(output.status.success(), "brief: {output:?}");
+    assert_eq!(version()?, notes::SCHEMA_VERSION);
+    assert!(store.with_file_name("notes.sqlite.v4.bak").exists());
+    ok_item(
+        &pull(&project, "claude", &state, &probe)?,
+        Some("memory.counts"),
+        None,
     )?;
     Ok(())
 }

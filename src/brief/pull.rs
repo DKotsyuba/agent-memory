@@ -508,7 +508,8 @@ fn start(
     finish(answer, &gaps)
 }
 
-/// `UserPromptSubmit`: the counts lines that changed since they were last shown.
+/// `UserPromptSubmit`: the counts lines not yet shown in this context. A line's digest names
+/// its workspace, not its totals, so changed totals alone send nothing.
 fn prompt(sources: &impl Sources, pulled: &Pulled, cwd: &Path) -> PullAnswer {
     let args = BriefArgs {
         budget: None,

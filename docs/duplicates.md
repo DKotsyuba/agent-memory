@@ -147,9 +147,10 @@ It reads the hook JSON from stdin (`cwd`, `session_id`, `hook_event_name`) and p
 `hookSpecificOutput.additionalContext` envelope that `agent-quota hook context` uses:
 `SessionStart` (startup, resume, compact or clear) delivers the full brief, and
 `UserPromptSubmit` a workspace's counts line only when its digest differs from the last
-line this hook printed for that workspace in the session. Moving between an overview and
-one of its workspaces therefore does not repeat an unchanged line, and an overview prints
-only its changed lines and the `More:` pointer. The record is a private JSON file (mode
+line this hook printed for that workspace in the session. The digest names the workspace,
+not its totals, so a line is printed once until the next `SessionStart`, however the totals
+change. Moving between an overview and one of its workspaces therefore does not repeat a
+line, and an overview prints only the lines not yet shown and the `More:` pointer. The record is a private JSON file (mode
 0600) at `$XDG_STATE_HOME` or `~/.local/state`, `/agent-memory/hooks/<session_id>`, pruned
 after seven days. The hook never fails: any error prints nothing and exits 0, within two
 seconds.

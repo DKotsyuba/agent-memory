@@ -195,11 +195,8 @@ brief as they do for `hook context`.
 
 This producer is opt-in and not part of a release yet. `hook context` and
 `hook search` still print context and stay available until cutover. Do not let
-them and Bridge deliver to the same session, or the context appears twice. At
-cutover the host hooks become [`hook lifecycle`](#enroll-a-native-stream),
-which records state and prints nothing. Do not register `hook lifecycle` and
-`hook search` for the same tool event: they share the nudge state, so the hint
-can be lost.
+them and Bridge deliver to the same session, or the context appears twice. See
+[Switching the host hooks](#switching-the-host-hooks).
 
 #### Events and actors
 
@@ -231,12 +228,105 @@ nudge again at every such grep.
 
 Control characters other than tab, LF and CR in item text are sent as spaces.
 
+#### Counts lines
+
+A counts line is sent once per context for each workspace, the same rule as
+`hook context`. A context starts at `SessionStart` (startup, resume, clear or
+compact). The `digest` at the end of the line names the workspace, not the
+totals. Totals that change within a context send nothing until the next one.
+
+Delivered output differs from `hook context` in these cases:
+
+- A child actor has its own cookie and gets the line once. `hook context` keys
+  its record by `session_id`, so a child that reports its parent's id shares the
+  parent's record.
+- When Bridge restarts it withdraws `same_context`, and each line is sent once
+  more.
+- An overview over `max_bytes` sends the remaining lines at later prompts.
+
+A `shadow` comparison is not a delivery. Bridge stores no cookie for it, so each
+prompt offers every current line again. After the totals change, `hook context`
+stays silent while the offered text differs from anything it printed. Compare
+counts lines by workspace, or by their `digest`, since the last `SessionStart`,
+not by exact text.
+
 #### Before enabling deliver
 
-- Upgrade old notes stores. A delivered read upgrades a store in place; do it
-  first, for example with `agent-memory brief` in each workspace.
+- [Upgrade old notes stores](#upgrade-old-notes-stores).
 - Set the host's `SessionStart` hook timeout clearly above 2 s. Bridge reserves
   1500 ms of it for itself.
+
+#### Upgrade old notes stores
+
+A store of an older schema makes a `shadow` request answer `notes_upgrade`; above
+several workspaces, one old store refuses the whole overview. A delivered read
+upgrades it in place instead, so upgrade before going live. The upgrade is
+one-way: stop older binaries first and follow the
+[backup and rollback rules](migration.md#notes-schema-v6-rehearsal-unreleased).
+
+1. List the workspace roots: `workspaces` in the `[service]` configuration, each
+   `root` in the resident's `registrations.json`
+   ([state directory](resident.md)), and any local workspace the resident does
+   not serve. A store is `notes.sqlite` in the root's `.agent-memory/`, or in the
+   `--index-dir` if one is used.
+2. Read each schema version as the store's owner (the service user for a
+   registered workspace), not as root, which could leave root-owned SQLite files:
+
+   ```sh
+   python3 -I -c 'import pathlib, sqlite3, sys
+   for path in sys.argv[1:]:
+       uri = pathlib.Path(path).resolve().as_uri() + "?mode=ro"
+       print(sqlite3.connect(uri, uri=True).execute("PRAGMA user_version").fetchone()[0], path)
+   ' /srv/projects/atlas/.agent-memory/notes.sqlite
+   ```
+
+   `6` is current and `0` is an empty store. `1` to `5` need an upgrade. An
+   upgraded resident normally upgrades the served workspaces that have a
+   published index on its own, so check after it has run.
+3. Upgrade each old store with `agent-memory --workspace NAME brief --counts`
+   for a served workspace, or `agent-memory brief --counts` inside a local one.
+   With a custom service configuration, pass `--service-config`. The upgrade
+   first writes `notes.sqlite.vN.bak` next to the store. Disabled notes are not
+   opened and stay as they are.
+4. Repeat step 2. Every store with enabled notes reads `6`.
+
+#### Switching the host hooks
+
+At cutover, in the host's hook configuration:
+
+- Remove every `hook context` and `hook search` entry.
+- Register [`hook lifecycle`](#enroll-a-native-stream), which records state and
+  prints nothing.
+- Add `agent-memory hook bridge-pull --host claude|codex` to Agent Bridge as a
+  producer for `SessionStart`, `UserPromptSubmit` and `PreToolUse`, following
+  Bridge's configuration. It is not a host hook entry of its own.
+
+The Memory entries for Claude Code (`--host codex` for Codex):
+
+```json
+{"hooks":{
+  "SessionStart":[{"hooks":[{"type":"command","command":"agent-memory hook lifecycle --host claude"}]}],
+  "UserPromptSubmit":[{"hooks":[{"type":"command","command":"agent-memory hook lifecycle --host claude"}]}],
+  "PreToolUse":[{"hooks":[{"type":"command","command":"agent-memory hook lifecycle --host claude"}]}],
+  "PostToolUse":[{"hooks":[{"type":"command","command":"agent-memory hook lifecycle --host claude"}]}],
+  "PreCompact":[{"hooks":[{"type":"command","command":"agent-memory hook lifecycle --host claude"}]}],
+  "PostCompact":[{"hooks":[{"type":"command","command":"agent-memory hook lifecycle --host claude"}]}],
+  "Stop":[{"hooks":[{"type":"command","command":"agent-memory hook lifecycle --host claude"}]}],
+  "SubagentStart":[{"hooks":[{"type":"command","command":"agent-memory hook lifecycle --host claude"}]}],
+  "SubagentStop":[{"hooks":[{"type":"command","command":"agent-memory hook lifecycle --host claude"}]}]
+}}
+```
+
+`hook lifecycle` and `hook search` must not both handle a tool event. Both mark
+the grep nudge in one per-session state file, and hosts do not order the two:
+
+- `lifecycle` first: `search` finds the mark and prints no hint.
+- `search` first: the hint is printed, but after a memory call `lifecycle` logs
+  the same grep again as a `fallback` miss.
+
+The Bridge producer is not affected. It keeps its nudge mark in the cookie and
+never touches that file, so it may answer the same `PreToolUse` that `lifecycle`
+records. It sends the hint only at `PreToolUse`.
 
 #### Shadow and deliver
 
@@ -301,7 +391,7 @@ apart from the root's, even when only `agent_transcript_path` marks it.
 - It holds at most about 169 workspace entries. Beyond that the least recently
   shown counts are dropped first, so the oldest lines repeat. Nudges are
   dropped only after all counts.
-- After a `SessionStart` overview, a prompt with no change is quiet. A
+- After a `SessionStart` overview that fit whole, prompts are quiet. A
   `SessionStart` brief of a single workspace records no counts line, so the
   first prompt after it sends one.
 
@@ -331,7 +421,7 @@ come at a later prompt.
 A reply carries at most these counters:
 
 - `dropped`: sections that did not fit `max_bytes`. Sections are never cut.
-- `deferred`: changed workspaces left out of an overview for now.
+- `deferred`: due workspaces left out of an overview for now.
 - `checkpoints_skipped`: no usable checkpoint answer.
 - `restore_skipped`, `restore_failed` or `restore_committed_only`: restore
   evidence was not read, failed, or covers only earlier captures.
