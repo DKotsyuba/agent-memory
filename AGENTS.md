@@ -53,7 +53,10 @@ cargo xtask check
 For other touched crates, substitute their package name for
 `agent-memory-core`. [The CI workflow](.github/workflows/check.yml) runs the
 workspace gate on Linux. It checks formatting, Clippy, nextest, doctests and
-documentation. Integration fixtures live in [tests/it/](tests/it/).
+documentation. `cargo xtask check` also runs `xtask/check-bridge-only.sh`,
+which refuses tracked code that writes text into an agent session without Agent
+Bridge; reviewed exceptions live in `bridge-only.allow`.
+Integration fixtures live in [tests/it/](tests/it/).
 [tests/checkpoint_live.py](tests/checkpoint_live.py) documents the two-worker
 qualification in its `--help` output. Run it against a designated environment.
 

@@ -30,6 +30,22 @@ fn run() -> Result<(), Box<dyn Error>> {
         _ => return Err("usage: cargo xtask check | cargo xtask package [--out DIR]".into()),
     }
     let temp = tempfile::Builder::new().prefix("am-").tempdir()?;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("missing workspace root")?;
+    if root.join(".git").exists() {
+        eprintln!("sh xtask/check-bridge-only.sh");
+        let status = Command::new("sh")
+            .current_dir(root)
+            .arg("xtask/check-bridge-only.sh")
+            .env("TMPDIR", temp.path())
+            .env("TMP", temp.path())
+            .env("TEMP", temp.path())
+            .status()?;
+        if !status.success() {
+            return Err(format!("sh xtask/check-bridge-only.sh exited with {status}").into());
+        }
+    }
     for args in [
         &["fmt", "--all", "--", "--check"][..],
         &[
