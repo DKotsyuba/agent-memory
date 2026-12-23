@@ -210,7 +210,9 @@ mod tests {
             .spawn()?;
         let observed = Process::read(i32::try_from(child.id())?)?;
         #[cfg(feature = "source-run")]
-        let applied = scheduled_write(home.path(), observed);
+        let applied = [true, false]
+            .into_iter()
+            .try_for_each(|force| scheduled_write(home.path(), observed, force));
         let identity = check(observed);
         drop(child.stdin.take());
         child.wait()?;
@@ -618,8 +620,10 @@ mod tests {
 
     /// A Codex MCP child has no launch variables. Verify a real note mutation
     /// through the scheduler marker, binding, single writer and journal.
+    /// Both the forced consolidation batch and an ordinary due batch belong to the agent the
+    /// scheduler bound, even in a workspace that does not index Run.
     #[cfg(feature = "source-run")]
-    fn scheduled_write(home: &Path, peer: Process) -> Result<()> {
+    fn scheduled_write(home: &Path, peer: Process, force: bool) -> Result<()> {
         use super::super::{AuthorHint, Caller, Limits, Method, Redactor, Writer};
         use crate::config;
         use agent_memory_mcp::{NoteAddArgs, NoteTriageArgs, NoteVacuumArgs};
@@ -640,6 +644,7 @@ mod tests {
         cfg.insert(
             "run".into(),
             toml::Value::try_from(crate::config::RunConfig {
+                enabled: false,
                 home: home.to_owned(),
                 ..Default::default()
             })?,
@@ -657,7 +662,12 @@ mod tests {
             writer
                 .write(
                     &ws,
-                    || Ok((Redactor::with_key(None)?, Limits::default())),
+                    || {
+                        let mut limits = Limits::default();
+                        limits.vacuum.enabled = true;
+                        limits.vacuum.min_work = 1;
+                        Ok((Redactor::with_key(None)?, limits))
+                    },
                     method,
                     caller,
                 )?
@@ -674,10 +684,21 @@ mod tests {
             scheduler,
         )?;
         ensure!(add["error"].is_null(), "{add}");
+        let pending = write(
+            Method::NoteAdd(NoteAddArgs {
+                category: "fact".into(),
+                title: "Queue depth".into(),
+                body: "Probably eight.".into(),
+                state: Some("unverified".into()),
+                ..Default::default()
+            }),
+            scheduler,
+        )?;
+        ensure!(pending["error"].is_null(), "{pending}");
         let plan = write(
             Method::NoteVacuum(NoteVacuumArgs {
                 action: "apply".into(),
-                force: true,
+                force,
                 ..Default::default()
             }),
             scheduler,

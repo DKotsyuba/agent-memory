@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.64
+
+- Nightly consolidation no longer stops when the archive holds rows whose policy pin was removed or replaced. `prepare`, `complete`, `promote`, `review` and `owner_apply` work on visible rows only. They are still refused when a hidden row was already frozen into a cycle.
+- The nightly notes cleanup can write again in workspaces that do not index Agent Run. Its ordinary batches were not marked as the scheduler's, so every change was refused with `the caller does not own this vacuum execution`.
+- A nightly cleanup whose agent failed or ended blocked is recorded as `failed` with stage `agent`, not as `finished`.
+
 ## 0.8.63
 
 - Remove `agent-memory hook context`, `agent-memory hook search` and `agent-memory conversations hook`. Agent Bridge alone delivers automatic context, through `hook bridge-pull`, while `hook lifecycle` records state. Existing hook configurations that still call a removed command exit 0 with no stdout and one short stderr line naming `agent-memory hook bridge-pull`.

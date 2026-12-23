@@ -743,7 +743,7 @@ fn undo_batch(conn: &Connection, target: &UndoTarget) -> Result<Option<String>> 
 }
 
 /// Manual batches can carry a launch identifier for attribution. Only the resident
-/// writes this marker when forcing a consolidation batch, before contacting Run.
+/// writes this marker, on every batch its scheduler opens, before contacting Run.
 fn scheduled_batch(tx: &Connection, batch: &str) -> Result<bool> {
     Ok(tx.query_row("SELECT EXISTS(SELECT 1 FROM note_batches WHERE id=? AND kind='vacuum' AND actor_id='resident-consolidation')", [batch], |row| row.get(0))?)
 }
@@ -775,7 +775,7 @@ fn vacuum_method(
                 plan.work.len()
             );
             if let Some(batch) = &plan.batch_id {
-                if inputs.scheduler && args.force {
+                if inputs.scheduler {
                     tx.execute("UPDATE note_batches SET actor_id='resident-consolidation' WHERE id=? AND kind='vacuum'", [batch])?;
                 }
                 text.push_str(&format!(
