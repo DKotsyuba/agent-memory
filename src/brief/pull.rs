@@ -9,12 +9,13 @@
 //!
 //! A `shadow` request writes nothing: it reads notes from a pinned write-free snapshot (or
 //! the resident's `brief_read`), checkpoints through the write-free restore, archive
-//! evidence only with `--archive-restore-read`, and asks the resident about the nudge only
-//! through its write-free `locate`.
+//! evidence only with `--archive-restore-read`.
 //! A `deliver` request reads the brief like `hook context` (which may upgrade a notes store
-//! or ask the resident), may probe the resident for the nudge, and on a primary
+//! or ask the resident), and on a primary
 //! `SessionStart` captures the transcript idempotently to read its restore evidence, which
-//! is the only thing Pull records. Child actors never reach the archive.
+//! is the only thing Pull records. Child actors never reach the archive. In both modes the
+//! nudge asks the resident only through its write-free `locate`, which needs no reader, so
+//! a busy workspace cannot delay or refuse it.
 //!
 //! A failed read is never an empty answer: it is reported under a static code, while the
 //! sections that succeeded are still answered. It keeps the stored cookie, except that a
@@ -115,9 +116,9 @@ trait Sources {
     fn restore(&self, payload: &Value, wait: Duration) -> Result<Option<String>>;
     /// Idempotent transcript capture with its restore evidence, within `wait`.
     fn capture(&self, payload: &Value, wait: Duration) -> Result<Option<String>>;
-    /// The grep nudge for a tool event, or its static refusal code. `shadow` allows only a
-    /// write-free resident probe.
-    fn nudge(&self, cwd: &Path, input: &Input, shadow: bool) -> Result<Nudge, &'static str>;
+    /// The grep nudge for a tool event, or its static refusal code. Decided alike for
+    /// `shadow` and `deliver`, writing nothing.
+    fn nudge(&self, cwd: &Path, input: &Input) -> Result<Nudge, &'static str>;
 }
 
 /// The production sources for one host and workspace selection.
@@ -166,13 +167,12 @@ impl Sources for Live {
         hook_dispatch::capture_and_restore(self.host.name(), payload, wait)
     }
 
-    fn nudge(&self, cwd: &Path, input: &Input, shadow: bool) -> Result<Nudge, &'static str> {
+    fn nudge(&self, cwd: &Path, input: &Input) -> Result<Nudge, &'static str> {
         nudge::detect(
             &self.select,
             cwd,
             input.tool_name.as_deref().unwrap_or_default(),
             input.tool_input.as_ref(),
-            shadow,
         )
     }
 }
@@ -294,11 +294,17 @@ fn admit(request: &PullRequestV1, host: Host, until: Instant) -> Result<Pulled, 
     if session.is_none() || !(session == Some(&address) || child && agent == Some(&address)) {
         return Err(PullAnswer::unavailable("session_mismatch"));
     }
-    if event == Event::Tool
-        && (field("tool_name").is_none_or(str::is_empty)
-            || !native.get("tool_input").is_some_and(Value::is_object))
-    {
-        return Err(PullAnswer::unavailable("missing_projection"));
+    if event == Event::Tool {
+        if field("tool_name").is_none_or(str::is_empty) {
+            return Err(PullAnswer::unavailable("missing_projection"));
+        }
+        match native.get("tool_input") {
+            Some(Value::Object(_)) => {}
+            // Bridge leaves the whole input out when the Bash command or Grep pattern is
+            // blank or over its size limit: there is nothing to look at, and no failure.
+            None | Some(Value::Null) => return Err(PullAnswer::empty("input_not_projected")),
+            Some(_) => return Err(PullAnswer::unavailable("missing_projection")),
+        }
     }
     // A child marked only by its transcript shares its parent's address and agent id.
     let session = opaque(
@@ -379,7 +385,7 @@ fn produce(sources: &impl Sources, archive_restore_read: bool, pulled: &Pulled) 
 /// `PreToolUse`: the grep nudge, at most once per workspace and session. A failed or
 /// refused detection leaves the stored cookie unchanged.
 fn tool(sources: &impl Sources, pulled: &Pulled, cwd: &Path) -> PullAnswer {
-    let found = match sources.nudge(cwd, &pulled.input, pulled.shadow) {
+    let found = match sources.nudge(cwd, &pulled.input) {
         Ok(found) => found,
         Err(code @ "probe_failed") => return PullAnswer::unavailable(code),
         Err(code) => return PullAnswer::empty(code),
@@ -502,7 +508,8 @@ fn start(
     finish(answer, &gaps)
 }
 
-/// `UserPromptSubmit`: the counts lines that changed since they were last shown.
+/// `UserPromptSubmit`: the counts lines not yet shown in this context. A line's digest names
+/// its workspace, not its totals, so changed totals alone send nothing.
 fn prompt(sources: &impl Sources, pulled: &Pulled, cwd: &Path) -> PullAnswer {
     let args = BriefArgs {
         budget: None,
@@ -964,9 +971,8 @@ mod tests {
             Ok(self.captured.clone())
         }
 
-        fn nudge(&self, _: &Path, _: &Input, shadow: bool) -> Result<Nudge, &'static str> {
+        fn nudge(&self, _: &Path, _: &Input) -> Result<Nudge, &'static str> {
             self.record("nudge");
-            self.mode(shadow);
             match &self.nudge {
                 Some(Ok(found)) => Ok(found.clone()),
                 Some(Err(code)) => Err(code),
@@ -1113,7 +1119,12 @@ mod tests {
                             }
                         }
                         assert_eq!(fake.calls(), expected, "{label}");
-                        assert_eq!(fake.shadow(), [mode == "shadow"], "{label}");
+                        // Only the brief reader takes a mode: the nudge is decided alike.
+                        let modes: &[bool] = match event {
+                            "PreToolUse" => &[],
+                            _ => &[mode == "shadow"],
+                        };
+                        assert_eq!(fake.shadow(), modes, "{label}");
                     }
                 }
             }
@@ -1194,10 +1205,13 @@ mod tests {
         other["actor"]["harness"] = json!("claude-code");
         assert_eq!(run(&sources(), &other)?.code, "unsupported_harness");
 
-        for (projected, mutation) in [
-            ("tool_name", None),
-            ("tool_input", None),
-            ("tool_input", Some(json!("rg -n evaluate src"))),
+        let refused = (PullStatus::Unavailable, "missing_projection");
+        let omitted = (PullStatus::Empty, "input_not_projected");
+        for (projected, mutation, expected) in [
+            ("tool_name", None, refused),
+            ("tool_input", None, omitted),
+            ("tool_input", Some(Value::Null), omitted),
+            ("tool_input", Some(json!("rg -n evaluate src")), refused),
         ] {
             let mut tool = request("PreToolUse", "deliver");
             let native = tool["native"].as_object_mut().context("native")?;
@@ -1206,7 +1220,9 @@ mod tests {
                 None => drop(native.remove(projected)),
             }
             let fake = sources();
-            assert_eq!(run(&fake, &tool)?.code, "missing_projection", "{projected}");
+            let answer = run(&fake, &tool)?;
+            assert_eq!(outcome(&answer), expected, "{projected}");
+            assert_eq!(answer.cookie, PullCookieUpdate::Keep, "{projected}");
             assert!(fake.calls().is_empty());
         }
 

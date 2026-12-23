@@ -248,20 +248,20 @@ fn nudge_hint(found: &Hit) -> String {
 }
 
 /// Detect the nudge for a tool event, reusing the hook's grep parsing and indexed hit.
-/// With `write_free`, a resident probe uses only its write-free method. A miss whose probe
-/// failed returns `probe_failed`. Other `Err` static codes are `not_grep` or `not_indexed`.
+/// A resident probe uses only its write-free method, so nothing is written and no workspace
+/// reader is waited for. A miss whose probe failed returns `probe_failed`. Other `Err`
+/// static codes are `not_grep` or `not_indexed`.
 pub(crate) fn detect(
     select: &Select,
     cwd: &Path,
     tool: &str,
     args: Option<&serde_json::Value>,
-    write_free: bool,
 ) -> Result<Nudge, &'static str> {
     let grep = grep(tool, args).ok_or("not_grep")?;
     let mut found = None;
     let mut unknown = None;
     for path in &grep.paths {
-        match hit_for(select, cwd, Path::new(path), write_free) {
+        match hit_for(select, cwd, Path::new(path), true) {
             Ok(Some(hit)) => {
                 found = Some(hit);
                 break;
@@ -1115,13 +1115,10 @@ mod tests {
             service_config: Some(service),
         };
         let args = serde_json::json!({"command": "rg -n evaluate ."});
-        let detected = |write_free| {
-            detect(&select, &base, "Bash", Some(&args), write_free)
-                .map(|found| found.workspace)
-                .err()
-        };
-        assert_eq!(detected(false), Some("probe_failed"));
-        assert_eq!(detected(true), Some("probe_failed"));
+        let detected = detect(&select, &base, "Bash", Some(&args))
+            .map(|found| found.workspace)
+            .err();
+        assert_eq!(detected, Some("probe_failed"));
         assert!(hit(&select, &base, Path::new(".")).is_none());
 
         for refusal in [
