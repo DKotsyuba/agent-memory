@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.65
+
+- A memory job no longer tries its next model after an unclear Agent Run error such as `RuntimeError`, `IOError` or `StorageError`: Run may already have started the agent, so a second one could run in parallel. The start is now repeated once under the same request id, which returns the agent if it exists. If the answer stays unclear, the job is recorded as failed.
+
 ## 0.8.64
 
 - Nightly consolidation no longer stops when the archive holds rows whose policy pin was removed or replaced. `prepare`, `complete`, `promote`, `review` and `owner_apply` work on visible rows only. They are still refused when a hidden row was already frozen into a cycle.

@@ -449,9 +449,11 @@ midnight). On the first check inside a window it runs `vacuum apply`; when a bat
 starts the agent with `agent-run start --profile <run_profile> --provider … --model …
 --effort … --workdir <workspace root> --request-id memory-vacuum-…` (read-only, through
 `[run] broker_socket` when set) using the `vacuum` chain of `[agents]`. When Run refuses a
-start (quota exhausted, model unavailable, cooldown) the next model is tried with the same
-batch; a start whose outcome is unknown (timeout, crash, an unstructured error) is never
-retried. The started agent is bound to the batch, watched with `agent-run agents --active`,
+start before admitting it (quota exhausted, no eligible account, cooldown) the next model is
+tried with the same batch. After any other error the same start is sent once more under the
+same request id, for which Run returns the agent it already admitted. If Run rejects the
+request itself again, the next model is tried; if the outcome stays unknown (timeout, crash,
+storage or runtime error), no other model is started. The started agent is bound to the batch, watched with `agent-run agents --active`,
 and its batch is closed with the per-action summary once Run no longer lists it.
 
 A window day is used once whatever happens (started, refused, not due, failed), and no
