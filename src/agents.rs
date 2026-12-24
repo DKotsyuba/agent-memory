@@ -412,12 +412,11 @@ impl RunApi for RunCli {
                 _ => StartReply::Failed("consolidation admission is uncertain".into()),
             };
         }
-        let output = match run(&mut command, None, RUN_TIMEOUT) {
-            Ok(Some(output)) => output,
-            Ok(None) => return StartReply::Failed("agent-run start timed out".into()),
-            Err(error) => return StartReply::Failed(bounded(&format!("{error:#}"))),
-        };
-        start_reply(&output)
+        settle_start(|| match run(&mut command, None, RUN_TIMEOUT) {
+            Ok(Some(output)) => start_reply(&output),
+            Ok(None) => StartReply::Failed("agent-run start timed out".into()),
+            Err(error) => StartReply::Failed(bounded(&format!("{error:#}"))),
+        })
     }
 
     fn active(&self, agent_id: &str) -> Result<bool> {
@@ -658,10 +657,15 @@ fn start_reply(output: &Output) -> StartReply {
         };
     }
     match serde_json::from_slice::<Failure>(&output.stderr) {
-        Ok(failure) if !uncertain(&failure.error.kind) => StartReply::Refused {
-            kind: bounded(&failure.error.kind),
-            message: bounded(failure.error.message.as_deref().unwrap_or_default()),
-        },
+        Ok(failure)
+            if refused_before_admission(&failure.error.kind)
+                || rejects_request(&failure.error.kind) =>
+        {
+            StartReply::Refused {
+                kind: bounded(&failure.error.kind),
+                message: bounded(failure.error.message.as_deref().unwrap_or_default()),
+            }
+        }
         Ok(failure) => StartReply::Failed(bounded(&format!(
             "{}: {}",
             failure.error.kind,
@@ -675,12 +679,42 @@ fn start_reply(output: &Output) -> StartReply {
     }
 }
 
-/// Error kinds after which Run may still have admitted the start.
-fn uncertain(kind: &str) -> bool {
-    let kind = kind.to_ascii_lowercase();
-    ["timeout", "uncertain", "transport", "internal"]
-        .iter()
-        .any(|word| kind.contains(word))
+/// Error kinds Run returns only before it admits a start.
+fn refused_before_admission(kind: &str) -> bool {
+    matches!(
+        kind,
+        "selection_stale"
+            | "selection_busy"
+            | "no_eligible_account"
+            | "quota_exhausted"
+            | "binding_cooldown"
+            | "owner_excluded"
+            | "CapacityExhausted"
+    )
+}
+
+/// Error kinds that reject the request itself, but which Run can also report after an
+/// admission. [`settle_start`] tells the two cases apart.
+fn rejects_request(kind: &str) -> bool {
+    matches!(kind, "ValidationError" | "Unsupported")
+}
+
+/// Send a start, and once more when the first reply leaves the admission open.
+///
+/// Run answers a repeated request id with the original admission before it checks anything
+/// else, so the repeat finds an agent that was started and never starts a second one. A
+/// request rejected twice was not admitted. After an unclear reply only a found agent settles
+/// the start: Run may still be writing the first admission, so a refusal proves nothing and
+/// the caller must not try another model.
+fn settle_start(mut start: impl FnMut() -> StartReply) -> StartReply {
+    match start() {
+        StartReply::Refused { kind, .. } if !refused_before_admission(&kind) => start(),
+        StartReply::Failed(detail) => match start() {
+            started @ StartReply::Started { .. } => started,
+            _ => StartReply::Failed(detail),
+        },
+        settled => settled,
+    }
 }
 
 fn bounded(text: &str) -> String {
@@ -1656,7 +1690,7 @@ pub(crate) mod tests {
             StartReply::Failed(_)
         ));
         assert!(matches!(
-            start_reply(&output(2, "", r#"{"error":{"type":"unknown_model"}}"#)),
+            start_reply(&output(2, "", r#"{"error":{"type":"ValidationError"}}"#)),
             StartReply::Refused { .. }
         ));
         assert!(matches!(
@@ -1679,7 +1713,7 @@ pub(crate) mod tests {
         std::fs::write(
             &binary,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\ncase \"$*\" in\n  *glm-5.4*) echo '{{\"agent_id\":\"ag-20261211-000000-0000000001\"}}' ;;\n  *) echo '{{\"error\":{{\"type\":\"model_unavailable\"}}}}' >&2; exit 2 ;;\nesac\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\ncase \"$*\" in\n  *glm-5.4*) echo '{{\"agent_id\":\"ag-20261211-000000-0000000001\"}}' ;;\n  *) echo '{{\"error\":{{\"type\":\"no_eligible_account\"}}}}' >&2; exit 2 ;;\nesac\n",
                 args.display()
             ),
         )?;
@@ -1702,7 +1736,7 @@ pub(crate) mod tests {
         assert_eq!(
             cli.start(&request),
             StartReply::Refused {
-                kind: "model_unavailable".into(),
+                kind: "no_eligible_account".into(),
                 message: String::new()
             }
         );
@@ -1783,6 +1817,67 @@ pub(crate) mod tests {
         assert!(!seen.contains("synthetic transcript") && !seen.contains("--fast"));
         assert_eq!(std::fs::read_to_string(input)?, "synthetic transcript");
         Ok(())
+    }
+
+    #[test]
+    fn ambiguous_start_errors_are_not_refusals() {
+        for kind in [
+            "RuntimeError",
+            "IOError",
+            "StorageError",
+            "BrokerUnavailable",
+            "RequestConflict",
+            "unknown_kind",
+        ] {
+            let stderr = serde_json::json!({"error": {"type": kind}}).to_string();
+            assert!(
+                matches!(start_reply(&output(2, "", &stderr)), StartReply::Failed(_)),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_open_start_is_repeated_once_with_the_same_request() {
+        let refused = |kind: &str| StartReply::Refused {
+            kind: kind.into(),
+            message: String::new(),
+        };
+        let failed = || StartReply::Failed("RuntimeError: ".into());
+        let started = || StartReply::Started {
+            agent_id: "ag-20261211-000000-0123456789".into(),
+        };
+        for (replies, expected, sent) in [
+            // The repeat finds the agent the first request started.
+            (vec![failed(), started()], started(), 2),
+            (vec![refused("ValidationError"), started()], started(), 2),
+            // Rejected twice: never admitted, the next model may be tried.
+            (
+                vec![refused("ValidationError"), refused("ValidationError")],
+                refused("ValidationError"),
+                2,
+            ),
+            // Still open: the caller stops.
+            (vec![failed(), failed()], failed(), 2),
+            (vec![failed(), refused("quota_exhausted")], failed(), 2),
+            // Settled by the first reply.
+            (
+                vec![refused("quota_exhausted")],
+                refused("quota_exhausted"),
+                1,
+            ),
+            (vec![started()], started(), 1),
+        ] {
+            let mut calls = 0;
+            let mut replies = replies.into_iter();
+            let reply = settle_start(|| {
+                calls += 1;
+                replies
+                    .next()
+                    .unwrap_or(StartReply::Failed("unexpected start".into()))
+            });
+            assert_eq!((reply, calls), (expected, sent));
+        }
     }
 
     #[test]
