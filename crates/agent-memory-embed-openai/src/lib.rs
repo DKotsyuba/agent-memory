@@ -95,7 +95,7 @@ impl Embedder for OpenAi<'_> {
     fn estimated_usd(&self, tokens: u64) -> Option<f64> {
         (self.provider.base_url == "https://api.openai.com/v1"
             && self.provider.model == "text-embedding-3-small")
-            .then(|| tokens as f64 * 0.02 / 1_000_000.0)
+            .then_some(tokens as f64 * 0.02 / 1_000_000.0)
     }
 
     fn embed(&self, texts: &[String]) -> Result<Embeddings> {
