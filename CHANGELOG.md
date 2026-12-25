@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Rust 1.101.0 builds and checks the project. New dependency releases are resolved
+  only after they are a week old. Unused dependencies fail the lint check. Release
+  binaries no longer contain build machine paths.
+
 ## 0.8.65
 
 - A memory job no longer tries its next model after an unclear Agent Run error such as `RuntimeError`, `IOError` or `StorageError`: Run may already have started the agent, so a second one could run in parallel. The start is now repeated once under the same request id, which returns the agent if it exists. If the answer stays unclear, the job is recorded as failed.

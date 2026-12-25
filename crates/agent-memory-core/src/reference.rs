@@ -164,6 +164,7 @@ pub fn valid_oid(oid: &str, minimum: usize) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module, reason = "existing file layout")]
 mod tests {
     use super::*;
 

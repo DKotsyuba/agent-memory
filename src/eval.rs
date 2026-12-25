@@ -209,8 +209,8 @@ impl Coverage {
     }
 
     fn finish(&mut self) {
-        self.recall = (self.gold != 0).then(|| self.covered as f64 / self.gold as f64);
-        self.precision = (self.shown != 0).then(|| self.correct as f64 / self.shown as f64);
+        self.recall = (self.gold != 0).then_some(self.covered as f64 / self.gold as f64);
+        self.precision = (self.shown != 0).then_some(self.correct as f64 / self.shown as f64);
     }
 }
 
